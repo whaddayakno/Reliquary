@@ -2,6 +2,10 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.36 (2026-12-07)
+- **Updates in the app:** when a new version is out, a window shows what's new - Update now downloads it and
+  restarts Reliquary on the new version (no browser). Later, or Skip this version.
+
 ## 2.35 (2026-12-07)
 - **VRC traces farms:** Host in VRC… can host a traces farm for an era ("@relicbot Traces Axi"). There's also a
   Host in VRC… button on My Relics - with no relic selected it opens on Traces farm.

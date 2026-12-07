@@ -1456,3 +1456,42 @@ def test_host_traces_farm_in_vrc(gui):
     assert dlg.lbl_relics.cget("text").startswith("Tip: to host relics, select them")
     dlg.v_era.set("Axi")
     assert dlg.lines() == ["Traces Axi 2/4"]
+
+
+def test_update_popup(gui, monkeypatch):
+    info = {"version": "9.0.0", "url": "page", "notes": "- **New:** stuff", "exe_url": "x", "exe_size": 10}
+    opened = []
+    monkeypatch.setattr(gui.webbrowser, "open", opened.append)
+    app = gui.App()
+    app.q.put(("update", info))
+    run_queue(app)
+    dlg = app.update_dlg
+    assert dlg is not None and "9.0.0" in app.lbl_update.cget("text")
+    assert dlg.text.s.strip() == "- New: stuff"                       # the release's notes, bold marks removed
+    assert dlg.b_update.cget("text") == "Open download page"          # running from source: no exe to swap
+    dlg.update_now()
+    assert opened == ["page"] and app.update_dlg is None
+    app.q.put(("update", info))
+    run_queue(app)
+    app.update_dlg.skip()                                             # Skip this version: no popup for it again
+    assert core.load_settings()["gui"]["skip_version"] == "9.0.0"
+    app.q.put(("update", info))
+    run_queue(app)
+    assert app.update_dlg is None and "9.0.0" in app.lbl_update.cget("text")   # the status-bar link stays
+    # as the exe: Update now downloads, then swaps and restarts
+    monkeypatch.setattr(gui.core, "can_self_update", lambda: True)
+    calls = []
+    monkeypatch.setattr(gui.core, "download_update", lambda i, progress=None: (progress(5, 10), "new.exe")[1])
+    monkeypatch.setattr(gui.core, "install_update", lambda p: calls.append(p))
+    closed = []
+    monkeypatch.setattr(app, "_on_close", lambda: closed.append(True))
+    dlg = gui.UpdateDialog(app, info)
+    assert dlg.b_update.cget("text") == "Update now"
+    dlg.update_now()
+    import time as _t
+    for _ in range(50):
+        if calls:
+            break
+        _t.sleep(0.02)
+        run_queue(app)
+    assert calls == ["new.exe"] and closed == [True]

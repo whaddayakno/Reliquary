@@ -51,7 +51,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "2.35.1"
+__version__ = "2.36.0"
 
 # Where the app looks for new releases (shows "⬆ Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -2617,20 +2617,94 @@ def _vtuple(v):
 
 def check_for_update(timeout=8):
     """
-    If GITHUB_REPO is set, ask GitHub for the latest release.
-    Returns (version, page_url) when it's newer than this build, else None. Never raises.
+    If GITHUB_REPO is set, ask GitHub for the latest release. Never raises.
+    Returns, when it's newer than this build: {"version", "url" (release page), "notes" (its text),
+    "exe_url" / "exe_size" (Reliquary.exe attached to it, or None)} - else None.
     """
     if not GITHUB_REPO:
         return None
     try:
         data = http_json(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
-                         {"Accept": "application/vnd.github+json"}, retries=1, timeout=timeout)
-        tag = (data or {}).get("tag_name", "")
+                         {"Accept": "application/vnd.github+json"}, retries=1, timeout=timeout) or {}
+        tag = data.get("tag_name", "")
         if tag and _vtuple(tag) > _vtuple(__version__):
-            return tag.lstrip("v"), data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases/latest"
+            exe = next((a for a in data.get("assets") or [] if a.get("name", "").lower() == "reliquary.exe"), {})
+            return {"version": tag.lstrip("v"),
+                    "url": data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases/latest",
+                    "notes": (data.get("body") or "").strip(),
+                    "exe_url": exe.get("browser_download_url"), "exe_size": exe.get("size")}
     except Exception as e:  # noqa: BLE001 - an update check must never break the app
         logger.info("Update check failed: %s", e)
     return None
+
+
+def can_self_update():
+    """True when running as Reliquary.exe (built with PyInstaller) - it can download and swap itself."""
+    return bool(getattr(sys, "frozen", False)) and sys.executable.lower().endswith(".exe")
+
+
+def download_update(info, folder=None, progress=None, stop=None):
+    """
+    Download the new Reliquary.exe next to this one as Reliquary.new.exe and return its path.
+    progress(done_bytes, total_bytes). Checks the size GitHub gave and that it's a Windows program.
+    """
+    folder = folder or os.path.dirname(sys.executable)
+    final, part = os.path.join(folder, "Reliquary.new.exe"), os.path.join(folder, "Reliquary.new.exe.part")
+    req = urllib.request.Request(info["exe_url"], headers={"User-Agent": UA})
+    done, total = 0, info.get("exe_size") or 0
+    with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as f:   # follows GitHub's redirect
+        total = total or int(r.headers.get("Content-Length") or 0)
+        while True:
+            if stop is not None and stop.is_set():
+                raise Stopped()
+            chunk = r.read(256 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done, total)
+    with open(part, "rb") as f:
+        head = f.read(2)
+    if (total and done != total) or head != b"MZ":
+        os.remove(part)
+        raise ValueError(f"the download looks incomplete ({done:,} of {total:,} bytes) - try again")
+    os.replace(part, final)
+    return final
+
+
+def install_update(new_exe, exe=None, launch=True):
+    """
+    Swap in the downloaded exe: Windows won't overwrite a running program but lets it be renamed, so
+    Reliquary.exe -> Reliquary.old.exe (deleted next start), Reliquary.new.exe -> Reliquary.exe, then
+    start it. Settings and data live in other files, so nothing else changes. Returns the exe path.
+    """
+    exe = exe or sys.executable
+    old = os.path.splitext(exe)[0] + ".old.exe"
+    if os.path.exists(old):
+        os.remove(old)
+    os.rename(exe, old)
+    try:
+        os.rename(new_exe, exe)
+    except OSError:
+        os.rename(old, exe)                              # put the working one back
+        raise
+    if launch:
+        import subprocess
+        subprocess.Popen([exe], cwd=os.path.dirname(exe), close_fds=True)
+    logger.info("updated to %s", exe)
+    return exe
+
+
+def cleanup_old_update(exe=None):
+    """At startup: delete what the last update left behind (the old exe, an unfinished download)."""
+    exe = exe or sys.executable
+    base = os.path.splitext(exe)[0]
+    for leftover in (base + ".old.exe", os.path.join(os.path.dirname(exe), "Reliquary.new.exe.part")):
+        try:
+            os.remove(leftover)
+        except OSError:
+            pass
 
 
 # ---------- CLI ----------
