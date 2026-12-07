@@ -2,9 +2,16 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.30 (2026-12-07)
+- **Right-click any list of parts or relics** to copy one, copy everything shown (names or chat links), or send
+  it all to Trade Chat as ready-to-post messages - e.g. every part worth 30p+, for a DM.
+
 ## 2.29 (2026-12-07)
 - **My tools > Organize…:** put your tools in order, rename them, and give any of them its own button in the
   top bar.
+- **Auto-post: F9 sends straight away** (no 2-minute wait); F8 is gone. F10 still waits between messages.
+- **Trades: "Relic trades" only counts trades where you got just relics** - one where you also got parts or
+  mods is under "All trades". What you gave (plat, plus extras like an Ayatan) doesn't matter.
 
 ## 2.28 (2026-12-07)
 - **First public release.** Prime part and relic prices from warframe.market, your relics and what they're

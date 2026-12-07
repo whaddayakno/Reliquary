@@ -47,6 +47,9 @@ GETTING AROUND
   - The blue button at the top runs the current tab (its name changes with the tab).
     In boxes like the minimum price, Enter does the same.
   - The coloured line under the toolbar says what to do on each tab.
+  - Right-click any list of parts or relics to copy one, copy everything shown (as names or as chat
+    links like [Ash Prime Systems]), or send everything shown to Trade Chat's Custom messages - e.g.
+    filter Prime Parts to 30p+ and send the list to someone in a DM.
   - Blue "i Help" chips explain things in detail: hover over them, or click to keep the text open.
   - "Quick start" (top right) shows an overview of every tab - it also opens the first time.
   - My Relics > "Share my relics…" saves your list to send a friend; "Compare with a friend…" opens
@@ -106,7 +109,8 @@ STATS tab
 
 TRADES tab
   Every trade AlecaFrame recorded. "Relic trades" (the default) shows only relic buys - trades
-  where you got relics and didn't receive plat; switch to "All trades" to see everything.
+  where you got relics and nothing else (what you gave - plat, plus any extras like an Ayatan - doesn't
+  matter); a trade where you also got parts, mods or plat is under "All trades", with everything else.
   For relic buys: Paid/relic, the relic's Best part price, and its average plat per crack at
   Intact and Radiant. Deal rates the buy Bad / OK / Good / Great by the best part's price vs
   what you paid per relic. At 3p a relic (6 for 18p): best part 14p or less = Bad, 24p+ = Good,
@@ -158,8 +162,9 @@ TRADE CHAT tab
   Select the Trade tab in game first. F9 = send the next message, F10 = automatic (about every
   2 minutes while Warframe is focused, stops after 30 min), F7 = show the last message sent (Reliquary shows it under the
   Messages list too), F11 = back to message 1, F12 = quit.
-  F8 = wait between messages off/on: off lets F9 send your whole list at once, e.g. in a DM.
-  It cycles through every message and never sends faster than trade chat allows. Warframe's rules
+  F9 sends straight away: in trade chat press it at most once per 2 minutes (the game drops messages
+  sent sooner); in a DM, tap it for each message. F10 never sends faster than trade chat allows.
+  It cycles through every message. Warframe's rules
   forbid automation that plays for you: F10 is at your own risk, and only while you watch.
   Closing Reliquary closes the auto-post script too (only that script, not your other ones).
 

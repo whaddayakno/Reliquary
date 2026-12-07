@@ -13,6 +13,7 @@ import csv
 import logging
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -58,31 +59,23 @@ TAB_TIPS = [
     "①  Paste hosts' messages (one per line), or a list of Primes like  Vaub, Limbo, Nek & Boar     "
     "②  See which runs / relics you have - with best parts or ducats     (uses My Relics: load it first)",
 ]
-AUTOPOST_HELP = """Auto-post types your messages into Warframe's chat using AutoHotkey (free, autohotkey.com - version 2).
+AUTOPOST_HELP = """Auto-post types your messages into Warframe's chat with AutoHotkey v2 (free, autohotkey.com).
 
-Before you start: in Warframe, open chat, select the Trade tab, then close chat.
+Before you start: in Warframe, open chat, pick the Trade tab, then close chat.
 
-   F9     send the next message (one press = one message)
-   F8     wait between messages off / on - off lets F9 send straight away, e.g. your whole list
-             in a DM (open their whisper tab first); trade chat still allows one per 2 minutes
-   F10   post automatically - one message about every 2 minutes while you're not typing;
-             stops by itself after 30 minutes. Warframe doesn't have to be in front: for each
-             message it's brought forward, the message is sent, and your window comes back.
-             Leave another window in front (e.g. Reliquary) and AlecaFrame's Discord alerts for
-             new messages still reach you - it only sends them while Warframe isn't in front.
-             Tip: use Borderless Fullscreen in Warframe so switching is instant.
-   F7     show the last message sent - for when someone answers it (Reliquary shows it too)
-   F11   back to message 1
-   F12   quit auto-post
+F7  -  show the last message sent
+F9  -  send the next message
+F10  -  automatic posting on / off
+F11  -  back to message 1
+F12  -  quit auto-post
 
-It goes through all your messages in order, then starts again from the first. Change the list here
-and it starts over with the new list. It never sends faster than trade chat's 2-minute limit.
+F9 sends straight away. In trade chat, press it at most once every 2 minutes - the game drops messages sent sooner. In a DM, tap it once per message to send your whole list.
 
-Heads-up: Warframe's rules forbid automation that plays for you. F9 (one key press per message) works
-like a macro; F10 posts on its own, which DE could treat as automation - use it at your own risk and
-only while you're watching. Test F9 once first and check the message arrived in Trade.
+F10 posts one message about every 2 minutes while you're not typing, and stops after 30 minutes. Warframe doesn't have to be in front: it's brought forward for each message, then your window comes back, so AlecaFrame's Discord alerts still reach you. Borderless Fullscreen makes the switch instant.
 
-Start auto-post now?"""
+It goes through your messages in order, then starts over. Change the list and it starts again with the new one.
+
+Heads-up: Warframe's rules forbid automation that plays for you. F10 posts on its own - use it at your own risk, and only while you're watching. Try F9 once first and check the message arrived in Trade."""
 # Trade Chat's big button and tip depend on what you're listing
 CHAT_LOAD_RIVENS = "⟳ Load my rivens"
 CHAT_LOAD_LISTINGS = "⟳ Load my listings"
@@ -1079,7 +1072,7 @@ class App(tk.Tk):
         e.pack(side="left", padx=6)
         e.bind("<Return>", lambda _e: self.tool_rename())
         ttk.Button(ren, text="Rename", command=self.tool_rename).pack(side="left")
-        self.tools_tree = self._tree(body, TOOL_COLS, sortable=False)
+        self.tools_tree = self._tree(body, TOOL_COLS, sortable=False, copyable=False)
         self.tools_tree.bind("<<TreeviewSelect>>", lambda _e: self.v_tool_name.set(
             (self._tool_item() or {}).get("name", "")))
         self._fill_tools(0)
@@ -1159,9 +1152,10 @@ class App(tk.Tk):
             self.save_cfg()
         return win
 
-    def _tree(self, parent, cols, sortable=True, groups=False, multi=False):
+    def _tree(self, parent, cols, sortable=True, groups=False, multi=False, copyable=True):
         """groups=True: rows can hold rows underneath, opened with the ▸ arrow in a narrow first column.
-        multi=True: several rows can be selected (Ctrl / Shift + click, Ctrl+A)."""
+        multi=True: several rows can be selected (Ctrl / Shift + click, Ctrl+A).
+        copyable: a table of parts / relics gets a right-click menu to copy them or send them to Trade Chat."""
         frame = ttk.Frame(parent)
         frame.pack(fill="both", expand=True)
         t = ttk.Treeview(frame, columns=[c[0] for c in cols], show="tree headings" if groups else "headings",
@@ -1181,6 +1175,9 @@ class App(tk.Tk):
         t.configure(yscrollcommand=sb.set)
         t.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        t._name_col = next((c[0] for c in cols if c[0] in ("name", "relic")), None) if copyable else None
+        if t._name_col:
+            t.bind("<Button-3>", lambda e, tr=t: self._row_menu(tr, e))
         t.box = frame  # the frame holding table + scrollbar, to hide / show the whole thing
         t.frame = frame                                  # to hide / show the whole table
         return t
@@ -1464,7 +1461,8 @@ class App(tk.Tk):
         cb2.pack(side="left", padx=4)
         cb2.bind("<<ComboboxSelected>>", lambda e: self._fill_trades())
         help_icon(bar, "Every trade AlecaFrame recorded. 'Relic trades' shows only trades where you got "
-                       "relics without receiving plat (buying or swapping for relics).\n\n"
+                       "relics and nothing else - what you gave (plat, plus anything extra) doesn't matter. "
+                       "A trade where you also got parts, mods or plat is under 'All trades'.\n\n"
                        "Paid/relic = what you gave (plat, plus parts at their price) ÷ relics you got.\n"
                        "Best part = price of the most valuable part in the relic.\n"
                        "Avg/crack and Avg/crack Rad = average plat per crack at Intact and Radiant.\n"
@@ -2081,8 +2079,9 @@ class App(tk.Tk):
 
     @staticmethod
     def _wants_deal(trade, relic_paths):
-        """A relic buy: you got relics and didn't receive plat (sales and other trades aren't rated)."""
-        return not trade["plat_in"] and any(p in relic_paths for p, _c in trade["got"])
+        """A relic trade: what you got was relics and nothing else (no parts, mods or plat coming to you).
+        What you gave doesn't matter - plat plus a bonus Ayatan still counts."""
+        return bool(trade["got"]) and all(p in relic_paths for p, _c in trade["got"])
 
     def _trade_valuer(self, trades):
         """
@@ -2351,8 +2350,8 @@ class App(tk.Tk):
         self.lbl_chat_msgs.config(text=f"{len(self._chat_messages)} message" +
                                   ("" if len(self._chat_messages) == 1 else "s"))
 
-    def _chat_custom_changed(self):
-        if not self.chat_custom.edit_modified():
+    def _chat_custom_changed(self, force=False):
+        if not force and not self.chat_custom.edit_modified():
             return
         self.chat_custom.edit_modified(False)
         self.cfg["chat_custom"] = self.chat_custom.get("1.0", "end").rstrip("\n")  # saved with the settings
@@ -2490,6 +2489,66 @@ class App(tk.Tk):
         self._chat_excluded.clear()
         self._fill_chat()
 
+    # ----- right-click on any table of parts / relics: copy, or send to Trade Chat
+
+    @staticmethod
+    def _item_name(tree, iid):
+        """The part / relic a row is about: 'Axi A1  (Hydroid)' -> 'Axi A1', 'Axi C11 x12' -> 'Axi C11'."""
+        name = str(tree.set(iid, tree._name_col) or "").split("  ")[0].strip()
+        return re.sub(r"\s+x\d+$", "", name)
+
+    @staticmethod
+    def _item_link(name):
+        """What to write in game chat: [Axi A1 Relic], [Ash Prime] (a set), [Ash Prime Systems], [Octavia Prime] BP."""
+        if core.RELIC_RE.fullmatch(name):
+            return f"[{name} Relic]"
+        return core.chat_link(name, "Prime sets") if name.endswith(" Set") else core.game_link(name)
+
+    def _row_menu(self, tree, e):
+        iid = tree.identify_row(e.y)
+        if iid and iid not in tree.selection():
+            tree.selection_set(iid)
+        names = lambda ids: list(dict.fromkeys(n for n in (self._item_name(tree, i) for i in ids) if n))
+        sel, shown = names(tree.selection()), names(tree.get_children(""))
+        if not shown:
+            return
+        links = lambda ns: " ".join(self._item_link(n) for n in ns)
+        m = self.row_menu = tk.Menu(self, tearoff=0)
+        if sel:
+            what = sel[0] if len(sel) == 1 else f"{len(sel)} selected"
+            m.add_command(label=f"Copy {what}", command=lambda: self._copy("\n".join(sel), what))
+            m.add_command(label="Copy as chat link" + ("s" if len(sel) > 1 else ""),
+                          command=lambda: self._copy(links(sel), what))
+            m.add_separator()
+        m.add_command(label=f"Copy all {len(shown)} shown", command=lambda: self._copy("\n".join(shown), "the list"))
+        m.add_command(label=f"Copy all {len(shown)} shown as chat links",
+                      command=lambda: self._copy(links(shown), "the list"))
+        m.add_command(label=f"Send all {len(shown)} shown to Trade Chat…", command=lambda: self._send_to_chat(shown))
+        m.tk_popup(e.x_root, e.y_root)
+
+    def _copy(self, text, what):
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self._last_copied = text
+        self.v_status.set(f"Copied {what} - paste with Ctrl+V.")
+
+    def _send_to_chat(self, names):
+        """Into Trade Chat's Custom messages, split into chat-sized messages of links - for DMs or trade chat."""
+        msgs = core.chat_messages([self._item_link(n) for n in names], start="", end="")
+        old = self.chat_custom.get("1.0", "end").strip()
+        if old and not messagebox.askyesno("Send to Trade Chat", "Replace your Custom messages with these "
+                                           f"{len(names)} items ({len(msgs)} message{'s' if len(msgs) != 1 else ''})?"):
+            return
+        self.chat_custom.delete("1.0", "end")
+        self.chat_custom.insert("1.0", "\n".join(msgs))
+        self.v_chat_kind.set(core.CUSTOM_KIND)
+        self._chat_custom_changed(force=True)
+        self.save_cfg()
+        self.nb.select(6)                            # Trade Chat
+        self._tab_changed()
+        self.v_status.set(f"{len(names)} items in {len(msgs)} message{'s' if len(msgs) != 1 else ''} - add WTB / WTS "
+                          "at the start if you like, then Copy next or Auto-post.")
+
     def _chat_copy(self, i):
         if not 0 <= i < len(self._chat_messages):
             return
@@ -2559,7 +2618,7 @@ class App(tk.Tk):
         skipped = len(self._chat_messages) - len(ok)
         note = (f"\n\n({skipped} message{'s' if skipped > 1 else ''} too long for trade chat will be skipped.)"
                 if skipped else "")
-        if not messagebox.askokcancel("Auto-post to trade chat", AUTOPOST_HELP + note):
+        if not messagebox.askokcancel("Auto-post to trade chat", AUTOPOST_HELP + note + "\n\nStart auto-post now?"):
             return
         core.save_chat_messages(ok)
         path = core.write_autopost_script()

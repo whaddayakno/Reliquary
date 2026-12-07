@@ -1288,3 +1288,44 @@ def test_relic_runs_mixed_message(gui, web):
     app.runs_text.insert("end", "more chat\n")                         # typing again keeps the Prime runs
     app._runs_changed()
     assert len(app.runs.order) == 2
+
+
+def test_relic_trade_means_you_got_only_relics(gui):
+    relic, part, plat = "/Lotus/Types/Game/Projections/T4VoidProjectionEBronze", "/Lotus/Part", gui.core.PLAT_PATH
+    paths = {relic: None}
+    wants = lambda gave, got: gui.App._wants_deal({"gave": gave, "got": got,
+                                                   "plat_in": sum(c for p, c in got if p == plat)}, paths)
+    assert wants([(plat, 300)], [(relic, 30)])                       # plain buy
+    assert wants([(plat, 300), ("/Lotus/Ayatan", 1)], [(relic, 30)])  # plat + a bonus from you: still counts
+    assert wants([(part, 1)], [(relic, 5)])                          # swapping a part for relics
+    assert not wants([(plat, 300)], [(relic, 30), (part, 1)])       # got a part along with the relics
+    assert not wants([(relic, 5)], [(plat, 40)])                     # selling relics
+    assert not wants([(part, 1)], [])
+
+
+def test_right_click_copy_and_send_to_trade_chat(gui):
+    import types
+    app = gui.App()
+    app.v_threshold.set(40)
+    app.start()
+    run(app)                                                         # Orphan Stock, Ash Systems BP, Akstiletto Barrel
+    ev = types.SimpleNamespace(x_root=0, y_root=0, y=0)
+    app.parts.selection_set("ash_prime_systems_blueprint")
+    app._row_menu(app.parts, ev)
+    labels = app.row_menu.labels()
+    assert labels == ["Copy Ash Prime Systems Blueprint", "Copy as chat link", "-", "Copy all 3 shown",
+                      "Copy all 3 shown as chat links", "Send all 3 shown to Trade Chat…"]
+    app.row_menu.pick("Copy as chat link")
+    assert app._last_copied == "[Ash Prime Systems]"
+    app.row_menu.pick("Copy all 3 shown")
+    assert app._last_copied == "Orphan Prime Stock\nAsh Prime Systems Blueprint\nAkstiletto Prime Barrel"
+    app.chat_custom.insert("1.0", "my old message")
+    app.row_menu.pick("Send all 3 shown to Trade Chat…")             # asks first (fake: yes), then replaces
+    assert app.nb.cur == 6 and app.v_chat_kind.get() == core.CUSTOM_KIND
+    assert app._chat_messages == ["[Orphan Prime Stock] [Ash Prime Systems] [Akstiletto Prime Barrel]"]
+    assert core.load_settings()["gui"]["chat_custom"] == app._chat_messages[0]
+    # relic tables: names cleaned up, relic links
+    assert app._item_link("Axi A1") == "[Axi A1 Relic]" and app._item_link("Ash Prime Set") == "[Ash Prime]"
+    app.mine.insert("", "end", iid="x", values=("Axi C11 x12",) + ("",) * 11)
+    assert app._item_name(app.mine, "x") == "Axi C11"
+    assert app.tools_tree is None or app.tools_tree._name_col is None   # My tools' list isn't an item table
