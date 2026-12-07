@@ -72,8 +72,9 @@ GETTING AROUND
 PRIME PARTS tab
   1. Type a minimum price (e.g. 40) and press Enter or "Find parts".
   2. The first search checks every prime part and takes a few minutes.
-     Later searches remember prices and are much faster (reused for 6 hours - Settings).
-  3. Rows are coloured by price: gold 50+, purple 40-49, blue 30-39, green 20-29.
+     Later searches remember prices and are much faster: prices are warframe.market's daily figures,
+     so each is checked once a day, after they update.
+  3. "× min" compares each price with your minimum (2.0× = twice it); parts worth 2× or more are bold.
      Click a part to see which relics drop it. Double-click to open it on warframe.market.
   Columns: Price (Steady), Trend (that price now vs two weeks ago), Sold / week (completed sales
   on warframe.market - how popular it is), Relics owned (your relics that can drop it), Ducats,
