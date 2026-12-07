@@ -30,15 +30,14 @@ your token and data stay on your PC.
 | Tab | What it's for |
 |---|---|
 | Prime Parts | Every prime part worth at least your minimum, and which relics drop it |
-| My Relics | Every relic you own: best part, average plat per crack. Share your list and compare with a friend's |
+| My Relics | Every relic you own: best part, average plat per crack. History… shows what changed each update. Share your list and compare with a friend's |
 | Relic Lookup | What's in any relic and what it's worth - search by relic, part or frame |
-| History | What changed in your relics each update: bought, cracked, refined, traded |
 | Stats | Plat, ducats, endo, credits, aya and vitus essence over time |
 | Trades | Every trade AlecaFrame recorded, relic buys rated Bad / OK / Good / Great |
 | Trade Chat | Builds trade chat messages to copy into the game, with an optional auto-poster |
 | Relic Runs | Paste hosts' messages from recruiting chat to see which runs you can join |
 
-History, Stats and Trades need AlecaFrame (step 3).
+Stats, Trades and My Relics' History need AlecaFrame (step 3).
 
 **Quick start** (top right of the app) explains every tab. `README.txt` is the full guide for people
 who just run the exe.

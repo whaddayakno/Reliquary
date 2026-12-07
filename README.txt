@@ -26,18 +26,18 @@ GETTING STARTED
 
 THE TABS
   Prime Parts   Every prime part worth at least your minimum, and which relics drop it.
-  My Relics     Every relic you own: its best part and what one crack is worth. Share your list
-                with a friend and compare, to see which relics you can run together.
+  My Relics     Every relic you own: its best part and what one crack is worth. History… shows
+                what changed each update (bought, cracked, refined, traded). Share your list with a
+                friend and compare, to see which relics you can run together.
   Relic Lookup  Type any relic (or a part / frame name) to see what's in it and what it's worth -
                 handy before buying relics.
-  History       What changed in your relics each update: bought, cracked, refined, traded.
   Stats         Your plat, ducats, endo, credits, aya and vitus essence over time.
   Trades        Every trade AlecaFrame recorded, with relic buys rated Bad / OK / Good / Great.
   Trade Chat    Builds trade chat messages (relics, sets, parts, your rivens and listings) to
                 copy into the game - or let the auto-poster send them.
   Relic Runs    Paste hosts' messages from recruiting chat to see which runs you can join with
                 the relics you have.
-  History, Stats and Trades need AlecaFrame (step 3 above).
+  Stats, Trades and My Relics' History need AlecaFrame (step 3 above).
 
 =========================================================================================
 IN DETAIL
@@ -48,8 +48,16 @@ GETTING AROUND
     In boxes like the minimum price, Enter does the same.
   - The coloured line under the toolbar says what to do on each tab.
   - Right-click any list of parts or relics to copy one, copy everything shown (as names or as chat
-    links like [Ash Prime Systems]), or send everything shown to Trade Chat's Custom messages - e.g.
-    filter Prime Parts to 30p+ and send the list to someone in a DM.
+    links like [Ash Prime Systems]), or send everything shown to Trade Chat. Parts go to its "Prime
+    parts" list and relics to "Relics with a part worth", with the minimum set to match and anything you
+    weren't looking at left out - e.g. filter Prime Parts to 30p+ and send it. Lists without prices go to
+    Custom messages.
+  - Hosting in Vaulted Relic Community (VRC)? Right-click relics in My Relics, Relic Lookup or
+    Compare > "Host in VRC…", pick the method, refinement and squad size, and Copy - then paste it in
+    VRC's #recruitment ("@relicbot Neo S15", one host per line). Several relics selected (Ctrl+click) =
+    one host each, in one message.
+    For a traces farm, pick "Traces farm" and the era ("@relicbot Traces Axi") - or use the Host in VRC…
+    button on My Relics with nothing selected.
   - Blue "i Help" chips explain things in detail: hover over them, or click to keep the text open.
   - "Quick start" (top right) shows an overview of every tab - it also opens the first time.
   - My Relics > "Share my relics…" saves your list to send a friend; "Compare with a friend…" opens
@@ -89,7 +97,7 @@ RELIC LOOKUP tab
   Saved prices show instantly, then any older than 2 hours update live as they come in.
   "Refresh prices" (right side) re-checks every part live.
 
-HISTORY tab
+HISTORY  (My Relics > History…)
   Every time your relic list updates (Get from AlecaFrame or Open file), each relic that changed
   gets a row: bought 30 Axi A1 -> +30, used in a run -> -1. With AlecaFrame you also see
   refining (Intact -1, Radiant +1). Rows from the same update share a background shade.
