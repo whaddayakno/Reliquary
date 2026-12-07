@@ -51,7 +51,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "2.29.0"
+__version__ = "2.30.0"
 
 # Where the app looks for new releases (shows "⬆ Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -1375,7 +1375,7 @@ CHAT_FILE = os.path.join(HERE, "reliquary_chat_messages.txt")
 AUTOPOST_FILE = os.path.join(HERE, "reliquary_autopost.ahk")
 AUTOPOST_OWNER_FILE = os.path.join(HERE, "reliquary_autopost_owner.txt")
 AUTOPOST_LAST_FILE = os.path.join(HERE, "reliquary_autopost_last.txt")
-AUTOPOST_VERSION = 6
+AUTOPOST_VERSION = 7
 
 
 def save_chat_messages(msgs):
@@ -1392,9 +1392,8 @@ AUTOPOST_AHK = r"""#Requires AutoHotkey v2.0
 ; Reliquary auto-post (script version __VERSION__) - types Reliquary's Trade Chat messages into Warframe's chat,
 ; one at a time, going through the whole list and then starting again from message 1.
 ;
-;   F8   wait between messages off / on: off = F9 sends straight away, e.g. to send someone your whole list
-;        in a DM (open their whisper tab first). Trade chat itself still only takes one message per 2 minutes.
-;   F9   send the next message now (one key press = one message)
+;   F9   send the next message now (one key press = one message, no wait - in trade chat, press it at most
+;        once per 2 minutes: the game drops messages sent sooner, and that one gets skipped)
 ;   F10  automatic posting on / off: one message every INTERVAL_SEC seconds, when you haven't touched the
 ;        keyboard or mouse for 2 seconds. Stops by itself after MAX_MINUTES. With BACKGROUND on, Warframe
 ;        doesn't have to be in front: for each message it's brought forward, the message is sent, and the
@@ -1423,13 +1422,12 @@ BACKGROUND   := true             ; F10: true = post even while another window is
 
 MSG_FILE := A_ScriptDir "\reliquary_chat_messages.txt"
 LAST_FILE := A_ScriptDir "\reliquary_autopost_last.txt"   ; the last message sent, for Reliquary to show
-COOLDOWN_MS := 120000
-idx := 0, lastSig := "", lastSent := 0, lastMsg := "", lastTotal := 0, auto := false, autoUntil := 0, noWait := false
+idx := 0, lastSig := "", lastSent := 0, lastMsg := "", lastTotal := 0, auto := false, autoUntil := 0
 CoordMode "ToolTip", "Screen"
 SetKeyDelay 15, 25                ; games miss keys that are pressed for 0 ms: hold each one briefly
 InstallKeybdHook
 InstallMouseHook
-Tip("Reliquary auto-post ready.  F9 = send next   F7 = last sent   F8 = wait off/on (DMs)   F10 = auto on/off   F11 = restart list   F12 = quit")
+Tip("Reliquary auto-post ready.  F9 = send next   F7 = last sent   F10 = auto on/off   F11 = restart list   F12 = quit")
 
 ; started by Reliquary (it leaves its process id here): quit when Reliquary closes or the file goes away
 OWNER_FILE := A_ScriptDir "\reliquary_autopost_owner.txt"
@@ -1444,7 +1442,6 @@ if FileExist(OWNER_FILE) {
 }
 
 F7:: ShowLast()
-F8:: ToggleWait()
 F9:: SendNext()
 F10:: ToggleAuto()
 F11:: Restart()
@@ -1478,10 +1475,6 @@ SendNext() {
     }
     if !WinActive(GAME) {
         Tip("Warframe isn't the active window - nothing sent.")
-        return false
-    }
-    if (!noWait && lastSent && A_TickCount - lastSent < COOLDOWN_MS) {
-        Tip("Trade chat allows one message every 2 minutes - wait " Ceil((COOLDOWN_MS - (A_TickCount - lastSent)) / 1000) " s.")
         return false
     }
     idx := Mod(idx, msgs.Length) + 1
@@ -1521,18 +1514,6 @@ SendNext() {
     }
     Tip("Sent " idx " of " msgs.Length ":  " msg)
     return true
-}
-
-ToggleWait() {
-    global noWait
-    noWait := !noWait
-    if noWait {
-        ToolTip("Wait between messages OFF - F9 sends straight away (for DMs).  F8 = back on", 20, 100, 3)
-        Tip("No wait between messages - open the whisper tab, then tap F9 for each message.")
-    } else {
-        ToolTip(, , , 3)
-        Tip("Wait between messages back on (2 minutes, for trade chat).")
-    }
 }
 
 ToggleAuto() {

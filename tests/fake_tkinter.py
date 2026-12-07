@@ -187,7 +187,9 @@ class Notebook(_W):
     def add(self, w, **k):
         self.tabs.append(w)
 
-    def select(self):
+    def select(self, tab=None):
+        if tab is not None:
+            self.cur = tab
         return self.cur
 
     def index(self, x):

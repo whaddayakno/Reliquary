@@ -780,14 +780,14 @@ def test_autopost_files(data_dir):
         raw = f.read()
     assert raw.startswith(b"\xef\xbb\xbf#Requires AutoHotkey v2.0")              # UTF-8 BOM for AutoHotkey
     text = raw.decode("utf-8-sig")
-    for hotkey in ("F8:: ToggleWait()", "F9:: SendNext()", "F10:: ToggleAuto()", "F11:: Restart()", "F12:: ExitApp()"):
+    for hotkey in ("F7:: ShowLast()", "F9:: SendNext()", "F10:: ToggleAuto()", "F11:: Restart()", "F12:: ExitApp()"):
         assert hotkey in text
-    assert "COOLDOWN_MS := 120000" in text and "INTERVAL_SEC := 125" in text   # never faster than trade chat allows
+    assert "INTERVAL_SEC := 125" in text                                          # F10: never faster than trade chat allows
     assert 'A_ScriptDir "\\reliquary_chat_messages.txt"' in text
     assert text.count("{") == text.count("}")                                     # braces balanced
     assert 'SendEvent "{Ctrl down}"' in text and "OPEN_DELAY   := 700" in text    # held Ctrl, time to open chat
     assert 'SendInput "{End}{BS 200}"' in text                                    # leftover draft cleared
-    assert "if (!noWait && lastSent && A_TickCount - lastSent < COOLDOWN_MS)" in text  # F8 turns the wait off
+    assert "F8::" not in text and "COOLDOWN_MS" not in text                       # F9 sends straight away, no F8
 
 
 def test_chat_length_counts_links_like_the_game():
@@ -985,7 +985,7 @@ def test_chat_rows_name_order_counts_numbers():
 
 def test_autopost_background_mode():
     text = core.AUTOPOST_AHK
-    assert "BACKGROUND   := true" in text and "script version 6" in text
+    assert "BACKGROUND   := true" in text and "script version 7" in text
     # brings Warframe forward to send, then puts your window back; still waits for you to stop typing
     i_idle, i_bring, i_send, i_back = (text.index(x) for x in (
         "A_TimeIdlePhysical < 2000", "WinActivate GAME", "    SendNext()\n    if (back", "WinActivate back"))
