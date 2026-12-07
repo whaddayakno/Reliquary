@@ -51,7 +51,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "2.28.7"
+__version__ = "2.29.0"
 
 # Where the app looks for new releases (shows "⬆ Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -1736,7 +1736,7 @@ _TYPE_ORDER = {t: i for i, t in enumerate(LISTING_TYPES[1:] + ["Mods & arcanes"]
 
 def wfm_user_slug(user, platform):
     """
-    Your warframe.market account's slug (e.g. 'denial-5583' for 'denial.'), which the orders API needs and
+    Your warframe.market account's slug (e.g. 'tenno-1234' for 'tenno.'), which the orders API needs and
     which can't be worked out from the name. Tries the name itself, then the owner of your riven auctions.
     A profile link works too. Remembered in the settings, so this is looked up once.
     """

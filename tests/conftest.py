@@ -110,7 +110,7 @@ def data_dir(tmp_path, monkeypatch):
 
 
 def riven_auction(weapon, name, buyout=None, start=None, **extra):
-    return {"visible": True, "closed": False, "buyout_price": buyout, "starting_price": start, "owner": "uid-denial",
+    return {"visible": True, "closed": False, "buyout_price": buyout, "starting_price": start, "owner": "uid-tenno",
             "item": {"type": "riven", "weapon_url_name": weapon, "name": name}, **extra}
 
 
@@ -124,7 +124,7 @@ RIVEN_AUCTIONS = {"payload": {"auctions": [
 ]}}
 
 
-# your other sell orders: the current API knows 'denial.' only as 'denial-5583'
+# your other sell orders: the current API knows 'tenno.' only as 'tenno-1234'
 MY_ORDERS = {"data": [
     {"type": "sell", "platinum": 75, "quantity": 1, "visible": True, "itemId": "id-ash-set"},
     {"type": "sell", "platinum": 34, "quantity": 2, "visible": True, "itemId": "id-ash-sys"},
@@ -163,13 +163,13 @@ class FakeWeb:
                 {"datetime": day(15), "volume": 4, "median": then, "moving_avg": then},
                 {"datetime": day(1), "volume": 6, "median": self.steady[slug], "moving_avg": self.steady[slug]}]}}}
         if "/v2/user/" in url:
-            return None                                             # 404: 'denial.' isn't a slug; unknown users
-        if url.endswith("/v2/userId/uid-denial"):
-            return {"data": {"slug": "denial-5583", "ingameName": "denial."}}
-        if url.endswith("/v2/orders/user/denial-5583"):
+            return None                                             # 404: 'tenno.' isn't a slug; unknown users
+        if url.endswith("/v2/userId/uid-tenno"):
+            return {"data": {"slug": "tenno-1234", "ingameName": "tenno."}}
+        if url.endswith("/v2/orders/user/tenno-1234"):
             return MY_ORDERS
         if "/v1/profile/" in url and url.endswith("/auctions"):
-            return RIVEN_AUCTIONS if url.split("/")[-2] == "denial." else None   # unknown user: 404
+            return RIVEN_AUCTIONS if url.split("/")[-2] == "tenno." else None   # unknown user: 404
         if url.endswith("/riven/weapons"):
             return {"data": [{"slug": "sobek", "rivenType": "shotgun", "i18n": {"en": {"name": "Sobek"}}},
                              {"slug": "kuva_bramma", "rivenType": "rifle", "i18n": {"en": {"name": "Kuva Bramma"}}},

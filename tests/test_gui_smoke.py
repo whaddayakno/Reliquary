@@ -896,7 +896,7 @@ def test_trade_chat_my_rivens(gui, web):
     assert app.v_chat_order.get() == "Highest price first" and app.v_chat_prices.get() is True
     assert app.chat_items.cget("displaycolumns") == ("name", "type", "price")
 
-    gui.core.save_settings(wfm_user="denial.")
+    gui.core.save_settings(wfm_user="tenno.")
     app.start()                                             # 🔍 Check prices loads the rivens
     app.worker.join(timeout=10)
     run_queue(app)
@@ -904,7 +904,7 @@ def test_trade_chat_my_rivens(gui, web):
     assert [(r["name"], r["type"]) for r in rows] == [
         ("Kuva Bramma Vexi-critacan", "Rifle"), ("Sobek Cronican", "Shotgun"), ("Lato Acri-tox", "Pistol")]
     assert app._chat_messages == ["WTS [Kuva Bramma Vexi-critacan] 500p [Sobek Cronican] 200p [Lato Acri-tox] 90p"]
-    assert "3 rivens for sale by denial." in app.lbl_chat.cget("text")
+    assert "3 rivens for sale by tenno." in app.lbl_chat.cget("text")
 
     app.v_chat_order.set("Name (A-Z)")
     assert app._chat_messages == ["WTS [Kuva Bramma Vexi-critacan] 500p [Lato Acri-tox] 90p [Sobek Cronican] 200p"]
@@ -1000,7 +1000,7 @@ def test_trade_chat_custom_messages(gui, web, data_dir):
 def test_trade_chat_at_most_5_rivens_per_message(gui, web, data_dir):
     names = ["Sobek Sati-cronides", "Sobek Visican", "Galariak Prime Acrinent", "Kuva Ayanga Manti-acritin",
              "Lex Cronitis", "Caustacyst Critacon"]
-    gui.core._write_json(gui.core.RIVENS_FILE, {"user": "denial.", "ts": 0, "rivens": [
+    gui.core._write_json(gui.core.RIVENS_FILE, {"user": "tenno.", "ts": 0, "rivens": [
         {"name": n, "link": f"[{n}]", "price": 100, "type": ""} for n in names]})
     app = gui.App()
     app.nb.cur = 6
@@ -1051,7 +1051,7 @@ def test_steady_price_is_the_only_price(gui, web):
 
 
 def test_trade_chat_my_items_for_sale(gui, web):
-    gui.core.save_settings(wfm_user="denial.")
+    gui.core.save_settings(wfm_user="tenno.")
     app = gui.App()
     app._preload()
     run_queue(app)
@@ -1066,7 +1066,7 @@ def test_trade_chat_my_items_for_sale(gui, web):
     assert app._chat_messages == ["WTS [Ash Prime] 75p [Primed Continuity] R10 65p [Ash Prime Systems] 34p"]
     assert [app.chat_items.rows[i]["name"] for i in app.chat_items.order] == [
         "Ash Prime Set", "Primed Continuity  (R10)  x8", "Ash Prime Systems Blueprint  x2"]
-    assert "3 of 3 items for sale by denial." in app.lbl_chat.cget("text")
+    assert "3 of 3 items for sale by tenno." in app.lbl_chat.cget("text")
 
     app.v_listing_show.set("Sets only")
     assert app._chat_messages == ["WTS [Ash Prime] 75p"]
@@ -1105,18 +1105,58 @@ def test_launch_menu(gui, monkeypatch, tmp_path):
         monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda f=f, **k: str(f))
         app.launch_menu.pick("Add a program or script…")
     app.show_launch_menu()
-    assert app.launch_menu.labels() == ["farm keys", "ppink", "-", "Add a program or script…", "Remove", "-", "Start all"]
+    assert app.launch_menu.labels() == ["farm keys", "ppink", "-", "Add a program or script…", "Organize…", "-",
+                                        "Start all"]
     app.launch_menu.pick("ppink")
     assert started == [str(ppink)]
     app.launch_menu.pick("Start all")
     assert started == [str(ppink), str(ahk), str(ppink)]
     assert [i["name"] for i in gui.core.load_settings()["gui"]["launchers"]] == ["farm keys", "ppink"]  # remembered
-    dict(app.launch_menu.entries)["Remove"].pick("farm keys")
+    app.launch_menu.pick("Organize…")                                         # remove one in Organize
+    app.tools_tree.selection_set("t0")
+    app.tool_remove()
     app.show_launch_menu()
-    assert app.launch_menu.labels() == ["ppink", "-", "Add a program or script…", "Remove"]
+    assert app.launch_menu.labels() == ["ppink", "-", "Add a program or script…", "Organize…"]
     ppink.unlink()                                                             # moved: offer to remove it
     app.launch_menu.pick("ppink")
     assert started == [str(ppink), str(ahk), str(ppink)] and app.cfg["launchers"] == []
+
+
+def test_organize_tools_order_rename_and_top_bar_buttons(gui, monkeypatch, tmp_path):
+    files = [tmp_path / n for n in ("a.ahk", "b.exe", "c.exe")]
+    for f in files:
+        f.write_text("")
+    core.save_settings(gui={"launchers": [{"name": f.stem, "path": str(f)} for f in files]})
+    started = []
+    monkeypatch.setattr(gui.os, "startfile", started.append, raising=False)
+    app = gui.App()
+    assert app._tool_btns == []                                     # no top-bar buttons until asked
+    app.organize_tools()
+    rows = lambda: [app.tools_tree.rows[i]["name"] for i in app.tools_tree.order]
+    assert rows() == ["a", "b", "c"] and app.tools_tree.selection() == ("t0",)
+    app.tools_tree.selection_set("t2")
+    app.tool_move(-1)                                               # c up
+    assert rows() == ["a", "c", "b"] and app.tools_tree.selection() == ("t1",)   # stays selected
+    app.tool_move(-1)
+    app.tool_move(-1)                                               # already first: nothing happens
+    assert rows() == ["c", "a", "b"]
+    app.v_tool_name.set("Farm keys")
+    app.tool_rename()
+    app.tool_toggle_button()                                        # c ("Farm keys") gets a top-bar button
+    app.tools_tree.selection_set("t2")
+    app.tool_toggle_button()                                        # and b
+    assert app.tools_tree.rows["t0"]["button"] == "✓"
+    assert [b.cget("text") for b in app._tool_btns] == ["Farm keys", "b"]        # in the list's order
+    app._tool_btns[1].cget("command")()
+    assert started == [str(files[1])]
+    saved = gui.core.load_settings()["gui"]["launchers"]
+    assert [(i["name"], bool(i.get("button"))) for i in saved] == [("Farm keys", True), ("a", False), ("b", True)]
+    assert [b.cget("text") for b in gui.App()._tool_btns] == ["Farm keys", "b"]  # still there next time
+    app.tools_tree.selection_set("t0")
+    app.tool_remove()                                               # removing a tool removes its button
+    assert [b.cget("text") for b in app._tool_btns] == ["b"] and rows() == ["a", "b"]
+    app.show_launch_menu()
+    assert app.launch_menu.labels()[:2] == ["a", "b"]               # the menu follows the same order
 
 
 def test_version_opens_the_patch_notes(gui):

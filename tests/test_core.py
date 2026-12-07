@@ -763,10 +763,10 @@ def test_sort_rivens():
 
 
 def test_fetch_my_rivens(web, data_dir):
-    rivens = core.fetch_my_rivens(" denial. ", "pc")
+    rivens = core.fetch_my_rivens(" tenno. ", "pc")
     assert [(r["name"], r["type"]) for r in rivens] == [
         ("Kuva Bramma Vexi-critacan", "Rifle"), ("Sobek Cronican", "Shotgun"), ("Lato Acri-tox", "Pistol")]
-    assert core.load_my_rivens()["user"] == "denial." and len(core.load_my_rivens()["rivens"]) == 3
+    assert core.load_my_rivens()["user"] == "tenno." and len(core.load_my_rivens()["rivens"]) == 3
     with pytest.raises(RuntimeError, match="check the name"):
         core.fetch_my_rivens("nobody", "pc")
 
@@ -902,15 +902,15 @@ def test_scan_with_steady_prices(web, data_dir):
 # ---------------------------------------------------------------- your other listings
 
 def test_listings_find_the_account_and_read_sell_orders(web, data_dir):
-    rows = core.fetch_my_listings("denial.", "pc", CATALOGUE)
+    rows = core.fetch_my_listings("tenno.", "pc", CATALOGUE)
     # the name isn't the slug: found through the owner of the riven auctions, then remembered
-    assert core.load_settings()["wfm_slugs"] == {"denial.": "denial-5583"}
+    assert core.load_settings()["wfm_slugs"] == {"tenno.": "tenno-1234"}
     assert [(r["link"], r["price"], r["kind"], r["type"], r["qty"]) for r in rows] == [
         ("[Ash Prime]", 75, "set", "Warframes", 1),
         ("[Primed Continuity] R10", 65, "mod", "Mods & arcanes", 8),
         ("[Ash Prime Systems]", 34, "part", "Warframes", 2)]      # hidden / buy / unknown left out
     n = len(web.calls)
-    core.fetch_my_listings("https://warframe.market/profile/denial.", "pc", CATALOGUE)   # a link works too
+    core.fetch_my_listings("https://warframe.market/profile/tenno.", "pc", CATALOGUE)   # a link works too
     assert not [u for u in web.calls[n:] if "/userId/" in u or "/auctions" in u]        # slug remembered
     with pytest.raises(RuntimeError, match="profile link"):
         core.wfm_user_slug("nobody", "pc")
