@@ -814,7 +814,7 @@ def test_autopost_follows_reliquary(data_dir):
     text = core.AUTOPOST_AHK
     assert 'OWNER_FILE := A_ScriptDir "\\reliquary_autopost_owner.txt"' in text
     assert "SetTimer CheckReliquary, 3000" in text and "ProcessExist(Integer(pid))" in text
-    assert text.index("SetTimer CheckReliquary") < text.index("F9::")       # set up before the hotkeys
+    assert text.index("SetTimer CheckReliquary") < text.index("__K_NEXT__::")   # set up before the hotkeys
     assert text.count("{") == text.count("}")
 
 
@@ -985,7 +985,7 @@ def test_chat_rows_name_order_counts_numbers():
 
 def test_autopost_background_mode():
     text = core.AUTOPOST_AHK
-    assert "BACKGROUND   := true" in text and "script version 7" in text
+    assert "BACKGROUND   := true" in text and "script version 8" in text
     # brings Warframe forward to send, then puts your window back; still waits for you to stop typing
     i_idle, i_bring, i_send, i_back = (text.index(x) for x in (
         "A_TimeIdlePhysical < 2000", "WinActivate GAME", "    SendNext()\n    if (back", "WinActivate back"))
@@ -1127,3 +1127,16 @@ def test_parse_runs_in_game_recruiting_chat():
         ("Tenno42", "Neo N5", "Flawless", "1/4"),              # 'Name: H ...' keeps the name
         ("Mira", "Axi N14", "Flawless", "2/4")]                # Discord messages unchanged
     assert core.parse_runs("Lith G1 4b4", [])[0]["slots"] is None   # only H / LF lines assume 1/4
+
+
+def test_autopost_custom_keys(data_dir):
+    path = core.write_autopost_script({"next": "^F9", "auto": "!a", "quit": " "})   # blank = default
+    text = open(path, encoding="utf-8-sig").read()
+    for line in ("F7:: ShowLast()", "^F9:: SendNext()", "!a:: ToggleAuto()", "F11:: Restart()", "F12:: ExitApp()"):
+        assert line in text
+    assert "Ctrl+F9 = send next" in text and "(Alt+A = stop)" in text and "__" not in text
+    assert core.key_label("^+F9") == "Ctrl+Shift+F9" and core.key_label("Numpad1") == "Numpad1"
+    assert core.check_autopost_keys(core.autopost_keys({"next": "^F9"})) is None
+    assert "used twice" in core.check_autopost_keys({"next": "F9", "auto": "f9"})
+    assert "stop you typing" in core.check_autopost_keys({"next": "q"})   # a bare letter would block typing
+    assert "isn't a key" in core.check_autopost_keys({"next": "F9:: Run calc"})
