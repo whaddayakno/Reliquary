@@ -1,0 +1,324 @@
+"""
+A tiny stand-in for tkinter so GUI logic can be tested without a screen (e.g. on a build server).
+It only models what the app's logic depends on: variables, Text contents, Treeview rows, tags, styles.
+"""
+import types
+
+
+class _W:
+    def __init__(self, *a, **k):
+        self._opts = dict(k)
+        self._binds = {}
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return lambda *a, **k: None
+
+    def bind(self, ev, fn, add=None):
+        self._binds[ev] = fn
+
+    def pack(self, *a, **k):  # real method so subclasses can call super().pack()
+        self._pack = k
+
+    def config(self, **k):
+        self._opts.update(k)
+
+    configure = config
+
+    def cget(self, k):
+        return self._opts.get(k, "")
+
+    def winfo_rootx(self):
+        return 0
+
+    winfo_rooty = winfo_height = winfo_rootx
+
+    def winfo_children(self):
+        return []
+
+
+class Tk(_W):
+    def after(self, ms, fn):
+        pass
+
+
+class Toplevel(_W):
+    pass
+
+
+class Label(_W):
+    pass
+
+
+class Text(_W):
+    def __init__(self, *a, **k):
+        super().__init__()
+        self.s, self.mod = "", False
+
+    def insert(self, index, t, *tags):
+        self.s = t + self.s if index == "1.0" else self.s + t
+        self.mod = True
+
+    def delete(self, a, b=None):
+        self.s = ""
+
+    def get(self, a, b=None):
+        return self.s
+
+    def edit_modified(self, v=None):
+        if v is None:
+            return self.mod
+        self.mod = v
+
+
+class _Var:
+    D = None
+
+    def __init__(self, value=None):
+        self.v = self.D if value is None else value
+        self._traces = []
+
+    def get(self):
+        return self.v
+
+    def set(self, v):
+        self.v = v
+        for fn in self._traces:  # like Tk: write traces run on every set
+            fn("", "", "write")
+
+    def trace_add(self, mode, fn):
+        self._traces.append(fn)
+
+
+class StringVar(_Var):
+    D = ""
+
+
+class IntVar(_Var):
+    D = 0
+
+
+class BooleanVar(_Var):
+    D = False
+
+
+class TclError(Exception):
+    pass
+
+
+class Canvas(_W):
+    """Records what gets drawn: items[id] = (kind, coords, options)."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.items, self._next = {}, 1
+
+    def _add(self, kind, coords, k):
+        i = self._next
+        self._next += 1
+        tags = k.get("tags", ())
+        self.items[i] = (kind, coords, dict(k, tags=(tags,) if isinstance(tags, str) else tuple(tags)))
+        return i
+
+    def create_line(self, *c, **k):
+        return self._add("line", c, k)
+
+    def create_text(self, *c, **k):
+        return self._add("text", c, k)
+
+    def create_rectangle(self, *c, **k):
+        return self._add("rect", c, k)
+
+    def create_oval(self, *c, **k):
+        return self._add("oval", c, k)
+
+    def delete(self, tag):
+        self.items = {} if tag == "all" else {i: v for i, v in self.items.items() if tag not in v[2]["tags"]}
+
+    def bbox(self, item):
+        return (0, 0, 40, 20)
+
+    def winfo_width(self):
+        return 700
+
+    def winfo_height(self):
+        return 320
+
+    def texts(self):
+        return [v[2].get("text") for v in self.items.values() if v[0] == "text"]
+
+    def count(self, kind, tag=None):
+        return sum(1 for v in self.items.values() if v[0] == kind and (tag is None or tag in v[2]["tags"]))
+
+
+class PhotoImage:
+    def __init__(self, *a, **k):
+        pass
+
+
+# ---- ttk
+class Combobox(_W):
+    pass
+
+
+STYLES = {}
+
+
+class Style:
+    def __init__(self, root=None):
+        pass
+
+    def theme_use(self, name):
+        STYLES["theme"] = name
+
+    def configure(self, name, **k):
+        STYLES.setdefault(name, {}).update(k)
+
+    def map(self, name, **k):
+        pass
+
+
+class Notebook(_W):
+    def __init__(self, *a, **k):
+        super().__init__()
+        self.tabs, self.cur = [], 0
+
+    def add(self, w, **k):
+        self.tabs.append(w)
+
+    def select(self):
+        return self.cur
+
+    def index(self, x):
+        return x
+
+
+class Treeview(_W):
+    def __init__(self, *a, **k):
+        super().__init__()
+        self.cols, self.rows, self.order, self.sel, self.tags = k["columns"], {}, [], (), {}
+        self.row_tags, self.parent, self.opened = {}, {}, {}
+        self.headings, self.columns = {}, {}
+
+    def tag_configure(self, tag, **k):
+        self.tags[tag] = k
+
+    def heading(self, cid, **k):
+        self.headings.setdefault(cid, {}).update(k)   # like Tk: only the given options change
+
+    def column(self, cid, **k):
+        self.columns[cid] = k
+
+    def insert(self, parent, index, iid=None, tags=(), values=(), open=False):
+        iid = iid or f"I{len(self.order)}"
+        assert iid not in self.rows, f"duplicate row id {iid}"
+        assert len(values) == len(self.cols), f"{len(values)} values for {len(self.cols)} columns"
+        assert parent == "" or parent in self.rows, f"no parent row {parent}"
+        self.rows[iid] = dict(zip(self.cols, values))
+        self.row_tags[iid] = tuple(tags)
+        self.parent[iid], self.opened[iid] = parent, open
+        self.order.append(iid)
+
+    def delete(self, *ids):
+        for i in ids:
+            self.delete(*self.get_children(i))           # like Tk: rows underneath go too
+            self.rows.pop(i)
+            self.row_tags.pop(i, None)
+            self.parent.pop(i, None)
+            self.order.remove(i)
+
+    def get_children(self, parent=""):
+        return [i for i in self.order if self.parent.get(i, "") == parent]
+
+    def set(self, iid, col, value=None):
+        if value is None:
+            return self.rows[iid][col]
+        self.rows[iid][col] = value
+
+    def move(self, iid, parent, n):
+        sibs = [i for i in self.get_children(parent) if i != iid]
+        self.order.remove(iid)
+        self.order.insert(self.order.index(sibs[n]) if n < len(sibs) else len(self.order), iid)
+
+    def selection(self):
+        return self.sel
+
+    def item(self, iid, option=None, **k):
+        if "open" in k:
+            self.opened[iid] = bool(k["open"])
+        if "tags" in k:
+            self.row_tags[iid] = tuple(k["tags"])
+        if option == "tags":
+            return self.row_tags.get(iid, ())
+        return self.opened.get(iid, False) if option == "open" else {"open": self.opened.get(iid, False)}
+
+    def see(self, iid):
+        self.seen = iid
+
+    def yview(self, *a):
+        return (getattr(self, "top", 0.0), 1.0)
+
+    def yview_moveto(self, f):
+        self.top = f
+
+    def selection_set(self, *iids):
+        """One row, several rows, or a list of rows - like Tk."""
+        flat = []
+        for i in iids:
+            flat.extend(i if isinstance(i, (list, tuple)) else [i])
+        self.sel = tuple(flat)
+
+    def exists(self, iid):
+        return iid in self.rows
+
+
+class Menu(_W):
+    """Records its entries; tests run one with .pick(label)."""
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.entries = []
+
+    def add_command(self, label="", command=None, **k):
+        self.entries.append((label, command))
+
+    def add_cascade(self, label="", menu=None, **k):
+        self.entries.append((label, menu))
+
+    def add_separator(self, **k):
+        self.entries.append(("-", None))
+
+    def labels(self):
+        return [lbl for lbl, _ in self.entries]
+
+    def pick(self, label):
+        return dict(self.entries)[label]()
+
+
+def build_modules(save_path):
+    """Return {module name: module} to drop into sys.modules."""
+    tk = types.ModuleType("tkinter")
+    for name in ("Tk", "Toplevel", "Label", "Text", "StringVar", "IntVar", "BooleanVar", "TclError", "PhotoImage",
+                 "Canvas", "Menu"):
+        setattr(tk, name, globals()[name])
+    tk.DoubleVar = IntVar
+
+    ttk = types.ModuleType("tkinter.ttk")
+    for name in ("Frame", "Label", "Button", "Spinbox", "Checkbutton", "Entry", "Scrollbar", "Progressbar",
+                 "LabelFrame", "PanedWindow"):
+        setattr(ttk, name, _W)
+    ttk.Combobox, ttk.Style, ttk.Notebook, ttk.Treeview, ttk.STYLES = Combobox, Style, Notebook, Treeview, STYLES
+
+    fd = types.ModuleType("tkinter.filedialog")
+    fd.asksaveasfilename = lambda **k: save_path
+    fd.askopenfilename = lambda **k: ""
+
+    mb = types.ModuleType("tkinter.messagebox")
+    mb.shown = []
+    mb.showerror = mb.showinfo = mb.showwarning = lambda *a, **k: mb.shown.append(a)
+    mb.askyesno = lambda *a, **k: True
+    mb.answer = True  # what askokcancel answers (tests can change it)
+    mb.askokcancel = lambda *a, **k: (mb.shown.append(a), mb.answer)[1]
+
+    tk.ttk, tk.filedialog, tk.messagebox = ttk, fd, mb
+    return {"tkinter": tk, "tkinter.ttk": ttk, "tkinter.filedialog": fd, "tkinter.messagebox": mb}

@@ -1,0 +1,209 @@
+import time
+"""Shared fixtures: an isolated data folder and fake versions of every web API the app talks to."""
+import base64
+import json
+import os
+import struct
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import reliquary_core as core  # noqa: E402
+
+
+def mk_item(slug, name, tags, **extra):
+    return {"slug": slug, "tags": tags, "i18n": {"en": {"name": name}}, **extra}
+
+
+CATALOGUE = [
+    mk_item("ash_prime_set", "Ash Prime Set", ["prime", "set", "warframe"], setRoot=True, id="id-ash-set"),
+    mk_item("ash_prime_systems_blueprint", "Ash Prime Systems Blueprint", ["prime", "warframe", "blueprint"],
+            ducats=100, vaulted=True, id="id-ash-sys"),
+    mk_item("soma_prime_barrel", "Soma Prime Barrel", ["prime", "weapon", "component"], ducats=15, id="id-soma"),
+    mk_item("akstiletto_prime_barrel", "Akstiletto Prime Barrel", ["prime", "weapon", "component"], ducats=45,
+            gameRef="/Lotus/Types/Recipes/Weapons/WeaponParts/AkstilettoPrimeBarrel", id="id-akst"),
+    mk_item("orphan_prime_stock", "Orphan Prime Stock", ["prime", "weapon", "component"]),  # in no relic
+    mk_item("primed_continuity", "Primed Continuity", ["mod", "legendary"], id="id-primed-cont"),
+    mk_item("axi_a1_relic", "Axi A1 Relic", ["relic"], vaulted=True,
+            gameRef="/Lotus/Types/Game/Projections/T4VoidProjectionE"),
+    mk_item("lith_g1_relic", "Lith G1 Relic", ["relic"], vaulted=False),
+]
+
+DROP_TABLES = {"relics": [
+    {"tier": "Axi", "relicName": "A1", "state": "Intact", "rewards": [
+        {"itemName": "Akstiletto Prime Barrel", "chance": 11},
+        {"itemName": "Ash Prime Systems Blueprint", "chance": 2},
+        {"itemName": "Forma Blueprint", "chance": 25.33}]},
+    {"tier": "Axi", "relicName": "A1", "state": "Radiant", "rewards": [
+        {"itemName": "Akstiletto Prime Barrel", "chance": 20},
+        {"itemName": "Ash Prime Systems Blueprint", "chance": 10},
+        {"itemName": "Forma Blueprint", "chance": 16.67}]},
+    {"tier": "Lith", "relicName": "G1", "state": "Intact", "rewards": [
+        {"itemName": "Soma Prime Barrel", "chance": 25.33},
+        {"itemName": "Akstiletto Prime Barrel", "chance": 11}]},
+    {"tier": None, "relicName": "X", "state": "Intact", "rewards": []},  # broken upstream record
+]}
+
+def _point(day, plat, endo, vitus, opened, trades):
+    return {"ts": f"2026-11-{day:02d}T18:13:05.1362345Z", "plat": plat, "credits": 1_000_000 * day,
+            "endo": endo, "ducats": 100, "aya": 50, "vitus": vitus, "relicOpened": opened, "trades": trades,
+            "mr": 20, "percentageCompletion": 60}
+
+
+# Same shape as AlecaFrame's real /api/stats/public reply (Dec 2026), shortened
+STATS_REPLY = {
+    "generalDataPoints": [_point(1, 2400, 900_000, None, 0, 0), _point(10, 5000, 950_000, 900, 12, 3),
+                          _point(20, 4000, 940_000, 1100, 40, 5), _point(29, 4200, 1_200_000, 1000, 74, 25)],
+    "trades": [  # same shape as the real thing: tx = you gave, rx = you got
+        {"ts": "2026-11-20T10:23:47.555319Z", "user": "x", "type": 0, "totalPlat": None,
+         "tx": [{"name": "/Lotus/Types/Recipes/Weapons/WeaponParts/AkstilettoPrimeBarrel", "displayName": None,
+                 "cnt": 1, "rank": -1},
+                {"name": "/Lotus/Types/Recipes/Weapons/PanderoPrimeBlueprint", "displayName": None, "cnt": 1,
+                 "rank": -1}],
+         "rx": [{"name": "/AF_Special/Platinum", "displayName": None, "cnt": 40, "rank": -1}]},
+        {"ts": "2026-11-20T12:00:00Z", "user": "y", "type": 0, "totalPlat": None,
+         "tx": [{"name": "/AF_Special/Platinum", "displayName": None, "cnt": 300, "rank": -1}],
+         "rx": [{"name": "/Lotus/Types/Game/Projections/T4VoidProjectionEBronze", "displayName": None, "cnt": 30,
+                 "rank": -1}]},
+        {"ts": "2026-11-21T09:00:00Z", "user": "z", "type": 0, "totalPlat": None,
+         "tx": [{"name": "/Lotus/Upgrades/Mods/Rifle/PrimedFastHandsMod", "displayName": None, "cnt": 1, "rank": 10}],
+         "rx": [{"name": "/Lotus/Types/Recipes/Weapons/WeaponParts/SomaPrimeBarrel", "displayName": None,
+                 "cnt": 2, "rank": -1}]},
+    ],
+    "lastUpdate": "2026-11-29T18:13:04.0164114Z", "userHash": "hidden", "publicParts": 511,
+}
+
+PRICES = {"ash_prime_systems_blueprint": 50, "soma_prime_barrel": 5, "akstiletto_prime_barrel": 42,
+          "orphan_prime_stock": 60}
+
+
+def aleca_record(tier, ref, name, qty):
+    return struct.pack("<BB3sI", tier, ref, name.rjust(3).encode(), qty)
+
+
+def aleca_body(records, header_count=None):
+    """What AlecaFrame really sends: a JSON string holding base64 of the binary."""
+    data = struct.pack("<I", len(records) if header_count is None else header_count) + b"".join(records)
+    return json.dumps(base64.b64encode(data).decode()).encode()
+
+
+@pytest.fixture
+def data_dir(tmp_path, monkeypatch):
+    """Point every file the app writes at a temp folder."""
+    for const, name in [("CACHE_FILE", "reliquary_price_cache.json"), ("RELIC_CACHE_FILE", "reliquary_drop_tables.json"),
+                        ("LOG_FILE", "Reliquary.log"), ("INVENTORY_FILE", "reliquary_my_relics.txt"),
+                        ("SETTINGS_FILE", "reliquary_settings.json"),
+                        ("HISTORY_FILE", "reliquary_relic_history.json"),
+                        ("STATS_FILE", "reliquary_stats.json"), ("POPULARITY_FILE", "reliquary_popularity.json"),
+                        ("RIVENS_FILE", "reliquary_my_rivens.json"), ("CHAT_FILE", "reliquary_chat_messages.txt"),
+                        ("AUTOPOST_FILE", "reliquary_autopost.ahk"),
+                        ("AUTOPOST_OWNER_FILE", "reliquary_autopost_owner.txt"),
+                        ("AUTOPOST_LAST_FILE", "reliquary_autopost_last.txt")]:
+        monkeypatch.setattr(core, const, str(tmp_path / name))
+    monkeypatch.setattr(core, "DELAY", 0)
+    monkeypatch.setattr(core, "GITHUB_REPO", "")                # never ask the real GitHub for releases
+    monkeypatch.setattr(core.time, "sleep", lambda s: None)
+    return tmp_path
+
+
+def riven_auction(weapon, name, buyout=None, start=None, **extra):
+    return {"visible": True, "closed": False, "buyout_price": buyout, "starting_price": start, "owner": "uid-denial",
+            "item": {"type": "riven", "weapon_url_name": weapon, "name": name}, **extra}
+
+
+RIVEN_AUCTIONS = {"payload": {"auctions": [
+    riven_auction("sobek", "cronican", buyout=200),
+    riven_auction("lato", "acri-tox", buyout=90),
+    riven_auction("kuva_bramma", "vexi-critacan", start=500),               # auction: starting price
+    riven_auction("lanka", "satiata", buyout=300, closed=True),             # sold: left out
+    riven_auction("sobek", "hidden", buyout=99, visible=False),             # hidden listing: left out
+    {"visible": True, "closed": False, "buyout_price": 50, "item": {"type": "lich", "weapon_url_name": "kuva_ogris"}},
+]}}
+
+
+# your other sell orders: the current API knows 'denial.' only as 'denial-5583'
+MY_ORDERS = {"data": [
+    {"type": "sell", "platinum": 75, "quantity": 1, "visible": True, "itemId": "id-ash-set"},
+    {"type": "sell", "platinum": 34, "quantity": 2, "visible": True, "itemId": "id-ash-sys"},
+    {"type": "sell", "platinum": 65, "quantity": 8, "rank": 10, "visible": True, "itemId": "id-primed-cont"},
+    {"type": "sell", "platinum": 9, "quantity": 1, "visible": False, "itemId": "id-soma"},        # hidden: skipped
+    {"type": "buy", "platinum": 20, "quantity": 1, "visible": True, "itemId": "id-akst"},         # buying: skipped
+    {"type": "sell", "platinum": 5, "quantity": 1, "visible": True, "itemId": "id-not-in-list"},  # unknown item
+]}
+
+
+class FakeWeb:
+    """Stands in for warframe.market, the drop tables and AlecaFrame. Records every URL requested."""
+
+    def __init__(self):
+        self.calls = []
+        self.prices = dict(PRICES)
+        self.steady = dict(PRICES)  # slug -> 7-day average of sales
+        self.steady_then = {"akstiletto_prime_barrel": 35, "orphan_prime_stock": 75}   # Trend: +20%, -20%
+        self.sellers = {"axi_a1_relic": (4, 1), "lith_g1_relic": (25, 9)}  # slug -> (sell orders, online)
+        self.aleca = aleca_body([aleca_record(3, 0, "A1", 4), aleca_record(0, 3, "G1", 2)])
+        self.stats = STATS_REPLY
+
+    def http_json(self, url, headers=None, retries=5, timeout=30):
+        self.calls.append(url)
+        if url == core.RELICS_URL:
+            return DROP_TABLES
+        if url.endswith("/items"):
+            return {"data": CATALOGUE}
+        if "/v1/items/" in url and url.endswith("/statistics"):   # price history: steady price = base price
+            slug = url.split("/")[-2]
+            if slug not in self.steady:
+                return {"payload": {"statistics_closed": {"90days": []}}}
+            day = lambda n: time.strftime("%Y-%m-%dT00:00:00.000+00:00", time.gmtime(time.time() - n * 86400))
+            then = self.steady_then.get(slug, self.steady[slug])           # two weeks earlier (Trend)
+            return {"payload": {"statistics_closed": {"90days": [
+                {"datetime": day(15), "volume": 4, "median": then, "moving_avg": then},
+                {"datetime": day(1), "volume": 6, "median": self.steady[slug], "moving_avg": self.steady[slug]}]}}}
+        if "/v2/user/" in url:
+            return None                                             # 404: 'denial.' isn't a slug; unknown users
+        if url.endswith("/v2/userId/uid-denial"):
+            return {"data": {"slug": "denial-5583", "ingameName": "denial."}}
+        if url.endswith("/v2/orders/user/denial-5583"):
+            return MY_ORDERS
+        if "/v1/profile/" in url and url.endswith("/auctions"):
+            return RIVEN_AUCTIONS if url.split("/")[-2] == "denial." else None   # unknown user: 404
+        if url.endswith("/riven/weapons"):
+            return {"data": [{"slug": "sobek", "rivenType": "shotgun", "i18n": {"en": {"name": "Sobek"}}},
+                             {"slug": "kuva_bramma", "rivenType": "rifle", "i18n": {"en": {"name": "Kuva Bramma"}}},
+                             {"slug": "lato", "rivenType": "pistol", "i18n": {"en": {"name": "Lato"}}}]}
+        if "/orders/item/" in url and not url.endswith("/top"):   # every order: used to count sellers
+            n, online = self.sellers.get(url.split("/")[-1], (0, 0))
+            return {"data": [{"type": "sell", "platinum": 3, "visible": True,
+                              "user": {"status": "ingame" if i < online else "offline"}} for i in range(n)]
+                    + [{"type": "buy", "platinum": 1, "visible": True, "user": {"status": "online"}}]}
+        if "/orders/item/" in url:
+            p = self.prices[url.split("/")[-2]]
+            return {"data": {"sell": [{"platinum": p}, {"platinum": p + 2}, {"platinum": p + 4}],
+                             "buy": [{"platinum": p - 3}]}}
+        raise AssertionError(f"unexpected URL {url}")
+
+    def http_bytes(self, url, timeout=30):
+        self.calls.append(url)
+        if url.startswith(core.ALECA_DEFAULT_ENDPOINT.split("{")[0]):
+            return self.aleca
+        if url.startswith(core.ALECA_STATS_URL.split("{")[0]):
+            return json.dumps(self.stats).encode()
+        raise OSError("no swagger in tests")
+
+    def price_calls(self):
+        """Steady price requests (price history), by slug."""
+        return [u.split("/")[-2] for u in self.calls if "/v1/items/" in u and u.endswith("/statistics")]
+
+    def order_calls(self):
+        return [u.split("/")[-2] for u in self.calls if "/orders/item/" in u and u.endswith("/top")]
+
+
+@pytest.fixture
+def web(monkeypatch):
+    w = FakeWeb()
+    monkeypatch.setattr(core, "http_json", w.http_json)
+    monkeypatch.setattr(core, "http_bytes", w.http_bytes)
+    return w

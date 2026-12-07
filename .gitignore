@@ -1,0 +1,36 @@
+# Python / tooling
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# PyInstaller output
+build/
+dist/
+*.spec
+Reliquary.exe
+Reliquary-*.zip
+
+# Personal data and caches - NEVER commit these (token, your relics)
+reliquary_settings.json
+reliquary_my_relics.txt
+reliquary_price_cache.json
+reliquary_drop_tables.json
+reliquary_relic_history.json
+reliquary_stats.json
+reliquary_popularity.json
+reliquary_my_rivens.json
+reliquary_my_listings.json
+reliquary_chat_messages.txt
+reliquary_autopost.ahk
+reliquary_autopost_owner.txt
+reliquary_autopost_last.txt
+*.tmp
+Reliquary.log*
+
+# Old names from before the rename to Reliquary (migrated automatically on first launch)
+wfm_settings.json
+wfm_my_relics.txt
+wfm_price_cache.json
+wfm_relics_cache.json
+PrimePrices.log*
+tools/icon_preview.png
