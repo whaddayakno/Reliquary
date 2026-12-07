@@ -232,6 +232,11 @@ COMPARE_COLS = [  # My Relics > Compare with a friend: relics you could run toge
     ("ev_rad", "Avg (Radiant)", 90, "center", True),
     ("status", "Vaulted", 70, "center", False),
 ]
+TOOL_COLS = [  # My tools > Organize…
+    ("name", "Name", 170, "w", False),
+    ("button", "Top bar", 70, "center", False),
+    ("path", "File", 380, "w", False),
+]
 RUN_ALT_COLS = [  # other relics with a run's most valuable part
     ("relic", "Relic", 90, "center", False),
     ("own", "You own", 70, "center", True),
@@ -922,6 +927,11 @@ class App(tk.Tk):
         self.b_launch.pack(side="right", padx=(0, 6))
         Tooltip(self.b_launch, "Optional: start your own programs and scripts (AutoHotkey, tools...) from here - "
                                "add them once")
+        self.tool_bar = ttk.Frame(f)                 # tools you gave their own button (My tools > Organize…)
+        self.tool_bar.pack(side="right")
+        self._tool_btns = []
+        self.tools_tree = None                       # the Organize window's list, while it's open
+        self._refresh_tool_buttons()
 
         self.b_search = ttk.Button(f, text=SEARCH_LABELS[0], command=self.start, style="Accent.TButton", width=24)
         self.b_search.pack(side="left", padx=(14, 4))
@@ -983,7 +993,7 @@ class App(tk.Tk):
     # ---------- My tools: the user's own programs / scripts ----------
 
     def show_launch_menu(self):
-        """A drop-down under My tools: your programs, Add..., Remove, then Start all at the bottom."""
+        """A drop-down under My tools: your programs, Add..., Organize..., then Start all at the bottom."""
         items = self.cfg.setdefault("launchers", [])
         m = self.launch_menu = tk.Menu(self, tearoff=0)
         for it in items:
@@ -994,10 +1004,7 @@ class App(tk.Tk):
             m.add_command(label="Nothing here yet - add programs you start often", state="disabled")
         m.add_command(label="Add a program or script…", command=self.add_launcher)
         if items:
-            rm = tk.Menu(m, tearoff=0)
-            for it in items:
-                rm.add_command(label=it["name"], command=lambda it=it: self.remove_launcher(it))
-            m.add_cascade(label="Remove", menu=rm)
+            m.add_command(label="Organize…", command=self.organize_tools)
         if len(items) > 1:                          # last, away from the programs: hard to hit by mistake
             m.add_separator()
             m.add_command(label="Start all", command=lambda: [self.launch(it) for it in list(items)])
@@ -1014,6 +1021,7 @@ class App(tk.Tk):
         if not any(it["path"] == path for it in items):
             items.append({"name": os.path.splitext(os.path.basename(path))[0], "path": path})
             self.save_cfg()
+            self._fill_tools(len(items) - 1)
         self.v_status.set(f"Added {os.path.basename(path)} to My tools.")
 
     def remove_launcher(self, item):
@@ -1021,7 +1029,114 @@ class App(tk.Tk):
         if item in items:
             items.remove(item)
             self.save_cfg()
+            self._refresh_tool_buttons()
+            self._fill_tools()
         self.v_status.set(f"Removed {item['name']} from My tools.")
+
+    def _refresh_tool_buttons(self):
+        """A button in the top bar for each tool marked 'Top bar', in the list's order."""
+        for b in self._tool_btns:
+            b.destroy()
+        self._tool_btns = []
+        for it in self.cfg.get("launchers", []):
+            if it.get("button"):
+                b = ttk.Button(self.tool_bar, text=it["name"], command=lambda it=it: self.launch(it))
+                b.pack(side="left", padx=(0, 6))
+                Tooltip(b, f"Start {it['name']}  ({it['path']})")
+                self._tool_btns.append(b)
+
+    def organize_tools(self):
+        """My tools > Organize…: order, names, top-bar buttons, remove."""
+        if self.tools_tree is not None:
+            try:
+                if self.tools_win.winfo_exists():        # already open: bring it forward
+                    self.tools_win.lift()
+                    self.tools_win.focus_set()
+                    return
+            except tk.TclError:
+                pass
+        win = self.tools_win = tk.Toplevel(self)
+        win.title("My tools")
+        win.geometry("700x380")
+        style_plain(win, PALETTES[current_mode()])
+        body = ttk.Frame(win, padding=10)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, style="Muted.TLabel", text="The order here is the order in the menu and the top bar. "
+                                                   "'Top bar' gives a tool its own button next to My tools.") \
+            .pack(anchor="w", pady=(0, 6))
+        bar = ttk.Frame(body)
+        bar.pack(side="bottom", fill="x", pady=(8, 0))
+        for text, cmd in [("▲ Up", lambda: self.tool_move(-1)), ("▼ Down", lambda: self.tool_move(1)),
+                          ("Top bar on / off", self.tool_toggle_button), ("Remove", self.tool_remove),
+                          ("Add…", self.add_launcher)]:
+            ttk.Button(bar, text=text, command=cmd).pack(side="left", padx=(0, 6))
+        ttk.Button(bar, text="Close", command=win.destroy).pack(side="right")
+        ren = ttk.Frame(body)
+        ren.pack(side="bottom", fill="x", pady=(8, 0))
+        ttk.Label(ren, text="Name").pack(side="left")
+        self.v_tool_name = tk.StringVar()
+        e = ttk.Entry(ren, textvariable=self.v_tool_name, width=30)
+        e.pack(side="left", padx=6)
+        e.bind("<Return>", lambda _e: self.tool_rename())
+        ttk.Button(ren, text="Rename", command=self.tool_rename).pack(side="left")
+        self.tools_tree = self._tree(body, TOOL_COLS, sortable=False)
+        self.tools_tree.bind("<<TreeviewSelect>>", lambda _e: self.v_tool_name.set(
+            (self._tool_item() or {}).get("name", "")))
+        self._fill_tools(0)
+
+    def _fill_tools(self, select=None):
+        t = self.tools_tree
+        if t is None:
+            return
+        try:
+            keep = self._tool_index() if select is None else select
+            t.delete(*t.get_children())
+            items = self.cfg.get("launchers", [])
+            for i, it in enumerate(items):
+                t.insert("", "end", iid=f"t{i}", values=(it["name"], "✓" if it.get("button") else "", it["path"]))
+            if items and keep is not None:
+                keep = max(0, min(keep, len(items) - 1))
+                t.selection_set(f"t{keep}")
+                self.v_tool_name.set(items[keep]["name"])
+        except tk.TclError:                          # the window was closed
+            self.tools_tree = None
+
+    def _tool_index(self):
+        sel = self.tools_tree.selection() if self.tools_tree is not None else ()
+        return int(sel[0][1:]) if sel else None
+
+    def _tool_item(self):
+        i = self._tool_index()
+        items = self.cfg.get("launchers", [])
+        return items[i] if i is not None and i < len(items) else None
+
+    def _tools_changed(self, select):
+        self.save_cfg()
+        self._refresh_tool_buttons()
+        self._fill_tools(select)
+
+    def tool_move(self, step):
+        items, i = self.cfg.get("launchers", []), self._tool_index()
+        if i is not None and 0 <= i + step < len(items):
+            items[i], items[i + step] = items[i + step], items[i]
+            self._tools_changed(i + step)
+
+    def tool_toggle_button(self):
+        it, i = self._tool_item(), self._tool_index()
+        if it:
+            it["button"] = not it.get("button")
+            self._tools_changed(i)
+
+    def tool_rename(self):
+        it, name = self._tool_item(), self.v_tool_name.get().strip()
+        if it and name:
+            it["name"] = name
+            self._tools_changed(self._tool_index())
+
+    def tool_remove(self):
+        it = self._tool_item()
+        if it:
+            self.remove_launcher(it)
 
     def launch(self, item):
         """Open it the way double-clicking would: .ahk with AutoHotkey, .exe, shortcuts, ..."""

@@ -1105,18 +1105,58 @@ def test_launch_menu(gui, monkeypatch, tmp_path):
         monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda f=f, **k: str(f))
         app.launch_menu.pick("Add a program or script…")
     app.show_launch_menu()
-    assert app.launch_menu.labels() == ["farm keys", "ppink", "-", "Add a program or script…", "Remove", "-", "Start all"]
+    assert app.launch_menu.labels() == ["farm keys", "ppink", "-", "Add a program or script…", "Organize…", "-",
+                                        "Start all"]
     app.launch_menu.pick("ppink")
     assert started == [str(ppink)]
     app.launch_menu.pick("Start all")
     assert started == [str(ppink), str(ahk), str(ppink)]
     assert [i["name"] for i in gui.core.load_settings()["gui"]["launchers"]] == ["farm keys", "ppink"]  # remembered
-    dict(app.launch_menu.entries)["Remove"].pick("farm keys")
+    app.launch_menu.pick("Organize…")                                         # remove one in Organize
+    app.tools_tree.selection_set("t0")
+    app.tool_remove()
     app.show_launch_menu()
-    assert app.launch_menu.labels() == ["ppink", "-", "Add a program or script…", "Remove"]
+    assert app.launch_menu.labels() == ["ppink", "-", "Add a program or script…", "Organize…"]
     ppink.unlink()                                                             # moved: offer to remove it
     app.launch_menu.pick("ppink")
     assert started == [str(ppink), str(ahk), str(ppink)] and app.cfg["launchers"] == []
+
+
+def test_organize_tools_order_rename_and_top_bar_buttons(gui, monkeypatch, tmp_path):
+    files = [tmp_path / n for n in ("a.ahk", "b.exe", "c.exe")]
+    for f in files:
+        f.write_text("")
+    core.save_settings(gui={"launchers": [{"name": f.stem, "path": str(f)} for f in files]})
+    started = []
+    monkeypatch.setattr(gui.os, "startfile", started.append, raising=False)
+    app = gui.App()
+    assert app._tool_btns == []                                     # no top-bar buttons until asked
+    app.organize_tools()
+    rows = lambda: [app.tools_tree.rows[i]["name"] for i in app.tools_tree.order]
+    assert rows() == ["a", "b", "c"] and app.tools_tree.selection() == ("t0",)
+    app.tools_tree.selection_set("t2")
+    app.tool_move(-1)                                               # c up
+    assert rows() == ["a", "c", "b"] and app.tools_tree.selection() == ("t1",)   # stays selected
+    app.tool_move(-1)
+    app.tool_move(-1)                                               # already first: nothing happens
+    assert rows() == ["c", "a", "b"]
+    app.v_tool_name.set("Farm keys")
+    app.tool_rename()
+    app.tool_toggle_button()                                        # c ("Farm keys") gets a top-bar button
+    app.tools_tree.selection_set("t2")
+    app.tool_toggle_button()                                        # and b
+    assert app.tools_tree.rows["t0"]["button"] == "✓"
+    assert [b.cget("text") for b in app._tool_btns] == ["Farm keys", "b"]        # in the list's order
+    app._tool_btns[1].cget("command")()
+    assert started == [str(files[1])]
+    saved = gui.core.load_settings()["gui"]["launchers"]
+    assert [(i["name"], bool(i.get("button"))) for i in saved] == [("Farm keys", True), ("a", False), ("b", True)]
+    assert [b.cget("text") for b in gui.App()._tool_btns] == ["Farm keys", "b"]  # still there next time
+    app.tools_tree.selection_set("t0")
+    app.tool_remove()                                               # removing a tool removes its button
+    assert [b.cget("text") for b in app._tool_btns] == ["b"] and rows() == ["a", "b"]
+    app.show_launch_menu()
+    assert app.launch_menu.labels()[:2] == ["a", "b"]               # the menu follows the same order
 
 
 def test_version_opens_the_patch_notes(gui):

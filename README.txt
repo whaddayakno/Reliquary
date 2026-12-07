@@ -52,7 +52,8 @@ GETTING AROUND
   - My Relics > "Share my relics…" saves your list to send a friend; "Compare with a friend…" opens
     theirs and shows the relics you both have (with refinements and values), to plan runs together.
   - "My tools" (optional) starts your own programs and scripts (AutoHotkey scripts, tools...): "Add a
-    program or script" once, then pick it from the menu - or "Start all" at the bottom.
+    program or script" once, then pick it from the menu - or "Start all" at the bottom. "Organize…"
+    sets the order, renames them, and can give any of them its own button in the top bar.
 
 PRIME PARTS tab
   1. Type a minimum price (e.g. 40) and press Enter or "Find parts".
