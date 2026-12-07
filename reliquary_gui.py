@@ -729,6 +729,81 @@ class VrcHostDialog(tk.Toplevel):
         self.destroy()
 
 
+# ---------------------------------------------------------------- update popup
+
+class UpdateDialog(tk.Toplevel):
+    """'Version X is available': what's new, then Update now (downloads and restarts), Later, or Skip."""
+
+    def __init__(self, app, info):
+        if app.update_dlg is not None:
+            try:
+                app.update_dlg.lift()
+                return
+            except tk.TclError:
+                pass
+        super().__init__(app)
+        app.update_dlg = self
+        self.app, self.info = app, info
+        self.title("Reliquary update")
+        self.resizable(False, False)
+        self.transient(app)
+        self.protocol("WM_DELETE_WINDOW", self.later)
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=f"Reliquary {info['version']} is available", font=("", 12, "bold")).pack(anchor="w")
+        ttk.Label(body, text=f"You have {core.__version__}.", style="Muted.TLabel").pack(anchor="w", pady=(2, 8))
+        notes = re.sub(r"\*\*(.+?)\*\*", r"\1", info.get("notes") or "").strip()
+        if notes:
+            ttk.Label(body, text="What's new", font=("", 10, "bold")).pack(anchor="w")
+            self.text = tk.Text(body, width=64, height=min(12, max(4, notes.count("\n") + 2)), wrap="word",
+                                relief="flat", padx=8, pady=6, font=("", 10))
+            self.text.insert("1.0", notes.replace("\n  ", " "))
+            self.text.configure(state="disabled")
+            self.text.pack(fill="both", expand=True, pady=(4, 0))
+        self.lbl_status = ttk.Label(body, text="", style="Muted.TLabel")
+        self.lbl_status.pack(anchor="w", pady=(8, 0))
+        self.bar = ttk.Frame(self, padding=(14, 0, 14, 14))
+        self.bar.pack(fill="x")
+        self.self_update = core.can_self_update() and bool(info.get("exe_url"))
+        self.b_update = ttk.Button(self.bar, text="Update now" if self.self_update else "Open download page",
+                                   style="Accent.TButton", command=self.update_now)
+        self.b_update.pack(side="right")
+        ttk.Button(self.bar, text="Later", command=self.later).pack(side="right", padx=6)
+        ttk.Button(self.bar, text="Skip this version", command=self.skip).pack(side="left")
+        style_plain(self, PALETTES[current_mode()])
+        dark_titlebar(self, current_mode() == "dark")
+
+    def close(self):
+        self.app.update_dlg = None
+        self.destroy()
+
+    def later(self):
+        self.close()
+
+    def skip(self):
+        self.app.cfg["skip_version"] = self.info["version"]
+        self.app.save_cfg()
+        self.app.v_status.set(f"Skipping {self.info['version']} - the next version will ask again.")
+        self.close()
+
+    def update_now(self):
+        if not self.self_update:                     # running from source: get it from the release page
+            webbrowser.open(self.info["url"])
+            return self.close()
+        self.b_update.config(state="disabled")
+        self.lbl_status.config(text="Downloading…")
+        self.app._download_update(self.info)
+
+    def progress(self, done, total):
+        pct = f" ({done * 100 // total}%)" if total else ""
+        self.lbl_status.config(text=f"Downloading… {done / 1e6:.1f} MB{pct}")
+
+    def failed(self, why):
+        self.lbl_status.config(text=f"Update failed: {why}")
+        self.b_update.config(state="normal", text="Open download page")
+        self.self_update = False
+
+
 # ---------------------------------------------------------------- settings window
 
 class SettingsDialog(tk.Toplevel):
@@ -952,6 +1027,7 @@ class App(tk.Tk):
         self._refresh_inventory()
         self.apply_theme()
         self.after(100, self._poll)
+        self.update_dlg = None          # the "new version" popup, while it's open
         self.after(1500, self._check_updates)
         self.after(300, lambda: threading.Thread(target=self._preload, daemon=True).start())
         self._schedule_stats_sync()
@@ -3162,11 +3238,31 @@ class App(tk.Tk):
         except OSError as e:
             messagebox.showinfo("Log", f"The log is here:\n{path}\n\n({e})")
 
+    def _download_update(self, info):
+        def work():
+            try:
+                path = core.download_update(info, progress=lambda d, t: self.q.put(("update_progress", d, t)))
+                self.q.put(("update_ready", path))
+            except Exception as e:  # noqa: BLE001
+                logger.exception("update download failed")
+                self.q.put(("update_failed", str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _install_update(self, path):
+        try:
+            core.install_update(path)
+        except OSError as e:
+            logger.exception("update install failed")
+            if self.update_dlg is not None:
+                self.update_dlg.failed(f"couldn't replace Reliquary.exe ({e})")
+            return
+        self._on_close()                             # the new version is starting
+
     def _check_updates(self):
         def work():
             found = core.check_for_update()
             if found:
-                self.q.put(("update", *found))
+                self.q.put(("update", found))
         threading.Thread(target=work, daemon=True).start()
 
     def _tab(self):
@@ -3578,9 +3674,19 @@ class App(tk.Tk):
                 if kind == "status":
                     self.v_status.set(msg[1])
                 elif kind == "update":
-                    version, url = msg[1], msg[2]
-                    self.lbl_update.config(text=f"⬆ Version {version} available")
-                    self.lbl_update.bind("<Button-1>", lambda e, u=url: webbrowser.open(u))
+                    info = msg[1]
+                    self.lbl_update.config(text=f"⬆ Version {info['version']} available")
+                    self.lbl_update.bind("<Button-1>", lambda e, i=info: UpdateDialog(self, i))
+                    if self.cfg.get("skip_version") != info["version"]:
+                        UpdateDialog(self, info)
+                elif kind == "update_progress":
+                    if self.update_dlg is not None:
+                        self.update_dlg.progress(msg[1], msg[2])
+                elif kind == "update_ready":
+                    self._install_update(msg[1])
+                elif kind == "update_failed":
+                    if self.update_dlg is not None:
+                        self.update_dlg.failed(msg[1])
                 elif kind == "chat_priced":
                     if self._chat_tab_active():
                         self._fill_chat()
@@ -4181,6 +4287,8 @@ def main():
         except (AttributeError, OSError):
             pass
     App.report_callback_exception = report_callback_exception
+    if core.can_self_update():
+        core.cleanup_old_update()                    # the exe the last update replaced
     App().mainloop()
 
 

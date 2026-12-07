@@ -21,6 +21,9 @@ GETTING STARTED
   4. Thinking of buying a relic? On Relic Lookup, type its code (e.g. A1) to see what's in it
      and what one crack is worth.
 
+  5. New versions: Reliquary tells you when one is out and shows what's new - "Update now" downloads
+     it and restarts on the new version.
+
   That's the basics. "Quick start" (top right) shows what every tab does, and the blue
   "i Help" chips explain the details. Everything else is below.
 

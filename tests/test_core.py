@@ -251,9 +251,16 @@ def test_update_check(monkeypatch):
     assert core.check_for_update() is None
     monkeypatch.setattr(core, "GITHUB_REPO", "me/reliquary")
     monkeypatch.setattr(core, "__version__", "1.3.0")
-    for tag, expected in [("v1.4.0", ("1.4.0", "u")), ("v1.3.0", None), ("v1.2.9", None), ("v1.10.0", ("1.10.0", "u"))]:
+    for tag, newer in [("v1.4.0", True), ("v1.3.0", False), ("v1.2.9", False), ("v1.10.0", True)]:
         monkeypatch.setattr(core, "http_json", lambda *a, t=tag, **k: {"tag_name": t, "html_url": "u"})
-        assert core.check_for_update() == expected
+        found = core.check_for_update()
+        assert (found["version"], found["url"]) == (tag[1:], "u") if newer else found is None
+    release = {"tag_name": "v1.4.0", "html_url": "u", "body": "- **New:** things",
+               "assets": [{"name": "Reliquary-v1.4.0.zip", "browser_download_url": "z", "size": 9},
+                          {"name": "Reliquary.exe", "browser_download_url": "x", "size": 12}]}
+    monkeypatch.setattr(core, "http_json", lambda *a, **k: release)
+    assert core.check_for_update() == {"version": "1.4.0", "url": "u", "notes": "- **New:** things",
+                                       "exe_url": "x", "exe_size": 12}
 
     def boom(*a, **k):
         raise OSError("offline")
@@ -1157,3 +1164,42 @@ def test_vrc_traces_line():
     assert core.vrc_traces_line("Axi") == "Traces Axi"
     assert core.vrc_traces_line("Lith", 2, steel_path=True) == "Traces Lith 2/4 SP"
     assert core.vrc_host_message([core.vrc_traces_line("Neo")]) == "@relicbot Traces Neo"
+
+
+class _FakeDownload:
+    def __init__(self, data):
+        self.data, self.headers = data, {"Content-Length": str(len(data))}
+
+    def read(self, n):
+        out, self.data = self.data[:n], self.data[n:]
+        return out
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_download_and_install_update(tmp_path, monkeypatch):
+    exe = tmp_path / "Reliquary.exe"
+    exe.write_bytes(b"MZ old")
+    new = b"MZ" + b"x" * 600_000
+    monkeypatch.setattr(core.urllib.request, "urlopen", lambda req, timeout=0: _FakeDownload(new))
+    seen = []
+    path = core.download_update({"exe_url": "https://example.invalid/Reliquary.exe", "exe_size": len(new)}, folder=str(tmp_path),
+                                progress=lambda d, t: seen.append((d, t)))
+    assert open(path, "rb").read() == new and seen[-1] == (len(new), len(new))
+    core.install_update(path, exe=str(exe), launch=False)                 # swap: running exe renamed away
+    assert exe.read_bytes() == new and (tmp_path / "Reliquary.old.exe").read_bytes() == b"MZ old"
+    assert not (tmp_path / "Reliquary.new.exe").exists()
+    core.cleanup_old_update(str(exe))                                      # next start: old one deleted
+    assert not (tmp_path / "Reliquary.old.exe").exists() and exe.exists()
+    # a cut-off or wrong download is refused and leaves nothing behind
+    monkeypatch.setattr(core.urllib.request, "urlopen", lambda req, timeout=0: _FakeDownload(b"MZ short"))
+    with pytest.raises(ValueError):
+        core.download_update({"exe_url": "https://example.invalid/Reliquary.exe", "exe_size": 999}, folder=str(tmp_path))
+    monkeypatch.setattr(core.urllib.request, "urlopen", lambda req, timeout=0: _FakeDownload(b"<html>"))
+    with pytest.raises(ValueError):
+        core.download_update({"exe_url": "https://example.invalid/Reliquary.exe", "exe_size": None}, folder=str(tmp_path))
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["Reliquary.exe"]
