@@ -35,7 +35,8 @@ PLATFORMS = [("PC", "pc"), ("PlayStation", "ps4"), ("Xbox", "xbox"), ("Switch", 
 
 DEFAULTS = dict(threshold=40, by="steady", platform="pc", include_sets=False,
                 week_margin=10, month_margin=20, reuse_min=30, aleca_auto=False, theme="system",
-                lookup_hours=2, steady_hours=6, stats_sync_min=15, seen_intro=False, chat_custom="")
+                lookup_hours=2, steady_hours=6, stats_sync_min=15, seen_intro=False, chat_custom="",
+                autopost_keys={})
 
 # The big button at the top does each tab's main job; 🔍 = search / price check, ⟳ = load from AlecaFrame
 SEARCH_LABELS = ["🔍 Find parts", "🔍 Check my relics", "🔍 Look up", "⟳ Get from AlecaFrame",
@@ -59,23 +60,23 @@ TAB_TIPS = [
     "①  Paste hosts' messages (one per line), or a list of Primes like  Vaub, Limbo, Nek & Boar     "
     "②  See which runs / relics you have - with best parts or ducats     (uses My Relics: load it first)",
 ]
-AUTOPOST_HELP = """Auto-post types your messages into Warframe's chat with AutoHotkey v2 (free, autohotkey.com).
+AUTOPOST_HELP = """Auto-post types your messages into Warframe's chat with AutoHotkey v2 (free, autohotkey.com). Change the keys in ⚙ Settings.
 
 Before you start: in Warframe, open chat, pick the Trade tab, then close chat.
 
-F7  -  show the last message sent
-F9  -  send the next message
-F10  -  automatic posting on / off
-F11  -  back to message 1
-F12  -  quit auto-post
+{last}  -  show the last message sent
+{next}  -  send the next message
+{auto}  -  automatic posting on / off
+{restart}  -  back to message 1
+{quit}  -  quit auto-post
 
-F9 sends straight away. In trade chat, press it at most once every 2 minutes - the game drops messages sent sooner. In a DM, tap it once per message to send your whole list.
+{next} sends straight away. In trade chat, press it at most once every 2 minutes - the game drops messages sent sooner. In a DM, tap it once per message to send your whole list.
 
-F10 posts one message about every 2 minutes while you're not typing, and stops after 30 minutes. Warframe doesn't have to be in front: it's brought forward for each message, then your window comes back, so AlecaFrame's Discord alerts still reach you. Borderless Fullscreen makes the switch instant.
+{auto} posts one message about every 2 minutes while you're not typing, and stops after 30 minutes. Warframe doesn't have to be in front: it's brought forward for each message, then your window comes back, so AlecaFrame's Discord alerts still reach you. Borderless Fullscreen makes the switch instant.
 
 It goes through your messages in order, then starts over. Change the list and it starts again with the new one.
 
-Heads-up: Warframe's rules forbid automation that plays for you. F10 posts on its own - use it at your own risk, and only while you're watching. Try F9 once first and check the message arrived in Trade."""
+Heads-up: Warframe's rules forbid automation that plays for you. {auto} posts on its own - use it at your own risk, and only while you're watching. Try {next} once first and check the message arrived in Trade."""
 # Trade Chat's big button and tip depend on what you're listing
 CHAT_LOAD_RIVENS = "⟳ Load my rivens"
 CHAT_LOAD_LISTINGS = "⟳ Load my listings"
@@ -731,6 +732,23 @@ class SettingsDialog(tk.Toplevel):
         ttk.Label(f, text="warframe.market name").grid(row=1, column=0, sticky="w", pady=(6, 0))
         ttk.Entry(f, textvariable=self.v_wfm_user, width=30).grid(row=1, column=1, sticky="w", padx=6, pady=(6, 0))
 
+        # --- auto-post keys
+        f = ttk.LabelFrame(body, text="Auto-post keys", padding=8)
+        f.pack(fill="x", **pad)
+        ttk.Label(f, style="Muted.TLabel", wraplength=430, justify="left",
+                  text="AutoHotkey key names: F9, ^F9 = Ctrl+F9, !F9 = Alt+F9, +F9 = Shift+F9, ^q = Ctrl+Q, "
+                       "Numpad1. Change them if they clash with your other scripts; restart auto-post to use them.") \
+            .grid(row=0, column=0, columnspan=6, sticky="w")
+        keys = core.autopost_keys(s.get("autopost_keys"))
+        self.v_keys = {}
+        for n, (action, label) in enumerate([("next", "Send next"), ("auto", "Automatic"), ("last", "Last sent"),
+                                             ("restart", "Restart list"), ("quit", "Quit")]):
+            self.v_keys[action] = tk.StringVar(value=keys[action])
+            r, c = 1 + n // 3, (n % 3) * 2
+            ttk.Label(f, text=label).grid(row=r, column=c, sticky="w", pady=(6, 0), padx=(0 if c == 0 else 10, 0))
+            ttk.Entry(f, textvariable=self.v_keys[action], width=9).grid(row=r, column=c + 1, sticky="w", padx=4,
+                                                                         pady=(6, 0))
+
         # --- buttons
         b = ttk.Frame(self, padding=(10, 0, 10, 10))
         b.pack(fill="x")
@@ -753,6 +771,8 @@ class SettingsDialog(tk.Toplevel):
         self.v_sync.set(f"{d['stats_sync_min']:g}")
         self.v_auto.set(d["aleca_auto"])
         self.v_theme.set(next(l for l, k in THEME_CHOICES if k == d["theme"]))
+        for action, key in core.AUTOPOST_KEYS.items():
+            self.v_keys[action].set(key)
 
     def clear_cache(self):
         if messagebox.askyesno("Forget saved prices",
@@ -769,10 +789,16 @@ class SettingsDialog(tk.Toplevel):
         except ValueError:
             messagebox.showerror("Settings", "The Speed boxes need numbers.", parent=self)
             return
+        keys = {a: v.get().strip() for a, v in self.v_keys.items()}
+        problem = core.check_autopost_keys(core.autopost_keys(keys))
+        if problem:
+            messagebox.showerror("Auto-post keys", problem, parent=self)
+            return
         self.app.cfg.update(platform=dict(PLATFORMS)[self.v_platform.get()], include_sets=self.v_sets.get(),
                             week_margin=week, month_margin=month, aleca_auto=self.v_auto.get(),
                             steady_hours=steady_hours, stats_sync_min=sync,
-                            theme=dict(THEME_CHOICES)[self.v_theme.get()])
+                            theme=dict(THEME_CHOICES)[self.v_theme.get()],
+                            autopost_keys={a: k for a, k in keys.items() if k != core.AUTOPOST_KEYS[a]})
         self.app.save_cfg()
         core.STEADY_REUSE_HOURS = steady_hours
         core.save_settings(aleca_token=self.v_token.get().strip(), wfm_user=self.v_wfm_user.get().strip())
@@ -1913,8 +1939,8 @@ class App(tk.Tk):
         self.lbl_chat_msgs.pack(side="left")
         b = ttk.Button(mbar, text="⚡ Auto-post…", command=self._chat_autopost)
         b.pack(side="right", padx=(8, 0))
-        Tooltip(b, "Type these messages into Warframe's trade chat for you with AutoHotkey: F9 sends the next "
-                   "one, F10 posts automatically every ~2 minutes while you watch.")
+        Tooltip(b, "Type these messages into Warframe's trade chat for you with AutoHotkey: one key sends the "
+                   "next one, another posts automatically every ~2 minutes while you watch (keys in ⚙ Settings).")
         ttk.Button(mbar, text="Copy next", command=self._chat_copy_next).pack(side="right")
         ttk.Button(mbar, text="Copy selected", command=self._chat_copy_selected).pack(side="right", padx=4)
         self.chat_msgs = self._tree(bot, CHAT_MSG_COLS, sortable=False)
@@ -2592,7 +2618,7 @@ class App(tk.Tk):
             self.lbl_chat_last.config(text=f"Last sent  (message {last['n']} of {last['total']}, "
                                            f"{'just now' if mins < 1 else f'{mins} min ago'}" +
                                            f", {time.strftime('%H:%M', time.localtime(last['when']))}):   "
-                                           f"{last['msg']}      (F7 shows it in game)")
+                                           f"{last['msg']}      ({self._autopost_labels()['last']} shows it in game)")
 
     def _mark_autopost_last(self):
         """Bold the last message auto-post sent in the Messages list (it's matched by its text)."""
@@ -2606,6 +2632,10 @@ class App(tk.Tk):
                 self.chat_msgs.see(f"m{i}")
                 break
 
+    def _autopost_labels(self):
+        """The auto-post keys as shown to people: {'next': 'Ctrl+F9', ...} (Settings > Auto-post keys)."""
+        return {a: core.key_label(k) for a, k in core.autopost_keys(self.cfg.get("autopost_keys")).items()}
+
     def _chat_autopost(self):
         """Save the messages and start the AutoHotkey script that types them into trade chat."""
         if not self._chat_messages:
@@ -2618,16 +2648,18 @@ class App(tk.Tk):
         skipped = len(self._chat_messages) - len(ok)
         note = (f"\n\n({skipped} message{'s' if skipped > 1 else ''} too long for trade chat will be skipped.)"
                 if skipped else "")
-        if not messagebox.askokcancel("Auto-post to trade chat", AUTOPOST_HELP + note + "\n\nStart auto-post now?"):
+        keys = self._autopost_labels()
+        if not messagebox.askokcancel("Auto-post to trade chat",
+                                      AUTOPOST_HELP.format(**keys) + note + "\n\nStart auto-post now?"):
             return
         core.save_chat_messages(ok)
-        path = core.write_autopost_script()
+        path = core.write_autopost_script(self.cfg.get("autopost_keys"))
         core.set_autopost_owner(os.getpid())  # the script closes itself when this Reliquary closes
         if not self._autopost_live:
             self.after(2000, self._poll_autopost)
         self._autopost_live = True
-        self.v_status.set(f"Auto-post: {len(ok)} messages ready - F9 sends the next one, "
-                          "F10 = automatic, F12 = quit.")
+        self.v_status.set(f"Auto-post: {len(ok)} messages ready - {keys['next']} sends the next one, "
+                          f"{keys['auto']} = automatic, {keys['quit']} = quit.")
         if sys.platform != "win32":
             return
         try:

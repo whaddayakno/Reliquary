@@ -2,6 +2,10 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.31 (2026-12-07)
+- **Auto-post keys can be changed** in ⚙ Settings - e.g. Ctrl+F9 instead of F9 if it clashes with your other
+  AutoHotkey scripts.
+
 ## 2.30 (2026-12-07)
 - **Right-click any list of parts or relics** to copy one, copy everything shown (names or chat links), or send
   it all to Trade Chat as ready-to-post messages - e.g. every part worth 30p+, for a DM.

@@ -1329,3 +1329,35 @@ def test_right_click_copy_and_send_to_trade_chat(gui):
     app.mine.insert("", "end", iid="x", values=("Axi C11 x12",) + ("",) * 11)
     assert app._item_name(app.mine, "x") == "Axi C11"
     assert app.tools_tree is None or app.tools_tree._name_col is None   # My tools' list isn't an item table
+
+
+def test_autopost_keys_in_settings(gui, web, data_dir):
+    import os
+    app = gui.App()
+    dlg = gui.SettingsDialog(app)
+    assert dlg.v_keys["next"].get() == "F9"
+    dlg.v_keys["next"].set("^F9")
+    dlg.v_keys["auto"].set("^f9")                                  # same key twice: refused, nothing saved
+    gui.messagebox.shown.clear()
+    dlg.save()
+    assert "used twice" in gui.messagebox.shown[-1][1] and app.cfg["autopost_keys"] == {}
+    dlg.v_keys["auto"].set("!a")
+    dlg.save()
+    assert app.cfg["autopost_keys"] == {"next": "^F9", "auto": "!a"}            # only the changed ones
+    assert gui.core.load_settings()["gui"]["autopost_keys"] == {"next": "^F9", "auto": "!a"}
+    app._preload()
+    run_queue(app)
+    app.nb.cur = 6
+    app._tab_changed()
+    app.v_chat_kind.set("Prime sets")
+    app.v_chat_min.set(0)
+    gui.messagebox.shown.clear()
+    app._chat_autopost()
+    explained = gui.messagebox.shown[-1][1]
+    assert "Ctrl+F9  -  send the next message" in explained and "Alt+A posts on its own" in explained
+    assert "Ctrl+F9 sends the next one, Alt+A = automatic, F12 = quit" in app.v_status.get()
+    text = open(gui.core.AUTOPOST_FILE, encoding="utf-8-sig").read()
+    assert "^F9:: SendNext()" in text and "!a:: ToggleAuto()" in text and "F7:: ShowLast()" in text
+    dlg = gui.SettingsDialog(app)
+    dlg.reset()                                                    # Reset to defaults puts the F-keys back
+    assert [dlg.v_keys[a].get() for a in ("next", "auto")] == ["F9", "F10"]

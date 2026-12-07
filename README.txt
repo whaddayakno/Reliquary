@@ -161,7 +161,8 @@ TRADE CHAT tab
   Auto-post (needs AutoHotkey v2, free): types the messages into Warframe's chat for you.
   Select the Trade tab in game first. F9 = send the next message, F10 = automatic (about every
   2 minutes while Warframe is focused, stops after 30 min), F7 = show the last message sent (Reliquary shows it under the
-  Messages list too), F11 = back to message 1, F12 = quit.
+  Messages list too), F11 = back to message 1, F12 = quit. Those are the defaults: change them in
+  Settings > Auto-post keys if they clash with your other AutoHotkey scripts (e.g. ^F9 = Ctrl+F9).
   F9 sends straight away: in trade chat press it at most once per 2 minutes (the game drops messages
   sent sooner); in a DM, tap it for each message. F10 never sends faster than trade chat allows.
   It cycles through every message. Warframe's rules

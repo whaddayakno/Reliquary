@@ -51,7 +51,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "2.30.0"
+__version__ = "2.31.0"
 
 # Where the app looks for new releases (shows "⬆ Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -1375,7 +1375,7 @@ CHAT_FILE = os.path.join(HERE, "reliquary_chat_messages.txt")
 AUTOPOST_FILE = os.path.join(HERE, "reliquary_autopost.ahk")
 AUTOPOST_OWNER_FILE = os.path.join(HERE, "reliquary_autopost_owner.txt")
 AUTOPOST_LAST_FILE = os.path.join(HERE, "reliquary_autopost_last.txt")
-AUTOPOST_VERSION = 7
+AUTOPOST_VERSION = 8
 
 
 def save_chat_messages(msgs):
@@ -1392,31 +1392,32 @@ AUTOPOST_AHK = r"""#Requires AutoHotkey v2.0
 ; Reliquary auto-post (script version __VERSION__) - types Reliquary's Trade Chat messages into Warframe's chat,
 ; one at a time, going through the whole list and then starting again from message 1.
 ;
-;   F9   send the next message now (one key press = one message, no wait - in trade chat, press it at most
-;        once per 2 minutes: the game drops messages sent sooner, and that one gets skipped)
-;   F10  automatic posting on / off: one message every INTERVAL_SEC seconds, when you haven't touched the
+;   __L_NEXT__   send the next message now (one key press = one message, no wait - in trade chat, press it at
+;        most once per 2 minutes: the game drops messages sent sooner, and that one gets skipped)
+;   __L_AUTO__   automatic posting on / off: one message every INTERVAL_SEC seconds, when you haven't touched the
 ;        keyboard or mouse for 2 seconds. Stops by itself after MAX_MINUTES. With BACKGROUND on, Warframe
 ;        doesn't have to be in front: for each message it's brought forward, the message is sent, and the
 ;        window you were in comes back (so AlecaFrame's "new message" alerts still reach you - it only
 ;        sends them while Warframe isn't the active window). Warframe's rules forbid automation that plays
-;        for you - F10 is at your own risk.
-;   F7   show the last message sent (when someone answers it)
-;   F11  start again from message 1
-;   F12  quit this script
+;        for you - automatic posting is at your own risk.
+;   __L_LAST__   show the last message sent (when someone answers it)
+;   __L_RESTART__   start again from message 1
+;   __L_QUIT__   quit this script
+; (Change these keys in Reliquary: Settings > Auto-post keys.)
 ;
 ; Started from Reliquary, it closes by itself when Reliquary closes. Started by double-clicking, it runs
-; until F12.
+; until __L_QUIT__.
 ; Before starting: open chat in Warframe and select the Trade tab, then close chat. Messages go to the tab
-; that's selected. Test with F9 once and check the message arrived in Trade before using F10.
+; that's selected. Test with __L_NEXT__ once and check the message arrived in Trade before posting automatically.
 
 ; ---------- settings (edit and save, then double-click this file again) ----------
 INTERVAL_SEC := 125              ; trade chat allows one message every 120 seconds
-MAX_MINUTES  := 30               ; F10 switches itself off after this many minutes
+MAX_MINUTES  := 30               ; automatic posting switches itself off after this many minutes
 OPEN_CHAT    := "t"              ; your Warframe key for opening chat
 OPEN_DELAY   := 700              ; ms to wait after opening chat before pasting (raise it if nothing gets pasted)
 PASTE        := true             ; true = paste the message; false = type it out (slower - use if pasting fails)
 GAME         := "ahk_exe Warframe.x64.exe"
-BACKGROUND   := true             ; F10: true = post even while another window is in front (see above);
+BACKGROUND   := true             ; automatic: true = post even while another window is in front (see above);
                                  ;      false = only while Warframe is the active window
 ; ---------------------------------------------------------------------------------
 
@@ -1427,7 +1428,7 @@ CoordMode "ToolTip", "Screen"
 SetKeyDelay 15, 25                ; games miss keys that are pressed for 0 ms: hold each one briefly
 InstallKeybdHook
 InstallMouseHook
-Tip("Reliquary auto-post ready.  F9 = send next   F7 = last sent   F10 = auto on/off   F11 = restart list   F12 = quit")
+Tip("Reliquary auto-post ready.  __L_NEXT__ = send next   __L_LAST__ = last sent   __L_AUTO__ = auto on/off   __L_RESTART__ = restart list   __L_QUIT__ = quit")
 
 ; started by Reliquary (it leaves its process id here): quit when Reliquary closes or the file goes away
 OWNER_FILE := A_ScriptDir "\reliquary_autopost_owner.txt"
@@ -1441,11 +1442,11 @@ if FileExist(OWNER_FILE) {
         try FileDelete OWNER_FILE       ; left over from a Reliquary that crashed: run on our own
 }
 
-F7:: ShowLast()
-F9:: SendNext()
-F10:: ToggleAuto()
-F11:: Restart()
-F12:: ExitApp()
+__K_LAST__:: ShowLast()
+__K_NEXT__:: SendNext()
+__K_AUTO__:: ToggleAuto()
+__K_RESTART__:: Restart()
+__K_QUIT__:: ExitApp()
 
 LoadMessages() {
     msgs := []
@@ -1522,7 +1523,7 @@ ToggleAuto() {
     if auto {
         autoUntil := A_TickCount + MAX_MINUTES * 60000
         SetTimer AutoTick, 1000
-        Tip("Auto-post ON - one message every " INTERVAL_SEC " s for up to " MAX_MINUTES " min.  F10 = stop")
+        Tip("Auto-post ON - one message every " INTERVAL_SEC " s for up to " MAX_MINUTES " min.  __L_AUTO__ = stop")
     } else {
         SetTimer AutoTick, 0
         ToolTip(, , , 2)
@@ -1536,31 +1537,31 @@ AutoTick() {
         auto := false
         SetTimer AutoTick, 0
         ToolTip(, , , 2)
-        Tip("Auto-post stopped after " MAX_MINUTES " minutes.  F10 to start again.")
+        Tip("Auto-post stopped after " MAX_MINUTES " minutes.  __L_AUTO__ to start again.")
         return
     }
     wait := lastSent ? INTERVAL_SEC * 1000 - (A_TickCount - lastSent) : 0
     if (wait > 0) {
-        ToolTip("Auto-post ON - next message in " Ceil(wait / 1000) " s   (F10 = stop)", 20, 60, 2)
+        ToolTip("Auto-post ON - next message in " Ceil(wait / 1000) " s   (__L_AUTO__ = stop)", 20, 60, 2)
         return
     }
     if !WinExist(GAME) {
-        ToolTip("Auto-post paused - Warframe isn't running   (F10 = stop)", 20, 60, 2)
+        ToolTip("Auto-post paused - Warframe isn't running   (__L_AUTO__ = stop)", 20, 60, 2)
         return
     }
     if (!BACKGROUND && !WinActive(GAME)) {
-        ToolTip("Auto-post paused - click into Warframe to continue   (F10 = stop)", 20, 60, 2)
+        ToolTip("Auto-post paused - click into Warframe to continue   (__L_AUTO__ = stop)", 20, 60, 2)
         return
     }
     if (A_TimeIdlePhysical < 2000) {      ; you're typing or moving the mouse: don't paste into that
-        ToolTip("Auto-post waiting for you to stop typing...   (F10 = stop)", 20, 60, 2)
+        ToolTip("Auto-post waiting for you to stop typing...   (__L_AUTO__ = stop)", 20, 60, 2)
         return
     }
     back := WinActive(GAME) ? 0 : WinExist("A")   ; the window you're in (0 = Warframe already)
     if back {
         WinActivate GAME
         if !WinWaitActive(GAME, , 3) {
-            ToolTip("Auto-post couldn't bring Warframe forward - trying again   (F10 = stop)", 20, 60, 2)
+            ToolTip("Auto-post couldn't bring Warframe forward - trying again   (__L_AUTO__ = stop)", 20, 60, 2)
             return
         }
         Sleep 500                        ; give the game a moment to take keyboard input
@@ -1626,10 +1627,57 @@ def clear_autopost_owner():
         pass
 
 
-def write_autopost_script():
-    """Write the AutoHotkey script next to the app (kept up to date with this version). Returns its path."""
+AUTOPOST_KEYS = {"last": "F7", "next": "F9", "auto": "F10", "restart": "F11", "quit": "F12"}   # defaults
+_KEY_MODS = {"^": "Ctrl", "!": "Alt", "+": "Shift", "#": "Win"}
+_KEY_NAMES = ("Insert|Delete|Home|End|PgUp|PgDn|Up|Down|Left|Right|Pause|ScrollLock|CapsLock|NumLock|AppsKey|"
+              "PrintScreen|Space|Tab|Backspace|Enter|Escape|Esc|MButton|XButton1|XButton2|"
+              r"Numpad\w+|Browser_\w+|Media_\w+|Volume_\w+|Launch_\w+")
+_KEY_RE = re.compile(r"^(?P<mods>[\^!+#]*)(?P<key>F(?:[1-9]|1\d|2[0-4])|" + _KEY_NAMES + r"|[a-z0-9`\-=\[\];',./\\])$",
+                     re.I)
+
+
+def autopost_keys(saved=None):
+    """The auto-post keys: the defaults with any saved ones on top."""
+    return {**AUTOPOST_KEYS, **{k: v.strip() for k, v in (saved or {}).items() if k in AUTOPOST_KEYS and v.strip()}}
+
+
+def key_label(key):
+    """AutoHotkey key name -> how to show it: '^F9' -> 'Ctrl+F9', '!q' -> 'Alt+Q', 'F9' -> 'F9'."""
+    m = _KEY_RE.match(key.strip())
+    if not m:
+        return key
+    k = m.group("key")
+    return "+".join([_KEY_MODS[c] for c in m.group("mods")] + [k.upper() if len(k) == 1 else k])
+
+
+def check_autopost_keys(keys):
+    """None if the keys are usable, else what's wrong (for the Settings window)."""
+    seen = {}
+    for action, key in keys.items():
+        m = _KEY_RE.match(key.strip())
+        if not m:
+            return (f"'{key}' isn't a key AutoHotkey knows. Use names like F9, ^F9 (Ctrl+F9), !F9 (Alt+F9), "
+                    "+F9 (Shift+F9), ^q (Ctrl+Q) or Numpad1.")
+        if len(m.group("key")) == 1 and not m.group("mods").replace("+", ""):
+            return (f"'{key}' on its own would stop you typing it anywhere - add Ctrl or Alt, "
+                    f"e.g. ^{m.group('key')} (Ctrl+{m.group('key').upper()}).")
+        norm_key = key.strip().lower()
+        if norm_key in seen:
+            return f"{key_label(key)} is used twice - each action needs its own key."
+        seen[norm_key] = action
+    return None
+
+
+def write_autopost_script(keys=None):
+    """Write the AutoHotkey script next to the app (kept up to date with this version), with the user's keys
+    (Settings > Auto-post keys; defaults F7, F9, F10, F11, F12). Returns its path."""
+    keys = autopost_keys(keys)
+    text = AUTOPOST_AHK
+    for action, key in keys.items():
+        tag = action.upper()
+        text = text.replace(f"__K_{tag}__", key.strip()).replace(f"__L_{tag}__", key_label(key))
     with open(AUTOPOST_FILE, "w", encoding="utf-8-sig", newline="\r\n") as f:  # BOM: AutoHotkey reads it as UTF-8
-        f.write(AUTOPOST_AHK)
+        f.write(text)
     return AUTOPOST_FILE
 
 
