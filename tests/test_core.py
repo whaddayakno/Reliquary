@@ -1209,3 +1209,13 @@ def test_download_and_install_update(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         core.download_update({"exe_url": "https://example.invalid/Reliquary.exe", "exe_size": None}, folder=str(tmp_path))
     assert sorted(f.name for f in tmp_path.iterdir()) == ["Reliquary.exe"]
+
+
+def test_update_starts_the_new_exe_with_a_clean_environment(monkeypatch):
+    monkeypatch.setenv("_PYI_APPLICATION_HOME_DIR", r"C:\\Temp\\_MEI123")
+    monkeypatch.setenv("_MEIPASS2", r"C:\\Temp\\_MEI123")
+    monkeypatch.setenv("TCL_LIBRARY", r"C:\\Temp\\_MEI123\\tcl")
+    monkeypatch.setenv("PATH", "keep-me")
+    env = core.fresh_process_env()
+    assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1" and env["PATH"] == "keep-me"
+    assert not any(k.startswith(("_PYI", "_MEI")) for k in env) and "TCL_LIBRARY" not in env
