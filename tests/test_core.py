@@ -867,6 +867,7 @@ def test_steady_price_from_history():
     days = [_day(40, 50, 45, 44.0), _day(6, 23, 30, 30), _day(5, 21, 30, 29.6), _day(4, 54, 28, 29.1),
             _day(3, 29, 28, 28.8), _day(2, 18, 29, 28.5), _day(1, 19, 28, 28.2)]
     got = core.summarize_stats({"statistics_closed": {"90days": days}})
+    assert got.pop("steady_day") == core._iso_ts(days[-1]["datetime"])           # the day the price is from
     assert got == {"steady": 28.2, "n_steady": 23 + 21 + 54 + 29 + 18 + 19,      # the 40-day-old day isn't counted
                    "trend": None, "fmt_steady": core.STEADY_FORMAT}              # no price two weeks before
     assert core.summarize_stats({"statistics_closed": {"90days": [_day(2, 1, 20)]}})["steady"] == 20  # no average yet: median
@@ -943,14 +944,19 @@ def test_chat_separator():
     assert core.chat_messages(["[A] 5p", "[B] 3p"], "WTS", sep=core.chat_separator("/")) == ["WTS [A] 5p / [B] 3p"]
 
 
-def test_steady_prices_are_reused_for_hours(monkeypatch):
-    monkeypatch.setattr(core, "STEADY_REUSE_HOURS", 6)
-    now = 1_000_000
-    e = {"steady": 40, "ts_steady": now - 3 * 3600, "n_steady": 9, "fmt_steady": 2}
-    assert core.decide(e, "steady", 20, 10, 20, 45 * 60, now) == "reuse"      # 3h old: still fine
-    assert core.decide(e, "steady", 20, 10, 20, 0, now) == "fetch"            # ↻ Refresh: always live
-    old = {**e, "ts_steady": now - 7 * 3600}
-    assert core.decide(old, "steady", 20, 10, 20, 45 * 60, now) == "fetch"    # past 6h: check again
+def test_steady_prices_are_reused_until_the_daily_update():
+    day = 1_796_515_200                                       # a UTC midnight
+    now = day + 15 * 3600                                     # 15:00 UTC: today's update (02:00) is out
+    e = {"steady": 40, "n_steady": 9, "fmt_steady": 2}
+    decide = lambda entry, at=now, reuse=45 * 60: core.decide(entry, "steady", 20, 10, 20, reuse, at)
+    assert decide({**e, "ts_steady": day + 3 * 3600}) == "reuse"              # fetched after today's update
+    assert decide({**e, "ts_steady": day - 2 * 3600}) == "fetch"              # before it: there's a new day
+    assert decide({**e, "ts_steady": day - 2 * 3600, "steady_day": day - 86400}) == "reuse"  # already has yesterday
+    assert decide({**e, "ts_steady": day + 3 * 3600}, reuse=0) == "fetch"     # ↻ Refresh: always live
+    early = day + 3600                                        # 01:00 UTC: today's update isn't out yet
+    assert decide({**e, "ts_steady": day - 20 * 3600}, at=early) == "reuse"   # fetched after yesterday's 02:00
+    assert decide({**e, "ts_steady": day - 30 * 3600}, at=early) == "fetch"
+    assert core.steady_rollover(now) == day + 2 * 3600 and core.steady_rollover(early) == day - 22 * 3600
     live = {"avg": 40, "ts": now - 3 * 3600, "n_sell": 9}
     assert core.decide(live, "avg", 20, 10, 20, 45 * 60, now) == "fetch"      # live prices keep 45 min
 

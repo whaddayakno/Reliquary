@@ -113,6 +113,7 @@ DATA_MAX_AGE = 3600  # keep the item list + drop tables in memory this long (sec
 PART_COLS = [  # (id, heading, width, anchor, numeric)
     ("name", "Part", 250, "w", False),
     ("steady", "Price", 60, "center", True),
+    ("vs", "× min", 60, "center", True),           # price ÷ your minimum: 2× and up is bold
     ("trend", "Trend (2 wk)", 85, "center", True),
     ("sold", "Sold / week", 80, "center", True),
     ("owned", "Relics owned", 90, "center", True),
@@ -127,7 +128,8 @@ PART_HELP = ("Price = Steady price: what it has been selling for lately (7-day a
              "Vaulted = Yes if none of the relics with this part still drop, No if at least one does\n"
              "Checked = how long ago its price was fetched\n"
              f"{core.THIN_NOTE}.\n\n"
-             "Colours by price: gold 50+ · purple 40–49 · blue 30–39 · green 20–29\n\n"
+             "× min = the price compared with your minimum (2.0× = twice it). Parts worth 2× or more are "
+             "bold.\n\n"
              "Click a column title to sort. Double-click a part to open it on warframe.market.")
 RELIC_COLS = [
     ("relic", "Relic", 100, "center", False),
@@ -271,16 +273,7 @@ def ago(minutes):
     return f"{minutes // 1440} d ago"
 
 
-PRICE_TIERS = [(50, "tier50"), (40, "tier40"), (30, "tier30"), (20, "tier20")]  # plat -> colour, highest first
-
-
-def price_tier(price):
-    """Colour tag for a price: 50+ gold, 40+ purple, 30+ blue, 20+ green, else none."""
-    if isinstance(price, (int, float)):
-        for floor, tag in PRICE_TIERS:
-            if price >= floor:
-                return tag
-    return None
+HIGH_RATIO = 2   # Prime Parts: a part worth this many times your minimum is shown bold
 
 
 REFINEMENTS = ["Intact", "Exceptional", "Flawless", "Radiant"]
@@ -342,7 +335,7 @@ RARITY_ORDER = {"Common": 0, "Uncommon": 1, "Rare": 2}
 
 
 def num_key(s):
-    s = str(s).strip().rstrip("*%↓").replace(",", "").replace("−", "-")
+    s = str(s).strip().rstrip("*%↓×").replace(",", "").replace("−", "-")
     if s == "just now":
         return 0.0
     for unit, mult in ((" min ago", 1), (" h ago", 60), (" d ago", 1440)):
@@ -818,7 +811,6 @@ class SettingsDialog(tk.Toplevel):
         self.v_sets = tk.BooleanVar(value=s["include_sets"])
         self.v_week = tk.StringVar(value=str(s["week_margin"]))
         self.v_month = tk.StringVar(value=str(s["month_margin"]))
-        self.v_steady_hours = tk.StringVar(value=f"{s['steady_hours']:g}")
         self.v_sync = tk.StringVar(value=f"{s['stats_sync_min']:g}")
         self.v_auto = tk.BooleanVar(value=s["aleca_auto"])
         self.v_token = tk.StringVar(value=core.load_settings().get("aleca_token", ""))
@@ -867,8 +859,11 @@ class SettingsDialog(tk.Toplevel):
 
         row(1, "Skip parts that were more than", self.v_week, "plat under your minimum this week")
         row(2, "…or more than", self.v_month, "plat under your minimum this month")
-        row(3, "Reuse saved prices up to", self.v_steady_hours, "hours  (a 7-day average - it moves slowly; "
-                                                                 "↻ Refresh in Relic Lookup gets new ones)")
+        refresh = time.strftime("%H:%M", time.localtime(core.steady_rollover() + core.DAY))
+        ttk.Label(f, style="Muted.TLabel", wraplength=430, justify="left",
+                  text=f"Prices are warframe.market's daily figures, so each is checked once a day - after they "
+                       f"update (about {refresh} your time). ↻ Refresh in Relic Lookup gets live ones any time.") \
+            .grid(row=3, column=0, columnspan=3, sticky="w", pady=2)
         row(4, "Sync AlecaFrame stats every", self.v_sync, "minutes while open  (0 = off)")
         ttk.Button(f, text="Forget saved prices", command=self.clear_cache) \
             .grid(row=5, column=0, sticky="w", pady=(8, 0))
@@ -936,7 +931,6 @@ class SettingsDialog(tk.Toplevel):
         self.v_sets.set(d["include_sets"])
         self.v_week.set(str(d["week_margin"]))
         self.v_month.set(str(d["month_margin"]))
-        self.v_steady_hours.set(f"{d['steady_hours']:g}")
         self.v_sync.set(f"{d['stats_sync_min']:g}")
         self.v_auto.set(d["aleca_auto"])
         self.v_theme.set(next(l for l, k in THEME_CHOICES if k == d["theme"]))
@@ -953,7 +947,6 @@ class SettingsDialog(tk.Toplevel):
     def save(self):
         try:
             week, month = float(self.v_week.get()), float(self.v_month.get())
-            steady_hours = float(self.v_steady_hours.get())
             sync = float(self.v_sync.get())
         except ValueError:
             messagebox.showerror("Settings", "The Speed boxes need numbers.", parent=self)
@@ -965,11 +958,10 @@ class SettingsDialog(tk.Toplevel):
             return
         self.app.cfg.update(platform=dict(PLATFORMS)[self.v_platform.get()], include_sets=self.v_sets.get(),
                             week_margin=week, month_margin=month, aleca_auto=self.v_auto.get(),
-                            steady_hours=steady_hours, stats_sync_min=sync,
+                            stats_sync_min=sync,
                             theme=dict(THEME_CHOICES)[self.v_theme.get()],
                             autopost_keys={a: k for a, k in keys.items() if k != core.AUTOPOST_KEYS[a]})
         self.app.save_cfg()
-        core.STEADY_REUSE_HOURS = steady_hours
         core.save_settings(aleca_token=self.v_token.get().strip(), wfm_user=self.v_wfm_user.get().strip())
         self.app.refresh_platform_label()
         self.destroy()
@@ -988,7 +980,6 @@ class App(tk.Tk):
         self.minsize(950, 520)
 
         self.cfg = {**DEFAULTS, **core.load_settings().get("gui", {})}
-        core.STEADY_REUSE_HOURS = self.cfg["steady_hours"]
         self.cfg["by"] = "steady"                       # 2.22: the Steady price is the only price
         self.rows, self.mine_rows = [], []
         self.rows_below = []          # parts under "Worth at least": only shown when the search box finds them
@@ -1058,8 +1049,7 @@ class App(tk.Tk):
         mode = resolve_mode(self.cfg["theme"])
         p = style_ttk(self, mode)
         style_plain(self, p)
-        for _floor, tag in PRICE_TIERS:
-            self.parts.tag_configure(tag, foreground=p[tag])
+        self.parts.tag_configure("high", font=("", 9, "bold"))   # 2× your minimum or more
         self.parts.tag_configure("below", foreground=p["grey"])
         self.relics.tag_configure("vaulted", foreground=p["grey"])
         self.relics.tag_configure("farmable", foreground=p["green"])
@@ -3848,11 +3838,14 @@ class App(tk.Tk):
         fmt = lambda v: "" if v is None else v
         rows = self._visible_rows()
         owned = core.current_inventory()[0] or {}
+        minimum = (self.last_params or {}).get("threshold") or 0
         for r in rows:
-            tier = "below" if r in self.rows_below else price_tier(r.get("steady"))   # grey: under the minimum
+            ratio = (r.get("steady") or 0) / minimum if minimum else None
+            tag = "below" if r in self.rows_below else ("high" if ratio and ratio >= HIGH_RATIO else "")
             have = sum(owned.get(x["relic"], 0) for x in r["relics"])
-            self.parts.insert("", "end", iid=r["slug"], tags=(tier,) if tier else (),
+            self.parts.insert("", "end", iid=r["slug"], tags=(tag,) if tag else (),
                               values=(r["name"], star(r.get("steady"), r.get("thin_steady")),
+                                      f"{ratio:.1f}×" if ratio else "",
                                       trend_text(r.get("trend")), fmt(r.get("n_steady")), have or "",
                                       fmt(r["ducats"]), core.VAULTED_TEXT[r["vaulted"]], ago(r["age_min"])))
         under = sum(r in self.rows_below for r in rows)

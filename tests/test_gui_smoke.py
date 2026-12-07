@@ -73,12 +73,8 @@ def test_settings_and_theme(gui):
     d.v_platform.set("Xbox")
     d.v_theme.set("Match Windows")
     d.v_token.set("  my-token  ")
-    assert d.v_steady_hours.get() == "6" and core.STEADY_REUSE_HOURS == 6
-    d.v_steady_hours.set("12")
     d.save()
     assert app.cfg["platform"] == "xbox" and app.cfg["theme"] == "system"
-    assert app.cfg["steady_hours"] == 12 and core.STEADY_REUSE_HOURS == 12
-    core.STEADY_REUSE_HOURS = 6                             # (module setting: don't leak into other tests)
     assert core.load_settings()["aleca_token"] == "my-token"
     assert app.lbl_platform.cget("text") == "Market: Xbox"
 
@@ -378,17 +374,25 @@ def test_change_summary_shown_once(gui, web):
     assert "since last time" not in app.v_status.get()          # ...and not repeated next time
 
 
-def test_prime_parts_coloured_by_price(gui):
+def test_prime_parts_compared_with_your_minimum(gui):
     app = gui.App()
-    app.v_threshold.set(1)
+    app.v_threshold.set(25)
     app.start()
     run(app)
+    vs = {i: app.parts.rows[i]["vs"] for i in app.parts.order}
     tags = {i: app.parts.row_tags[i] for i in app.parts.order}
-    assert tags["orphan_prime_stock"] == ("tier50",)               # 60p: gold
-    assert tags["ash_prime_systems_blueprint"] == ("tier50",)      # 50p: gold (50 counts as 50+)
-    assert tags["akstiletto_prime_barrel"] == ("tier40",)          # 42p: purple
-    assert tags["soma_prime_barrel"] == ()                         # 5p: normal text
-    assert all(app.parts.tags[t]["foreground"] for t in ("tier50", "tier40", "tier30", "tier20"))
+    assert vs == {"orphan_prime_stock": "2.4×", "ash_prime_systems_blueprint": "2.0×",
+                  "akstiletto_prime_barrel": "1.7×"}                # price ÷ your minimum
+    assert tags["orphan_prime_stock"] == ("high",) and tags["ash_prime_systems_blueprint"] == ("high",)  # 2×+: bold
+    assert tags["akstiletto_prime_barrel"] == ()
+    assert app.parts.tags["high"]["font"][2] == "bold"
+    app.v_threshold.set(40)                                         # it follows your minimum
+    app.start()
+    run(app)
+    assert {i: app.parts.row_tags[i] for i in app.parts.order} == {
+        "orphan_prime_stock": (), "ash_prime_systems_blueprint": (), "akstiletto_prime_barrel": ()}
+    app._sort(app.parts, "vs", True)
+    assert app.parts.order[0] == "orphan_prime_stock"               # sorts as a number
 
 
 def test_searches_show_saved_prices_while_checking(gui):
@@ -476,10 +480,6 @@ def test_relic_lookup_by_part_name_shows_matches(gui):
     assert app.lookup.rows["Axi A1"]["match"] == ""
 
 
-def test_price_tier_boundaries(gui):
-    tiers = {p: gui.price_tier(p) for p in (19, 19.9, 20, 29, 30, 39.5, 40, 49, 50, 80, None, "?")}
-    assert tiers == {19: None, 19.9: None, 20: "tier20", 29: "tier20", 30: "tier30", 39.5: "tier30",
-                     40: "tier40", 49: "tier40", 50: "tier50", 80: "tier50", None: None, "?": None}
 
 
 def _stats_now(days_ago_plat):
@@ -1435,7 +1435,7 @@ def test_host_in_vrc_from_my_relics(gui):
     assert app._last_copied == "@relicbot Axi A1 4b4 rad 2/4 SP\nLith G1 4b4 rad 2/4 SP"
     assert core.load_settings()["gui"]["vrc"]["method"] == "4b4"       # remembered for next time
     assert gui.VrcHostDialog(app, ["Neo N5"]).lines() == ["Neo N5 4b4 rad 2/4 SP"]
-    app.parts.insert("", "end", iid="p", values=("Ash Prime Systems Blueprint",) + ("",) * 7)
+    app.parts.insert("", "end", iid="p", values=("Ash Prime Systems Blueprint",) + ("",) * 8)
     app.parts.selection_set("p")
     app._row_menu(app.parts, types.SimpleNamespace(x_root=0, y_root=0, y=0))
     assert not any("VRC" in label for label in app.row_menu.labels())                   # parts lists: no

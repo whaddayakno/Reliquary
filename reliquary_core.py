@@ -51,7 +51,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "2.36.0"
+__version__ = "2.37.0"
 
 # Where the app looks for new releases (shows "⬆ Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -424,7 +424,7 @@ def summarize_stats(payload, now=None):
         if then and then[0] > 0:
             trend = round((steady - then[0]) / then[0] * 100)
     return {"steady": int(steady) if steady is not None and steady == int(steady) else steady, "n_steady": week,
-            "trend": trend, "fmt_steady": STEADY_FORMAT}
+            "trend": trend, "fmt_steady": STEADY_FORMAT, "steady_day": latest}
 
 
 def _iso_ts(text):
@@ -441,9 +441,24 @@ def skewed_avg(entry):
             and entry.get("sell") is not None and entry["avg"] > avg_ceiling(entry["sell"]))
 
 
-# Steady is a 7-day average of completed sales: it barely moves within a few hours, so it's reused for
-# longer than live prices (Settings: "Steady prices: reuse up to"). An explicit 0 (↻ Refresh) still re-checks.
-STEADY_REUSE_HOURS = 6
+# Steady is a 7-day average of completed sales from a daily history: it only changes when the history gains a
+# day, so a saved one is reused until then (steady_fresh). An explicit 0 (↻ Refresh) still re-checks.
+STEADY_ROLLOVER_UTC = 2   # hour (UTC) by which warframe.market has added yesterday to its daily history
+
+
+def steady_rollover(now=None):
+    """When the daily price history last gained a day: today at STEADY_ROLLOVER_UTC (or yesterday's, if earlier)."""
+    now = now or time.time()
+    t = now - now % DAY + STEADY_ROLLOVER_UTC * 3600
+    return t if now >= t else t - DAY
+
+
+def steady_fresh(entry, now=None):
+    """A saved Steady price is current until the history gains a day: fetched since the last rollover, or it
+    already has yesterday's point. (It's a daily figure - checking more often gets the same number back.)"""
+    now = now or time.time()
+    fetched = entry_ts(entry, "steady") or 0
+    return fetched >= steady_rollover(now) or (entry.get("steady_day") or 0) >= now - now % DAY - DAY
 
 
 def decide(entry, metric, threshold, week_margin, month_margin, reuse_secs, now):
@@ -451,12 +466,10 @@ def decide(entry, metric, threshold, week_margin, month_margin, reuse_secs, now)
     steady = metric == "steady"
     if not entry or entry_ts(entry, metric) is None or (not steady and skewed_avg(entry)):
         return "fetch"  # (skewed: check it again so 'avg' is worked out the new way)
-    if steady and reuse_secs > 0:
-        reuse_secs = max(reuse_secs, STEADY_REUSE_HOURS * 3600)
     age = now - entry_ts(entry, metric)
     old_format = steady and entry.get("fmt_steady", 1) < STEADY_FORMAT   # saved before Trend: get it once
-    if age < reuse_secs and not old_format:
-        return "reuse"
+    if reuse_secs > 0 and not old_format and (steady_fresh(entry, now) if steady else age < reuse_secs):
+        return "reuse"                       # (reuse_secs 0 = ↻ Refresh: always get it live)
     price = entry.get(metric)
     if steady:
         price = price or 0  # no sales lately: as good as worthless - and the history only changes daily,

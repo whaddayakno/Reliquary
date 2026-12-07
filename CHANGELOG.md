@@ -2,6 +2,12 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.37 (2026-12-07)
+- **Prices are checked once a day** - after warframe.market's daily update - instead of every 6 hours: they're
+  daily figures, so most re-checks got the same number back. Fewer waits during the day.
+- **Prime Parts: "× min" instead of colours** - each price compared with your minimum (2.0× = twice it), and
+  parts worth 2× your minimum or more are bold.
+
 ## 2.36 (2026-12-07)
 - **Updates in the app:** when a new version is out, a window shows what's new - Update now downloads it and
   restarts Reliquary on the new version (no browser). Later, or Skip this version.
