@@ -51,7 +51,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "2.28.6"
+__version__ = "2.28.7"
 
 # Where the app looks for new releases (shows "⬆ Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
