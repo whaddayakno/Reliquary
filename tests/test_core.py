@@ -1140,3 +1140,20 @@ def test_autopost_custom_keys(data_dir):
     assert "used twice" in core.check_autopost_keys({"next": "F9", "auto": "f9"})
     assert "stop you typing" in core.check_autopost_keys({"next": "q"})   # a bare letter would block typing
     assert "isn't a key" in core.check_autopost_keys({"next": "F9:: Run calc"})
+
+
+def test_vrc_host_lines():
+    assert core.vrc_host_lines(["Meso V6"]) == ["Meso V6"]                                # the bot's defaults
+    assert core.vrc_host_lines(["Axi E1"], "2b2", "Radiant") == ["Axi E1 2b2 rad"]
+    assert core.vrc_host_lines(["Axi V8"], "4b4", "Radiant", 2) == ["Axi V8 4b4 rad 2/4"]
+    assert core.vrc_host_lines(["Lith T3"], "4b4", "Flawless", steel_path=True) == ["Lith T3 4b4 flaw SP"]
+    assert core.vrc_host_lines(["Neo S5", "Neo V10"], "2b2", "Exceptional", railjack=True) == [
+        "Neo S5 2b2 exc RJ", "Neo V10 2b2 exc RJ"]                                        # one line per host
+    assert core.vrc_host_lines(["Axi A1"], "Bot's default", "Intact", 1) == ["Axi A1 intact"]
+    assert core.vrc_host_message(["Neo S15", "Neo N17", "Neo M1"]) == "@relicbot Neo S15\nNeo N17\nNeo M1"
+
+
+def test_vrc_traces_line():
+    assert core.vrc_traces_line("Axi") == "Traces Axi"
+    assert core.vrc_traces_line("Lith", 2, steel_path=True) == "Traces Lith 2/4 SP"
+    assert core.vrc_host_message([core.vrc_traces_line("Neo")]) == "@relicbot Traces Neo"

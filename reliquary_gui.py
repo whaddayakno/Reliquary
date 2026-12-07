@@ -38,8 +38,10 @@ DEFAULTS = dict(threshold=40, by="steady", platform="pc", include_sets=False,
                 lookup_hours=2, steady_hours=6, stats_sync_min=15, seen_intro=False, chat_custom="",
                 autopost_keys={})
 
+# The tabs, in order (History lives in a window opened from My Relics)
+TAB_PARTS, TAB_MINE, TAB_LOOKUP, TAB_STATS, TAB_TRADES, TAB_CHAT, TAB_RUNS = range(7)
 # The big button at the top does each tab's main job; 🔍 = search / price check, ⟳ = load from AlecaFrame
-SEARCH_LABELS = ["🔍 Find parts", "🔍 Check my relics", "🔍 Look up", "⟳ Get from AlecaFrame",
+SEARCH_LABELS = ["🔍 Find parts", "🔍 Check my relics", "🔍 Look up",
                  "⟳ Refresh from AlecaFrame", "⟳ Refresh from AlecaFrame", "🔍 Check prices", "🔍 Check runs"]
 # One-line "what do I do here" for each tab, shown under the toolbar
 TAB_TIPS = [
@@ -49,8 +51,6 @@ TAB_TIPS = [
     "②  Press  🔍 Check my relics  to price them     ③  Click a relic to see every part in it",
     "①  Type relic names (A1, Axi C6, V9) or a part / frame name (chroma) - it searches as you type     "
     "②  Click a relic to see every part, chance and price     ↻ Refresh prices gets live ones",
-    "Every time your relics load, what changed shows here (traded, cracked, rewards).     "
-    "Press  ⟳ Get from AlecaFrame  to update  -  click a row to see that relic's parts",
     "Your plat, ducats, relics opened and more over time, from AlecaFrame (token in ⚙ Settings).     "
     "Pick what to show and the time range - hover the graph to read values",
     "Every trade AlecaFrame recorded, with a Bad → Great rating for relic buys.     "
@@ -103,8 +103,8 @@ WHERE TO START
 4.  Trade Chat - make "WTB …" lists of relics, sets or parts to paste into trade chat.
 5.  Relic Runs - paste hosts' messages from recruiting chat to see which runs you have relics for.
 
-History, Stats and Trades use AlecaFrame too: what changed in your relics, your plat over time,
-and how good your relic buys were.
+Stats and Trades use AlecaFrame too: your plat over time and how good your relic buys were.
+On My Relics, History… shows what changed in your relics each time they updated.
 
 You can open this again any time with the ❓ Quick start button (top right)."""
 LOOKUP_DELAY_MS = 700  # Relic Lookup searches this long after you stop typing
@@ -635,6 +635,100 @@ class HelpChip(ttk.Label):
 help_icon = HelpChip
 
 
+# ---------------------------------------------------------------- hosting in VRC (Vaulted Relic Community)
+
+class VrcHostDialog(tk.Toplevel):
+    """Right-click a relic > Host in VRC…: build RelicBot host lines, copy them for VRC's #recruitment."""
+
+    KINDS = ["Selected relics", "Traces farm"]
+
+    def __init__(self, app, relics):
+        super().__init__(app)
+        self.app, self.relics = app, list(relics)
+        self.title("Host in VRC")
+        self.resizable(False, False)
+        self.transient(app)
+        last = {**dict(method=core.VRC_METHODS[0], refinement=core.VRC_REFINEMENTS[0], squad=1, sp=False, rj=False),
+                **(app.cfg.get("vrc") or {})}
+        self.v_method = tk.StringVar(value=last["method"])
+        self.v_ref = tk.StringVar(value=last["refinement"])
+        self.v_squad = tk.StringVar(value=f"{last['squad']}/4")
+        self.v_sp, self.v_rj = tk.BooleanVar(value=last["sp"]), tk.BooleanVar(value=last["rj"])
+        self.v_kind = tk.StringVar(value=self.KINDS[0] if self.relics else self.KINDS[1])
+        first = self.relics[0].split()[0] if self.relics else ""
+        self.v_era = tk.StringVar(value=first if first in core.VRC_ERAS else last.get("era", "Lith"))
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both")
+        names = ", ".join(self.relics) if len(self.relics) <= 4 else f"{len(self.relics)} relics"
+        ttk.Label(body, text="Host in Vaulted Relic Community", font=("", 10, "bold")) \
+            .grid(row=0, column=0, columnspan=4, sticky="w")
+        ttk.Label(body, text="Host").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        kinds = self.KINDS if self.relics else self.KINDS[1:]
+        ttk.Combobox(body, textvariable=self.v_kind, values=kinds, state="readonly", width=14) \
+            .grid(row=1, column=1, sticky="w", padx=6, pady=(8, 0))
+        if not self.relics:                          # opened from the button with nothing selected
+            names = "Tip: to host relics, select them in the list first\n(Ctrl+click for several) - or right-click one"
+        self.lbl_relics = ttk.Label(body, text=names, style="Muted.TLabel", justify="left")
+        self.lbl_relics.grid(row=1, column=2, columnspan=2, sticky="w", padx=(12, 0), pady=(8, 0))
+        self.boxes = {}
+        for r, (key, label, var, values) in enumerate([
+                ("era", "Era", self.v_era, core.VRC_ERAS),
+                ("method", "Method", self.v_method, core.VRC_METHODS),
+                ("ref", "Refinement", self.v_ref, core.VRC_REFINEMENTS),
+                ("squad", "Squad", self.v_squad, ["1/4", "2/4", "3/4"])], start=2):
+            ttk.Label(body, text=label).grid(row=r, column=0, sticky="w", pady=(8, 0))
+            self.boxes[key] = ttk.Combobox(body, textvariable=var, values=values, state="readonly", width=14)
+            self.boxes[key].grid(row=r, column=1, sticky="w", padx=6, pady=(8, 0))
+        ttk.Checkbutton(body, text="Steel Path", variable=self.v_sp).grid(row=2, column=2, sticky="w", padx=(12, 0))
+        ttk.Checkbutton(body, text="Railjack", variable=self.v_rj).grid(row=3, column=2, sticky="w", padx=(12, 0))
+        ttk.Label(body, style="Muted.TLabel", text="Bot's default = RelicBot's usual way to run that relic "
+                                                   "(or your own RELIC DEFAULTS). 1/4 = just you. A traces farm "
+                                                   "only needs the era.",
+                  wraplength=380, justify="left").grid(row=6, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        self.lbl_preview = ttk.Label(body, text="", font=("Consolas", 10), justify="left")
+        self.lbl_preview.grid(row=7, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        b = ttk.Frame(self, padding=(12, 0, 12, 12))
+        b.pack(fill="x")
+        ttk.Button(b, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(b, text="Copy", style="Accent.TButton", command=self.copy).pack(side="right", padx=6)
+        for v in (self.v_method, self.v_ref, self.v_squad, self.v_sp, self.v_rj, self.v_kind, self.v_era):
+            v.trace_add("write", lambda *_: self._preview())
+        self._preview()
+        self.bind("<Return>", lambda e: self.copy())
+        self.bind("<Escape>", lambda e: self.destroy())
+        style_plain(self, PALETTES[current_mode()])
+        dark_titlebar(self, current_mode() == "dark")
+
+    def traces(self):
+        return self.v_kind.get() == self.KINDS[1]
+
+    def lines(self):
+        squad = int(self.v_squad.get()[0])
+        if self.traces():
+            return [core.vrc_traces_line(self.v_era.get(), squad, self.v_sp.get(), self.v_rj.get())]
+        return core.vrc_host_lines(self.relics, self.v_method.get(), self.v_ref.get(), squad,
+                                   self.v_sp.get(), self.v_rj.get())
+
+    def _preview(self):
+        traces = self.traces()                      # a traces farm: just the era - relic choices greyed out
+        self.boxes["era"].config(state="readonly" if traces else "disabled")
+        for key in ("method", "ref"):
+            self.boxes[key].config(state="disabled" if traces else "readonly")
+        lines = self.lines()
+        self.lbl_preview.config(text=core.vrc_host_message(lines[:6]) +
+                                (f"\n… {len(lines) - 6} more" if len(lines) > 6 else ""))
+
+    def copy(self):
+        self.app.cfg["vrc"] = dict(method=self.v_method.get(), refinement=self.v_ref.get(), era=self.v_era.get(),
+                                   squad=int(self.v_squad.get()[0]), sp=self.v_sp.get(), rj=self.v_rj.get())
+        self.app.save_cfg()
+        lines = self.lines()
+        self.app._copy(core.vrc_host_message(lines), "the VRC host" + ("s" if len(lines) > 1 else ""))
+        self.app.v_status.set(f"Copied {len(lines)} VRC host{'s' if len(lines) > 1 else ''} - paste it in VRC's "
+                              "#recruitment (one message hosts them all).")
+        self.destroy()
+
+
 # ---------------------------------------------------------------- settings window
 
 class SettingsDialog(tk.Toplevel):
@@ -843,7 +937,10 @@ class App(tk.Tk):
         self._build_parts_tab()
         self._build_mine_tab()
         self._build_lookup_tab()
-        self._build_history_tab()
+        self.history = None             # the History window's table, while it's open (My Relics > History…)
+        self.history_rows = []
+        self._hist_part_row = None     # relic_report row currently shown in the parts pane
+        self._hist_live_relic = None   # relic whose prices were last refreshed live (avoids repeat fetches)
         self._build_stats_tab()
         self._build_trades_tab()
         self._build_chat_tab()
@@ -892,9 +989,7 @@ class App(tk.Tk):
         self.relics.tag_configure("farmable", foreground=p["green"])
         self.mine.tag_configure("hit", foreground=p["green"])
         self.mine.tag_configure("unknown", foreground=p["red"])
-        self.history.tag_configure("band0", background=p["field"])
-        self.history.tag_configure("band1", background=p["band"])
-        self.history.tag_configure("start", foreground=p["muted"])
+        self._theme_history(p)
         self.trades.tag_configure("deal_great", foreground=p["green"], font=("", 9, "bold"))
         self.trades.tag_configure("deal_good", foreground=p["green"])
         self.trades.tag_configure("deal_ok", foreground=p["orange"])
@@ -1201,6 +1296,7 @@ class App(tk.Tk):
         t.configure(yscrollcommand=sb.set)
         t.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        t._col_ids = [c[0] for c in cols]
         t._name_col = next((c[0] for c in cols if c[0] in ("name", "relic")), None) if copyable else None
         if t._name_col:
             t.bind("<Button-3>", lambda e, tr=t: self._row_menu(tr, e))
@@ -1254,6 +1350,14 @@ class App(tk.Tk):
         b.pack(side="left", padx=4)
         Tooltip(b, "For players without AlecaFrame: load a text or CSV list of relics "
                    "(e.g. 'Axi A1 x3', one per line). It replaces your current list.")
+        b = ttk.Button(bar, text="History…", command=self.open_history)
+        b.pack(side="left", padx=(12, 0))
+        Tooltip(b, "What changed in your relics each time they updated: bought, cracked, refined, traded")
+        b = ttk.Button(bar, text="Host in VRC…", command=lambda: VrcHostDialog(
+            self, list(dict.fromkeys(self._item_name(self.mine, i) for i in self.mine.selection()))))
+        b.pack(side="left", padx=(6, 0))
+        Tooltip(b, "Copy a RelicBot host message for Vaulted Relic Community: the relics you selected (Ctrl+click "
+                   "for several), or a traces farm")
         b = ttk.Button(bar, text="Share my relics…", command=self._share_relics)
         b.pack(side="left", padx=(12, 4))
         Tooltip(b, "Save your relic list (with refinements) as a small text file to send a friend, so they can "
@@ -1294,7 +1398,7 @@ class App(tk.Tk):
         self.lbl_mine = ttk.Label(bar2, text="")
         self.lbl_mine.pack(side="right")
 
-        self.mine = self._tree(top, MINE_COLS)
+        self.mine = self._tree(top, MINE_COLS, multi=True)
         self.mine.bind("<<TreeviewSelect>>", lambda e: self._fill_contents())
         self.mine.bind("<Double-1>", lambda e: None)
         tab.add(top, weight=3)
@@ -1346,7 +1450,7 @@ class App(tk.Tk):
                        "part: two good parts or a good common -> a bit more, one good part and junk -> a bit "
                        "less. Never more than the average per crack.\n\n"
                        f"{core.THIN_NOTE}.").pack(side="left")
-        self.lookup = self._tree(top, LOOKUP_COLS)
+        self.lookup = self._tree(top, LOOKUP_COLS, multi=True)
         self.lookup.bind("<<TreeviewSelect>>", lambda e: self._fill_lookup_parts())
         tab.add(top, weight=2)
 
@@ -1385,9 +1489,32 @@ class App(tk.Tk):
             self._lookup_job = None
         self.start(force_live=force_live)
 
-    def _build_history_tab(self):
-        tab = ttk.PanedWindow(self.nb, orient="vertical")
-        self.nb.add(tab, text="  History  ")
+    def _theme_history(self, p):
+        if self.history is not None:
+            self.history.tag_configure("band0", background=p["field"])
+            self.history.tag_configure("band1", background=p["band"])
+            self.history.tag_configure("start", foreground=p["muted"])
+
+    def open_history(self):
+        """My Relics > History…: what changed in your relics each update, in its own window."""
+        if self.history is not None:
+            try:
+                self.history_win.lift()
+                self.history_win.focus_set()
+                return
+            except tk.TclError:
+                self.history = None
+        win = self.history_win = tk.Toplevel(self)
+        win.title("Reliquary - relic history")
+        win.geometry("1000x640")
+
+        def close():
+            self.history = None
+            win.destroy()
+        win.protocol("WM_DELETE_WINDOW", close)
+        win.bind("<Escape>", lambda e: close())
+        tab = ttk.PanedWindow(win, orient="vertical")
+        tab.pack(fill="both", expand=True, padx=8, pady=8)
         top = ttk.Frame(tab)
         bar = ttk.Frame(top)
         bar.pack(fill="x", pady=6)
@@ -1412,6 +1539,8 @@ class App(tk.Tk):
                        "refreshed live.\n\n"
                        "AlecaFrame only updates at loading screens, so visit your orbiter before refreshing.") \
             .pack(side="left")
+        ttk.Button(bar, text="Close", command=close).pack(side="right")
+        ttk.Button(bar, text="Export CSV", command=self._export_history).pack(side="right", padx=4)
         ttk.Button(bar, text="Clear history", command=self._clear_history).pack(side="right")
         self.lbl_hist_count = ttk.Label(bar, text="")
         self.lbl_hist_count.pack(side="right", padx=8)
@@ -1425,9 +1554,11 @@ class App(tk.Tk):
         self.hist_parts = self._tree(bot, LOOKUP_PART_COLS)
         self.hist_parts.bind("<Double-1>", self._open_history_part)
         tab.add(bot, weight=2)
-        self.history_rows = []
-        self._hist_part_row = None     # relic_report row currently shown in the parts pane
-        self._hist_live_relic = None   # relic whose prices were last refreshed live (avoids repeat fetches)
+        self._hist_part_row = None
+        self._theme_history(PALETTES[current_mode()])
+        style_plain(win, PALETTES[current_mode()])
+        dark_titlebar(win, current_mode() == "dark")
+        self._fill_history()
 
     def _build_stats_tab(self):
         pw = ttk.PanedWindow(self.nb, orient="vertical")
@@ -2546,10 +2677,15 @@ class App(tk.Tk):
             m.add_command(label="Copy as chat link" + ("s" if len(sel) > 1 else ""),
                           command=lambda: self._copy(links(sel), what))
             m.add_separator()
+        if tree._name_col == "relic" and sel:      # relic lists: a RelicBot host message for VRC
+            m.add_command(label="Host in VRC…" if len(sel) == 1 else f"Host {len(sel)} in VRC…",
+                          command=lambda: VrcHostDialog(self, sel))
+            m.add_separator()
         m.add_command(label=f"Copy all {len(shown)} shown", command=lambda: self._copy("\n".join(shown), "the list"))
         m.add_command(label=f"Copy all {len(shown)} shown as chat links",
                       command=lambda: self._copy(links(shown), "the list"))
-        m.add_command(label=f"Send all {len(shown)} shown to Trade Chat…", command=lambda: self._send_to_chat(shown))
+        m.add_command(label=f"Send all {len(shown)} shown to Trade Chat…",
+                      command=lambda: self._send_to_chat(shown, tree))
         m.tk_popup(e.x_root, e.y_root)
 
     def _copy(self, text, what):
@@ -2558,7 +2694,51 @@ class App(tk.Tk):
         self._last_copied = text
         self.v_status.set(f"Copied {what} - paste with Ctrl+V.")
 
-    def _send_to_chat(self, names):
+    def _send_to_chat(self, names, tree=None):
+        """
+        To Trade Chat: a priced list of parts goes to its 'Prime parts' list and a priced list of relics to
+        'Relics with a part worth', with the minimum set to the cheapest one shown - and anything else that
+        list would hold left out, so it's exactly what you saw. Anything else goes to Custom messages.
+        """
+        kind = self._chat_kind_for(tree)
+        if kind and self._send_to_chat_list(names, tree, kind):
+            return
+        self._send_to_custom(names)
+
+    def _chat_kind_for(self, tree):
+        cols = set(tree._col_ids) if tree is not None else set()
+        price = next((c for c in ("steady", "price") if c in cols), None)
+        if not price or self._data is None:
+            return None
+        return {"name": "Prime parts", "relic": core.CHAT_KINDS[0]}.get(tree._name_col)
+
+    def _send_to_chat_list(self, names, tree, kind):
+        price_col = "steady" if "steady" in tree._col_ids else "price"
+        prices = [num_key(tree.set(i, price_col)) for i in tree.get_children("")]
+        prices = [p for p in prices if p != float("-inf")]
+        farm_only = tree is self.parts and self.v_farm_only.get()
+        self._chat_excluded = set()
+        self.v_chat_kind.set(kind)
+        self.v_chat_type.set(core.CHAT_TYPES[0])
+        self.v_chat_vaulted.set(core.CHAT_VAULTED[2] if farm_only else core.CHAT_VAULTED[0])
+        self.v_chat_min.set(int(min(prices)) if prices else 0)
+        cands = self._chat_candidates()
+        if cands is None:
+            return False
+        d = self._data
+        rows = core.chat_rows(cands, core.load_cache(d["platform"]), self.cfg["by"], self._chat_int(self.v_chat_min, 0))
+        bare = lambda r: r["name"][:-len(" Relic")] if r["name"].endswith(" Relic") else r["name"]
+        wanted = set(names)
+        self._chat_excluded = {chat_key(r) for r in rows if bare(r) not in wanted}
+        self.nb.select(TAB_CHAT)                            # Trade Chat
+        self._tab_changed()
+        self._fill_chat()
+        kept = len(rows) - len(self._chat_excluded)
+        self.v_status.set(f"Trade Chat: {kind}, at least {self.v_chat_min.get()}p - {kept} items, the same as "
+                          f"you were looking at ({len(self._chat_excluded)} others left out - Put all back shows them).")
+        return True
+
+    def _send_to_custom(self, names):
         """Into Trade Chat's Custom messages, split into chat-sized messages of links - for DMs or trade chat."""
         msgs = core.chat_messages([self._item_link(n) for n in names], start="", end="")
         old = self.chat_custom.get("1.0", "end").strip()
@@ -2570,7 +2750,7 @@ class App(tk.Tk):
         self.v_chat_kind.set(core.CUSTOM_KIND)
         self._chat_custom_changed(force=True)
         self.save_cfg()
-        self.nb.select(6)                            # Trade Chat
+        self.nb.select(TAB_CHAT)                            # Trade Chat
         self._tab_changed()
         self.v_status.set(f"{len(names)} items in {len(msgs)} message{'s' if len(msgs) != 1 else ''} - add WTB / WTS "
                           "at the start if you like, then Copy next or Auto-post.")
@@ -2995,32 +3175,33 @@ class App(tk.Tk):
         return self.nb.index(self.nb.select())
 
     def _parts_tab_active(self):
-        return self._tab() == 0
+        return self._tab() == TAB_PARTS
 
     def _threshold_changed(self):
         if self._parts_tab_active() or self._mine_tab_active():  # the tabs the minimum applies to
             self._nudge_search()
 
     def _mine_tab_active(self):
-        return self._tab() == 1
+        return self._tab() == TAB_MINE
 
     def _lookup_tab_active(self):
-        return self._tab() == 2
+        return self._tab() == TAB_LOOKUP
 
     def _history_tab_active(self):
-        return self._tab() == 3
+        """History is a window now (My Relics > History…): True while it's open."""
+        return self.history is not None
 
     def _stats_tab_active(self):
-        return self._tab() == 4
+        return self._tab() == TAB_STATS
 
     def _trades_tab_active(self):
-        return self._tab() == 5
+        return self._tab() == TAB_TRADES
 
     def _chat_tab_active(self):
-        return self._tab() == 6
+        return self._tab() == TAB_CHAT
 
     def _runs_tab_active(self):
-        return self._tab() == 7
+        return self._tab() == TAB_RUNS
 
     def _tab_changed(self):
         self._update_search_button()
@@ -3233,9 +3414,6 @@ class App(tk.Tk):
         params = dict(threshold=threshold, by=c["by"], platform=c["platform"], include_sets=c["include_sets"],
                       full=False, week_margin=c["week_margin"], month_margin=c["month_margin"],
                       reuse_min=c["reuse_min"])
-        if self._history_tab_active():
-            self._aleca_now()
-            return
         if self._stats_tab_active() or self._trades_tab_active():
             self._refresh_stats()
             return
@@ -3432,7 +3610,7 @@ class App(tk.Tk):
                     self.v_status.set(f"Compared your relics with {msg[2]}'s.")
                 elif kind == "inventory":
                     self._refresh_inventory()
-                elif kind == "hist_parts":
+                elif kind == "hist_parts" and self.history is not None:   # (window closed: nothing to update)
                     relic, row, done, total = msg[1:]
                     if self._history_selected_relic() == relic:
                         self._show_history_parts(row)
@@ -3792,6 +3970,8 @@ class App(tk.Tk):
 
     def _fill_history(self):
         """One row per relic per update, newest first; rows of the same update share a background shade."""
+        if self.history is None:                         # the History window isn't open
+            return
         sel = self.history.selection()
         self.history.delete(*self.history.get_children())
         oldest_first = core.load_history().get("entries", [])
@@ -3947,8 +4127,6 @@ class App(tk.Tk):
             tree.heading(cid, text=text + ((" ▼" if rev else " ▲") if cid == col else ""))
 
     def export(self):
-        if self._history_tab_active():
-            return self._export_history()
         if self._runs_tab_active():
             return self._export_table(self.runs, RUN_COLS, "relic_runs.csv")
         if self._trades_tab_active():

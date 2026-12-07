@@ -173,20 +173,20 @@ def test_lookup_keeps_selection_while_prices_update(gui):
     assert app.b_search.cget("text") == "🔍 Find parts"
 
 
-def test_history_tab_records_alecaframe_changes(gui, web, tmp_path):
+def test_history_window_records_alecaframe_changes(gui, web, tmp_path):
     from conftest import aleca_body, aleca_record
     core.save_settings(aleca_token="tok")
     app = gui.App()
-    app.nb.cur = 3
+    app.nb.cur = 1                   # My Relics: Get from AlecaFrame, then History…
     app._tab_changed()
-    assert app.b_search.cget("text") == "⟳ Get from AlecaFrame"
 
-    app.start()                      # first import: starting point
+    app._aleca_now()                 # first import: starting point
     run(app)
     web.aleca = aleca_body([aleca_record(3, 0, "A1", 33), aleca_record(3, 3, "A1", 1),   # bought 30
                             aleca_record(0, 3, "G1", 1)])                                   # used 1 G1
-    app.start()
+    app._aleca_now()
     run(app)
+    app.open_history()
     assert "+30 / −1 since last time" in app.v_status.get()
 
     rows = [(i, app.history.rows[i]) for i in app.history.order]
@@ -218,7 +218,7 @@ def test_history_tab_records_alecaframe_changes(gui, web, tmp_path):
     app._fill_history()
     assert [app.history.rows[i]["relic"] for i in app.history.order] == ["Lith G1"]
 
-    app.export()
+    app._export_history()                                       # the History window's Export CSV
     with open(tmp_path / "export.csv", encoding="utf-8") as f:
         assert "Axi A1,30,\"Traded +20, Reward +10\"" in f.read()
 
@@ -227,7 +227,7 @@ def test_history_rows_shaded_by_update_and_sort_by_time(gui):
     for i, totals in enumerate([{"Axi A1": 1}, {"Axi A1": 2, "Lith G1": 1}, {"Axi A1": 1, "Lith G1": 3}]):
         core.record_relic_update(totals, None, "Edited list", now=1000 + i * 60)
     app = gui.App()
-    app._fill_history()
+    app.open_history()
     ids = app.history.order
     assert [i.split(":")[0] for i in ids] == ["e0", "e0", "e1", "e1", "e2"]   # newest update first
     band = lambda i: next(t for t in app.history.row_tags[i] if t.startswith("band"))
@@ -244,7 +244,7 @@ def test_history_row_click_shows_parts_and_refreshes_prices(gui, web):
     app = gui.App()
     app._preload()
     run_queue(app)
-    app._fill_history()
+    app.open_history()
     assert app.history.rows["e0:Axi A1"]["best_price"] == ""    # no saved prices yet
 
     app.history.selection_set("e0:Axi A1")
@@ -268,6 +268,7 @@ def test_history_row_click_shows_parts_and_refreshes_prices(gui, web):
 
 def test_headings_line_up_with_their_columns(gui):
     app = gui.App()
+    app.open_history()
     trees = [app.parts, app.relics, app.mine, app.contents, app.lookup, app.lookup_parts, app.history,
              app.hist_parts, app.trades, app.trade_parts, app.runs, app.run_alts, app.run_parts, app.prime_rows]
     for t in trees:
@@ -494,7 +495,7 @@ def test_stats_tab_graph_summary_and_hover(gui, web):
     web.stats = _stats_now({40: 1000, 25: 3000, 6: 2500, 1: 4000})
     core.save_settings(aleca_token="tok")
     app = gui.App()
-    app.nb.cur = 4
+    app.nb.cur = 3
     app._tab_changed()                                   # no data yet -> fetches automatically
     assert app.b_search.cget("text") == "⟳ Refresh from AlecaFrame"
     run(app)
@@ -529,7 +530,7 @@ def test_stats_tab_graph_summary_and_hover(gui, web):
 
 def test_stats_synced_with_alecaframe_and_shown_without_token(gui, web):
     app = gui.App()
-    app.nb.cur = 4
+    app.nb.cur = 3
     app._tab_changed()                                   # no token, no data: just a message
     assert any("token" in (t or "") for t in app.stats_canvas.texts())
 
@@ -558,7 +559,7 @@ def test_stats_trade_list_and_auto_sync(gui, web):
     run_queue(app)
     assert len(app._stats["trades"]) == 3 and app._stats["own_points"]
 
-    app.nb.cur = 5                                         # Trades tab
+    app.nb.cur = 4                                         # Trades tab
     app._tab_changed()
     app.v_trade_range.set("All time")
     app.v_trade_show.set("All trades")
@@ -650,7 +651,7 @@ def test_stats_trade_list_and_auto_sync(gui, web):
     assert "Inside Axi A1" in app.lbl_trade_parts.cget("text")
     assert {app.trade_parts.rows[i]["name"] for i in app.trade_parts.order} >= {"Akstiletto Prime Barrel"}
 
-    app.nb.cur = 4                                         # the Stats graph no longer has a trade list
+    app.nb.cur = 3                                         # the Stats graph no longer has a trade list
     app._tab_changed()
 
     app.cfg["stats_sync_min"] = 0                          # 0 = off: nothing scheduled
@@ -746,7 +747,7 @@ def test_trade_chat_tab(gui, web):
     app._preload()
     run_queue(app)
     app.cfg["by"] = "sell"
-    app.nb.cur = 6
+    app.nb.cur = 5
     app._tab_changed()
     assert app.b_search.cget("text") == "🔍 Check prices"
     app.v_chat_min.set(40)
@@ -885,7 +886,7 @@ def test_relic_lookup_searches_as_you_type(gui, web):
 
 def test_trade_chat_my_rivens(gui, web):
     app = gui.App()
-    app.nb.cur = 6
+    app.nb.cur = 5
     app._tab_changed()
     app.v_chat_prices.set(False)                            # the buying lists' choice, kept for later
     app.v_chat_kind.set("My rivens for sale")
@@ -937,7 +938,7 @@ def test_trade_chat_autopost(gui, web, data_dir):
     app = gui.App()
     app._preload()
     run_queue(app)
-    app.nb.cur = 6
+    app.nb.cur = 5
     app._tab_changed()
     app.v_chat_kind.set("Prime sets")
     app.v_chat_min.set(0)
@@ -971,7 +972,7 @@ def test_trade_chat_autopost(gui, web, data_dir):
 
 def test_trade_chat_custom_messages(gui, web, data_dir):
     app = gui.App()
-    app.nb.cur = 6
+    app.nb.cur = 5
     app._tab_changed()
     app.v_chat_kind.set("Custom messages")
     assert app._chat_messages == []
@@ -1003,7 +1004,7 @@ def test_trade_chat_at_most_5_rivens_per_message(gui, web, data_dir):
     gui.core._write_json(gui.core.RIVENS_FILE, {"user": "tenno.", "ts": 0, "rivens": [
         {"name": n, "link": f"[{n}]", "price": 100, "type": ""} for n in names]})
     app = gui.App()
-    app.nb.cur = 6
+    app.nb.cur = 5
     app._tab_changed()
     app.v_chat_kind.set("My rivens for sale")
     app.v_chat_prices.set(False)
@@ -1022,7 +1023,7 @@ def test_trade_chat_at_most_5_rivens_per_message(gui, web, data_dir):
 
 def test_trade_chat_button_says_what_it_does(gui, web):
     app = gui.App()
-    app.nb.cur = 6
+    app.nb.cur = 5
     app._tab_changed()
     assert app.b_search.cget("text") == "🔍 Check prices"
     hidden = []
@@ -1033,7 +1034,7 @@ def test_trade_chat_button_says_what_it_does(gui, web):
     app.v_chat_kind.set("Custom messages")                  # nothing to check: no button
     assert hidden and app.lbl_tip.cget("text") == gui.CHAT_TIP_CUSTOM
     app.v_chat_kind.set("Prime parts")
-    assert app.b_search.cget("text") == "🔍 Check prices" and app.lbl_tip.cget("text") == gui.TAB_TIPS[6]
+    assert app.b_search.cget("text") == "🔍 Check prices" and app.lbl_tip.cget("text") == gui.TAB_TIPS[gui.TAB_CHAT]
 
 
 def test_steady_price_is_the_only_price(gui, web):
@@ -1055,7 +1056,7 @@ def test_trade_chat_my_items_for_sale(gui, web):
     app = gui.App()
     app._preload()
     run_queue(app)
-    app.nb.cur = 6
+    app.nb.cur = 5
     app._tab_changed()
     app.v_chat_kind.set("My items for sale")
     assert app.b_search.cget("text") == "⟳ Load my listings" and app.v_chat_start.get() == "WTS"
@@ -1170,7 +1171,7 @@ def test_version_opens_the_patch_notes(gui):
 
 def test_trade_chat_lists_keep_their_own_texts(gui, data_dir):
     app = gui.App()
-    app.nb.cur = 6
+    app.nb.cur = 5
     app._tab_changed()
     assert app.v_chat_start.get() == "WTB"                              # Relics: WTB by default
     app.v_chat_end.set("pm me")
@@ -1198,7 +1199,7 @@ def test_relic_runs_from_host_messages(gui, web):
                              [("Axi A1", "Radiant", 2), ("Axi A1", "Flawless", 3), ("Axi A1", "Intact", 30),
                               ("Lith G1", "Intact", 5)], "AlecaFrame")
     app = gui.App()
-    app.nb.cur = 7
+    app.nb.cur = 6
     app._tab_changed()
     assert app.b_search.cget("text") == "🔍 Check runs"
     app.runs_text.insert("1.0", ":Gem:-Mira hosts: Axi A1 4b4 Radiant (20+ Cycles) 3/4\n"
@@ -1248,7 +1249,7 @@ def test_relic_runs_from_host_messages(gui, web):
 def test_relic_runs_list_of_primes(gui, web):
     core.record_relic_update({"Axi A1": 5}, [("Axi A1", "Radiant", 5)], "AlecaFrame")
     app = gui.App()
-    app.nb.cur = 7
+    app.nb.cur = 6
     app._tab_changed()
     app.runs_text.insert("1.0", "Ash, Akst & Soma, Frost\n")             # short names work
     app._runs_changed()
@@ -1272,7 +1273,7 @@ def test_relic_runs_list_of_primes(gui, web):
 def test_relic_runs_mixed_message(gui, web):
     core.record_relic_update({"Axi A1": 2}, [("Axi A1", "Radiant", 2)], "AlecaFrame")
     app = gui.App()
-    app.nb.cur = 7
+    app.nb.cur = 6
     app._tab_changed()
     app.runs_text.insert("1.0", "Lith G1, Ash 4b4r\n")                  # a relic and a Prime, Radiant
     app._runs_changed()
@@ -1319,10 +1320,25 @@ def test_right_click_copy_and_send_to_trade_chat(gui):
     assert app._last_copied == "[Ash Prime Systems]"
     app.row_menu.pick("Copy all 3 shown")
     assert app._last_copied == "Orphan Prime Stock\nAsh Prime Systems Blueprint\nAkstiletto Prime Barrel"
+    chat_names = lambda: [app.chat_items.rows[i]["name"] for i in app.chat_items.order]
+    app.row_menu.pick("Send all 3 shown to Trade Chat…")             # priced parts -> the Prime parts list
+    assert app.nb.cur == 5 and app.v_chat_kind.get() == "Prime parts" and app.v_chat_min.get() == 42
+    assert chat_names() == ["Orphan Prime Stock", "Ash Prime Systems Blueprint", "Akstiletto Prime Barrel"]
+    app.nb.cur = 0
+    app._tab_changed()
+    app.v_filter.set("ash")                                           # a search Trade Chat can't do itself
+    app._row_menu(app.parts, ev)
+    app.row_menu.pick("Send all 1 shown to Trade Chat…")
+    assert app.v_chat_min.get() == 50 and chat_names() == ["Ash Prime Systems Blueprint"]   # Orphan left out
+    assert "1 others left out" in app.v_status.get()
+    app._chat_put_back()
+    assert len(chat_names()) == 2
+    # a list without prices (a part's relics) still goes to Custom messages
     app.chat_custom.insert("1.0", "my old message")
-    app.row_menu.pick("Send all 3 shown to Trade Chat…")             # asks first (fake: yes), then replaces
-    assert app.nb.cur == 6 and app.v_chat_kind.get() == core.CUSTOM_KIND
-    assert app._chat_messages == ["[Orphan Prime Stock] [Ash Prime Systems] [Akstiletto Prime Barrel]"]
+    app.relics.insert("", "end", iid="r0", values=("Axi A1", "Rare", "2%", "10%", "Yes"))
+    app._row_menu(app.relics, ev)
+    app.row_menu.pick("Send all 1 shown to Trade Chat…")             # asks first (fake: yes), then replaces
+    assert app.v_chat_kind.get() == core.CUSTOM_KIND and app._chat_messages == ["[Axi A1 Relic]"]
     assert core.load_settings()["gui"]["chat_custom"] == app._chat_messages[0]
     # relic tables: names cleaned up, relic links
     assert app._item_link("Axi A1") == "[Axi A1 Relic]" and app._item_link("Ash Prime Set") == "[Ash Prime]"
@@ -1347,7 +1363,7 @@ def test_autopost_keys_in_settings(gui, web, data_dir):
     assert gui.core.load_settings()["gui"]["autopost_keys"] == {"next": "^F9", "auto": "!a"}
     app._preload()
     run_queue(app)
-    app.nb.cur = 6
+    app.nb.cur = 5
     app._tab_changed()
     app.v_chat_kind.set("Prime sets")
     app.v_chat_min.set(0)
@@ -1361,3 +1377,82 @@ def test_autopost_keys_in_settings(gui, web, data_dir):
     dlg = gui.SettingsDialog(app)
     dlg.reset()                                                    # Reset to defaults puts the F-keys back
     assert [dlg.v_keys[a].get() for a in ("next", "auto")] == ["F9", "F10"]
+
+
+def test_send_relics_to_the_relics_list(gui):
+    import types
+    core.save_inventory_text("Lith G1 x3\nAxi A1 x2\n")
+    core.record_relic_update({"Lith G1": 3, "Axi A1": 2}, None, "Relic list")
+    app = gui.App()
+    app.v_threshold.set(1)
+    app.start()
+    run(app)                                                           # prices saved
+    app.nb.cur = 1
+    app._tab_changed()
+    app.start()
+    run(app)
+    shown = [app.mine.rows[i]["relic"] for i in app.mine.order]
+    assert set(shown) == {"Lith G1", "Axi A1"}
+    app._row_menu(app.mine, types.SimpleNamespace(x_root=0, y_root=0, y=0))
+    app.row_menu.pick(f"Send all {len(shown)} shown to Trade Chat…")
+    assert app.v_chat_kind.get() == core.CHAT_KINDS[0]                 # 'Relics with a part worth'
+    names = {app.chat_items.rows[i]["name"] for i in app.chat_items.order}
+    assert names == {"Lith G1 Relic", "Axi A1 Relic"}                  # only the relics you were looking at
+
+
+def test_history_is_a_window_opened_from_my_relics(gui):
+    app = gui.App()
+    assert app.history is None and len(gui.SEARCH_LABELS) == len(gui.TAB_TIPS) == 7      # no History tab
+    app._fill_history()                                         # closed: nothing to fill, no error
+    app.open_history()
+    assert app.history is not None and app._history_tab_active()
+    first = app.history
+    app.open_history()                                          # already open: the same window comes forward
+    assert app.history is first
+    app.nb.cur = gui.TAB_RUNS
+    app._tab_changed()
+    assert app.b_search.cget("text") == "🔍 Check runs"
+
+
+def test_host_in_vrc_from_my_relics(gui):
+    import types
+    core.record_relic_update({"Lith G1": 3, "Axi A1": 2}, None, "Relic list")
+    app = gui.App()
+    app.nb.cur = gui.TAB_MINE
+    app._tab_changed()
+    app._fill_mine()
+    app.mine.selection_set("Axi A1", "Lith G1")                       # several relics at once
+    app._row_menu(app.mine, types.SimpleNamespace(x_root=0, y_root=0, y=0))
+    assert "Host 2 in VRC…" in app.row_menu.labels()
+    dlg = gui.VrcHostDialog(app, ["Axi A1", "Lith G1"])
+    assert dlg.lbl_preview.cget("text") == "@relicbot Axi A1\nLith G1"   # bot's defaults to start with
+    dlg.v_method.set("4b4")
+    dlg.v_ref.set("Radiant")
+    dlg.v_squad.set("2/4")
+    dlg.v_sp.set(True)
+    assert dlg.lbl_preview.cget("text") == "@relicbot Axi A1 4b4 rad 2/4 SP\nLith G1 4b4 rad 2/4 SP"
+    dlg.copy()
+    assert app._last_copied == "@relicbot Axi A1 4b4 rad 2/4 SP\nLith G1 4b4 rad 2/4 SP"
+    assert core.load_settings()["gui"]["vrc"]["method"] == "4b4"       # remembered for next time
+    assert gui.VrcHostDialog(app, ["Neo N5"]).lines() == ["Neo N5 4b4 rad 2/4 SP"]
+    app.parts.insert("", "end", iid="p", values=("Ash Prime Systems Blueprint",) + ("",) * 7)
+    app.parts.selection_set("p")
+    app._row_menu(app.parts, types.SimpleNamespace(x_root=0, y_root=0, y=0))
+    assert not any("VRC" in label for label in app.row_menu.labels())                   # parts lists: no
+
+
+def test_host_traces_farm_in_vrc(gui):
+    app = gui.App()
+    dlg = gui.VrcHostDialog(app, ["Meso V6"])                      # era from the relic you picked
+    assert dlg.v_kind.get() == "Selected relics" and dlg.v_era.get() == "Meso"
+    dlg.v_kind.set("Traces farm")
+    dlg.v_squad.set("2/4")
+    assert dlg.lbl_preview.cget("text") == "@relicbot Traces Meso 2/4"
+    assert dlg.boxes["method"].cget("state") == "disabled" and dlg.boxes["era"].cget("state") == "readonly"
+    dlg.copy()
+    assert app._last_copied == "@relicbot Traces Meso 2/4"
+    dlg = gui.VrcHostDialog(app, [])                               # nothing selected: straight to traces
+    assert dlg.v_kind.get() == "Traces farm" and dlg.v_era.get() == "Meso"   # remembers the era
+    assert dlg.lbl_relics.cget("text").startswith("Tip: to host relics, select them")
+    dlg.v_era.set("Axi")
+    assert dlg.lines() == ["Traces Axi 2/4"]

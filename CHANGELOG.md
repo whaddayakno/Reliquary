@@ -2,6 +2,22 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.35 (2026-12-07)
+- **VRC traces farms:** Host in VRC… can host a traces farm for an era ("@relicbot Traces Axi"). There's also a
+  Host in VRC… button on My Relics - with no relic selected it opens on Traces farm.
+
+## 2.34 (2026-12-07)
+- **Host in VRC:** right-click relics in My Relics, Relic Lookup or Compare > Host in VRC… to copy a
+  RelicBot host message for Vaulted Relic Community's #recruitment - method, refinement, squad size,
+  Steel Path / Railjack. Select several relics to host them all in one message.
+
+## 2.33 (2026-12-07)
+- **History moved into My Relics:** the History… button opens it in its own window, so there's one tab fewer.
+
+## 2.32 (2026-12-07)
+- **Send to Trade Chat uses the matching list:** parts go to "Prime parts" and relics to "Relics with a part
+  worth", with the minimum set to match and anything you weren't looking at left out.
+
 ## 2.31 (2026-12-07)
 - **Auto-post keys can be changed** in ⚙ Settings - e.g. Ctrl+F9 instead of F9 if it clashes with your other
   AutoHotkey scripts.

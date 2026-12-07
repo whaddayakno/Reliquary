@@ -51,7 +51,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "2.31.0"
+__version__ = "2.35.1"
 
 # Where the app looks for new releases (shows "⬆ Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -1137,6 +1137,38 @@ def compare_relics(mine, mine_refs, theirs, their_refs, report):
                      "ev": r.get("ev_intact"), "ev_rad": r.get("ev_radiant"), "vaulted": r.get("vaulted")})
     rows.sort(key=lambda x: (x["both"], x["ev"] or 0), reverse=True)
     return rows
+
+
+# ---------- hosting in Vaulted Relic Community (VRC) - its RelicBot reads hosts typed in #recruitment ----------
+
+VRC_METHODS = ["Bot's default", "1b1", "2b2", "3b3", "4b4"]
+VRC_REFINEMENTS = ["Bot's default", "Intact", "Exceptional", "Flawless", "Radiant"]
+_VRC_REF_WORD = {"Intact": "intact", "Exceptional": "exc", "Flawless": "flaw", "Radiant": "rad"}
+
+
+def vrc_host_lines(relics, method="", refinement="", squad=1, steel_path=False, railjack=False):
+    """
+    RelicBot host messages, one line per relic (one message with several lines hosts them all):
+    'Axi E1 2b2 rad 2/4 SP'. Left out = the bot's own choice: no method / refinement = its default for
+    that relic, squad 1 = just you. SP = Steel Path fissure, RJ = Railjack.
+    """
+    tail = [method if method in VRC_METHODS[1:] else "", _VRC_REF_WORD.get(refinement, ""),
+            f"{squad}/4" if 1 < squad < 4 else "", "SP" if steel_path else "", "RJ" if railjack else ""]
+    return [" ".join([r] + [t for t in tail if t]) for r in relics]
+
+
+VRC_ERAS = ["Lith", "Meso", "Neo", "Axi"]
+
+
+def vrc_traces_line(era, squad=1, steel_path=False, railjack=False):
+    """A traces farm for one era: 'Traces Axi', 'Traces Lith 2/4 SP'."""
+    tail = [f"{squad}/4" if 1 < squad < 4 else "", "SP" if steel_path else "", "RJ" if railjack else ""]
+    return " ".join([f"Traces {era}"] + [t for t in tail if t])
+
+
+def vrc_host_message(lines):
+    """The message to paste in VRC: '@relicbot' before the first host, one host per line after it."""
+    return ("@relicbot " + "\n".join(lines)) if lines else ""
 
 
 # ---------- AlecaFrame stats history (Stats tab) ----------
