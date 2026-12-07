@@ -51,7 +51,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "2.37.0"
+__version__ = "2.37.1"
 
 # Where the app looks for new releases (shows "⬆ Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -2686,6 +2686,19 @@ def download_update(info, folder=None, progress=None, stop=None):
     return final
 
 
+def fresh_process_env():
+    """
+    The environment to start the new Reliquary.exe with. A PyInstaller one-file exe unpacks itself to a temp
+    folder (_MEI...) and points variables at it; a program it starts inherits them, so the new version would
+    load from *this* version's temp folder - which is deleted as this one closes ("Failed to load Python DLL").
+    So: tell PyInstaller to start fresh, and drop its variables.
+    """
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("_PYI", "_MEIPASS")) and k.upper() not in ("TCL_LIBRARY", "TK_LIBRARY")}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def install_update(new_exe, exe=None, launch=True):
     """
     Swap in the downloaded exe: Windows won't overwrite a running program but lets it be renamed, so
@@ -2704,7 +2717,7 @@ def install_update(new_exe, exe=None, launch=True):
         raise
     if launch:
         import subprocess
-        subprocess.Popen([exe], cwd=os.path.dirname(exe), close_fds=True)
+        subprocess.Popen([exe], cwd=os.path.dirname(exe), close_fds=True, env=fresh_process_env())
     logger.info("updated to %s", exe)
     return exe
 

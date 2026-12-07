@@ -7,6 +7,7 @@ The important changes to Reliquary, newest first. Small fixes and polish aren't 
   daily figures, so most re-checks got the same number back. Fewer waits during the day.
 - **Prime Parts: "× min" instead of colours** - each price compared with your minimum (2.0× = twice it), and
   parts worth 2× your minimum or more are bold.
+- Fixed: after "Update now", the new version could fail to start ("Failed to load Python DLL").
 
 ## 2.36 (2026-12-07)
 - **Updates in the app:** when a new version is out, a window shows what's new - Update now downloads it and
