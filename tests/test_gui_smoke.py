@@ -254,7 +254,7 @@ def test_history_row_click_shows_parts_and_refreshes_prices(gui, web):
     parts = {p["name"]: p for p in app.hist_parts.rows.values()}
     assert set(parts) == {"Ash Prime Systems Blueprint", "Akstiletto Prime Barrel", "Forma Blueprint"}
     assert parts["Ash Prime Systems Blueprint"]["price"] != "?"   # fetched live
-    assert parts["Forma Blueprint"]["price"] == "can't trade"
+    assert parts["Forma Blueprint"]["age"] == "can't trade"
     assert app.history.rows["e0:Axi A1"]["best_price"] != ""    # Best part cell filled in
     assert app.lbl_hist_parts.cget("text").startswith("Inside Axi A1")
 
@@ -313,7 +313,7 @@ def test_my_relics_inventory_from_alecaframe(gui, tmp_path):
     assert app.contents.rows == {}                                      # hidden until you ask for it
     app.v_show_inside.set(True)                                         # Show what's inside
     app._toggle_pane("mine_inside", app.mine_pw, app.mine_bot, True, app._fill_contents)
-    assert any(r["price"] == "can't trade" for r in app.contents.rows.values())   # Forma
+    assert any(r["age"] == "can't trade" for r in app.contents.rows.values())   # Forma
     assert any(r["intact"] == "2%" for r in app.contents.rows.values())          # chances shown
 
     app.v_only_worth.set(True)

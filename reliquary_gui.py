@@ -4105,7 +4105,7 @@ class App(tk.Tk):
         pct = lambda x: "" if x is None else f"{x:g}%"
         for i, p in enumerate(r["parts"]):
             if not p["tradable"]:
-                price, age = "can't trade", ""
+                price, age = "-", "can't trade"
             elif p["price"] is None:
                 price, age = "?", ""
             else:
