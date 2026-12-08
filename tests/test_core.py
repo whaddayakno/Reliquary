@@ -1219,3 +1219,45 @@ def test_update_starts_the_new_exe_with_a_clean_environment(monkeypatch):
     env = core.fresh_process_env()
     assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1" and env["PATH"] == "keep-me"
     assert not any(k.startswith(("_PYI", "_MEI")) for k in env) and "TCL_LIBRARY" not in env
+
+
+def test_parse_runs_traces_farms():
+    runs = core.parse_runs("MaBriO hosts: @Traces Lith 4b4 Intact 1/4 | 8 Daily TennoBaum\n"
+                           "@relicbot Traces Axi\nMira hosts: Axi A1 4b4 rad", ["Hydroid"])
+    assert [(r["host"], r["relic"], r["traces"], r["method"], r["refinement"], r["slots"]) for r in runs] == [
+        ("MaBriO", None, "Lith", "4b4", "Intact", "1/4"),       # '| 8 Daily TennoBaum' is just their note
+        ("", None, "Axi", None, None, None),
+        ("Mira", "Axi A1", None, "4b4", "Radiant", None)]
+    plan = core.plan_run(runs[0], {"Intact": 12, "Radiant": 2})
+    assert (plan["status"], plan["text"]) == ("ready", "Ready - 12 Intact")
+
+
+def test_trades_count_before_the_relic_list_catches_up(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "HISTORY_FILE", str(tmp_path / "h.json"))
+    relic_of = {"/R/LithG1": ("Lith G1", "Intact"), "/R/AxiA1Rad": ("Axi A1", "Radiant")}.get
+    core.record_relic_update({"Lith G1": 2, "Axi A1": 1}, [("Lith G1", "Intact", 2), ("Axi A1", "Radiant", 1)],
+                             "AlecaFrame", now=1000)
+    old = {"ts": 900, "gave": [], "got": [("/R/LithG1", 5)]}                  # before the list: already in it
+    new = {"ts": 1100, "gave": [("/R/AxiA1Rad", 1)], "got": [("/R/LithG1", 3), ("/Plat", 20)]}
+    assert core.add_trades_to_inventory([old, new], relic_of, now=1200)
+    assert not core.add_trades_to_inventory([old, new], relic_of, now=1200)   # each trade counts once
+    totals, detail, _ts, source = core.current_inventory()
+    assert totals == {"Lith G1": 5} and detail == {"Lith G1": {"Intact": 5}} and source == "AlecaFrame + 1 trade"
+    # AlecaFrame hasn't updated yet: same list again, the trade still counts
+    core.record_relic_update({"Lith G1": 2, "Axi A1": 1}, [("Lith G1", "Intact", 2), ("Axi A1", "Radiant", 1)],
+                             "AlecaFrame", now=1300)
+    assert core.current_inventory()[0] == {"Lith G1": 5}
+    # now it has (one already cracked: +2), and Axi A1 is gone - no double counting
+    core.record_relic_update({"Lith G1": 4}, [("Lith G1", "Intact", 4)], "AlecaFrame", now=1400)
+    assert core.current_inventory()[0] == {"Lith G1": 4} and core.current_inventory()[3] == "AlecaFrame"
+
+
+def test_trade_settled_by_the_next_list_when_it_shows(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "HISTORY_FILE", str(tmp_path / "h.json"))
+    relic_of = {"/R/LithG1": ("Lith G1", "Intact"), "/R/NeoV9": ("Neo V9", "Intact")}.get
+    core.record_relic_update({"Lith G1": 2}, [("Lith G1", "Intact", 2)], "AlecaFrame", now=1000)
+    core.add_trades_to_inventory([{"ts": 1100, "gave": [], "got": [("/R/LithG1", 3), ("/R/NeoV9", 2)]}],
+                                 relic_of, now=1100)
+    # the next list could be from before or after the trade: it shows Lith G1 (settled) but not Neo V9 yet
+    core.record_relic_update({"Lith G1": 5}, [("Lith G1", "Intact", 5)], "AlecaFrame", now=1200)
+    assert core.current_inventory()[0] == {"Lith G1": 5, "Neo V9": 2}

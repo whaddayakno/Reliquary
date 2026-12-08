@@ -24,8 +24,8 @@ GETTING STARTED
   5. New versions: Reliquary tells you when one is out and shows what's new - "Update now" downloads
      it and restarts on the new version.
 
-  That's the basics. "Quick start" (top right) shows what every tab does, and the blue
-  "i Help" chips explain the details. Everything else is below.
+  That's the basics. "Quick start" (top right) shows what every tab does, and the small
+  i icons explain the details. Everything else is below.
 
 THE TABS
   Prime Parts   Every prime part worth at least your minimum, and which relics drop it.
@@ -49,7 +49,7 @@ IN DETAIL
 GETTING AROUND
   - The blue button at the top runs the current tab (its name changes with the tab).
     In boxes like the minimum price, Enter does the same.
-  - The coloured line under the toolbar says what to do on each tab.
+  - The line under the toolbar says what to do on each tab (× hides it; Settings brings it back).
   - Right-click any list of parts or relics to copy one, copy everything shown (as names or as chat
     links like [Ash Prime Systems]), or send everything shown to Trade Chat. Parts go to its "Prime
     parts" list and relics to "Relics with a part worth", with the minimum set to match and anything you
@@ -61,7 +61,7 @@ GETTING AROUND
     one host each, in one message.
     For a traces farm, pick "Traces farm" and the era ("@relicbot Traces Axi") - or use the Host in VRC…
     button on My Relics with nothing selected.
-  - Blue "i Help" chips explain things in detail: hover over them, or click to keep the text open.
+  - The small i icons explain things in detail: hover over them, or click to keep the text open.
   - "Quick start" (top right) shows an overview of every tab - it also opens the first time.
   - My Relics > "Share my relics…" saves your list to send a friend; "Compare with a friend…" opens
     theirs and shows the relics you both have (with refinements and values), to plan runs together.
@@ -83,12 +83,13 @@ PRIME PARTS tab
 
 MY RELICS tab
   Set up AlecaFrame once in Settings, then press "Get from AlecaFrame" to load every relic you own.
-  Each relic shows how many you have (and how many at each refinement: Int / Exc / Fla / Rad),
+  Each relic shows how many you have (and how many at each refinement: Int / Exc / Flaw / Rad),
   its most valuable part and what one crack
-  is worth on average ("Avg/crack"; compare with "Avg (Radiant)" to see if refining pays off).
+  is worth on average ("Avg/crack"; compare with "Avg Rad" to see if refining pays off).
   Green rows have a part worth your minimum. "Check my relics" refreshes the prices.
   Filter by relic (A1), tier (Axi) or part name (chroma), and by refinement (e.g. only Radiant).
-  Click a relic to see every part in it.
+  Relics you trade count straight away (AlecaFrame's relic list only updates at loading screens).
+  Tick "Show what's inside" to see every part of the relic you click (it follows as you click others).
   No AlecaFrame? "Open file..." loads a text list instead (one relic per line, e.g. "Axi A1 x3").
 
 RELIC LOOKUP tab
@@ -186,8 +187,8 @@ RELIC RUNS tab
   chat - one per line. Each becomes a run, checked against My Relics:
   Ready (enough at that refinement for every cycle), refine first (with the void traces it takes),
   not enough, or don't own - plus the relic's most valuable part, its price and the average per
-  crack at that refinement. Full runs (4/4) are hidden unless you untick the box. Click a run to see
-  everything in its relic and other relics with its most valuable part.
+  crack at that refinement. Full runs (4/4) are hidden unless you untick the box. Tick "Show relic
+  details" and click a run to see everything in its relic and other relics with its most valuable part.
 
   WHAT YOU CAN PASTE (extra words and Discord emojis are ignored):
     Mira hosts: Axi N14 4b4 Flawless (20+ Cycles) 2/4      the usual Discord LFG message
@@ -199,6 +200,7 @@ RELIC RUNS tab
     Axi N14 2b2f/r                                         Flawless OR Radiant - either counts
     Hydroid 4b4r                                           a Prime: a run for every relic with its parts
     Nidus/Saryn Lith S17 4b4r                              Primes next to a relic are just a label
+    Mira hosts: @Traces Lith 4b4 Intact 1/4                a traces farm: any Lith relic counts
   The pieces it reads:
     Relic       Lith / Meso / Neo / Axi / Requiem + code, e.g. Axi A1
     Method      4b4, 2b2 or 1b1 (how many players bring relics per mission)

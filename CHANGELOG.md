@@ -2,6 +2,20 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.39 (2026-12-08)
+- **Traded relics show up right away** in My Relics and Relic Runs, without waiting for AlecaFrame's
+  relic list to update at a loading screen. They're never counted twice once it does.
+- **Relic Runs reads traces farms:** "MaBriO hosts: @Traces Lith 4b4 Intact 1/4" - any relic of that era counts
+  for what you can bring.
+- **Less crowded:** what's inside a relic (My Relics) and a run's details (Relic Runs) open with a tick box
+  instead of always taking half the screen, and follow whatever you click while open. Narrower columns with
+  shorter headings and refinements written Int / Exc / Flaw / Rad, so names have room.
+
+## 2.38 (2026-12-08)
+- **A cleaner look:** flat tabs, tables with taller rows and every other row shaded, quieter column headings,
+  small ⓘ icons instead of blue Help buttons, a lighter tip line you can hide (×), and Stop / the progress bar
+  only while something is running.
+
 ## 2.37 (2026-12-07)
 - **Prices are checked once a day** - after warframe.market's daily update - instead of every 6 hours: they're
   daily figures, so most re-checks got the same number back. Fewer waits during the day.

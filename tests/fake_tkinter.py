@@ -307,7 +307,7 @@ def build_modules(save_path):
 
     ttk = types.ModuleType("tkinter.ttk")
     for name in ("Frame", "Label", "Button", "Spinbox", "Checkbutton", "Entry", "Scrollbar", "Progressbar",
-                 "LabelFrame", "PanedWindow"):
+                 "LabelFrame", "PanedWindow", "Separator"):
         setattr(ttk, name, _W)
     ttk.Combobox, ttk.Style, ttk.Notebook, ttk.Treeview, ttk.STYLES = Combobox, Style, Notebook, Treeview, STYLES
 

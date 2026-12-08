@@ -23,6 +23,11 @@ def gui(monkeypatch, data_dir, web, tmp_path):
     sys.modules.pop("reliquary_gui", None)
 
 
+def plain(tags):
+    """A row's tags without the 'stripe' shading every other row gets."""
+    return tuple(t for t in tags if t != "stripe")
+
+
 def run(app):
     """Wait for the background worker, then process its messages like the real event loop would."""
     app.worker.join(timeout=10)
@@ -226,7 +231,7 @@ def test_history_rows_shaded_by_update_and_sort_by_time(gui):
     app.open_history()
     ids = app.history.order
     assert [i.split(":")[0] for i in ids] == ["e0", "e0", "e1", "e1", "e2"]   # newest update first
-    band = lambda i: next(t for t in app.history.row_tags[i] if t.startswith("band"))
+    band = lambda i: next(t for t in plain(app.history.row_tags[i]) if t.startswith("band"))
     assert [band(i) for i in ids] == ["band0", "band0", "band1", "band1", "band0"]  # same shade per update
     app._sort(app.history, "when", True)                         # oldest first...
     assert app.history.order[0].startswith("e2")
@@ -300,11 +305,14 @@ def test_my_relics_inventory_from_alecaframe(gui, tmp_path):
     rows = app.mine.rows
     assert rows["Axi A1"]["best"] == "Ash Prime Systems Blueprint" and rows["Axi A1"]["status"] == "Yes"
     assert (rows["Axi A1"]["int"], rows["Axi A1"]["rad"]) == (4, "") and rows["Axi A1"]["ev"] != ""
-    assert app.mine.row_tags["Axi A1"] == ("hit",)          # green: 50p part, worth 45+
-    assert app.mine.row_tags["Lith G1"] == ()               # best part 42p: not green
+    assert plain(app.mine.row_tags["Axi A1"]) == ("hit",)          # green: 50p part, worth 45+
+    assert plain(app.mine.row_tags["Lith G1"]) == ()               # best part 42p: not green
 
     app.mine.selection_set("Axi A1")
     app._fill_contents()
+    assert app.contents.rows == {}                                      # hidden until you ask for it
+    app.v_show_inside.set(True)                                         # Show what's inside
+    app._toggle_pane("mine_inside", app.mine_pw, app.mine_bot, True, app._fill_contents)
     assert any(r["price"] == "can't trade" for r in app.contents.rows.values())   # Forma
     assert any(r["intact"] == "2%" for r in app.contents.rows.values())          # chances shown
 
@@ -380,7 +388,7 @@ def test_prime_parts_compared_with_your_minimum(gui):
     app.start()
     run(app)
     vs = {i: app.parts.rows[i]["vs"] for i in app.parts.order}
-    tags = {i: app.parts.row_tags[i] for i in app.parts.order}
+    tags = {i: plain(app.parts.row_tags[i]) for i in app.parts.order}
     assert vs == {"orphan_prime_stock": "2.4×", "ash_prime_systems_blueprint": "2.0×",
                   "akstiletto_prime_barrel": "1.7×"}                # price ÷ your minimum
     assert tags["orphan_prime_stock"] == ("high",) and tags["ash_prime_systems_blueprint"] == ("high",)  # 2×+: bold
@@ -389,7 +397,7 @@ def test_prime_parts_compared_with_your_minimum(gui):
     app.v_threshold.set(40)                                         # it follows your minimum
     app.start()
     run(app)
-    assert {i: app.parts.row_tags[i] for i in app.parts.order} == {
+    assert {i: plain(app.parts.row_tags[i]) for i in app.parts.order} == {
         "orphan_prime_stock": (), "ash_prime_systems_blueprint": (), "akstiletto_prime_barrel": ()}
     app._sort(app.parts, "vs", True)
     assert app.parts.order[0] == "orphan_prime_stock"               # sorts as a number
@@ -452,7 +460,7 @@ def test_prime_parts_search_finds_parts_under_the_minimum(gui):
     run(app)
     assert "soma_prime_barrel" not in app.parts.order                  # 5p: under 40, not listed
     app.v_filter.set("soma")                                           # but searching for it finds it
-    assert app.parts.order == ["soma_prime_barrel"] and app.parts.row_tags["soma_prime_barrel"] == ("below",)
+    assert app.parts.order == ["soma_prime_barrel"] and plain(app.parts.row_tags["soma_prime_barrel"]) == ("below",)
     assert "1 under the minimum" in app.lbl_count.cget("text")
     app.parts.selection_set("soma_prime_barrel")
     assert app._selected_row()["name"] == "Soma Prime Barrel"           # its relics still show
@@ -582,7 +590,7 @@ def test_stats_trade_list_and_auto_sync(gui, web):
     rows = [app.trades.rows[i] for i in app.trades.order]
     # 10p each for Axi A1 with a 50p best part = 15p at 3p each -> just above Bad (14p or less)
     assert (rows[1]["best"], rows[1]["ev"], rows[1]["ev_rad"], rows[1]["deal"]) == ("50", "5.6", "13.4", "OK")
-    assert app.trades.row_tags[app.trades.order[1]] == ("deal_ok",)
+    assert plain(app.trades.row_tags[app.trades.order[1]]) == ("deal_ok",)
 
     app.v_trade_show.set("Relic trades")                   # the default: relic buys only
     app._stats["trades"].append({"ts": time.time(), "plat_in": 0, "plat_out": 12, "gave": [(core.PLAT_PATH, 12)],
@@ -666,7 +674,7 @@ def test_my_relics_refinement_columns_and_filter(gui, tmp_path):
     app = gui.App()
     a1 = app.mine.rows["Axi A1"]
     assert (a1["qty"], a1["int"], a1["exc"], a1["fla"], a1["rad"]) == (36, 35, "", "", 1)
-    assert app.lbl_mine.cget("text").startswith("Showing 3 kinds, 39 relics")
+    assert app.lbl_mine.cget("text") == "3 kinds, 39 relics shown"
     for ref, expected in [("Radiant", ["Axi A1"]), ("Flawless", ["Lith G1"]), ("Exceptional", ["Neo V9"]),
                           ("Intact", ["Axi A1"]), ("Any refinement", ["Lith G1", "Neo V9", "Axi A1"])]:
         app.v_refine.set(ref)
@@ -674,20 +682,19 @@ def test_my_relics_refinement_columns_and_filter(gui, tmp_path):
         assert app.mine.order == expected, ref
     app.v_refine.set("Radiant")
     app._fill_mine()
-    assert app.lbl_mine.cget("text").startswith("Showing 1 kind, 1 Radiant relic   ·")
+    assert app.lbl_mine.cget("text") == "1 kind, 1 Radiant relic shown"
     for r in app.mine_rows:                                  # say A1 and G1 have a part worth the minimum
         r["qualifies"] = r["relic"] in ("Axi A1", "Lith G1")
+    app.v_only_worth.set(False)
     app._fill_mine()                                         # Radiant: only A1, and only its 1 Radiant
-    assert app.lbl_mine.cget("text").startswith(
-        "Showing 1 kind, 1 Radiant relic   ·   1 kind, 1 Radiant relic with a part")
+    assert app.lbl_mine.cget("text").startswith("1 kind, 1 Radiant relic shown  ·  1 worth ")
     app.v_only_worth.set(True)
     app._fill_mine()
-    assert app.lbl_mine.cget("text").startswith(
-        "Showing 1 kind, 1 Radiant relic   ·   1 kind, 1 Radiant relic with a part")
+    assert app.lbl_mine.cget("text") == "1 kind, 1 Radiant relic shown"      # the tick box says the rest
     app.v_refine.set("Any refinement")
     app._fill_mine()
     # Neo V9 has no prices (not in the drop tables): it stays visible rather than vanishing unjudged
-    assert app.lbl_mine.cget("text").startswith("Showing 3 kinds, 39 relics   ·   2 kinds, 38 relics with a part")
+    assert app.lbl_mine.cget("text") == "3 kinds, 39 relics shown"
     app.v_only_worth.set(False)
     app.v_refine.set("Radiant")
     app.v_mine_filter.set("g1")                              # combines with the text filter
@@ -737,6 +744,7 @@ def test_my_relics_contents_sortable(gui):
     app._preload()
     run_queue(app)
     app.mine.selection_set("Axi A1")
+    app.v_show_inside.set(True)
     app._fill_contents()
     app._sort(app.contents, "ducats", True)
     assert [app.contents.rows[i]["ducats"] for i in app.contents.order] == [100, 45, ""]
@@ -827,7 +835,7 @@ def test_guidance_for_new_users(gui, web):
 
     # help chips: hover shows the text, a click keeps it open in a window
     chip = gui.HelpChip(app, "How this works")
-    assert chip.cget("text") == "ⓘ Help" and chip.cget("style") == "HelpChip.TLabel"
+    assert chip.cget("text") == "ⓘ" and chip.cget("style") == "HelpChip.TLabel"
     chip._binds["<Button-1>"](None)
     assert gui._help_win is not None
 
@@ -963,7 +971,7 @@ def test_trade_chat_autopost(gui, web, data_dir):
     assert f"of {len(app._chat_messages)}" in app.lbl_chat_last.cget("text") and second in app.lbl_chat_last.cget("text")
     assert "14:30" in app.lbl_chat_last.cget("text")
     last = f"m{len(app._chat_messages) - 1}"
-    assert "sent" in app.chat_msgs.row_tags[last] and app.chat_msgs.seen == last
+    assert "sent" in plain(app.chat_msgs.row_tags[last]) and app.chat_msgs.seen == last
     app.v_chat_end.set("x")                                 # list rebuilt: the mark moves with the text, or goes
     assert not any("sent" in t for t in app.chat_msgs.row_tags.values())
     app._on_close()                                         # closing Reliquary closes the script too
@@ -983,7 +991,7 @@ def test_trade_chat_custom_messages(gui, web, data_dir):
     assert app._chat_messages == ["WTS [Sobek Cronican] 200p, pm me", long_one, longer]   # as typed, no WTB added
     rows = [app.chat_msgs.rows[i] for i in app.chat_msgs.order]
     assert [r["len"] for r in rows] == [38, 171, "⚠ 181"]
-    assert app.chat_msgs.row_tags["m2"] == ("over",) and "1 too long" in app.lbl_chat.cget("text")
+    assert plain(app.chat_msgs.row_tags["m2"]) == ("over",) and "1 too long" in app.lbl_chat.cget("text")
 
     app._chat_autopost()                                    # the too-long one is skipped
     with open(gui.core.CHAT_FILE, encoding="utf-8") as f:
@@ -1212,9 +1220,9 @@ def test_relic_runs_from_host_messages(gui, web):
     rows = [app.runs.rows[i] for i in app.runs.order]
     assert [(r["host"], r["relic"]) for r in rows] == [("Tenno42", "Lith G1"), ("Mira", "Axi A1"), ("nobody", "Neo V9")]
     g1, a1, v9 = rows                                            # ready first; the 4/4 run is hidden
-    assert g1["what"] == "Ready - 5 Intact" and app.runs.row_tags[app.runs.order[0]] == ("ready",)
-    assert a1["have"] == "2 Rad · 3 Fla · 30 Int" and (a1["ref"], a1["cycles"], a1["slots"]) == ("Radiant", "20+", "3/4")
-    assert a1["what"] == "2 Radiant + refine 18 to Radiant: 1650 traces"   # 3 Fla x50 + 15 Int x100
+    assert g1["what"] == "Ready - 5 Int" and plain(app.runs.row_tags[app.runs.order[0]]) == ("ready",)
+    assert a1["have"] == "2 Rad · 3 Flaw · 30 Int" and (a1["ref"], a1["cycles"], a1["slots"]) == ("Rad", "20+", "3/4")
+    assert a1["what"] == "2 Rad + refine 18 to Rad: 1650 traces"   # 3 Fla x50 + 15 Int x100
     assert v9["what"] == "Don't own"
     app.v_runs_hide_full.set(False)
     assert len(app.runs.order) == 4
@@ -1223,16 +1231,17 @@ def test_relic_runs_from_host_messages(gui, web):
     app.start()                                                  # prices: best part and avg per crack
     run(app)
     a1 = next(app.runs.rows[i] for i in app.runs.order if app.runs.rows[i]["relic"] == "Axi A1"
-              and app.runs.rows[i]["ref"] == "Radiant")
+              and app.runs.rows[i]["ref"] == "Rad")
     assert a1["best"] == "Ash Prime Systems Blueprint" and a1["price"] == "50" and a1["ev"] != ""
     assert "Priced 2 relic(s) for 4 run(s)" in app.v_status.get()
     rows = {(app.runs.rows[i]["relic"], app.runs.rows[i]["ref"]): app.runs.rows[i] for i in app.runs.order}
-    assert rows[("Axi A1", "Radiant")]["missions"] == "20+"                # 4b4: one mission a cycle
-    assert rows[("Lith G1", "Intact")]["missions"] == "8"                  # 2b2: 4 cycles x 2 missions
-    assert rows[("Axi A1", "Radiant")]["alts"] == "none"                   # Ash Prime Systems: only in Axi A1
-    assert rows[("Lith G1", "Intact")]["alts"] == "1 relic · you own 1"    # Akstiletto Prime Barrel: in Axi A1 too
+    assert rows[("Axi A1", "Rad")]["missions"] == "20+"                # 4b4: one mission a cycle
+    assert rows[("Lith G1", "Int")]["missions"] == "8"                  # 2b2: 4 cycles x 2 missions
+    assert rows[("Axi A1", "Rad")]["alts"] == "none"                   # Ash Prime Systems: only in Axi A1
+    assert rows[("Lith G1", "Int")]["alts"] == "1 relic · you own 1"    # Akstiletto Prime Barrel: in Axi A1 too
     g1 = next(i for i in app.runs.order if app.runs.rows[i]["relic"] == "Lith G1")
     app.runs.selection_set(g1)
+    app.v_runs_details.set(True)                                          # Show relic details
     app._fill_run_alts()
     assert app.lbl_run_alts.cget("text") == "Akstiletto Prime Barrel is also in 1 other relic"
     assert app.lbl_run_parts.cget("text").startswith("Inside Lith G1")       # and everything in the relic
@@ -1241,7 +1250,7 @@ def test_relic_runs_from_host_messages(gui, web):
     assert barrel["rarity"] and barrel["intact"].endswith("%") and barrel["price"] not in ("", "?")
     alt = app.run_alts.rows["Axi A1"]
     assert (alt["own"], alt["have"], alt["intact"], alt["radiant"], alt["status"]) == (
-        35, "2 Rad · 3 Fla · 30 Int", "11%", "20%", "Yes")
+        35, "2 Rad · 3 Flaw · 30 Int", "11%", "20%", "Yes")
     app._fill_runs()                                                       # prices update: still selected
     assert app.runs.selection() == (g1,) and "Axi A1" in app.run_alts.rows
 
@@ -1283,7 +1292,7 @@ def test_relic_runs_mixed_message(gui, web):
     rows = {app.runs.rows[i]["relic"]: app.runs.rows[i] for i in app.runs.order}
     assert set(rows) == {"Lith G1", "Axi A1  (Ash)"}                    # Ash: every relic with Ash parts
     ash = rows["Axi A1  (Ash)"]
-    assert (ash["ref"], ash["method"], ash["what"]) == ("Radiant", "4b4", "Ready - 2 Radiant")
+    assert (ash["ref"], ash["method"], ash["what"]) == ("Rad", "4b4", "Ready - 2 Rad")
     assert ash["best"] == "Ash Prime Systems Blueprint"
     assert rows["Lith G1"]["what"] == "Don't own"
     app.runs_text.insert("end", "more chat\n")                         # typing again keeps the Prime runs
@@ -1495,3 +1504,30 @@ def test_update_popup(gui, monkeypatch):
         _t.sleep(0.02)
         run_queue(app)
     assert calls == ["new.exe"] and closed == [True]
+
+
+def test_tables_shade_every_other_row_and_keep_it_after_sorting(gui):
+    app = gui.App()
+    app.v_threshold.set(1)
+    app.start()
+    run(app)
+    striped = lambda: ["stripe" in app.parts.row_tags[i] for i in app.parts.order]
+    assert striped() == [False, True, False, True]
+    app._sort(app.parts, "steady", True)
+    assert striped() == [False, True, False, True]                 # re-shaded in the new order
+    assert app.history is None or app.history not in app._striped
+    assert not app.b_stop.winfo_manager() and not app.pb.winfo_manager()   # Stop / progress only while running
+
+
+def test_relic_runs_traces_farm(gui):
+    core.record_relic_update({"Lith G1": 5, "Lith A2": 3, "Axi A1": 2},
+                             [("Lith G1", "Intact", 5), ("Lith A2", "Intact", 1), ("Lith A2", "Radiant", 2),
+                              ("Axi A1", "Intact", 2)], "AlecaFrame")
+    app = gui.App()
+    app.nb.cur = gui.TAB_RUNS
+    app._tab_changed()
+    app.runs_text.insert("1.0", "MaBriO hosts: @Traces Lith 4b4 Intact 1/4 | 8 Daily TennoBaum\n")
+    app._runs_changed()
+    row = app.runs.rows[app.runs.order[0]]
+    assert (row["host"], row["relic"], row["ref"], row["what"]) == ("MaBriO", "Traces Lith", "Int",
+                                                                     "Ready - 6 Int")   # every Lith relic counts
