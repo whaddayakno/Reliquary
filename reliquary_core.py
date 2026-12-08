@@ -51,7 +51,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "2.37.1"
+__version__ = "2.39.0"
 
 # Where the app looks for new releases (shows "⬆ Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -793,6 +793,8 @@ def record_relic_update(totals, detail=None, source="Edited list", now=None):
     with _file_lock:
         h = load_history()
         snap = h.get("snapshot")
+        if snap is not None and h.get("trade_pending"):
+            _settle_trades(h, diff_relics(snap["totals"], totals, snap.get("detail"), dmap), snap["ts"], now)
         if snap is None:
             entry = {"ts": now, "source": source, "start": True, "changes": {},
                      "total_after": sum(totals.values())}
@@ -814,6 +816,59 @@ def record_relic_update(totals, detail=None, source="Edited list", now=None):
     return entry
 
 
+def _settle_trades(h, changes, prev_ts, now):
+    """
+    A new relic list arrived: drop the pending trades it now includes. AlecaFrame updates the list at loading
+    screens, so once the list changes, every trade from before the previous list is in it; a trade since then
+    is in it if its relic changed that way.
+    """
+    keep = []
+    for p in h.get("trade_pending") or []:
+        ts, relic, _ref, n = p
+        if now - ts > TRADE_CARRY_SECONDS or (changes and ts <= prev_ts):
+            continue
+        net = (changes.get(relic) or {}).get("net", 0)
+        if net and (net > 0) == (n > 0):
+            take = min(abs(n), abs(net)) * (1 if n > 0 else -1)
+            changes[relic] = {**changes[relic], "net": net - take}
+            n -= take
+        if n:
+            keep.append([ts, relic, _ref, n])
+    h["trade_pending"] = keep
+
+
+def add_trades_to_inventory(trades, relic_of, now=None):
+    """
+    Relic trades AlecaFrame's relic list hasn't caught up with yet (it updates at loading screens; trades come
+    in right away): counted in current_inventory() until a relic list shows them.
+    trades: parse_trades() output. relic_of(game path) -> (relic, refinement) or None.
+    Only trades after the last relic list count. Returns True if anything new was added.
+    """
+    now = time.time() if now is None else now
+    with _file_lock:
+        h = load_history()
+        snap = h.get("snapshot")
+        if not snap:
+            return False
+        seen = h.get("trades_seen") or snap["ts"]
+        pending = h.get("trade_pending") or []
+        added = False
+        for t in trades or []:
+            if t["ts"] <= seen or now - t["ts"] > TRADE_CARRY_SECONDS:
+                continue
+            for side, sign in (("got", 1), ("gave", -1)):
+                for path, cnt in t[side]:
+                    r = relic_of(path)
+                    if r and not r[0].startswith("Requiem"):
+                        pending.append([t["ts"], r[0], r[1], sign * cnt])
+                        added = True
+        newest = max([t["ts"] for t in trades or []] + [seen])
+        if added or newest != h.get("trades_seen"):
+            h["trade_pending"], h["trades_seen"] = pending, newest
+            _write_json(HISTORY_FILE, h)
+    return added
+
+
 def current_inventory():
     """
     The relics you own right now: (totals {relic: qty}, refinements {relic: {refinement: qty}},
@@ -828,7 +883,21 @@ def current_inventory():
             snap = load_history().get("snapshot")
     if not snap:
         return {}, {}, None, None
-    return snap["totals"], snap.get("detail") or {}, snap["ts"], snap.get("source")
+    pending = load_history().get("trade_pending") or []
+    if not pending:
+        return snap["totals"], snap.get("detail") or {}, snap["ts"], snap.get("source")
+    totals = dict(snap["totals"])
+    detail = {r: dict(refs) for r, refs in (snap.get("detail") or {}).items()}
+    for _ts, relic, ref, n in pending:                 # trades AlecaFrame's list doesn't show yet
+        totals[relic] = max(0, totals.get(relic, 0) + n)
+        if snap.get("detail") is not None:
+            refs = detail.setdefault(relic, {})
+            refs[ref] = max(0, refs.get(ref, 0) + n)
+            detail[relic] = {k: v for k, v in refs.items() if v}
+    totals = {r: q for r, q in totals.items() if q}
+    detail = {r: refs for r, refs in detail.items() if refs}
+    trades = len({p[0] for p in pending})
+    return totals, detail, snap["ts"], f"{snap.get('source') or 'your list'} + {trades} trade{'s' * (trades > 1)}"
 
 
 def refinement_text(refs):
@@ -2300,9 +2369,13 @@ _NOT_PRIMES = set(_REF_WORDS) | {"host", "hosts", "hosting", "cycle", "cycles", 
 _RECRUIT = re.compile(r"^[\s*•-]*(?:([^\s:\[\]]+)\s*:\s*)?(H|LF|LFG|LFM)\b\s*:?\s*", re.I)
 
 
+_RUN_TRACES = re.compile(r"@?\btraces?\s+(lith|meso|neo|axi|requiem)\b", re.I)   # a traces farm, any relic
+
+
 def is_run_line(line):
-    """A host's message (has a relic, a method like 4b4, or 'hosts') - not a list of Primes for ducats."""
-    return bool(_RUN_RELIC.search(line) or _RUN_METHOD.search(line) or re.search(r"\bhosts?\b", line, re.I))
+    """A host's message (a relic, a method like 4b4, 'Traces Lith' or 'hosts') - not a list of Primes."""
+    return bool(_RUN_RELIC.search(line) or _RUN_METHOD.search(line) or _RUN_TRACES.search(line)
+                or re.search(r"\bhosts?\b", line, re.I))
 
 
 def _run_info(text):
@@ -2331,6 +2404,8 @@ def parse_runs(text, primes=None):
     (prime_names), Primes too ('Hydroid'): a run with "prime": "Hydroid" and no relic, for expand_prime_runs.
     4b4r / 4b4f... = method + refinement. ' / ' splits a line into parts with their own method
     ('Lith S17 4b4r / Neo S19 2b2f'); a Prime next to a relic ('Nidus Lith S17') is a label, not a run.
+    A traces farm ('Traces Lith 4b4 Intact', '@Traces Lith') is a run with "traces": "Lith" and no relic:
+    any relic of that era will do.
     In-game recruiting chat works too: 'Name: H [Axi A10 Relic] rad 3/4' (H = hosting) or 'LF [Axi C11 Relic]
     int' (looking for squad, shown as 'Name (LF)'); no squad size means just them: 1/4.
     Missing bits are None (refinement too: then any refinement counts).
@@ -2353,7 +2428,11 @@ def parse_runs(text, primes=None):
             line_info["slots"] = "1/4"                        # no squad size given: just them (LF too)
         for part in re.split(r"\s+/\s+(?![0-4]\b)|\s*\|\s*", body):   # 'Lith S17 4b4r / Neo S19 2b2f'
             info = {k: v if v is not None else line_info[k] for k, v in _run_info(part).items()}
-            base = {"line": line, "host": host, **info, "full": info["slots"] == "4/4"}
+            base = {"line": line, "host": host, **info, "full": info["slots"] == "4/4", "traces": None}
+            traces = _RUN_TRACES.search(part)                 # 'Mira hosts: @Traces Lith 4b4 Intact 1/4'
+            if traces:
+                runs.append({**base, "relic": None, "prime": None, "traces": traces.group(1).capitalize()})
+                continue
             relics, named = [], []
             for chunk in part.split(","):                     # 'Nidus/Saryn Lith S17': labels, not runs
                 found = [f"{m.group(1).capitalize()} {m.group(2).upper()}" for m in _RUN_RELIC.finditer(chunk)]

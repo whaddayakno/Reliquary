@@ -35,7 +35,7 @@ PLATFORMS = [("PC", "pc"), ("PlayStation", "ps4"), ("Xbox", "xbox"), ("Switch", 
 
 DEFAULTS = dict(threshold=40, by="steady", platform="pc", include_sets=False,
                 week_margin=10, month_margin=20, reuse_min=30, aleca_auto=False, theme="system",
-                lookup_hours=2, steady_hours=6, stats_sync_min=15, seen_intro=False, chat_custom="",
+                lookup_hours=2, steady_hours=6, stats_sync_min=15, seen_intro=False, chat_custom="", show_tips=True,
                 autopost_keys={})
 
 # The tabs, in order (History lives in a window opened from My Relics)
@@ -48,7 +48,7 @@ TAB_TIPS = [
     "①  Type the lowest price you care about     ②  Press Enter or  🔍 Find parts  (the first search takes a "
     "few minutes)     ③  Click a part to see which relics drop it - double-click opens warframe.market",
     "①  Load your relics:  ⟳ Get from AlecaFrame  (one-time setup in ⚙ Settings)  or  Open file…     "
-    "②  Press  🔍 Check my relics  to price them     ③  Click a relic to see every part in it",
+    "②  Press  🔍 Check my relics  to price them     ③  Tick  Show what's inside  to see every part of the relic you click",
     "①  Type relic names (A1, Axi C6, V9) or a part / frame name (chroma) - it searches as you type     "
     "②  Click a relic to see every part, chance and price     ↻ Refresh prices gets live ones",
     "Your plat, ducats, relics opened and more over time, from AlecaFrame (token in ⚙ Settings).     "
@@ -60,6 +60,7 @@ TAB_TIPS = [
     "①  Paste hosts' messages (one per line), or a list of Primes like  Vaub, Limbo, Nek & Boar     "
     "②  See which runs / relics you have - with best parts or ducats     (uses My Relics: load it first)",
 ]
+TAB_TIPS = [re.sub(r"\s{3,}", "   ·   ", re.sub(r"[①②③④]\s*", "", t)).strip() for t in TAB_TIPS]
 AUTOPOST_HELP = """Auto-post types your messages into Warframe's chat with AutoHotkey v2 (free, autohotkey.com). Change the keys in ⚙ Settings.
 
 Before you start: in Warframe, open chat, pick the Trade tab, then close chat.
@@ -90,8 +91,8 @@ QUICK_START = """Reliquary shows which Warframe prime parts and relics are worth
 
 THE BASICS
 •  Each tab does one job. The blue button at the top (🔍 / ⟳) runs it - its name changes with the tab.
-•  The coloured line under the toolbar tells you what to do on the tab you're on.
-•  The blue  ⓘ Help  chips explain things in detail - hover over them, or click to keep the text open.
+•  The line under the toolbar tells you what to do on the tab you're on (× hides it).
+•  The  ⓘ  icons explain things in detail - hover over them, or click to keep the text open.
 
 WHERE TO START
 1.  Prime Parts - type a minimum price (e.g. 30) next to "Worth at least" and press 🔍 Find parts.
@@ -112,14 +113,14 @@ DATA_MAX_AGE = 3600  # keep the item list + drop tables in memory this long (sec
 
 PART_COLS = [  # (id, heading, width, anchor, numeric)
     ("name", "Part", 250, "w", False),
-    ("steady", "Price", 60, "center", True),
-    ("vs", "× min", 60, "center", True),           # price ÷ your minimum: 2× and up is bold
-    ("trend", "Trend (2 wk)", 85, "center", True),
-    ("sold", "Sold / week", 80, "center", True),
-    ("owned", "Relics owned", 90, "center", True),
-    ("ducats", "Ducats", 55, "center", True),
-    ("vaulted", "Vaulted", 60, "center", False),
-    ("age", "Checked", 80, "center", True),
+    ("steady", "Price", 52, "center", True),
+    ("vs", "× min", 52, "center", True),           # price ÷ your minimum: 2× and up is bold
+    ("trend", "Trend", 58, "center", True),        # 2 weeks
+    ("sold", "Sold/wk", 62, "center", True),
+    ("owned", "Owned", 56, "center", True),        # relics you own that drop it
+    ("ducats", "Ducats", 54, "center", True),
+    ("vaulted", "Vaulted", 58, "center", False),
+    ("age", "Checked", 72, "center", True),
 ]
 PART_HELP = ("Price = Steady price: what it has been selling for lately (7-day average of completed sales)\n"
              "Trend = that average now vs two weeks ago (+12% = rising, -8% = falling)\n"
@@ -132,25 +133,25 @@ PART_HELP = ("Price = Steady price: what it has been selling for lately (7-day a
              "bold.\n\n"
              "Click a column title to sort. Double-click a part to open it on warframe.market.")
 RELIC_COLS = [
-    ("relic", "Relic", 100, "center", False),
-    ("rarity", "Rarity", 75, "center", False),
-    ("intact", "Chance (Intact)", 95, "center", True),
-    ("radiant", "Chance (Radiant)", 105, "center", True),
-    ("status", "Vaulted", 80, "center", False),
+    ("relic", "Relic", 80, "center", False),
+    ("rarity", "Rarity", 72, "center", False),
+    ("intact", "Int", 50, "center", True),      # drop chance
+    ("radiant", "Rad", 50, "center", True),
+    ("status", "Vaulted", 62, "center", False),
 ]
 MINE_COLS = [  # the inventory: every relic you own
     ("relic", "Relic", 85, "center", False),
     ("qty", "Owned", 60, "center", True),
     ("int", "Int", 45, "center", True),
     ("exc", "Exc", 45, "center", True),
-    ("fla", "Fla", 45, "center", True),
+    ("fla", "Flaw", 45, "center", True),
     ("rad", "Rad", 45, "center", True),
     ("best", "Most valuable part", 230, "w", False),
-    ("price", "Price", 60, "center", True),
-    ("rarity", "Rarity", 75, "center", False),
+    ("price", "Price", 54, "center", True),
+    ("rarity", "Rarity", 72, "center", False),
     ("ev", "Avg/crack", 70, "center", True),
-    ("ev_rad", "Avg (Radiant)", 90, "center", True),
-    ("status", "Vaulted", 70, "center", False),
+    ("ev_rad", "Avg Rad", 64, "center", True),
+    ("status", "Vaulted", 62, "center", False),
 ]
 TRADE_COLS = [
     ("when", "When", 135, "center", False),     # 2026-12-01 19:02 - sorts as text
@@ -188,25 +189,25 @@ LOOKUP_COLS = [
     ("price", "Price", 60, "center", True),
     ("rarity", "Rarity", 75, "center", False),
     ("ev", "Avg/crack", 70, "center", True),
-    ("ev_rad", "Avg (Radiant)", 90, "center", True),
+    ("ev_rad", "Avg Rad", 64, "center", True),
     ("pay", "Pay up to", 105, "center", True),
     ("status", "Vaulted", 75, "center", False),
 ]
 RUN_COLS = [  # Relic Runs: host messages pasted from recruiting chat
     ("host", "Host", 110, "w", False),
     ("relic", "Relic", 80, "center", False),
-    ("ref", "Refinement", 85, "center", False),
+    ("ref", "Ref", 58, "center", False),
     ("method", "Method", 60, "center", False),
     ("cycles", "Cycles", 55, "center", True),
     ("missions", "Missions", 75, "center", True),
     ("slots", "Slots", 50, "center", False),
-    ("have", "You have", 120, "center", False),
-    ("what", "What to do", 270, "w", False),
-    ("best", "Most valuable part", 220, "w", False),
-    ("price", "Price", 55, "center", True),
-    ("ev", "Avg/crack", 70, "center", True),
-    ("alts", "Best part also in", 150, "center", False),
-    ("status", "Vaulted", 65, "center", False),
+    ("have", "You have", 110, "center", False),
+    ("what", "What to do", 200, "w", False),
+    ("best", "Most valuable part", 200, "w", False),
+    ("price", "Price", 54, "center", True),
+    ("ev", "Avg/crack", 68, "center", True),
+    ("alts", "Also in", 120, "center", False),     # other relics with the best part
+    ("status", "Vaulted", 62, "center", False),
 ]
 PRIME_LIST_COLS = [  # Relic Runs, when the paste is a list of Primes ("Vaub, Limbo, Nek ... Boar & Vectis")
     ("relic", "Relic", 90, "center", False),
@@ -225,7 +226,7 @@ COMPARE_COLS = [  # My Relics > Compare with a friend: relics you could run toge
     ("price", "Price", 60, "center", True),
     ("rarity", "Rarity", 75, "center", False),
     ("ev", "Avg/crack", 70, "center", True),
-    ("ev_rad", "Avg (Radiant)", 90, "center", True),
+    ("ev_rad", "Avg Rad", 64, "center", True),
     ("status", "Vaulted", 70, "center", False),
 ]
 TOOL_COLS = [  # My tools > Organize…
@@ -237,20 +238,25 @@ RUN_ALT_COLS = [  # other relics with a run's most valuable part
     ("relic", "Relic", 90, "center", False),
     ("own", "You own", 70, "center", True),
     ("have", "By refinement", 140, "center", False),
-    ("intact", "Chance (Intact)", 100, "center", True),
-    ("radiant", "Chance (Radiant)", 105, "center", True),
+    ("intact", "Int", 50, "center", True),
+    ("radiant", "Rad", 50, "center", True),
     ("status", "Vaulted", 70, "center", False),
 ]
 RUN_RANK = {"ready": 0, "refine": 1, "short": 2, "higher": 3, "none": 4}  # default order: best first
-REF_SHORT = {"Intact": "Int", "Exceptional": "Exc", "Flawless": "Fla", "Radiant": "Rad"}
+REF_SHORT = {"Intact": "Int", "Exceptional": "Exc", "Flawless": "Flaw", "Radiant": "Rad"}
+
+
+def short_refs(text):
+    """'2 Radiant + refine 18 to Radiant' -> '2 Rad + refine 18 to Rad' (narrow columns)."""
+    return re.sub(r"\b(Intact|Exceptional|Flawless|Radiant)\b", lambda m: REF_SHORT[m.group(1)], text)
 LOOKUP_PART_COLS = [
     ("name", "Part", 240, "w", False),
-    ("rarity", "Rarity", 75, "center", False),
-    ("intact", "Chance (Intact)", 95, "center", True),
-    ("radiant", "Chance (Radiant)", 105, "center", True),
-    ("price", "Price", 60, "center", True),
-    ("ducats", "Ducats", 60, "center", True),
-    ("age", "Checked", 80, "center", True),
+    ("rarity", "Rarity", 72, "center", False),
+    ("intact", "Int", 50, "center", True),      # drop chance
+    ("radiant", "Rad", 50, "center", True),
+    ("price", "Price", 54, "center", True),
+    ("ducats", "Ducats", 54, "center", True),
+    ("age", "Checked", 72, "center", True),
 ]
 HISTORY_COLS = [  # one row per relic per update; rows from the same update share a shade
     ("when", "When", 140, "center", True),
@@ -431,16 +437,21 @@ def style_ttk(root, mode):
                foreground=[("readonly", p["fg"])], bordercolor=[("focus", p["accent"])],
                selectbackground=[("readonly", p["field"])], selectforeground=[("readonly", p["fg"])])
     st.configure("Treeview", background=p["field"], fieldbackground=p["field"], foreground=p["fg"],
-                 rowheight=22, bordercolor=p["border"])
+                 rowheight=26, bordercolor=p["field"], lightcolor=p["field"], darkcolor=p["field"], borderwidth=0)
     st.map("Treeview", background=[("selected", p["select"])], foreground=[("selected", p["select_fg"])])
-    st.configure("Treeview.Heading", background=p["panel"], foreground=p["fg"], relief="flat",
-                 lightcolor=p["panel"], darkcolor=p["panel"], bordercolor=p["border"])
+    st.configure("Treeview.Heading", background=p["field"], foreground=p["muted"], relief="flat", padding=(4, 6),
+                 lightcolor=p["field"], darkcolor=p["border"], bordercolor=p["field"], font=("", 9, "bold"))
     st.map("Treeview.Heading", background=[("active", p["hover"])])
-    st.configure("TNotebook", background=p["bg"], bordercolor=p["border"], tabmargins=(4, 4, 4, 0))
-    st.configure("TNotebook.Tab", background=p["panel"], foreground=p["muted"], padding=(12, 5),
-                 lightcolor=p["panel"], bordercolor=p["border"])
-    st.map("TNotebook.Tab", background=[("selected", p["bg"])], foreground=[("selected", p["fg"])],
-           lightcolor=[("selected", p["bg"])])
+    st.configure("TNotebook", background=p["bg"], bordercolor=p["border"], lightcolor=p["bg"], darkcolor=p["bg"],
+                 tabmargins=(8, 6, 8, 0))
+    st.configure("TNotebook.Tab", background=p["bg"], foreground=p["muted"], padding=(16, 7), borderwidth=0,
+                 lightcolor=p["bg"], darkcolor=p["bg"], bordercolor=p["bg"])
+    st.map("TNotebook.Tab", background=[("selected", p["select"]), ("active", p["hover"])],
+           foreground=[("selected", p["select_fg"]), ("active", p["fg"])],
+           lightcolor=[("selected", p["select"]), ("active", p["hover"])],
+           darkcolor=[("selected", p["select"]), ("active", p["hover"])],
+           bordercolor=[("selected", p["select"]), ("active", p["hover"])],
+           font=[("selected", ("", 9, "bold"))])
     st.configure("TLabelframe", background=p["bg"], bordercolor=p["border"])
     st.configure("TLabelframe.Label", background=p["bg"], foreground=p["fg"])
     st.configure("TProgressbar", background=p["accent"], troughcolor=p["panel"],
@@ -463,10 +474,10 @@ def style_ttk(root, mode):
     st.configure("Flash.TButton", background=p["flash"], foreground="#ffffff", lightcolor=p["flash"],
                  darkcolor=p["flash"], bordercolor=p["flash"], font=("", 10, "bold"), padding=(16, 6))
     st.map("Flash.TButton", background=[("active", p["flash"])])
-    # help chips: small filled labels, hard to miss
-    st.configure("HelpChip.TLabel", background=p["accent"], foreground="#ffffff", font=("", 9, "bold"),
+    # help: a quiet ⓘ next to what it explains
+    st.configure("HelpChip.TLabel", background=p["bg"], foreground=p["link"], font=("", 11),
                  padding=(7, 1))
-    st.configure("Tip.TLabel", background=p["tipbar"], foreground=p["fg"], padding=(10, 6))
+    st.configure("Tip.TLabel", background=p["bg"], foreground=p["muted"], padding=(2, 2))
     # drop-down lists of comboboxes (created later) use the option database
     for k, v in (("background", p["field"]), ("foreground", p["fg"]),
                  ("selectBackground", p["select"]), ("selectForeground", p["select_fg"])):
@@ -613,10 +624,10 @@ def show_patch_notes(anchor):
 
 
 class HelpChip(ttk.Label):
-    """A small blue 'ⓘ Help' chip: hover for the text, click to keep it open."""
+    """A small 'ⓘ': hover for the help text, click to keep it open."""
 
     def __init__(self, parent, text, label="Help"):
-        super().__init__(parent, text=f"ⓘ {label}", style="HelpChip.TLabel", cursor="hand2")
+        super().__init__(parent, text="ⓘ", style="HelpChip.TLabel", cursor="hand2")
         self.help_text = text
         Tooltip(self, text + "\n\n(Click to keep this open.)")
         self.bind("<Button-1>", lambda e: show_help(self, text))
@@ -828,6 +839,9 @@ class SettingsDialog(tk.Toplevel):
         ttk.Label(f, text="Theme").grid(row=0, column=0, sticky="w")
         ttk.Combobox(f, textvariable=self.v_theme, values=[l for l, _ in THEME_CHOICES],
                      state="readonly", width=14).grid(row=0, column=1, sticky="w", padx=6)
+        self.v_tips = tk.BooleanVar(value=s.get("show_tips", True))
+        ttk.Checkbutton(f, text="Show tips under the toolbar", variable=self.v_tips) \
+            .grid(row=0, column=2, sticky="w", padx=(16, 0))
 
         # --- market
         f = ttk.LabelFrame(body, text="Market", padding=8)
@@ -934,6 +948,7 @@ class SettingsDialog(tk.Toplevel):
         self.v_sync.set(f"{d['stats_sync_min']:g}")
         self.v_auto.set(d["aleca_auto"])
         self.v_theme.set(next(l for l, k in THEME_CHOICES if k == d["theme"]))
+        self.v_tips.set(True)
         for action, key in core.AUTOPOST_KEYS.items():
             self.v_keys[action].set(key)
 
@@ -962,6 +977,7 @@ class SettingsDialog(tk.Toplevel):
                             theme=dict(THEME_CHOICES)[self.v_theme.get()],
                             autopost_keys={a: k for a, k in keys.items() if k != core.AUTOPOST_KEYS[a]})
         self.app.save_cfg()
+        self.app.show_tips(self.v_tips.get())
         core.save_settings(aleca_token=self.v_token.get().strip(), wfm_user=self.v_wfm_user.get().strip())
         self.app.refresh_platform_label()
         self.destroy()
@@ -980,6 +996,7 @@ class App(tk.Tk):
         self.minsize(950, 520)
 
         self.cfg = {**DEFAULTS, **core.load_settings().get("gui", {})}
+        self._striped = []              # tables with every other row shaded (_tree)
         self.cfg["by"] = "steady"                       # 2.22: the Steady price is the only price
         self.rows, self.mine_rows = [], []
         self.rows_below = []          # parts under "Worth at least": only shown when the search box finds them
@@ -1050,6 +1067,8 @@ class App(tk.Tk):
         p = style_ttk(self, mode)
         style_plain(self, p)
         self.parts.tag_configure("high", font=("", 9, "bold"))   # 2× your minimum or more
+        for t in self._striped:
+            t.tag_configure("stripe", background=p["band"])
         self.parts.tag_configure("below", foreground=p["grey"])
         self.relics.tag_configure("vaulted", foreground=p["grey"])
         self.relics.tag_configure("farmable", foreground=p["green"])
@@ -1095,7 +1114,7 @@ class App(tk.Tk):
     # ---------- layout ----------
 
     def _build_top(self):
-        f = ttk.Frame(self, padding=(10, 10, 10, 6))
+        f = self.top_bar = ttk.Frame(self, padding=(10, 10, 10, 6))
         f.pack(fill="x")
         # Packing order decides who keeps their space in a narrow window: the right-hand buttons first,
         # then the big button and Stop, and the minimum / price choice last (they get squeezed first).
@@ -1113,11 +1132,12 @@ class App(tk.Tk):
         self.tools_tree = None                       # the Organize window's list, while it's open
         self._refresh_tool_buttons()
 
-        self.b_search = ttk.Button(f, text=SEARCH_LABELS[0], command=self.start, style="Accent.TButton", width=24)
-        self.b_search.pack(side="left", padx=(14, 4))
+        run = ttk.Frame(f)                           # the big button, and Stop beside it only while it runs
+        run.pack(side="left", padx=(14, 4))
+        self.b_search = ttk.Button(run, text=SEARCH_LABELS[0], command=self.start, style="Accent.TButton", width=24)
+        self.b_search.pack(side="left")
         self._flashing = 0
-        self.b_stop = ttk.Button(f, text="Stop", command=self.stop, state="disabled")
-        self.b_stop.pack(side="left")
+        self.b_stop = ttk.Button(run, text="Stop", command=self.stop, state="disabled")
 
         # "Worth at least [40] plat," only applies to Prime Parts and My Relics,
         # so it's its own frame that _tab_changed hides on the other tabs.
@@ -1131,8 +1151,23 @@ class App(tk.Tk):
         help_icon(self.thr_frame, STEADY_HELP).pack(side="left", padx=(4, 0))
         self._pack_filters()
         # "what do I do here" line for the current tab
-        self.lbl_tip = ttk.Label(self, text=TAB_TIPS[0], style="Tip.TLabel", anchor="w")
-        self.lbl_tip.pack(fill="x", padx=8, pady=(0, 6))
+        self.tip_bar = ttk.Frame(self)
+        self.lbl_tip = ttk.Label(self.tip_bar, text=TAB_TIPS[0], style="Tip.TLabel", anchor="w")
+        self.lbl_tip.pack(side="left", fill="x", expand=True)
+        x = ttk.Label(self.tip_bar, text="×", style="Tip.TLabel", cursor="hand2")
+        x.pack(side="right")
+        x.bind("<Button-1>", lambda e: self.show_tips(False))
+        Tooltip(x, "Hide these tips (Settings > Show tips brings them back)")
+        if self.cfg.get("show_tips", True):
+            self.tip_bar.pack(fill="x", padx=14, pady=(0, 4))
+
+    def show_tips(self, on):
+        self.cfg["show_tips"] = on
+        self.save_cfg()
+        if on and not self.tip_bar.winfo_manager():
+            self.tip_bar.pack(fill="x", padx=14, pady=(0, 4), after=self.top_bar)
+        elif not on:
+            self.tip_bar.pack_forget()
 
     def _update_search_button(self):
         """The big button and the tip line for the current tab (and, on Trade Chat, what's being listed)."""
@@ -1152,7 +1187,10 @@ class App(tk.Tk):
         if not show:
             self.b_search.pack_forget()
         elif not self.b_search.winfo_manager():
-            self.b_search.pack(side="left", padx=(14, 4), before=self.b_stop)
+            if self.b_stop.winfo_manager():
+                self.b_search.pack(side="left", before=self.b_stop)
+            else:
+                self.b_search.pack(side="left")
 
     def _nudge_search(self):
         """Something changed that needs a new search: say so and flash the big button."""
@@ -1339,7 +1377,7 @@ class App(tk.Tk):
             self.save_cfg()
         return win
 
-    def _tree(self, parent, cols, sortable=True, groups=False, multi=False, copyable=True):
+    def _tree(self, parent, cols, sortable=True, groups=False, multi=False, copyable=True, stripes=True):
         """groups=True: rows can hold rows underneath, opened with the ▸ arrow in a narrow first column.
         multi=True: several rows can be selected (Ctrl / Shift + click, Ctrl+A).
         copyable: a table of parts / relics gets a right-click menu to copy them or send them to Trade Chat."""
@@ -1363,6 +1401,15 @@ class App(tk.Tk):
         t.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
         t._col_ids = [c[0] for c in cols]
+        if stripes:                                      # every other row faintly shaded
+            plain_insert = t.insert
+
+            def insert(parent, index, iid=None, **kw):
+                if parent == "" and index == "end" and len(t.get_children("")) % 2:
+                    kw["tags"] = tuple(kw.get("tags") or ()) + ("stripe",)
+                return plain_insert(parent, index, iid=iid, **kw)
+            t.insert = insert
+            self._striped.append(t)
         t._name_col = next((c[0] for c in cols if c[0] in ("name", "relic")), None) if copyable else None
         if t._name_col:
             t.bind("<Button-3>", lambda e, tr=t: self._row_menu(tr, e))
@@ -1435,24 +1482,25 @@ class App(tk.Tk):
         self.lbl_inv.pack(side="left", padx=10)
         help_icon(bar, "Every relic you own, from your last 'Get from AlecaFrame'. Saved prices show straight "
                        "away; 'Check my relics' refreshes them.\n\n"
-                       "Int / Exc / Fla / Rad = how many you have at each refinement (from AlecaFrame). "
+                       "Int / Exc / Flaw / Rad = how many you have at each refinement (from AlecaFrame). "
                        "Use the refinement filter to show only relics you have at that refinement.\n\n"
                        "Green = has a part worth your minimum.\n\n"
                        "Avg/crack = what one crack is worth on average: every part's price x its drop "
                        "chance, added up. A Rare part only drops 2% of the time from an Intact relic "
                        "(10% Radiant), so a relic with a 50p Rare can be worth less per crack than one "
-                       "with a 30p Common. Compare Avg/crack with Avg (Radiant) to see whether refining "
+                       "with a 30p Common. Compare Avg/crack with Avg Rad to see whether refining "
                        "is worth the Void Traces.\n\n"
                        f"{core.THIN_NOTE}. An * on Avg/crack means at least one part's price was thin.\n\n"
-                       "Click a relic to see everything in it.").pack(side="right")
+                       "Tick 'Show what's inside' to see everything in the relic you click.").pack(side="right")
 
         bar2 = ttk.Frame(top)
         bar2.pack(fill="x", pady=(2, 6))
         ttk.Label(bar2, text="Filter").pack(side="left")
         self.v_mine_filter = tk.StringVar()
         self.v_mine_filter.trace_add("write", lambda *_: self._fill_mine())
-        ttk.Entry(bar2, textvariable=self.v_mine_filter, width=20).pack(side="left", padx=4)
-        ttk.Label(bar2, text="e.g.  A1   ·   Axi   ·   chroma", style="Muted.TLabel").pack(side="left", padx=8)
+        e = ttk.Entry(bar2, textvariable=self.v_mine_filter, width=20)
+        e.pack(side="left", padx=4)
+        Tooltip(e, "A relic (A1, Axi A1), an era (Axi) or a part / frame (chroma)")
         self.v_refine = tk.StringVar(value=REFINE_FILTERS[0])
         rc = ttk.Combobox(bar2, textvariable=self.v_refine, values=REFINE_FILTERS, state="readonly", width=15)
         rc.pack(side="left", padx=(8, 0))
@@ -1461,6 +1509,11 @@ class App(tk.Tk):
         self.v_only_worth = tk.BooleanVar(value=True)      # what you want most of the time
         ttk.Checkbutton(bar2, text="Only relics with a part worth my minimum", variable=self.v_only_worth,
                         command=self._fill_mine).pack(side="left", padx=8)
+        self.v_show_inside = tk.BooleanVar(value=self.cfg.get("mine_inside", False))
+        ttk.Checkbutton(bar2, text="Show what's inside", variable=self.v_show_inside,
+                        command=lambda: self._toggle_pane("mine_inside", self.mine_pw, self.mine_bot,
+                                                          self.v_show_inside.get(), self._fill_contents)) \
+            .pack(side="left", padx=(0, 8))
         self.lbl_mine = ttk.Label(bar2, text="")
         self.lbl_mine.pack(side="right")
 
@@ -1469,12 +1522,14 @@ class App(tk.Tk):
         self.mine.bind("<Double-1>", lambda e: None)
         tab.add(top, weight=3)
 
-        bot = ttk.Frame(tab)
+        bot = self.mine_bot = ttk.Frame(tab)         # what's in the selected relic: Show what's inside
+        self.mine_pw = tab
         self.lbl_contents = ttk.Label(bot, text="Click a relic to see everything in it", font=("", 10, "bold"))
         self.lbl_contents.pack(anchor="w", pady=4)
         self.contents = self._tree(bot, LOOKUP_PART_COLS)
         self.contents.bind("<Double-1>", self._open_content_part)
-        tab.add(bot, weight=2)
+        if self.v_show_inside.get():
+            tab.add(bot, weight=2)
 
     def _build_lookup_tab(self):
         tab = ttk.PanedWindow(self.nb, orient="vertical")
@@ -1610,7 +1665,7 @@ class App(tk.Tk):
         ttk.Button(bar, text="Clear history", command=self._clear_history).pack(side="right")
         self.lbl_hist_count = ttk.Label(bar, text="")
         self.lbl_hist_count.pack(side="right", padx=8)
-        self.history = self._tree(top, HISTORY_COLS)
+        self.history = self._tree(top, HISTORY_COLS, stripes=False)
         self.history.bind("<<TreeviewSelect>>", lambda e: self._on_history_select())
         tab.add(top, weight=3)
 
@@ -1744,6 +1799,11 @@ class App(tk.Tk):
                           (self.v_runs_hide_none, "Hide runs I can't do / relics I don't own")):
             ttk.Checkbutton(bar, text=text, variable=var).pack(side="left", padx=(8, 0))
             var.trace_add("write", lambda *_: self._fill_runs())
+        self.v_runs_details = tk.BooleanVar(value=self.cfg.get("runs_details", False))
+        ttk.Checkbutton(bar, text="Show relic details", variable=self.v_runs_details,
+                        command=lambda: self._toggle_pane("runs_details", self.runs_pw, self.runs_bot,
+                                                          self.v_runs_details.get(), self._fill_run_alts)) \
+            .pack(side="left", padx=(8, 0))
         self.v_runs_ducats = tk.StringVar(value=next(iter(DUCAT_CHOICES)))
         ttk.Label(bar, text="Prime lists:").pack(side="left", padx=(12, 4))
         cb = ttk.Combobox(bar, textvariable=self.v_runs_ducats, values=list(DUCAT_CHOICES), state="readonly",
@@ -1775,7 +1835,8 @@ class App(tk.Tk):
                        "Missions = how many missions the run takes: a cycle ends when everyone has used their "
                        "relic, so 4b4 is 1 mission a cycle, 2b2 is 2, 1b1 is 4. You use one relic a cycle "
                        "either way.\n\n"
-                       "Click a run to see below what its relic contains (rarity, chances, price, ducats) "
+                       "Tick 'Show relic details', then click a run to see what its relic contains (rarity, "
+                       "chances, price, ducats) "
                        "and, beside it, other relics that drop the same most valuable part, with how many "
                        "you own.\n\n"
                        "Green = ready, orange = refine first, grey = can't do it: not enough relics for every cycle (even refining), only higher refinements, or don't own.").pack(side="left", padx=6)
@@ -1790,7 +1851,9 @@ class App(tk.Tk):
         self.lbl_runs = ttk.Label(tab, text="", style="Muted.TLabel")
         self.lbl_runs.pack(anchor="w", pady=(4, 0))
         bot = ttk.PanedWindow(pw, orient="horizontal")       # the selected run: its relic | relics like it
-        pw.add(bot, weight=2)
+        self.runs_pw, self.runs_bot = pw, bot
+        if self.v_runs_details.get():                        # Show relic details
+            pw.add(bot, weight=2)
         left, right = ttk.Frame(bot), ttk.Frame(bot)
         bot.add(left, weight=3)
         bot.add(right, weight=2)
@@ -1844,14 +1907,22 @@ class App(tk.Tk):
         detail = self._inv_detail or {}
         shown, hidden = [], 0
         for i, run in enumerate(self._runs):
-            have = detail.get(run["relic"], {})
+            if run.get("traces"):                    # a traces farm: any relic of that era counts
+                have = {}
+                for relic, refs in detail.items():
+                    if relic.split(" ")[0] == run["traces"]:
+                        for ref, n in refs.items():
+                            have[ref] = have.get(ref, 0) + n
+            else:
+                have = detail.get(run["relic"], {})
             plan = core.plan_run(run, have)
             if (self.v_runs_hide_full.get() and run["full"]) or \
                     (self.v_runs_hide_none.get() and plan["status"] in ("none", "higher", "short")):
                 hidden += 1
                 continue
             shown.append((i, run, plan, have))
-        rank = lambda x: (RUN_RANK[x[2]["status"]], -((self._run_info.get(x[1]["relic"]) or {}).get("price") or 0))
+        rank = lambda x: (RUN_RANK[x[2]["status"]], -((self._run_info.get(x[1]["relic"]) or {}).get("price") or 0)
+                          if x[1]["relic"] else 0)
         for i, run, plan, have in sorted(shown, key=rank):
             info = self._run_info.get(run["relic"]) or {}
             ref = run["refinement"]
@@ -1864,10 +1935,11 @@ class App(tk.Tk):
                                                  + (f" · you own {owned_alts}" if owned_alts else ""))
             tag = {"ready": "ready", "refine": "refine"}.get(plan["status"], "none")
             self.runs.insert("", "end", iid=f"r{i}", tags=(tag,), values=(
-                run["host"], run["relic"] + (f"  ({run['prime']})" if run.get("prime") else ""),
-                "/".join(run.get("refinements") or []) or "any", run["method"] or "", run["cycles"] or "",
+                run["host"], f"Traces {run['traces']}" if run.get("traces") else
+                run["relic"] + (f"  ({run['prime']})" if run.get("prime") else ""),
+                "/".join(REF_SHORT[r] for r in run.get("refinements") or []) or "any", run["method"] or "", run["cycles"] or "",
                 core.run_missions(run), run["slots"] or "", have_text or ("-" if self._inv_detail else "?"),
-                plan["text"] if self._inv_detail else "Load My Relics first",
+                short_refs(plan["text"]) if self._inv_detail else "Load My Relics first",
                 info.get("best") or "", star(info.get("price"), info.get("thin")),
                 "" if ev is None else f"{ev:.1f}", alts_text,
                 core.VAULTED_TEXT[info.get("vaulted")] if info else ""))
@@ -1949,6 +2021,8 @@ class App(tk.Tk):
 
     def _fill_run_alts(self):
         """Below the runs: the selected run's relic, and other relics that drop its most valuable part."""
+        if not self.v_runs_details.get():           # the pane is hidden
+            return
         self._fill_run_parts()
         self.run_alts.delete(*self.run_alts.get_children())
         sel = self.runs.selection()
@@ -1997,7 +2071,7 @@ class App(tk.Tk):
                                       owned=owned, on_update=update, stop=self.stop_evt) if names else []
             alts = {r["relic"]: core.relics_with_part(r["best"], contents, exclude=r["relic"], owned=owned,
                                                       vaulted=vaulted) for r in rows if r.get("best")}
-            missing = len({r["relic"] for r in runs if r["relic"] not in contents})
+            missing = len({r["relic"] for r in runs if r["relic"] and r["relic"] not in contents})
             self.q.put(("runs_done", rows, missing, alts))
         except core.Stopped:
             self.q.put(("status", "Stopped - some prices shown are saved ones."))
@@ -2281,6 +2355,21 @@ class App(tk.Tk):
                     self._names[i["gameRef"]] = self._names[core.split_refinement(i["gameRef"])[0]] = core.name_of(i)
             self._names_for = d
         return self._names
+
+    def _trades_to_relics(self):
+        """New relic trades count in My Relics right away, before AlecaFrame's relic list catches up."""
+        d = self._data
+        if not d:
+            return
+        by_ref = self._catalogue_by_ref(d["catalogue"])
+        try:
+            added = core.add_trades_to_inventory(self._stats.get("trades") or [],
+                                                 lambda path: self._relic_item(path, by_ref))
+        except OSError as e:
+            logger.warning("couldn't add trades to relics: %s", e)
+            return
+        if added:
+            self._refresh_inventory()
 
     def _catalogue_by_ref(self, catalogue):
         """Game path (with or without a relic's refinement suffix) -> catalogue item."""
@@ -3187,10 +3276,11 @@ class App(tk.Tk):
             c.tag_raise(item)
 
     def _build_status(self):
-        f = self.status_bar = ttk.Frame(self, padding=8)
+        f = self.status_bar = ttk.Frame(self, padding=(10, 6))
         # packed before the tabs so it keeps its space: otherwise a short window squeezes it (and the
         # progress bar) out of sight and there's no sign a search is running
         f.pack(fill="x", side="bottom", before=self.nb)
+        ttk.Separator(self, orient="horizontal").pack(fill="x", side="bottom", before=f)
         # the right-hand bits are packed before the message, so a long message is what gets cut off
         ver = ttk.Label(f, text=f"v{core.__version__}", style="Help.TLabel", cursor="hand2")
         ver.pack(side="right")
@@ -3209,11 +3299,11 @@ class App(tk.Tk):
         self.refresh_platform_label()
         self.lbl_update = ttk.Label(f, text="", style="Help.TLabel", cursor="hand2")
         self.lbl_update.pack(side="right", padx=8)
-        self.pb = ttk.Progressbar(f, mode="determinate", length=220)
-        self.pb.pack(side="left")
+        self.pb = ttk.Progressbar(f, mode="determinate", length=180)   # shown while something runs
         self.v_status = tk.StringVar(value="Type a minimum price and press  🔍 Find parts  at the top. "
                                            "The first search takes a few minutes; later ones are much faster.")
-        ttk.Label(f, textvariable=self.v_status).pack(side="left", padx=8)
+        self.lbl_status = ttk.Label(f, textvariable=self.v_status)
+        self.lbl_status.pack(side="left", padx=8)
 
     def _open_log(self):
         path = core.LOG_FILE
@@ -3555,7 +3645,9 @@ class App(tk.Tk):
         self.b_search.config(state="disabled")
         self.b_lookup.config(state="disabled")
         self.b_stop.config(state="normal")
+        self.b_stop.pack(side="left", padx=(6, 0))
         self.pb.config(value=0, maximum=1)
+        self.pb.pack(side="left", before=self.lbl_status)
 
     def stop(self):
         self.stop_evt.set()
@@ -3694,6 +3786,7 @@ class App(tk.Tk):
                         self._fill_trades()          # its Best part / averages may have changed
                 elif kind == "stats":
                     self._stats = msg[1]
+                    self._trades_to_relics()
                     if self._stats_tab_active():
                         self._draw_stats()
                     if self._trades_tab_active():
@@ -3717,6 +3810,7 @@ class App(tk.Tk):
                         self.v_status.set(f"Prices for {relic}: {done} of {total} updated" if done < total
                                           else f"Prices for {relic} are up to date.")
                 elif kind == "data_ready":
+                    self._trades_to_relics()
                     if self._history_tab_active():
                         self._fill_history()
                     if self._stats_tab_active():
@@ -3817,7 +3911,9 @@ class App(tk.Tk):
         self.b_search.config(state="normal")
         self.b_lookup.config(state="normal")
         self.b_stop.config(state="disabled")
+        self.b_stop.pack_forget()
         self.pb.config(value=0)
+        self.pb.pack_forget()
 
     # ---------- Prime Parts ----------
 
@@ -3931,8 +4027,8 @@ class App(tk.Tk):
 
         # same filters as the table (refinement, search), whether or not the tick box is on
         hits = [r for r in self._mine_visible(ignore_worth=True) if r["qualifies"]]
-        self.lbl_mine.config(text=f"Showing {count(rows, ref)}   ·   {count(hits, ref)} with a part worth "
-                                  f"{self.cfg['threshold']}+ plat" if self.mine_rows else "")
+        worth = "" if self.v_only_worth.get() else f"  ·  {len(hits):,} worth {self.cfg['threshold']}+"
+        self.lbl_mine.config(text=f"{count(rows, ref)} shown{worth}" if self.mine_rows else "")
         if sel and self.mine.exists(sel[0]):
             self.mine.selection_set(sel[0])
         self._fill_contents()
@@ -3941,7 +4037,19 @@ class App(tk.Tk):
         sel = self.mine.selection()
         return next((x for x in self.mine_rows if x["relic"] == sel[0]), None) if sel else None
 
+    def _toggle_pane(self, key, paned, pane, on, refill):
+        """Show / hide a bottom pane (My Relics' contents, Relic Runs' details); remembered."""
+        self.cfg[key] = on
+        self.save_cfg()
+        if on:
+            paned.add(pane, weight=2)
+            refill()
+        else:
+            paned.forget(pane)
+
     def _fill_contents(self):
+        if not self.v_show_inside.get():             # the pane is hidden: nothing to fill
+            return
         self.contents.delete(*self.contents.get_children())
         r = self._selected_mine_row()
         if not r:
@@ -4221,9 +4329,19 @@ class App(tk.Tk):
         items.sort(key=key, reverse=rev)
         for n, (_, i) in enumerate(items):
             tree.move(i, "", n)
+        if tree in self._striped:
+            self._restripe(tree)
         heads = getattr(tree, "_heads", {})  # ▲ / ▼ on the sorted column only
         for cid, text in heads.items():
             tree.heading(cid, text=text + ((" ▼" if rev else " ▲") if cid == col else ""))
+
+    @staticmethod
+    def _restripe(tree):
+        """After sorting: shade every other row again, in the new order."""
+        for n, iid in enumerate(tree.get_children("")):
+            tags = tree.item(iid, "tags")
+            tags = [t for t in (tags if isinstance(tags, (list, tuple)) else ()) if t != "stripe"]
+            tree.item(iid, tags=tuple(tags + (["stripe"] if n % 2 else [])))
 
     def export(self):
         if self._runs_tab_active():
