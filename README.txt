@@ -65,8 +65,9 @@ GETTING AROUND
   - "Quick start" (top right) shows an overview of every tab - it also opens the first time.
   - My Relics > "Share my relics…" saves your list to send a friend; "Compare with a friend…" opens
     theirs and shows the relics you both have (with refinements and values), to plan runs together.
-  - "My tools" (optional) starts your own programs and scripts (AutoHotkey scripts, tools...): "Add a
-    program or script" once, then pick it from the menu - or "Start all" at the bottom. "Organize…"
+  - "My tools" (optional) starts your own programs and scripts (AutoHotkey scripts, tools...) and opens
+    websites: "Add a program or script" or "Add a website" once, then pick it from the menu - or
+    "Start all" at the bottom. "Organize…"
     sets the order, renames them, and can give any of them its own button in the top bar.
 
 PRIME PARTS tab

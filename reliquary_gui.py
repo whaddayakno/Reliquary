@@ -232,7 +232,7 @@ COMPARE_COLS = [  # My Relics > Compare with a friend: relics you could run toge
 TOOL_COLS = [  # My tools > Organize…
     ("name", "Name", 170, "w", False),
     ("button", "Top bar", 70, "center", False),
-    ("path", "File", 380, "w", False),
+    ("path", "File or address", 380, "w", False),
 ]
 RUN_ALT_COLS = [  # other relics with a run's most valuable part
     ("relic", "Relic", 90, "center", False),
@@ -1219,8 +1219,9 @@ class App(tk.Tk):
         if items:
             m.add_separator()
         else:                                       # first look: say what it's for (greyed, not clickable)
-            m.add_command(label="Nothing here yet - add programs you start often", state="disabled")
+            m.add_command(label="Nothing here yet - add programs and sites you use often", state="disabled")
         m.add_command(label="Add a program or script…", command=self.add_launcher)
+        m.add_command(label="Add a website…", command=self.add_website)
         if items:
             m.add_command(label="Organize…", command=self.organize_tools)
         if len(items) > 1:                          # last, away from the programs: hard to hit by mistake
@@ -1242,6 +1243,51 @@ class App(tk.Tk):
             self._fill_tools(len(items) - 1)
         self.v_status.set(f"Added {os.path.basename(path)} to My tools.")
 
+    def add_website(self):
+        """A small box for a web address (and an optional name)."""
+        win = tk.Toplevel(self)
+        win.title("Add a website to My tools")
+        style_plain(win, PALETTES[current_mode()])
+        body = ttk.Frame(win, padding=12)
+        body.pack(fill="both", expand=True)
+        v_url, v_name = tk.StringVar(), tk.StringVar()
+        for row, (label, var) in enumerate([("Address", v_url), ("Name (optional)", v_name)]):
+            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", pady=3)
+            e = ttk.Entry(body, textvariable=var, width=46)
+            e.grid(row=row, column=1, sticky="we", padx=(8, 0), pady=3)
+            e.bind("<Return>", lambda _e: add())
+            if row == 0:
+                e.focus_set()
+        err = ttk.Label(body, style="Muted.TLabel", text="e.g. warframe.market/profile/yourname")
+        err.grid(row=2, column=1, sticky="w", padx=(8, 0))
+        btns = ttk.Frame(body)
+        btns.grid(row=3, column=0, columnspan=2, sticky="e", pady=(10, 0))
+
+        def add():
+            if self._save_website(v_url.get(), v_name.get()):
+                win.destroy()
+            else:
+                err.config(text="That doesn't look like a web address.")
+        ttk.Button(btns, text="Add", style="Accent.TButton", command=add).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="left")
+        self.website_win = win
+        self._website_add = add
+        self._website_vars = (v_url, v_name)
+
+    def _save_website(self, address, name=""):
+        """Add a website to My tools; False if the address isn't one."""
+        url = core.web_address(address)
+        if not url:
+            return False
+        items = self.cfg.setdefault("launchers", [])
+        name = name.strip() or core.site_name(url)
+        if not any(it["path"] == url for it in items):
+            items.append({"name": name, "path": url})
+            self.save_cfg()
+            self._fill_tools(len(items) - 1)
+        self.v_status.set(f"Added {name} to My tools.")
+        return True
+
     def remove_launcher(self, item):
         items = self.cfg.setdefault("launchers", [])
         if item in items:
@@ -1260,7 +1306,7 @@ class App(tk.Tk):
             if it.get("button"):
                 b = ttk.Button(self.tool_bar, text=it["name"], command=lambda it=it: self.launch(it))
                 b.pack(side="left", padx=(0, 6))
-                Tooltip(b, f"Start {it['name']}  ({it['path']})")
+                Tooltip(b, f"{'Open' if core.is_web_address(it['path']) else 'Start'} {it['name']}  ({it['path']})")
                 self._tool_btns.append(b)
 
     def organize_tools(self):
@@ -1286,7 +1332,7 @@ class App(tk.Tk):
         bar.pack(side="bottom", fill="x", pady=(8, 0))
         for text, cmd in [("▲ Up", lambda: self.tool_move(-1)), ("▼ Down", lambda: self.tool_move(1)),
                           ("Top bar on / off", self.tool_toggle_button), ("Remove", self.tool_remove),
-                          ("Add…", self.add_launcher)]:
+                          ("Add…", self.add_launcher), ("Add website…", self.add_website)]:
             ttk.Button(bar, text=text, command=cmd).pack(side="left", padx=(0, 6))
         ttk.Button(bar, text="Close", command=win.destroy).pack(side="right")
         ren = ttk.Frame(body)
@@ -1359,6 +1405,10 @@ class App(tk.Tk):
     def launch(self, item):
         """Open it the way double-clicking would: .ahk with AutoHotkey, .exe, shortcuts, ..."""
         path = item["path"]
+        if core.is_web_address(path):                # a website: the default browser
+            webbrowser.open(path)
+            self.v_status.set(f"Opened {item['name']}.")
+            return
         if not os.path.exists(path):
             if messagebox.askyesno("Reliquary", f"{item['name']} isn't there any more:\n{path}\n\n"
                                                 "Remove it from My tools?"):
