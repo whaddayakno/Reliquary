@@ -2,6 +2,10 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.40 (2026-12-08)
+- **My tools opens websites too:** "Add a website…" (a market profile, a wiki page...) - it opens in your
+  browser, and can have its own top-bar button like any tool.
+
 ## 2.39 (2026-12-08)
 - **Traded relics show up right away** in My Relics and Relic Runs, without waiting for AlecaFrame's
   relic list to update at a loading screen. They're never counted twice once it does.

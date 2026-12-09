@@ -51,7 +51,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "2.39.0"
+__version__ = "2.40.0"
 
 # Where the app looks for new releases (shows "⬆ Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -867,6 +867,28 @@ def add_trades_to_inventory(trades, relic_of, now=None):
             h["trade_pending"], h["trades_seen"] = pending, newest
             _write_json(HISTORY_FILE, h)
     return added
+
+
+def web_address(text):
+    """'warframe.market/profile/x' -> 'https://warframe.market/profile/x'; None if it isn't a web address."""
+    text = (text or "").strip()
+    if not text or " " in text:
+        return None
+    if not re.match(r"^https?://", text, re.I):
+        text = "https://" + text
+    host = urllib.parse.urlsplit(text).hostname or ""
+    return text if "." in host or host == "localhost" else None
+
+
+def is_web_address(path):
+    """A My tools entry that's a website rather than a program."""
+    return bool(re.match(r"^https?://", path or "", re.I))
+
+
+def site_name(url):
+    """'https://www.warframe.market/x' -> 'warframe.market' (a default name for My tools)."""
+    host = urllib.parse.urlsplit(url).hostname or url
+    return host[4:] if host.startswith("www.") else host
 
 
 def current_inventory():

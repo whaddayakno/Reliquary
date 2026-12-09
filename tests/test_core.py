@@ -1261,3 +1261,11 @@ def test_trade_settled_by_the_next_list_when_it_shows(tmp_path, monkeypatch):
     # the next list could be from before or after the trade: it shows Lith G1 (settled) but not Neo V9 yet
     core.record_relic_update({"Lith G1": 5}, [("Lith G1", "Intact", 5)], "AlecaFrame", now=1200)
     assert core.current_inventory()[0] == {"Lith G1": 5, "Neo V9": 2}
+
+
+def test_web_address():
+    assert core.web_address(" warframe.market ") == "https://warframe.market"
+    assert core.web_address("http://localhost:8080/x") == "http://localhost:8080/x"
+    assert [core.web_address(t) for t in ("", "ppink", "two words.com", "C:\\x.exe")] == [None] * 4
+    assert core.site_name("https://www.warframe.market/x") == "warframe.market"
+    assert core.is_web_address("HTTPS://a.b") and not core.is_web_address("C:\\tools\\a.ahk")

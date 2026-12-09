@@ -1107,15 +1107,15 @@ def test_launch_menu(gui, monkeypatch, tmp_path):
     started = []
     monkeypatch.setattr(gui.os, "startfile", started.append, raising=False)
     app.show_launch_menu()
-    assert app.launch_menu.labels() == ["Nothing here yet - add programs you start often",
-                                        "Add a program or script…"]          # nothing added yet
+    assert app.launch_menu.labels() == ["Nothing here yet - add programs and sites you use often",
+                                        "Add a program or script…", "Add a website…"]          # nothing added yet
     assert app.b_launch.cget("text") == "My tools ▾"
     for f in (ahk, ppink, ppink):                                             # the same one twice: kept once
         monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda f=f, **k: str(f))
         app.launch_menu.pick("Add a program or script…")
     app.show_launch_menu()
-    assert app.launch_menu.labels() == ["farm keys", "ppink", "-", "Add a program or script…", "Organize…", "-",
-                                        "Start all"]
+    assert app.launch_menu.labels() == ["farm keys", "ppink", "-", "Add a program or script…", "Add a website…",
+                                        "Organize…", "-", "Start all"]
     app.launch_menu.pick("ppink")
     assert started == [str(ppink)]
     app.launch_menu.pick("Start all")
@@ -1125,7 +1125,7 @@ def test_launch_menu(gui, monkeypatch, tmp_path):
     app.tools_tree.selection_set("t0")
     app.tool_remove()
     app.show_launch_menu()
-    assert app.launch_menu.labels() == ["ppink", "-", "Add a program or script…", "Organize…"]
+    assert app.launch_menu.labels() == ["ppink", "-", "Add a program or script…", "Add a website…", "Organize…"]
     ppink.unlink()                                                             # moved: offer to remove it
     app.launch_menu.pick("ppink")
     assert started == [str(ppink), str(ahk), str(ppink)] and app.cfg["launchers"] == []
@@ -1531,3 +1531,23 @@ def test_relic_runs_traces_farm(gui):
     row = app.runs.rows[app.runs.order[0]]
     assert (row["host"], row["relic"], row["ref"], row["what"]) == ("MaBriO", "Traces Lith", "Int",
                                                                      "Ready - 6 Int")   # every Lith relic counts
+
+
+def test_my_tools_websites(gui, monkeypatch):
+    app = gui.App()
+    opened = []
+    monkeypatch.setattr(gui.webbrowser, "open", opened.append)
+    app.show_launch_menu()
+    app.launch_menu.pick("Add a website…")
+    url, name = app._website_vars
+    url.set("not a site")
+    app._website_add()
+    assert app.cfg.get("launchers", []) == []                              # refused, box stays open
+    url.set("www.warframe.market/profile/someone")
+    app._website_add()
+    assert app._save_website("https://example.com/x", "Example")
+    assert app.cfg["launchers"] == [{"name": "warframe.market", "path": "https://www.warframe.market/profile/someone"},
+                                    {"name": "Example", "path": "https://example.com/x"}]
+    app.show_launch_menu()
+    app.launch_menu.pick("Example")
+    assert opened == ["https://example.com/x"] and "Opened Example" in app.v_status.get()
