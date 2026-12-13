@@ -1550,7 +1550,8 @@ class App(tk.Tk):
         self.v_mine_filter.trace_add("write", lambda *_: self._fill_mine())
         e = ttk.Entry(bar2, textvariable=self.v_mine_filter, width=20)
         e.pack(side="left", padx=4)
-        Tooltip(e, "A relic (A1, Axi A1), an era (Axi) or a part / frame (chroma)")
+        Tooltip(e, "A relic (A1, Axi A1), an era (Axi) or a part / frame (chroma): lists every relic you own "
+                   "with any part of it, even below your minimum (those aren't highlighted)")
         self.v_refine = tk.StringVar(value=REFINE_FILTERS[0])
         rc = ttk.Combobox(bar2, textvariable=self.v_refine, values=REFINE_FILTERS, state="readonly", width=15)
         rc.pack(side="left", padx=(8, 0))
@@ -3861,6 +3862,8 @@ class App(tk.Tk):
                                           else f"Prices for {relic} are up to date.")
                 elif kind == "data_ready":
                     self._trades_to_relics()
+                    if self.v_mine_filter.get().strip():  # typed "octavia" before the drop tables loaded
+                        self._fill_mine()
                     if self._history_tab_active():
                         self._fill_history()
                     if self._stats_tab_active():
@@ -4031,7 +4034,9 @@ class App(tk.Tk):
     def _mine_visible(self, ignore_worth=False):
         """Inventory rows after the filter box (relic name, code, or part / frame name) and the tick box."""
         rows = self.mine_rows
-        if self.v_only_worth.get() and not ignore_worth:
+        f = self.v_mine_filter.get().strip()
+        # typing a search shows every match, worth the minimum or not (those stay highlighted), like Prime Parts
+        if self.v_only_worth.get() and not ignore_worth and not f:
             # hide what's priced and falls short; relics not priced yet stay (before the first search
             # that's all of them - an empty list would look broken)
             rows = [r for r in rows if r["qualifies"] or r["price"] is None]
@@ -4039,7 +4044,6 @@ class App(tk.Tk):
         if ref in REFINEMENTS:
             detail = self._inv_detail or {}
             rows = [r for r in rows if detail.get(r["relic"], {}).get(ref, 0) > 0]
-        f = self.v_mine_filter.get().strip()
         if not f:
             return rows
         fl = f.lower()
@@ -4077,7 +4081,8 @@ class App(tk.Tk):
 
         # same filters as the table (refinement, search), whether or not the tick box is on
         hits = [r for r in self._mine_visible(ignore_worth=True) if r["qualifies"]]
-        worth = "" if self.v_only_worth.get() else f"  ·  {len(hits):,} worth {self.cfg['threshold']}+"
+        searching = bool(self.v_mine_filter.get().strip())
+        worth = "" if self.v_only_worth.get() and not searching else f"  ·  {len(hits):,} worth {self.cfg['threshold']}+"
         self.lbl_mine.config(text=f"{count(rows, ref)} shown{worth}" if self.mine_rows else "")
         if sel and self.mine.exists(sel[0]):
             self.mine.selection_set(sel[0])
