@@ -345,6 +345,37 @@ def test_my_relics_filter_by_code_and_part_name(gui):
     assert app.mine.order == ["Axi A1"]
 
 
+def test_my_relics_search_ignores_worth_tick_box(gui):
+    core.record_relic_update({"Axi A1": 2, "Lith G1": 3}, None, "AlecaFrame")
+    app = gui.App()
+    app._preload()
+    run_queue(app)
+    for r in app.mine_rows:                             # only A1 has a part worth the minimum
+        r["qualifies"], r["price"] = r["relic"] == "Axi A1", 10
+    app.v_only_worth.set(True)
+    app._fill_mine()
+    assert app.mine.order == ["Axi A1"]
+    app.v_mine_filter.set("akstiletto")                 # searching a part: every relic with it, cheap or not
+    app._fill_mine()
+    assert set(app.mine.order) == {"Axi A1", "Lith G1"}
+    assert plain(app.mine.row_tags["Lith G1"]) == ()    # still not highlighted
+    assert "1 worth " in app.lbl_mine.cget("text")
+    app.v_mine_filter.set("")
+    app._fill_mine()
+    assert app.mine.order == ["Axi A1"]                 # tick box back in charge
+
+
+def test_my_relics_part_search_typed_before_data_loads(gui):
+    core.record_relic_update({"Axi A1": 2, "Lith G1": 3}, None, "AlecaFrame")
+    app = gui.App()
+    app.v_mine_filter.set("soma")                       # drop tables not loaded: no part names yet
+    app._fill_mine()
+    assert app.mine.order == []
+    app._preload()
+    run_queue(app)                                      # data_ready refills the list
+    assert app.mine.order == ["Lith G1"]
+
+
 def test_open_file_replaces_inventory_and_records_history(gui, tmp_path, monkeypatch):
     core.record_relic_update({"Axi A1": 2}, None, "AlecaFrame")
     f = tmp_path / "relics.txt"
