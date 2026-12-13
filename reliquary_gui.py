@@ -141,6 +141,7 @@ RELIC_COLS = [
 ]
 MINE_COLS = [  # the inventory: every relic you own
     ("relic", "Relic", 85, "center", False),
+    ("match", "Matches", 190, "w", False),      # parts matching a part / frame search; hidden otherwise
     ("qty", "Owned", 60, "center", True),
     ("int", "Int", 45, "center", True),
     ("exc", "Exc", 45, "center", True),
@@ -1009,6 +1010,7 @@ class App(tk.Tk):
         self.last_params = None
         self._data = None  # in-memory item list + drop tables (see _game_data)
         self._lookup_matches = {}  # relic -> matching part names, when Relic Lookup searched by name
+        self._mine_matches = {}    # the same for the My Relics filter box
         self._stats = core.load_stats()  # AlecaFrame stats history, saved from the last sync
         self._sync_job, self._stats_syncing, self._sync_thread = None, False, None
         self._data_lock = threading.Lock()
@@ -4035,6 +4037,7 @@ class App(tk.Tk):
         """Inventory rows after the filter box (relic name, code, or part / frame name) and the tick box."""
         rows = self.mine_rows
         f = self.v_mine_filter.get().strip()
+        self._mine_matches = {}
         # typing a search shows every match, worth the minimum or not (those stay highlighted), like Prime Parts
         if self.v_only_worth.get() and not ignore_worth and not f:
             # hide what's priced and falls short; relics not priced yet stay (before the first search
@@ -4051,6 +4054,8 @@ class App(tk.Tk):
         if self._data:  # "chroma", "axi chroma", "a1" ... same search as Relic Lookup, within what you own
             owned = {r["relic"]: self._data["contents"][r["relic"]] for r in rows if r["relic"] in self._data["contents"]}
             named = set(core.find_relics(f, owned))
+            # searched by part / frame name ("octavia")? which of its parts each relic has, for Matches
+            self._mine_matches = {k: v for k, v in core.relic_item_matches(f, owned).items() if k in named}
         return [r for r in rows if fl in r["relic"].lower() or r["relic"] in named]
 
     def _fill_mine(self):
@@ -4058,14 +4063,17 @@ class App(tk.Tk):
         self.mine.delete(*self.mine.get_children())
         detail = getattr(self, "_inv_detail", {}) or {}
         rows = self._mine_visible()
+        cols = [c[0] for c in MINE_COLS]
+        self.mine.configure(displaycolumns=cols if self._mine_matches else [c for c in cols if c != "match"])
         for r in rows:
+            match = ", ".join(self._mine_matches.get(r["relic"], []))
             d = detail.get(r["relic"], {})
             refs = tuple(d.get(ref) or "" for ref in REFINEMENTS)  # blank instead of 0, easier to scan
             if not r["known"]:
-                vals = (r["relic"], r["qty"], *refs, "not in the drop tables", "", "", "", "", "")
+                vals = (r["relic"], match, r["qty"], *refs, "not in the drop tables", "", "", "", "", "")
                 tag = "unknown"
             else:
-                vals = (r["relic"], r["qty"], *refs, r["best"] or ("…" if not self._data else "-"),
+                vals = (r["relic"], match, r["qty"], *refs, r["best"] or ("…" if not self._data else "-"),
                         star(r["price"], r["thin"]), r["rarity"], star(r["ev_intact"], r["ev_thin"]),
                         star(r["ev_radiant"], r["ev_thin"]), core.VAULTED_TEXT[r["vaulted"]])
                 tag = "hit" if r["qualifies"] else ""

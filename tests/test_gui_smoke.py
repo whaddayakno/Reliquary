@@ -343,6 +343,11 @@ def test_my_relics_filter_by_code_and_part_name(gui):
     app.v_mine_filter.set("axi akstiletto")             # tier word narrows it
     app._fill_mine()
     assert app.mine.order == ["Axi A1"]
+    assert app.mine.rows["Axi A1"]["match"] == "Akstiletto Prime Barrel"   # Matches: which part it has
+    assert "match" in app.mine.cget("displaycolumns")
+    app.v_mine_filter.set("g1")                         # relic code: no Matches column
+    app._fill_mine()
+    assert app.mine.rows["Lith G1"]["match"] == "" and "match" not in app.mine.cget("displaycolumns")
 
 
 def test_my_relics_search_ignores_worth_tick_box(gui):
@@ -1382,7 +1387,7 @@ def test_right_click_copy_and_send_to_trade_chat(gui):
     assert core.load_settings()["gui"]["chat_custom"] == app._chat_messages[0]
     # relic tables: names cleaned up, relic links
     assert app._item_link("Axi A1") == "[Axi A1 Relic]" and app._item_link("Ash Prime Set") == "[Ash Prime]"
-    app.mine.insert("", "end", iid="x", values=("Axi C11 x12",) + ("",) * 11)
+    app.mine.insert("", "end", iid="x", values=("Axi C11 x12",) + ("",) * (len(gui.MINE_COLS) - 1))
     assert app._item_name(app.mine, "x") == "Axi C11"
     assert app.tools_tree is None or app.tools_tree._name_col is None   # My tools' list isn't an item table
 
