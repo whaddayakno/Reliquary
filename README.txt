@@ -122,8 +122,10 @@ TRADE WATCH (top bar: "Trade watch")
   1. In Warframe, open a trade (Borderless Fullscreen or Windowed, so Reliquary can stay on top).
   2. Press "Trade watch". The first time, drag a box around the other player's side of the trade
      window, where the relic names show. It's remembered; "Pick area…" changes it.
-  3. A small window stays on top showing each relic's best part, price, Avg/crack (at the
-     refinement shown in the trade, if any), Outlook, Pay up to and how many you own.
+  3. Each relic gets a label right under its name in the trade window: best part and price, avg
+     per crack (at the refinement shown, if it's readable), pay up to, and the outlook if there's
+     one worth knowing. Green = worth your minimum. The labels ignore the mouse, so you click
+     through them. A small window has Stop, Pick area… and "List here too" for the same as a list.
   "Read:" at the bottom shows the text it saw - if a relic is missing, check its name is inside the
   area. Press Stop (or "Trade watch" again) to turn it off.
 

@@ -2085,9 +2085,12 @@ while ($true) {
         $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
         $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
         $res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
-        $lines = @($res.Lines | ForEach-Object { $_.Text })
+        $lines = @($res.Lines | ForEach-Object {
+            @{ text = $_.Text; words = @($_.Words | ForEach-Object {
+                $r = $_.BoundingRect
+                ,@($_.Text, [int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height) }) } })
         $bmp.Dispose(); $ms.Dispose()
-        [Console]::Out.WriteLine((@{ lines = $lines } | ConvertTo-Json -Compress))
+        [Console]::Out.WriteLine((@{ lines = $lines } | ConvertTo-Json -Compress -Depth 6))
     } catch {
         [Console]::Out.WriteLine((@{ error = $_.Exception.Message } | ConvertTo-Json -Compress))
     }
@@ -2131,7 +2134,10 @@ class ScreenReader:
             raise OcrError(f"unexpected reply: {line[:80]}") from None
 
     def read(self, x, y, w, h, scale=OCR_SCALE):
-        """The lines of text in that rectangle (screen pixels), top to bottom."""
+        """
+        The text in that rectangle (screen pixels), top to bottom: [{"text": line, "words": [(word, x, y, w, h)]}],
+        each word's box in screen pixels (so a label can go right under it).
+        """
         with self.lock:
             if self.proc is None or self.proc.poll() is not None:
                 self._start()
@@ -2144,8 +2150,7 @@ class ScreenReader:
             reply = self._reply()
         if reply.get("error"):
             raise OcrError(reply["error"])
-        lines = reply.get("lines") or []
-        return [lines] if isinstance(lines, str) else [str(x) for x in lines]
+        return [_ocr_line(line, x, y, scale) for line in _as_list(reply.get("lines"))]
 
     def close(self):
         p, self.proc = self.proc, None
@@ -2156,6 +2161,23 @@ class ScreenReader:
                 p.wait(timeout=2)
             except (OSError, ValueError, Exception):  # noqa: BLE001 - it's going away either way
                 p.kill()
+
+
+def _as_list(v):
+    """PowerShell's JSON turns a one-item list into the item itself (and an empty one into null)."""
+    return [] if v is None else v if isinstance(v, list) else [v]
+
+
+def _ocr_line(line, x0, y0, scale):
+    """One line from the OCR helper, word boxes moved from the enlarged grab back to screen pixels."""
+    if isinstance(line, str):
+        return {"text": line, "words": []}
+    words = []
+    for w in _as_list(line.get("words")):
+        if isinstance(w, list) and len(w) == 5:
+            t, bx, by, bw, bh = w
+            words.append((str(t), x0 + bx / scale, y0 + by / scale, bw / scale, bh / scale))
+    return {"text": str(line.get("text") or " ".join(w[0] for w in words)), "words": words}
 
 
 _OCR_TIERS = ["LITH", "MESO", "NEO", "AXI"]
@@ -2185,20 +2207,42 @@ def _ocr_codes(token):
     return out
 
 
-def trade_relics_from_text(lines, known, limit=6):
+def _ocr_tokens(lines):
+    """[(TOKEN, box or None)]: the words of OCR'd lines (strings, or ScreenReader lines with word boxes), split
+    the way the parser wants ('[RADIANT]' -> RADIANT), each piece keeping its word's box."""
+    out = []
+    for line in lines:
+        if isinstance(line, str):
+            out += [(t, None) for t in re.findall(r"[A-Za-z0-9]+", line.upper())]
+            continue
+        words = line.get("words") or [(w, None) for w in (line.get("text") or "").split()]
+        for w in words:
+            box = tuple(w[1:5]) if len(w) == 5 else None
+            out += [(t, box) for t in re.findall(r"[A-Za-z0-9]+", str(w[0]).upper())]
+    return out
+
+
+def _union(a, b):
+    if not a:
+        return b
+    if not b:
+        return a
+    x, y = min(a[0], b[0]), min(a[1], b[1])
+    return (x, y, max(a[0] + a[2], b[0] + b[2]) - x, max(a[1] + a[3], b[1] + b[3]) - y)
+
+
+def trade_relics_on_screen(lines, known, limit=6):
     """
-    Relics named in OCR'd text, in reading order: [(relic, refinement or None)], at most `limit`.
-    known: every relic name ('Axi A1', ...) - only those count, which weeds out OCR noise. Forgiving about
-    what OCR gets wrong: 'AXl A1', 'Meso 05', 'NEO N25 RELIC [RADIANT]', 'AXIA1RELIC'.
+    Relics named in OCR'd text, in reading order: [{"relic", "ref" (refinement or None), "box" (x, y, w, h of
+    its name on screen, or None)}], at most `limit`, each relic + refinement once.
+    lines: strings, or ScreenReader lines (with word boxes). known: every relic name ('Axi A1', ...) - only
+    those count, which weeds out OCR noise. Forgiving about what OCR gets wrong: 'AXl A1', 'Meso 05',
+    'NEO N25 RELIC [RADIANT]', 'AXIA1RELIC'.
     """
     known_up = {k.upper(): k for k in known}
-    words = re.findall(r"[A-Za-z0-9]+", " ".join(lines).upper())
+    toks = _ocr_tokens(lines)
+    words = [t for t, _ in toks]
     found = []
-
-    def add(relic, ref):
-        if (relic, ref) not in found and len(found) < limit:
-            found.append((relic, ref))
-
     i = 0
     while i < len(words):
         w, hit = words[i], None
@@ -2221,17 +2265,26 @@ def trade_relics_from_text(lines, known, limit=6):
             i += 1
             continue
         relic, used = hit
+        box = None
+        for _, b in toks[i:i + used]:
+            box = _union(box, b)
         i += used
         ref = None
-        for w2 in words[i:i + 3]:                                 # "RELIC [RADIANT]" right after it
+        for w2, b in toks[i:i + 3]:                               # "RELIC [RADIANT]" right after it
             r = _close(w2, _OCR_REFS, 0.75) if len(w2) >= 5 else None
             if r:
                 ref = r.capitalize()
                 break
             if _close(w2, _OCR_TIERS, 0.6):
                 break
-        add(relic, ref)
+        if len(found) < limit and not any(f["relic"] == relic and f["ref"] == ref for f in found):
+            found.append({"relic": relic, "ref": ref, "box": box})
     return found
+
+
+def trade_relics_from_text(lines, known, limit=6):
+    """trade_relics_on_screen without the boxes: [(relic, refinement or None)]."""
+    return [(f["relic"], f["ref"]) for f in trade_relics_on_screen(lines, known, limit)]
 
 
 # ---------- your rivens for sale (warframe.market auctions) ----------

@@ -3713,12 +3713,14 @@ class App(tk.Tk):
         self.iconify()
         if self.trade_watch is not None:
             self.trade_watch.withdraw()
+            self.trade_watch.hide_tags()
 
         def done(area):
             self.deiconify()
             if self.trade_watch is not None:
                 self.trade_watch.deiconify()
                 self.trade_watch.lines = None                # read the new area afresh
+                self.trade_watch.found = []
             if area:
                 self.cfg["watch_area"] = list(area)
                 self.save_cfg()
@@ -4578,8 +4580,10 @@ WATCH_HELP = ("Trade watch reads the relic names in one part of your screen - pi
               "Run Warframe in Borderless Fullscreen or Windowed so this window can stay on top of it.\n\n"
               "Relic names not showing up? Look at 'Read:' at the bottom - that's the text it saw. Pick a "
               "slightly bigger area, or make sure the relic names are inside it.\n\n"
-              "Price, Avg/crack, Outlook and Pay up to are the same as in Relic Lookup. Green = has a part "
-              "worth your minimum.")
+              "Each relic gets a label right under its name: best part and price, avg per crack (at the "
+              "refinement shown, if it's readable), pay up to, and the outlook if there's one worth knowing. "
+              "Green = has a part worth your minimum. The labels ignore the mouse, so you can click through "
+              "them. 'List here too' shows the same in this window.")
 REF_SHORT = {"Intact": "Int", "Exceptional": "Exc", "Flawless": "Flaw", "Radiant": "Rad"}
 
 
@@ -4668,11 +4672,96 @@ class AreaPicker(tk.Toplevel):
         self.on_done(area)
 
 
+def to_tk_point(x, y, widget):
+    """Screen pixels (what OCR measures) -> Tk's window coordinates, which Windows scales when display scaling is
+    on. Unchanged at 100% or where Windows can't say."""
+    try:
+        import ctypes
+        import ctypes.wintypes
+        pt = ctypes.wintypes.POINT(int(x), int(y))
+        hwnd = ctypes.windll.user32.GetParent(widget.winfo_id()) or widget.winfo_id()
+        if ctypes.windll.user32.PhysicalToLogicalPointForPerMonitorDPI(hwnd, ctypes.byref(pt)):
+            return pt.x, pt.y
+    except (AttributeError, OSError, tk.TclError, TypeError):
+        pass
+    return int(x), int(y)
+
+
+def click_through(win):
+    """Make a window ignore the mouse (clicks go to the game under it), stay off the taskbar and never take
+    focus - and keep it out of screen grabs, so Trade watch doesn't read its own labels."""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        hwnd = u.GetParent(win.winfo_id()) or win.winfo_id()
+        GWL_EXSTYLE, LAYERED, TRANSPARENT, TOOLWINDOW, NOACTIVATE = -20, 0x80000, 0x20, 0x80, 0x08000000
+        u.SetWindowLongW(hwnd, GWL_EXSTYLE, u.GetWindowLongW(hwnd, GWL_EXSTYLE) | LAYERED | TRANSPARENT
+                         | TOOLWINDOW | NOACTIVATE)
+    except (AttributeError, OSError, tk.TclError):
+        pass
+    exclude_from_capture(win)
+
+
+def short_part(name):
+    """'Atlas Prime Neuroptics Blueprint' -> 'Atlas Prime Neuro BP': fits under a relic name."""
+    return (name or "").replace(" Neuroptics", " Neuro").replace(" Blueprint", " BP")
+
+
+def tag_text(r, ref):
+    """What goes under a relic in the trade window: best part + price, avg / crack, pay up to, outlook."""
+    if not r or not r["known"]:
+        return "checking…"
+    if not r["best"]:
+        return "no price yet"
+    ev = (r.get("ev_by") or {}).get(ref) if ref else r["ev_intact"]
+    bits = [f"{short_part(r['best'])} {star(r['price'], r['thin'])}p"]
+    if ev is not None:
+        bits.append(f"avg {star(ev, r['ev_thin'])}" + (f" {REF_SHORT[ref].lower()}" if ref else ""))
+    pay = core.max_pay(r["price"], r["ev_intact"], r["ev_radiant"])
+    if pay is not None:
+        bits.append(f"pay up to {core.pay_text(pay).split(' (')[0]}")
+    text, _, kind = r.get("outlook") or ("", "", "")
+    if text and kind != "steady":
+        bits.append(text)
+    return "  ·  ".join(bits)
+
+
+class RelicTag(tk.Toplevel):
+    """One label floating right under a relic's name in the trade window. Click-through, never takes focus."""
+
+    def __init__(self, master):
+        super().__init__(master)
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.attributes("-alpha", 0.92)
+        self.lbl = tk.Label(self, text="", font=("Segoe UI", 9, "bold"), bg="#101318", fg="#e6e6e6",
+                            padx=6, pady=2, borderwidth=1, relief="solid")
+        self.lbl.pack()
+        self.withdraw()
+        self.update_idletasks()
+        click_through(self)
+        self.shown = False
+
+    def show(self, x, y, text, hit):
+        self.lbl.config(text=text, fg="#5fd068" if hit else "#e6e6e6")
+        self.geometry(f"+{x}+{y}")
+        if not self.shown:
+            self.deiconify()
+            self.attributes("-topmost", True)
+            self.shown = True
+
+    def hide(self):
+        if self.shown:
+            self.withdraw()
+            self.shown = False
+
+
 class TradeWatch(tk.Toplevel):
     """
     While open: reads the picked part of the screen every WATCH_SECS (core.ScreenReader, on its own thread),
-    finds relic names in it (core.trade_relics_from_text) and prices them like Relic Lookup. Messages come
-    back through the app's queue ('watch_read', 'watch_error', 'watch_rows').
+    finds relic names and where they are (core.trade_relics_on_screen), prices them like Relic Lookup, and puts
+    a label under each name (RelicTag). This window holds the controls, what was read, and an optional list.
+    Messages come back through the app's queue ('watch_read', 'watch_error', 'watch_rows').
     """
 
     def __init__(self, app):
@@ -4685,33 +4774,52 @@ class TradeWatch(tk.Toplevel):
         body = ttk.Frame(self, padding=8)
         body.pack(fill="both", expand=True)
         bar = ttk.Frame(body)
-        bar.pack(fill="x", pady=(0, 6))
+        bar.pack(fill="x")
         self.lbl = ttk.Label(bar, text="Starting…")
         self.lbl.pack(side="left")
         ttk.Button(bar, text="Stop", command=app.stop_trade_watch).pack(side="right")
         b = ttk.Button(bar, text="Pick area…", command=app.pick_watch_area)
         b.pack(side="right", padx=6)
-        Tooltip(b, "Choose the part of the screen to read again (remembered)")
+        Tooltip(b, "Pick the part of the screen to read again (remembered)")
         help_icon(bar, WATCH_HELP).pack(side="right")
-        table = ttk.Frame(body, height=170)
-        table.pack(fill="both", expand=True)
-        self.tree = app._tree(table, WATCH_COLS, sortable=False, copyable=False)
+        opts = ttk.Frame(body)
+        opts.pack(fill="x", pady=(6, 0))
+        self.v_tags = tk.BooleanVar(value=app.cfg.get("watch_tags", True))
+        ttk.Checkbutton(opts, text="Labels under the relics", variable=self.v_tags,
+                        command=self._apply_options).pack(side="left")
+        self.v_list = tk.BooleanVar(value=app.cfg.get("watch_list", False))
+        ttk.Checkbutton(opts, text="List here too", variable=self.v_list,
+                        command=self._apply_options).pack(side="left", padx=10)
+        self.table = ttk.Frame(body, height=170)
+        self.tree = app._tree(self.table, WATCH_COLS, sortable=False, copyable=False)
         self.tree.configure(height=6)
         p = PALETTES[current_mode()]
         self.tree.tag_configure("hit", foreground=p["green"])
-        self.lbl_seen = ttk.Label(body, text="", style="Muted.TLabel", wraplength=700, justify="left")
-        self.lbl_seen.pack(fill="x", pady=(6, 0))
+        self.lbl_seen = ttk.Label(body, text="", style="Muted.TLabel", wraplength=520, justify="left")
+        self.lbl_seen.pack(fill="x", pady=(6, 0), side="bottom")
+        if self.v_list.get():
+            self.table.pack(fill="both", expand=True, pady=(6, 0))
         style_plain(self, p)
         dark_titlebar(self, current_mode() == "dark")
         self.protocol("WM_DELETE_WINDOW", app.stop_trade_watch)
         self.after(300, lambda: exclude_from_capture(self))
 
-        self.relics, self.rows, self.lines = [], [], None
+        self.found, self.relics, self.by_name, self.lines = [], [], {}, None
+        self.tags = []                               # RelicTag windows, reused
         self.reader = core.ScreenReader()
         self.stop_evt = threading.Event()
         self.fetch_stop = threading.Event()
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
+
+    def _apply_options(self):
+        self.app.cfg["watch_tags"], self.app.cfg["watch_list"] = bool(self.v_tags.get()), bool(self.v_list.get())
+        self.app.save_cfg()
+        if self.v_list.get():
+            self.table.pack(fill="both", expand=True, pady=(6, 0))
+        else:
+            self.table.pack_forget()
+        self._draw()
 
     def _loop(self):
         wait = 0
@@ -4740,7 +4848,8 @@ class TradeWatch(tk.Toplevel):
         if lines == self.lines:
             return
         self.lines = lines
-        seen = "  ·  ".join(x for x in lines if x.strip())
+        texts = [x if isinstance(x, str) else x.get("text", "") for x in lines]
+        seen = "  ·  ".join(t for t in texts if t.strip())
         self.lbl_seen.config(text=f"Read: {seen[:300]}" if seen else "Read: (nothing - is the trade window "
                                                                        "inside the area?)")
         d = self.app._data
@@ -4749,10 +4858,12 @@ class TradeWatch(tk.Toplevel):
             threading.Thread(target=self.app._preload, daemon=True).start()
             self.lines = None                      # look again once it's there
             return
-        relics = core.trade_relics_from_text(lines, d["contents"])
+        self.found = core.trade_relics_on_screen(lines, d["contents"])
+        relics = [(f["relic"], f["ref"]) for f in self.found]
         if relics != self.relics:
             self.relics = relics
             self._price()
+        self._draw()                               # labels follow the names if the window moved
         n = len(relics)
         self.lbl.config(text=f"{n} relic{'s' if n != 1 else ''} in the trade" if n else
                         "Watching - no relics in the area yet")
@@ -4782,28 +4893,49 @@ class TradeWatch(tk.Toplevel):
     def show_rows(self, rows, key=None):
         if key is not None and key != tuple(self.relics):
             return                                  # prices for relics no longer in the trade
-        by_name = {r["relic"]: r for r in rows}
-        self.tree.delete(*self.tree.get_children())
+        self.by_name = {r["relic"]: r for r in rows}
+        self._draw()
+
+    def _draw(self):
+        """The list (if shown) and a label under each relic on screen (if on)."""
         threshold = self.app.cfg.get("threshold") or 0
+        hit = lambda r: bool(r and r["known"] and r["price"] is not None and r["price"] >= threshold)
+        self.tree.delete(*self.tree.get_children())
         self.tree._why = {}
         for i, (relic, ref) in enumerate(self.relics):
-            r = by_name.get(relic)
+            r = self.by_name.get(relic)
             name = f"{relic} {REF_SHORT[ref]}" if ref else relic
             if not r or not r["known"]:
                 self.tree.insert("", "end", iid=f"w{i}", values=(name, "…", "", "", "", "", ""))
                 continue
             ev = (r.get("ev_by") or {}).get(ref) if ref else r["ev_intact"]
             self.tree._why[f"w{i}"] = self.app._relic_why(r)
-            tag = ("hit",) if r["price"] is not None and r["price"] >= threshold else ()
-            self.tree.insert("", "end", iid=f"w{i}", tags=tag, values=(
+            self.tree.insert("", "end", iid=f"w{i}", tags=("hit",) if hit(r) else (), values=(
                 name, r["best"] or "-", star(r["price"], r["thin"]), star(ev, r["ev_thin"]),
                 (r.get("outlook") or ("",))[0],
                 core.pay_text(core.max_pay(r["price"], r["ev_intact"], r["ev_radiant"])), r["qty"] or ""))
+        placed = [f for f in self.found if f.get("box")] if self.v_tags.get() else []
+        while len(self.tags) < len(placed):
+            self.tags.append(RelicTag(self.app))
+        for tag, f in zip(self.tags, placed):
+            bx, by, bw, bh = f["box"]
+            x, y = to_tk_point(bx, by + bh + 3, self)       # just under the name
+            r = self.by_name.get(f["relic"])
+            tag.show(x, y, tag_text(r, f["ref"]), hit(r))
+        for tag in self.tags[len(placed):]:
+            tag.hide()
+
+    def hide_tags(self):
+        for tag in self.tags:
+            tag.hide()
 
     def close(self):
         self.stop_evt.set()
         self.fetch_stop.set()
         threading.Thread(target=self.reader.close, daemon=True).start()   # may wait up to a moment
+        for tag in self.tags:
+            tag.destroy()
+        self.tags = []
         try:
             self.app.cfg["watch_pos"] = f"+{self.winfo_x()}+{self.winfo_y()}"
             self.app.save_cfg()
