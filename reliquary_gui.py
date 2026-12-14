@@ -4582,7 +4582,8 @@ WATCH_HELP = ("Trade watch reads the relic names in one part of your screen - pi
               "slightly bigger area, or make sure the relic names are inside it.\n\n"
               "Each relic gets a label right under its name: best part and price, avg per crack (at the "
               "refinement shown, if it's readable), pay up to, and the outlook if there's one worth knowing. "
-              "Green = has a part worth your minimum. The labels ignore the mouse, so you can click through "
+              "Green = has a part worth your minimum. 'Neo ? · reading' means the code isn't read yet; it "
+              "takes another closer look. The labels ignore the mouse, so you can click through "
               "them. 'List here too' shows the same in this window.")
 REF_SHORT = {"Intact": "Int", "Exceptional": "Exc", "Flawless": "Flaw", "Radiant": "Rad"}
 
@@ -4749,12 +4750,16 @@ def round_rect(cv, x1, y1, x2, y2, r, **kw):
 
 class RelicTag(tk.Toplevel):
     """
-    One card floating right under a relic's name in the trade window:
-    [42.5p]  Octavia Prime BP   avg 5.1 · pay up to 5p   [Resurgence → Jan 7]
-    Green stripe + price pill = worth your minimum. Click-through, never takes focus.
+    One card floating just under a relic's name in the trade window, centred on it:
+        [42.5p] Octavia Prime BP
+        avg 5.1 · pay up to 5p  [Resurgence → Jan 7]
+    Green stripe + price pill = worth your minimum. Kept narrower than the gap to the next slot.
+    Click-through, never takes focus.
     """
 
-    PAD, H = 7, 24
+    PAD, LINE = 8, 19
+    F_PRICE, F_PART, F_DETAIL, F_CHIP = ("Segoe UI", 9, "bold"), ("Segoe UI Semibold", 9), ("Segoe UI", 8), \
+        ("Segoe UI", 8, "bold")
 
     def __init__(self, master):
         super().__init__(master)
@@ -4766,56 +4771,82 @@ class RelicTag(tk.Toplevel):
         except tk.TclError:
             pass                                      # not on Windows: square corners
         self.attributes("-alpha", 0.95)
-        self.cv = tk.Canvas(self, bg=CARD["key"], highlightthickness=0, borderwidth=0, height=self.H)
+        self.cv = tk.Canvas(self, bg=CARD["key"], highlightthickness=0, borderwidth=0)
         self.cv.pack()
         self.withdraw()
         self.update_idletasks()
         click_through(self)
-        self.shown, self.text, self.hit, self.drawn = False, "", False, None
+        self.shown, self.text, self.hit, self.drawn, self.size = False, "", False, None, (0, 0)
 
-    def _draw(self, parts, hit):
-        cv, h, x = self.cv, self.H, self.PAD + 4
+    def _text(self, x, y, s, color, font, max_w=None):
+        """Draw s at x (left), y (middle); cut to max_w with … if needed. -> width."""
+        cv = self.cv
+        i = cv.create_text(x, y, text=s, fill=color, font=font, anchor="w")
+        width = lambda: (lambda b: b[2] - b[0] if b else 0)(cv.bbox(i))
+        while max_w and width() > max_w and len(s) > 4:
+            s = s[:-2].rstrip() + "…"
+            cv.itemconfigure(i, text=s)
+        return width()
+
+    def _chip(self, x, y, s, colors, font):
+        i = self.cv.create_text(x + 6, y, text=s, fill=colors[1], font=font, anchor="w")
+        b = self.cv.bbox(i)
+        w = (b[2] - b[0]) if b else 0
+        bg = round_rect(self.cv, x, y - 8, x + w + 12, y + 8, 6, fill=colors[0], outline="")
+        self.cv.tag_lower(bg, i)
+        return w + 12
+
+    def _draw(self, parts, hit, max_w):
+        cv, P, L = self.cv, self.PAD + 4, self.LINE
         cv.delete("all")
-        mid = h // 2
-
-        def text(x, s, color, font):
-            i = cv.create_text(x, mid, text=s, fill=color, font=font, anchor="w")
-            b = cv.bbox(i)
-            return i, (b[2] - b[0]) if b else 0
-
-        def chip(x, s, colors, font):
-            i, w = text(x + 6, s, colors[1], font)
-            bg = round_rect(cv, x, 4, x + w + 12, h - 4, 6, fill=colors[0], outline="")
-            cv.tag_lower(bg, i)
-            return w + 12
-
+        inner = max_w - P - self.PAD
+        y, widths = 4 + L // 2, []
+        # line 1: price pill + part name
+        x = P
         if parts["price"]:
-            x += chip(x, parts["price"], CARD["pill_hit" if hit else "pill_miss"], ("Segoe UI", 9, "bold")) + 7
-        _, w = text(x, parts["part"], CARD["part"] if parts["price"] else CARD["dim"], ("Segoe UI Semibold", 9))
-        x += w
-        if parts["details"]:
-            x += 10
-            _, w = text(x, "  ·  ".join(parts["details"]), CARD["detail"], ("Segoe UI", 8))
-            x += w
-        if parts["outlook"]:
-            x += 9
-            t, kind = parts["outlook"]
-            x += chip(x, t, CARD["chips"].get(kind, CARD["pill_miss"]), ("Segoe UI", 8, "bold"))
-        width = x + self.PAD
-        card = round_rect(cv, 1, 1, width - 1, h - 1, 8, fill=CARD["bg"], outline=CARD["edge"])
-        stripe = cv.create_rectangle(3, 6, 6, h - 6, fill=CARD["hit" if hit else "miss"], outline="")
+            x += self._chip(x, y, parts["price"], CARD["pill_hit" if hit else "pill_miss"], self.F_PRICE) + 6
+        x += self._text(x, y, parts["part"], CARD["part"] if parts["price"] else CARD["dim"], self.F_PART,
+                        max_w=inner - (x - P))
+        widths.append(x)
+        # line 2: details, then the outlook chip (own line if it doesn't fit)
+        if parts["details"] or parts["outlook"]:
+            y += L
+            x = P
+            if parts["details"]:
+                x += self._text(x, y, "  ·  ".join(parts["details"]), CARD["detail"], self.F_DETAIL, max_w=inner)
+            if parts["outlook"]:
+                t, kind = parts["outlook"]
+                colors = CARD["chips"].get(kind, CARD["pill_miss"])
+                probe = self.cv.create_text(0, -50, text=t, font=self.F_CHIP, anchor="w")
+                b = self.cv.bbox(probe)
+                self.cv.delete(probe)
+                chip_w = ((b[2] - b[0]) if b else 0) + 12
+                if x > P and x + 8 + chip_w > P + inner:
+                    widths.append(x)
+                    y += L
+                    x = P
+                elif x > P:
+                    x += 8
+                x += self._chip(x, y, t, colors, self.F_CHIP)
+            widths.append(x)
+        width = int(min(max(widths) + self.PAD, max_w))
+        height = y + L // 2 + 4
+        card = round_rect(cv, 1, 1, width - 1, height - 1, 8, fill=CARD["bg"], outline=CARD["edge"])
+        stripe = cv.create_rectangle(3, 7, 6, height - 7, fill=CARD["hit" if hit else "miss"], outline="")
         cv.tag_lower(stripe)
         cv.tag_lower(card)
-        cv.config(width=width)
-        return width
+        cv.config(width=width, height=height)
+        return width, height
 
-    def show(self, x, y, parts, hit):
-        key = (repr(parts), hit)
+    def show(self, x, y, parts, hit, max_w=320):
+        """x: the centre of the name; y: just under it."""
+        key = (repr(parts), hit, max_w)
         if key != self.drawn:
-            self.width = self._draw(parts, hit)
+            self.size = self._draw(parts, hit, max_w)
             self.drawn = key
         self.text, self.hit = tag_text_from(parts), hit
-        self.geometry(f"{self.width}x{self.H}+{x}+{y}")
+        w, h = self.size
+        self.geometry(f"{w}x{h}+{int(x - w / 2)}+{int(y)}")
         if not self.shown:
             self.deiconify()
             self.attributes("-topmost", True)
@@ -4883,6 +4914,7 @@ class TradeWatch(tk.Toplevel):
         self.after(300, lambda: exclude_from_capture(self))
 
         self.found, self.relics, self.by_name, self.lines = [], [], {}, None
+        self.memory = []                             # slots read so far (core.read_trade)
         self.tags = []                               # RelicTag windows, reused
         self.reader = core.ScreenReader()
         self.stop_evt = threading.Event()
@@ -4907,7 +4939,11 @@ class TradeWatch(tk.Toplevel):
             if not area:
                 continue
             try:
-                lines = self.reader.read(*area)
+                d = self.app._data
+                if d:      # combine passes, re-read unread slots, remember slots (core.read_trade)
+                    got = core.read_trade(self.reader, area, d["contents"], self.memory)
+                else:
+                    got = (self.reader.read(*area), None)
             except core.OcrError as e:
                 self.app.q.put(("watch_error", str(e)))
                 wait = 5
@@ -4917,16 +4953,19 @@ class TradeWatch(tk.Toplevel):
                 self.app.q.put(("watch_error", str(e)))
                 wait = 5
                 continue
-            self.app.q.put(("watch_read", lines))
+            self.app.q.put(("watch_read", got))
 
     def on_error(self, text):
         self.lbl.config(text=f"Can't read the screen: {text}")
 
-    def on_read(self, lines):
-        if lines == self.lines:
+    def on_read(self, got):
+        """got: (lines, found) from core.read_trade, found None while the relic list isn't loaded."""
+        lines, found = got if isinstance(got, tuple) else (got, None)
+        if (lines, found) == self.lines:
             return
-        self.lines = lines
-        texts = [x if isinstance(x, str) else x.get("text", "") for x in lines]
+        self.lines = (lines, found)
+        texts = [x if isinstance(x, str) else x.get("text", "") for x in lines
+                 if isinstance(x, str) or not x.get("pass")]                # the first pass; the rest repeat it
         seen = "  ·  ".join(t for t in texts if t.strip())
         self.lbl_seen.config(text=f"Read: {seen[:300]}" if seen else "Read: (nothing - is the trade window "
                                                                        "inside the area?)")
@@ -4936,12 +4975,15 @@ class TradeWatch(tk.Toplevel):
             threading.Thread(target=self.app._preload, daemon=True).start()
             self.lines = None                      # look again once it's there
             return
-        self.found = core.trade_relics_on_screen(lines, d["contents"])
-        relics = [(f["relic"], f["ref"]) for f in self.found]
+        if found is None:
+            found = core.trade_relics_on_screen(lines, d["contents"])
+        self.found = found
+        relics = [(f["relic"], f["ref"]) for f in found]
         if relics != self.relics:
             self.relics = relics
             # what was read and what it became, so a wrong match can be traced (Open log)
-            logger.info("trade watch read %r -> %s", texts, ", ".join(f"{r} {f or ''}".strip() for r, f in relics)
+            logger.info("trade watch read %r -> %s", texts,
+                        ", ".join(f"{r or f['tier'] + ' ?'} {ref or ''}".strip() for f, (r, ref) in zip(found, relics))
                         or "no relics")
             self._price()
         self._draw()                               # labels follow the names if the window moved
@@ -4953,7 +4995,7 @@ class TradeWatch(tk.Toplevel):
         """Price the relics now on screen: saved prices at once, stale ones refreshed live (like Relic Lookup)."""
         self.fetch_stop.set()
         self.fetch_stop = stop = threading.Event()
-        names = list(dict.fromkeys(r for r, _ in self.relics))
+        names = list(dict.fromkeys(r for r, _ in self.relics if r))
         if not names:
             self.show_rows([])
             return
@@ -4983,9 +5025,11 @@ class TradeWatch(tk.Toplevel):
         hit = lambda r: bool(r and r["known"] and r["price"] is not None and r["price"] >= threshold)
         self.tree.delete(*self.tree.get_children())
         self.tree._why = {}
-        for i, (relic, ref) in enumerate(self.relics):
+        for i, f in enumerate(self.found):
+            relic, ref = f["relic"], f["ref"]
             r = self.by_name.get(relic)
-            name = f"{relic} {REF_SHORT[ref]}" if ref else relic
+            name = relic or f"{f['tier']} ?"
+            name = f"{name} {REF_SHORT[ref]}" if ref else name
             if not r or not r["known"]:
                 self.tree.insert("", "end", iid=f"w{i}", values=(name, "…", "", "", "", "", ""))
                 continue
@@ -4999,10 +5043,17 @@ class TradeWatch(tk.Toplevel):
         while len(self.tags) < len(placed):
             self.tags.append(RelicTag(self.app))
         for tag, f in zip(self.tags, placed):
-            bx, by, bw, bh = f["box"]
-            x, y = to_tk_point(bx, by + bh + 3, self)       # just under the name
-            r = self.by_name.get(f["relic"])
-            tag.show(x, y, tag_parts(r, f["ref"]), hit(r))
+            nx, ny, nw, nh = f.get("name_box") or f["box"]
+            cx = nx + nw / 2
+            # as wide as the gap to the next name on the same row allows (slots side by side), else roomy
+            gaps = [abs((o.get("name_box") or o["box"])[0] + (o.get("name_box") or o["box"])[2] / 2 - cx)
+                    for o in placed if o is not f and abs(o["box"][1] - f["box"][1]) < nh]
+            max_w = int(min(gaps) - 8) if gaps else 320
+            x, y = to_tk_point(cx, ny + nh + 2, self)           # centred just under the name
+            r = self.by_name.get(f["relic"]) if f["relic"] else None
+            parts = tag_parts(r, f["ref"]) if f["relic"] else \
+                {"price": None, "part": f"{f['tier']} ? · reading", "details": [], "outlook": None}
+            tag.show(x, y, parts, hit(r), max(120, max_w))
         for tag in self.tags[len(placed):]:
             tag.hide()
 
