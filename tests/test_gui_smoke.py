@@ -1984,3 +1984,12 @@ def test_prime_parts_have_column(gui, monkeypatch):
     vals = {app.parts.rows[i]["name"]: app.parts.rows[i] for i in app.parts.order}
     assert vals["Akstiletto Prime Barrel"]["have"] == 5 and vals["Ash Prime Systems Blueprint"]["have"] == ""
     assert "have" in cols
+
+
+def test_dialogs_stay_on_screen(gui, monkeypatch):
+    monkeypatch.setattr(gui, "work_area", lambda x, y, w=None: (0, 0, 1920, 1040))    # 1080p minus the taskbar
+    win = types.SimpleNamespace(update_idletasks=lambda: None, winfo_reqwidth=lambda: 1000,
+                                winfo_reqheight=lambda: 700)
+    assert gui.on_screen(win, 100, 100) == "+100+100"
+    assert gui.on_screen(win, 1500, 600) == "+910+300"          # pulled back so all of it shows
+    assert gui.on_screen(win, -50, -20) == "+0+0"
