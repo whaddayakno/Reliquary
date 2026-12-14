@@ -127,6 +127,8 @@ PART_COLS = [  # (id, heading, width, anchor, numeric)
 OUTLOOK_HELP = ("Outlook = what's coming for the price (hover over it for details):\n"
                 "   Resurgence → Jan 7 = Varzia sells it until then, which keeps the price down; it usually "
                 "picks up after\n"
+                "   ↓ new: ~9p in 2 wk = a prime released in the last 2 months. New primes fall fast (the last "
+                "release lost half in two weeks); hover for the 1-month and 2-month estimates\n"
                 "   ▼45% Dec 10 = fell to a new price that day and stayed there (an update made it easier to get). "
                 "The price shown is the one since then, not the old average\n"
                 "   ↑ high = well over its 30-day average: a good time to sell (these eased back ~7 times in 10)\n"

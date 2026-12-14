@@ -90,6 +90,10 @@ OUTLOOK and PRIME RESURGENCE (Prime Parts, My Relics, Relic Lookup)
   for the details:
     Resurgence -> Jan 7   Varzia sells it in Prime Resurgence until then, which keeps the price
                           down. Prices usually pick up once it leaves.
+    ↓ new: ~9p in 2 wk    Released in the last 2 months. New primes fall fast: Citrine, Steflos and
+                          Corufell Prime lost half in two weeks and ~70% by day 80. The estimate (and
+                          1- and 2-month ones on hover) follows that curve from today's price. Its price
+                          is the last 2 days' sales, since a 7-day average lags the fall.
     ▼45% Dec 10           Fell to a new price that day and stayed there (▲ = rose).
     ↑ high (+20%)         Well over its 30-day average: a good time to sell.
     ↓ falling (-15%)      Well under its 30-day average. Not a sign it'll bounce back.

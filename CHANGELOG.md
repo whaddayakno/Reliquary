@@ -10,6 +10,9 @@ The important changes to Reliquary, newest first. Small fixes and polish aren't 
 - **Outlook column** in Prime Parts, My Relics, Relic Lookup and what's inside a relic: Resurgence, a new
   price level, or high / falling against the 30-day average - hover for details. Only signals that held up
   when tested on 3 months of price history.
+- **New primes** (Kullervo, Rauta, Vitrica): Outlook estimates where the price is heading - "↓ new: ~9p in
+  2 wk", with 1- and 2-month figures on hover - from how the last release (Citrine, Steflos, Corufell)
+  fell. Their price is the last 2 days' sales, not a 7-day average that lags behind.
 - **Sudden price drops are priced right:** when a price falls to a new level and stays there (like many
   primes after the Dec 10 update), the price is the one since then instead of a 7-day average that still
   remembers the old one. Saved prices are checked again once to pick this up.
