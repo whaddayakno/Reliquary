@@ -124,19 +124,17 @@ PART_COLS = [  # (id, heading, width, anchor, numeric)
     ("vaulted", "Vaulted", 58, "center", False),
     ("age", "Checked", 72, "center", True),
 ]
-OUTLOOK_HELP = ("Outlook = what's coming for the price (hover over it for details):\n"
-                "   Resurgence → Jan 7 = Varzia sells it until then, which keeps the price down; it usually "
-                "picks up after\n"
-                "   ↓ new: ~9p in 2 wk = a prime released in the last 2 months. New primes fall fast (the last "
-                "release lost half in two weeks); hover for the 1-month and 2-month estimates\n"
-                "   ▼45% Dec 10 = fell to a new price that day and stayed there (an update made it easier to get). "
-                "The price shown is the one since then, not the old average\n"
-                "   ↑ high = well over its 30-day average: a good time to sell (these eased back ~7 times in 10)\n"
-                "   ↓ falling = well under its 30-day average. Not a sign it'll bounce: these were higher two "
-                "weeks later less than half the time\n"
-                "   Steady = near its 30-day average\n"
-                "Day-to-day moves can't be predicted: tested on 3 months of warframe.market history, nothing beat "
-                "'it stays about where it is'. Needs the Steady price (⚙ Settings).")
+OUTLOOK_HELP = ("Outlook = where the price is probably going. Hover over it for details.\n"
+                "   Resurgence → Jan 7 = in Prime Resurgence until then. Usually low while Varzia has it, "
+                "goes up after\n"
+                "   ↓ new: ~9p in 2 wk = released in the last 2 months. New primes drop fast, last release lost "
+                "about half in 2 weeks. Hover for the 1 and 2 month guesses\n"
+                "   ▼45% Dec 10 = dropped that day and stayed there. Price shown is since then, not the old avg\n"
+                "   ↑ high = well over its 30 day avg. These came back down 69% of the time\n"
+                "   ↓ falling = well under its 30 day avg. These were back up only 44% of the time\n"
+                "   Steady = close to its 30 day avg\n"
+                "Day to day moves can't be predicted. Tested on 3 months of warframe.market history and nothing "
+                "beat 'it stays about where it is'. Needs the Steady price (⚙ Settings).")
 PART_HELP = ("Price = Steady price: what it has been selling for lately (7-day average of completed sales)\n"
              "Trend = that average now vs two weeks ago (+12% = rising, -8% = falling)\n"
              f"{OUTLOOK_HELP}\n\n"

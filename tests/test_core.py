@@ -1328,7 +1328,7 @@ def test_shift_found_and_used_as_the_price():
     assert got["shift"]["pct"] == -46 and got["shift"]["day"] == core._iso_ts(days[-4]["datetime"])
     assert got["steady"] == 15                         # the price since the drop, not the 7-day average
     text, why, kind = core.outlook(got)
-    assert kind == "drop" and text.startswith("▼46% ") and "new price" in why
+    assert kind == "drop" and text.startswith("▼46% ") and "stayed there" in why
 
 
 def test_no_shift_for_one_odd_day_or_a_slow_slide():
@@ -1343,9 +1343,9 @@ def test_outlook_labels():
     assert core.outlook({"steady": 20})[2] == ""                                     # no 30-day average
     assert core.outlook({"steady": 20, "month_avg": 20.5})[0] == "Steady"
     text, why, kind = core.outlook({"steady": 16, "month_avg": 20})
-    assert (text, kind) == ("↓ falling (-20%)", "falling") and "Don't count on a bounce" in why
+    assert (text, kind) == ("↓ falling (-20%)", "falling") and "back up 2 weeks later only 44%" in why
     text, why, kind = core.outlook({"steady": 26, "month_avg": 20})
-    assert (text, kind) == ("↑ high (+30%)", "high") and "good time to sell" in why
+    assert (text, kind) == ("↑ high (+30%)", "high") and "came back down within 2 weeks 69%" in why
     assert core.outlook({"steady": 16, "month_avg": 20}, core.RESURGENCE)[2] == "resurgence"
 
 
@@ -1409,7 +1409,7 @@ def test_new_prime_priced_from_latest_days_with_a_falling_outlook():
     assert got["steady"] == 14.5 and got["shift"] is None      # last 2 days, not 18.6
     text, why, kind = core.outlook(got)
     assert kind == "new" and text == f"↓ new: ~{round(core.new_prime_estimate(14.5, 5, 14))}p in 2 wk"
-    assert "released" in why and "in a month" in why
+    assert "Released" in why and "in a month" in why
     # the curve: half gone by day 14, and estimates scale from where the part is now
     assert core.new_prime_curve(14) == 0.49 and core.new_prime_curve(200) == 0.28
     assert round(core.new_prime_estimate(14.5, 5, 25), 1) == round(14.5 * 0.45 / 0.76, 1)

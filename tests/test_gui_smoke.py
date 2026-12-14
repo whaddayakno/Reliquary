@@ -1613,7 +1613,7 @@ def test_outlook_and_resurgence_in_my_relics_lookup_and_parts(gui, web):
     assert app.mine._tip is not None and app.mine._tip_key == ("Axi A1", "outlook")
     app._outlook_tip(app.mine, types.SimpleNamespace(x="price", y="Axi A1", x_root=0, y_root=0))
     assert app.mine._tip is None
-    assert app.mine._why["Axi A1"].startswith("Ash Prime Systems Blueprint: Varzia sells")
+    assert app.mine._why["Axi A1"].startswith("Ash Prime Systems Blueprint: In Prime Resurgence")
     # the parts inside show each part's own outlook
     app.v_show_inside.set(True)
     app._toggle_pane("mine_inside", app.mine_pw, app.mine_bot, True, app._fill_contents)

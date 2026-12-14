@@ -86,21 +86,21 @@ PRIME PARTS tab
   that still remembers the old price.
 
 OUTLOOK and PRIME RESURGENCE (Prime Parts, My Relics, Relic Lookup)
-  Outlook says what's coming for a price - for a relic, for its most valuable part. Hover over it
-  for the details:
-    Resurgence -> Jan 7   Varzia sells it in Prime Resurgence until then, which keeps the price
-                          down. Prices usually pick up once it leaves.
-    ↓ new: ~9p in 2 wk    Released in the last 2 months. New primes fall fast: Citrine, Steflos and
-                          Corufell Prime lost half in two weeks and ~70% by day 80. The estimate (and
-                          1- and 2-month ones on hover) follows that curve from today's price. Its price
-                          is the last 2 days' sales, since a 7-day average lags the fall.
-    ▼45% Dec 10           Fell to a new price that day and stayed there (▲ = rose).
-    ↑ high (+20%)         Well over its 30-day average: a good time to sell.
-    ↓ falling (-15%)      Well under its 30-day average. Not a sign it'll bounce back.
-    Steady                Near its 30-day average.
-  Day-to-day prices can't be predicted - tested on 3 months of warframe.market history, nothing
-  beat "it stays about where it is" - so Outlook only flags what has a track record.
-  It needs the Steady price (the default).
+  Outlook = where the price is probably going. For a relic it's the most valuable part's.
+  Hover over it for details.
+    Resurgence -> Jan 7   In Prime Resurgence until then. Usually low while Varzia has it,
+                          goes up after.
+    ↓ new: ~9p in 2 wk    Released in the last 2 months. New primes drop fast. Last release
+                          (Citrine, Steflos, Corufell) lost about half in 2 weeks and ~70% by
+                          day 80. The guess follows that from today's price. Price for these is
+                          the last 2 days of sales, since the 7 day avg lags behind.
+    ▼45% Dec 10           Dropped that day and stayed there (▲ = went up). Price shown is since then.
+    ↑ high (+20%)         Well over its 30 day avg. These came back down 69% of the time.
+    ↓ falling (-15%)      Well under its 30 day avg. These were back up only 44% of the time.
+    Steady                Close to its 30 day avg.
+  Day to day moves can't be predicted. Tested on 3 months of warframe.market history and nothing
+  beat "it stays about where it is", so Outlook only shows what held up.
+  Needs the Steady price (the default).
   Relics Varzia sells right now show "Resurgence to <date>" in the Vaulted column.
 
 MY RELICS tab
