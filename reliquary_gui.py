@@ -4707,44 +4707,115 @@ def short_part(name):
     return (name or "").replace(" Neuroptics", " Neuro").replace(" Blueprint", " BP")
 
 
-def tag_text(r, ref):
-    """What goes under a relic in the trade window: best part + price, avg / crack, pay up to, outlook."""
+def tag_parts(r, ref):
+    """What goes under a relic in the trade window, in pieces for the card: {"price", "part", "details",
+    "outlook" (text, kind) or None}. price is None while it's still being checked."""
     if not r or not r["known"]:
-        return "checking…"
+        return {"price": None, "part": "checking…", "details": [], "outlook": None}
     if not r["best"]:
-        return "no price yet"
+        return {"price": None, "part": "no price yet", "details": [], "outlook": None}
     ev = (r.get("ev_by") or {}).get(ref) if ref else r["ev_intact"]
-    bits = [f"{short_part(r['best'])} {star(r['price'], r['thin'])}p"]
+    details = []
     if ev is not None:
-        bits.append(f"avg {star(ev, r['ev_thin'])}" + (f" {REF_SHORT[ref].lower()}" if ref else ""))
+        details.append(f"avg {star(ev, r['ev_thin'])}" + (f" {REF_SHORT[ref].lower()}" if ref else ""))
     pay = core.max_pay(r["price"], r["ev_intact"], r["ev_radiant"])
     if pay is not None:
-        bits.append(f"pay up to {core.pay_text(pay).split(' (')[0]}")
+        details.append(f"pay up to {core.pay_text(pay).split(' (')[0]}")
     text, _, kind = r.get("outlook") or ("", "", "")
-    if text and kind != "steady":
-        bits.append(text)
-    return "  ·  ".join(bits)
+    return {"price": f"{star(r['price'], r['thin'])}p", "part": short_part(r["best"]), "details": details,
+            "outlook": (text, kind) if text and kind != "steady" else None}
+
+
+def tag_text(r, ref):
+    """The card as one line of text (logs, tests)."""
+    return tag_text_from(tag_parts(r, ref))
+
+
+CARD = {"key": "#010203",               # see-through: the rounded corners
+        "bg": "#15181f", "edge": "#343a46", "part": "#f2f2f2", "detail": "#9aa3b2", "dim": "#7d8594",
+        "hit": "#46c46a", "miss": "#5b6270",
+        "pill_hit": ("#1f6b35", "#ffffff"), "pill_miss": ("#2c313c", "#e6e6e6"),
+        "chips": {"resurgence": ("#5c4512", "#ffd27a"), "new": ("#5c4512", "#ffd27a"),
+                  "drop": ("#5a1f22", "#ff9a9a"), "falling": ("#5a1f22", "#ff9a9a"),
+                  "jump": ("#1d3f63", "#94ccff"), "high": ("#1d3f63", "#94ccff")}}
+
+
+def round_rect(cv, x1, y1, x2, y2, r, **kw):
+    """A rounded rectangle on a canvas (a smoothed polygon)."""
+    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2, x1, y2,
+           x1, y2 - r, x1, y1 + r, x1, y1]
+    return cv.create_polygon(pts, smooth=True, **kw)
 
 
 class RelicTag(tk.Toplevel):
-    """One label floating right under a relic's name in the trade window. Click-through, never takes focus."""
+    """
+    One card floating right under a relic's name in the trade window:
+    [42.5p]  Octavia Prime BP   avg 5.1 · pay up to 5p   [Resurgence → Jan 7]
+    Green stripe + price pill = worth your minimum. Click-through, never takes focus.
+    """
+
+    PAD, H = 7, 24
 
     def __init__(self, master):
         super().__init__(master)
         self.overrideredirect(True)
         self.attributes("-topmost", True)
-        self.attributes("-alpha", 0.92)
-        self.lbl = tk.Label(self, text="", font=("Segoe UI", 9, "bold"), bg="#101318", fg="#e6e6e6",
-                            padx=6, pady=2, borderwidth=1, relief="solid")
-        self.lbl.pack()
+        self.configure(bg=CARD["key"])
+        try:
+            self.attributes("-transparentcolor", CARD["key"])
+        except tk.TclError:
+            pass                                      # not on Windows: square corners
+        self.attributes("-alpha", 0.95)
+        self.cv = tk.Canvas(self, bg=CARD["key"], highlightthickness=0, borderwidth=0, height=self.H)
+        self.cv.pack()
         self.withdraw()
         self.update_idletasks()
         click_through(self)
-        self.shown = False
+        self.shown, self.text, self.hit, self.drawn = False, "", False, None
 
-    def show(self, x, y, text, hit):
-        self.lbl.config(text=text, fg="#5fd068" if hit else "#e6e6e6")
-        self.geometry(f"+{x}+{y}")
+    def _draw(self, parts, hit):
+        cv, h, x = self.cv, self.H, self.PAD + 4
+        cv.delete("all")
+        mid = h // 2
+
+        def text(x, s, color, font):
+            i = cv.create_text(x, mid, text=s, fill=color, font=font, anchor="w")
+            b = cv.bbox(i)
+            return i, (b[2] - b[0]) if b else 0
+
+        def chip(x, s, colors, font):
+            i, w = text(x + 6, s, colors[1], font)
+            bg = round_rect(cv, x, 4, x + w + 12, h - 4, 6, fill=colors[0], outline="")
+            cv.tag_lower(bg, i)
+            return w + 12
+
+        if parts["price"]:
+            x += chip(x, parts["price"], CARD["pill_hit" if hit else "pill_miss"], ("Segoe UI", 9, "bold")) + 7
+        _, w = text(x, parts["part"], CARD["part"] if parts["price"] else CARD["dim"], ("Segoe UI Semibold", 9))
+        x += w
+        if parts["details"]:
+            x += 10
+            _, w = text(x, "  ·  ".join(parts["details"]), CARD["detail"], ("Segoe UI", 8))
+            x += w
+        if parts["outlook"]:
+            x += 9
+            t, kind = parts["outlook"]
+            x += chip(x, t, CARD["chips"].get(kind, CARD["pill_miss"]), ("Segoe UI", 8, "bold"))
+        width = x + self.PAD
+        card = round_rect(cv, 1, 1, width - 1, h - 1, 8, fill=CARD["bg"], outline=CARD["edge"])
+        stripe = cv.create_rectangle(3, 6, 6, h - 6, fill=CARD["hit" if hit else "miss"], outline="")
+        cv.tag_lower(stripe)
+        cv.tag_lower(card)
+        cv.config(width=width)
+        return width
+
+    def show(self, x, y, parts, hit):
+        key = (repr(parts), hit)
+        if key != self.drawn:
+            self.width = self._draw(parts, hit)
+            self.drawn = key
+        self.text, self.hit = tag_text_from(parts), hit
+        self.geometry(f"{self.width}x{self.H}+{x}+{y}")
         if not self.shown:
             self.deiconify()
             self.attributes("-topmost", True)
@@ -4754,6 +4825,13 @@ class RelicTag(tk.Toplevel):
         if self.shown:
             self.withdraw()
             self.shown = False
+
+
+def tag_text_from(parts):
+    bits = [f"{parts['part']} {parts['price']}" if parts["price"] else parts["part"]] + parts["details"]
+    if parts["outlook"]:
+        bits.append(parts["outlook"][0])
+    return "  ·  ".join(bits)
 
 
 class TradeWatch(tk.Toplevel):
@@ -4924,7 +5002,7 @@ class TradeWatch(tk.Toplevel):
             bx, by, bw, bh = f["box"]
             x, y = to_tk_point(bx, by + bh + 3, self)       # just under the name
             r = self.by_name.get(f["relic"])
-            tag.show(x, y, tag_text(r, f["ref"]), hit(r))
+            tag.show(x, y, tag_parts(r, f["ref"]), hit(r))
         for tag in self.tags[len(placed):]:
             tag.hide()
 

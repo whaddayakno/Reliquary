@@ -1746,7 +1746,8 @@ def test_trade_watch_labels_go_under_each_relic(gui, monkeypatch):
     monkeypatch.setattr(gui, "WATCH_SECS", 0.05)
     monkeypatch.setattr(gui.sys, "platform", "win32")
     placed = {}
-    monkeypatch.setattr(gui.RelicTag, "geometry", lambda self, g: placed.__setitem__(id(self), g), raising=False)
+    monkeypatch.setattr(gui.RelicTag, "geometry",
+                        lambda self, g: placed.__setitem__(id(self), "+" + g.split("+", 1)[1]), raising=False)
     app = gui.App()
     app._preload()
     run_queue(app)
@@ -1754,7 +1755,7 @@ def test_trade_watch_labels_go_under_each_relic(gui, monkeypatch):
     app.start_trade_watch()
     tw = app.trade_watch
     end = time.time() + 5
-    texts = lambda: [t.lbl.cget("text") for t in tw.tags if t.shown]
+    texts = lambda: [t.text for t in tw.tags if t.shown]
     while not (len(texts()) == 2 and "Ash Prime Systems BP" in texts()[0]) and time.time() < end:
         time.sleep(0.02)
         run_queue(app)
@@ -1762,7 +1763,7 @@ def test_trade_watch_labels_go_under_each_relic(gui, monkeypatch):
     a1, g1 = texts()
     assert a1.startswith("Ash Prime Systems BP 50p") and " rad" in a1 and "pay up to" in a1
     assert g1.startswith("Akstiletto Prime Barrel 42p")
-    assert tw.tags[0].lbl.cget("fg") == "#5fd068"         # worth the minimum (40): green
+    assert tw.tags[0].hit                                 # 50p, over the minimum (40): green
 
     tw.v_tags.set(False)                                  # labels off: hidden, the rest keeps going
     tw._apply_options()
