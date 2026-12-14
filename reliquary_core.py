@@ -2180,7 +2180,7 @@ def _ocr_line(line, x0, y0, scale):
     return {"text": str(line.get("text") or " ".join(w[0] for w in words)), "words": words}
 
 
-_OCR_TIERS = ["LITH", "MESO", "NEO", "AXI"]
+_OCR_TIERS = ["LITH", "MESO", "NEO", "AXI"]   # plus any other era in the relic list (Vanguard...)
 _OCR_REFS = ["INTACT", "EXCEPTIONAL", "FLAWLESS", "RADIANT"]
 _AS_LETTER = str.maketrans("0158267", "OISBZGT")
 _AS_DIGIT = str.maketrans("OQDILJSBZGT", "00011158267")
@@ -2193,32 +2193,34 @@ def _close(word, choices, cutoff):
 
 
 def _ocr_codes(token):
-    """Relic codes an OCR'd token could be: '05' -> O5, 'AI' -> A1, 'N25RELIC' -> N25 (1 or 2 letters)."""
-    token = re.sub(r"RELIC.*$", "", token.upper())
-    token = re.sub(r"[^A-Z0-9]", "", token)
+    """Relic codes an OCR'd token could be: '05' -> O5, 'AI' -> A1, 'N25RELIC' -> N25, 'l1' -> I1 then L1
+    (1 or 2 letters). Case matters only for 'l', which OCR mostly writes for a capital I."""
+    token = re.sub(r"[^A-Za-z0-9]", "", re.sub(r"(?i)RELIC.*$", "", token))
+    spellings = [token.replace("l", "I").upper(), token.upper()] if "l" in token else [token.upper()]
     out = []
-    # the whole token first (A10, not A1 + a stray 0), then the longest
-    for letters, digits in sorted(((a, b) for a in (1, 2) for b in (1, 2) if a + b <= len(token)),
-                                  key=lambda ab: (ab[0] + ab[1] != len(token), -(ab[0] + ab[1]))):
-        head, tail = token[:letters], token[letters:letters + digits]
-        code = head.translate(_AS_LETTER) + tail.translate(_AS_DIGIT)
-        if re.fullmatch(r"[A-Z]{1,2}\d{1,2}", code) and code not in out:
-            out.append(code)
+    for tok in spellings:
+        # the whole token first (A10, not A1 + a stray 0), then the longest
+        for letters, digits in sorted(((a, b) for a in (1, 2) for b in (1, 2) if a + b <= len(tok)),
+                                      key=lambda ab: (ab[0] + ab[1] != len(tok), -(ab[0] + ab[1]))):
+            head, tail = tok[:letters], tok[letters:letters + digits]
+            code = head.translate(_AS_LETTER) + tail.translate(_AS_DIGIT)
+            if re.fullmatch(r"[A-Z]{1,2}\d{1,2}", code) and code not in out:
+                out.append(code)
     return out
 
 
 def _ocr_tokens(lines):
-    """[(TOKEN, box or None)]: the words of OCR'd lines (strings, or ScreenReader lines with word boxes), split
+    """[(token, box or None)]: the words of OCR'd lines (strings, or ScreenReader lines with word boxes), split
     the way the parser wants ('[RADIANT]' -> RADIANT), each piece keeping its word's box."""
     out = []
     for line in lines:
         if isinstance(line, str):
-            out += [(t, None) for t in re.findall(r"[A-Za-z0-9]+", line.upper())]
+            out += [(t, None) for t in re.findall(r"[A-Za-z0-9]+", line)]
             continue
         words = line.get("words") or [(w, None) for w in (line.get("text") or "").split()]
         for w in words:
             box = tuple(w[1:5]) if len(w) == 5 else None
-            out += [(t, box) for t in re.findall(r"[A-Za-z0-9]+", str(w[0]).upper())]
+            out += [(t, box) for t in re.findall(r"[A-Za-z0-9]+", str(w[0]))]
     return out
 
 
@@ -2240,24 +2242,32 @@ def trade_relics_on_screen(lines, known, limit=6):
     'NEO N25 RELIC [RADIANT]', 'AXIA1RELIC'.
     """
     known_up = {k.upper(): k for k in known}
+    tiers = sorted(set(_OCR_TIERS) | {k.split()[0].upper() for k in known if " " in k}, key=len, reverse=True)
     toks = _ocr_tokens(lines)
-    words = [t for t, _ in toks]
+    orig = [t for t, _ in toks]                                   # as read ('l' vs 'I' matters for codes)
+    words = [t.upper() for t in orig]
     found = []
     i = 0
     while i < len(words):
         w, hit = words[i], None
-        tier = _close(w, _OCR_TIERS, 0.6) if 2 <= len(w) <= 8 else None
-        glued = re.match(r"(LITH|MESO|NEO|AXI)(.+)", w)          # "AXIA1" / "AXIA1RELIC": no space read
+        tier = _close(w, tiers, 0.6) if 2 <= len(w) <= 9 else None
+        glued = re.match(f"({'|'.join(tiers)})(.+)", w)            # "AXIA1" / "AXIA1RELIC": no space read
         tries = []
         if tier and i + 1 < len(words):
-            tries.append((tier, words[i + 1], 2))
+            tries.append((tier, orig[i + 1], 2))
         if glued:
-            tries.append((glued.group(1), glued.group(2), 1))
+            tries.append((glued.group(1), orig[i][len(glued.group(1)):], 1))
         for t, tok, used in tries:
-            for code in _ocr_codes(tok):
+            # the code split in two by OCR ("C1 5", "C 15"): only codes that need the second piece, so
+            # "Axi A1 x3" stays A1. Tried first: "C1 5" is C15, not C1.
+            nxt = orig[i + used] if i + used < len(words) else ""
+            joined = []
+            if 1 <= len(nxt) <= 2 and not _close(nxt, ["RELIC"], 0.6):
+                joined = [c for c in _ocr_codes(tok + nxt) if c not in _ocr_codes(tok)]
+            for code, n in [(c, used + 1) for c in joined] + [(c, used) for c in _ocr_codes(tok)]:
                 name = known_up.get(f"{t} {code}")
                 if name:
-                    hit = (name, used)
+                    hit = (name, n)
                     break
             if hit:
                 break
@@ -2271,11 +2281,12 @@ def trade_relics_on_screen(lines, known, limit=6):
         i += used
         ref = None
         for w2, b in toks[i:i + 3]:                               # "RELIC [RADIANT]" right after it
+            w2 = w2.upper()
             r = _close(w2, _OCR_REFS, 0.75) if len(w2) >= 5 else None
             if r:
                 ref = r.capitalize()
                 break
-            if _close(w2, _OCR_TIERS, 0.6):
+            if _close(w2, tiers, 0.6):
                 break
         if len(found) < limit and not any(f["relic"] == relic and f["ref"] == ref for f in found):
             found.append({"relic": relic, "ref": ref, "box": box})
