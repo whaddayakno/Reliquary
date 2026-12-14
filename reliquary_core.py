@@ -38,6 +38,7 @@ Owned relics (which of YOUR relics contain a part worth >= threshold):
 """
 import argparse
 import csv
+import http.client
 import json
 import logging
 import logging.handlers
@@ -66,8 +67,8 @@ WORKERS = 3     # requests in flight at once, so network latency doesn't eat int
 class RateLimiter:
     """Hands out request slots at most every `interval` seconds, across all threads."""
 
-    def __init__(self, interval):
-        self.interval = interval
+    def __init__(self, interval=None):
+        self.interval = interval                     # None: DELAY as it is now
         self._next = 0.0
         self._lock = threading.Lock()
 
@@ -76,7 +77,7 @@ class RateLimiter:
         with self._lock:
             now = time.monotonic()
             slot = max(now, self._next)
-            self._next = slot + self.interval
+            self._next = slot + (DELAY if self.interval is None else self.interval)
         if slot > now:
             time.sleep(slot - now)
         return slot
@@ -136,6 +137,14 @@ class Stopped(Exception):
 
 # ---------- HTTP ----------
 
+def _retry_after(e, default):
+    """Seconds a 429 / 503 asks us to wait (Retry-After), within reason; else default."""
+    try:
+        return min(10.0, max(float(e.headers.get("Retry-After")), default))   # capped: Stop has to wait it out
+    except (AttributeError, TypeError, ValueError):
+        return default
+
+
 def http_json(url, headers=None, retries=5, timeout=30):
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": UA, **(headers or {})})
     backoff = 2
@@ -145,8 +154,9 @@ def http_json(url, headers=None, retries=5, timeout=30):
                 return json.load(r)
         except urllib.error.HTTPError as e:
             if e.code == 429 or e.code >= 500:
-                logger.warning("HTTP %s from %s - retrying in %ss", e.code, url, backoff)
-                time.sleep(backoff)
+                wait_s = _retry_after(e, backoff)
+                logger.warning("HTTP %s from %s - retrying in %ss", e.code, url, wait_s)
+                time.sleep(wait_s)
                 backoff *= 2
                 continue
             if e.code == 404:
@@ -154,7 +164,8 @@ def http_json(url, headers=None, retries=5, timeout=30):
                 return None
             logger.error("HTTP %s from %s", e.code, url)
             raise
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, ValueError) as e:
+            # ValueError: a page that isn't JSON (an error page from a proxy / Cloudflare); HTTPException: cut off
             logger.warning("Network error for %s: %s - retrying in %ss", url, e, backoff)
             time.sleep(backoff)
             backoff *= 2
@@ -247,12 +258,13 @@ def load_resurgence(now=None):
         _resurgence = saved
         return saved
     try:
-        reply = http_json(RESURGENCE_URL, retries=2, timeout=15) or {}
+        reply = http_json(RESURGENCE_URL, retries=1, timeout=15)
+        if not isinstance(reply, dict) or not reply.get("expiry"):   # no answer / an error object: keep the saved list
+            raise OSError("no usable reply")
         refs = sorted({_projection_ref(i.get("uniqueName") or "") for i in reply.get("inventory") or []
                        if "/Projections/" in (i.get("uniqueName") or "")})
         data = {"refs": refs, "until": _iso_ts(reply.get("expiry")) or None, "fetched": now}
-        if reply:
-            _write_json(RESURGENCE_FILE, data)
+        _write_json(RESURGENCE_FILE, data)
     except Exception as e:  # noqa: BLE001 - a missing Resurgence list must never stop a search
         logger.info("Resurgence list unavailable: %s", e)
         data = saved
@@ -712,14 +724,18 @@ def decide(entry, metric, threshold, week_margin, month_margin, reuse_secs, now)
     return "fetch"
 
 
+_LIMITER = RateLimiter()   # one for the whole app: a search and Trade watch pricing at once share the limit
+
+
 def _fetch_many(items, request, handle, save, progress=None, stop=None):
     """
     request(item) for every item, a few in flight at once but never more than one starting every DELAY
-    seconds (warframe.market's limit). handle(item, reply) runs on this thread for each reply; save() runs
-    every 50 replies and at the end - also when stopped, so nothing already fetched is lost.
+    seconds (warframe.market's limit, shared by every fetch running). handle(item, reply) runs on this thread
+    for each reply; save() runs every 50 replies and at the end - also when stopped, so nothing already fetched
+    is lost. An item whose request fails is skipped (its saved price stays), not the whole batch.
     """
     progress = progress or (lambda d, t: None)
-    limiter = RateLimiter(DELAY)
+    limiter = _LIMITER
     stopped = lambda: stop is not None and stop.is_set()
 
     def one(item):
@@ -728,7 +744,11 @@ def _fetch_many(items, request, handle, save, progress=None, stop=None):
         limiter.wait()
         if stopped():
             return item, None
-        return item, request(item)
+        try:
+            return item, request(item)
+        except Exception as e:  # noqa: BLE001 - a 403 / junk reply for one item mustn't stop the rest
+            logger.warning("request for %s failed: %s", item.get("slug", item) if isinstance(item, dict) else item, e)
+            return item, None
 
     done = 0
     pool = ThreadPoolExecutor(max_workers=WORKERS)
@@ -739,7 +759,11 @@ def _fetch_many(items, request, handle, save, progress=None, stop=None):
             for f in finished:
                 item, reply = f.result()
                 if reply:
-                    handle(item, reply)
+                    try:
+                        handle(item, reply)
+                    except Exception as e:  # noqa: BLE001 - a reply in a shape we don't know: skip that item
+                        logger.warning("odd reply for %s: %s", item.get("slug", item) if isinstance(item, dict)
+                                       else item, e)
                 done += 1
                 progress(done, len(items))
                 if done % 50 == 0:
@@ -2151,27 +2175,47 @@ class OcrError(RuntimeError):
 
 
 class ScreenReader:
-    """Reads the text in a part of the screen. One helper process, started on first use; close() ends it."""
+    """Reads the text in a part of the screen. One helper process, started on first use; close() ends it for
+    good: a read after that raises OcrError instead of starting a new helper nobody would close."""
 
     def __init__(self):
         self.proc = None
+        self.closed = False
         self.lock = threading.Lock()
 
     def _start(self):
         import base64
         import subprocess
         enc = base64.b64encode(OCR_PS1.encode("utf-16-le")).decode()
-        self.proc = subprocess.Popen(
+        proc = subprocess.Popen(
             ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
             encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        first = self._reply()
+        self.proc = proc
+        if self.closed:                         # Stop pressed while it was starting: close() missed this one
+            self._end(proc)
+            raise OcrError("stopped")
+        try:
+            first = self._reply(proc)
+        except OcrError:
+            self._end(proc)
+            self.proc = None
+            raise
         if not first.get("ready"):
-            self.close()
+            self._end(proc)                     # (not close(): the next look may try again)
+            self.proc = None
             raise OcrError(first.get("error") or "Windows text recognition didn't start")
 
-    def _reply(self):
-        line = self.proc.stdout.readline()
+    @staticmethod
+    def _end(proc):
+        try:
+            proc.kill()
+        except (OSError, AttributeError):
+            pass
+
+    @staticmethod
+    def _reply(proc):
+        line = proc.stdout.readline()
         if not line:
             raise OcrError("Windows text recognition stopped")
         try:
@@ -2185,20 +2229,26 @@ class ScreenReader:
         each word's box in screen pixels (so a label can go right under it).
         """
         with self.lock:
+            if self.closed:
+                raise OcrError("stopped")
             if self.proc is None or self.proc.poll() is not None:
                 self._start()
+            proc = self.proc                    # close() may clear self.proc while this waits for the reply
+            if proc is None:
+                raise OcrError("stopped")
             try:
-                self.proc.stdin.write(f"{int(x)} {int(y)} {max(1, int(w))} {max(1, int(h))} {passes}\n")
-                self.proc.stdin.flush()
-            except OSError as e:
+                proc.stdin.write(f"{int(x)} {int(y)} {max(1, int(w))} {max(1, int(h))} {passes}\n")
+                proc.stdin.flush()
+            except (OSError, ValueError) as e:
                 self.proc = None
                 raise OcrError(f"Windows text recognition stopped: {e}") from None
-            reply = self._reply()
+            reply = self._reply(proc)
         if reply.get("error"):
             raise OcrError(reply["error"])
         return [_ocr_line(line, x, y) for line in _as_list(reply.get("lines"))]
 
     def close(self):
+        self.closed = True
         p, self.proc = self.proc, None
         if p and p.poll() is None:
             try:
@@ -2397,6 +2447,8 @@ def trade_relics_on_screen(lines, known, limit=6):
 
 SLOT_PASSES = "4x3i,5x3i,3x2p,4x3p"   # one name, stretched: reads codes the whole-area passes lose ('K7')
 SLOT_FORGET = 3                         # reads in a row a remembered slot can be missing before it's dropped
+SLOT_TRIES = 3                          # close reads of a slot that never gets read, before slowing down...
+SLOT_EVERY = 5                          # ...to one every 5 looks (each close read is 4 more OCR passes)
 
 
 def read_trade(reader, area, known, memory, limit=6):
@@ -2415,7 +2467,8 @@ def read_trade(reader, area, known, memory, limit=6):
         m = next((m for m in memory if m["tier"] == f["tier"] and _same_slot(m["box"], f["box"])), None)
         if f["relic"] is None and m and m["relic"]:
             f["relic"], f["ref"] = m["relic"], f["ref"] or m["ref"]
-        if f["relic"] is None:
+        looks = (m or {}).get("unread", 0)          # looks in a row this slot's code hasn't been made out
+        if f["relic"] is None and (looks < SLOT_TRIES or looks % SLOT_EVERY == 0):
             bx, by, bw, bh = f["box"]
             try:
                 got = trade_relics_on_screen(reader.read(bx - bh, by - bh * 0.6, bw + bh * 8, bh * 2.2,
@@ -2428,7 +2481,8 @@ def read_trade(reader, area, known, memory, limit=6):
         if m is None:
             m = {"tier": f["tier"]}
             memory.append(m)
-        m.update(box=f["box"], miss=0, relic=f["relic"] or m.get("relic"), ref=f["ref"] or m.get("ref"))
+        m.update(box=f["box"], miss=0, relic=f["relic"] or m.get("relic"), ref=f["ref"] or m.get("ref"),
+                 unread=looks + 1 if f["relic"] is None and not m.get("relic") else 0)
         seen.add(id(m))
     for m in list(memory):
         if id(m) not in seen:

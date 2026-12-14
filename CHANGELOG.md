@@ -6,7 +6,9 @@ The important changes to Reliquary, newest first. Small fixes and polish aren't 
 - **Trade watch:** prices the relics the other player puts in a trade, read off your screen with Windows'
   own text recognition, up to 6 at a time, before you accept. A label shows right under each relic's name:
   best part and price, avg per crack, pay up to, outlook. Pick the area once (remembered); it only runs
-  while you have it on.
+  while you have it on. The top line adds up the trade: "6 relics · pay up to 28p total · 2 over your min".
+  A saved price a day or more old shows its age on the card ("49p · 3d"). Reads every 3 s once the area
+  has had no relics for a while, and a slot it can't make out gets a close look less often.
 - **Prime Resurgence:** relics Varzia sells right now show "Resurgence to Jan 7" instead of just vaulted.
 - **Outlook column** in Prime Parts, My Relics, Relic Lookup and what's inside a relic: Resurgence, a
   price drop that stuck, or high / falling vs the 30 day avg. Hover for details. Only shows what held up
@@ -18,7 +20,10 @@ The important changes to Reliquary, newest first. Small fixes and polish aren't 
   the Dec 10 update), the price is the one since then, not a 7 day avg still mixing in the old one. Saved
   prices get checked again once to pick this up.
 - My Relics: searching a part or frame (octavia) lists every relic you own with it, whatever it's worth,
-  and a Matches column shows which part.
+  and a Matches column shows which part. Export CSV includes it.
+- Fixes: Resurgence no longer drops off when the Varzia list can't be fetched. One bad reply from
+  warframe.market no longer stops a whole price check. After an update, the old exe is kept for a minute
+  in case the new one won't start.
 
 ## 2.40 (2026-12-08)
 - **My tools opens websites too:** "Add a website…" (a market profile, a wiki page...) - it opens in your
