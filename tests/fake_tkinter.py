@@ -133,6 +133,12 @@ class Canvas(_W):
     def create_oval(self, *c, **k):
         return self._add("oval", c, k)
 
+    def create_polygon(self, *c, **k):
+        return self._add("polygon", c, k)
+
+    def tag_lower(self, *a):
+        pass
+
     def delete(self, tag):
         self.items = {} if tag == "all" else {i: v for i, v in self.items.items() if tag not in v[2]["tags"]}
 
