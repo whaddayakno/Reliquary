@@ -32,8 +32,8 @@ tasklist /fi "imagename eq Reliquary.exe" 2>nul | find /i "Reliquary.exe" >nul &
     exit /b 1
 )
 
-echo Installing / updating PyInstaller...
-%PY% -m pip install --upgrade pyinstaller || goto :error
+echo Installing PyInstaller (the version in requirements-dev.txt, same as the GitHub build)...
+%PY% -m pip install -r requirements-dev.txt || goto :error
 
 echo Building...
 %PY% -m PyInstaller --noconfirm --clean --onefile --windowed --distpath . ^

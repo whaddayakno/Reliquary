@@ -1,5 +1,6 @@
 """Drives the GUI's logic end to end against a fake tkinter and fake web APIs (no screen needed)."""
 import csv
+import threading
 import time
 import importlib
 import sys
@@ -19,6 +20,9 @@ def gui(monkeypatch, data_dir, web, tmp_path):
     monkeypatch.delitem(sys.modules, "reliquary_gui", raising=False)
     g = importlib.import_module("reliquary_gui")
     monkeypatch.setattr(g, "system_prefers_dark", lambda: False)
+    # no real Windows calls (display scaling, cursor, monitors): results would depend on this PC's screens
+    import ctypes
+    monkeypatch.delattr(ctypes, "windll", raising=False)
     # most tests were written for the live "Typical sell price"; the steady price has its own tests
     g.core.save_settings(gui={"by": "avg", "steady_default": True})
     yield g
@@ -1690,7 +1694,7 @@ def test_trade_watch_reads_and_prices_relics(gui, monkeypatch):
     assert [r["relic"] for r in rows] == ["Axi A1 Rad", "Lith G1"]
     a1 = rows[0]
     assert a1["best"] == "Ash Prime Systems Blueprint" and a1["own"] == 2 and a1["pay"] != ""
-    assert "Read: Trade with Tenno" in tw.lbl_seen.cget("text")
+    assert re.match(r"Read in \d+\.\ds: Trade with Tenno", tw.lbl_seen.cget("text"))    # and how long it took
 
     FakeReader.lines = ["nothing here"]                              # trade closed
     end = time.time() + 5
@@ -1785,3 +1789,146 @@ def test_tag_text_is_short(gui):
     assert gui.tag_text(r, None).endswith("Resurgence → Jan 7")
     assert gui.tag_text({**r, "outlook": ("Steady", "", "steady")}, None).count("  ·  ") == 2   # steady: left out
     assert gui.tag_text(None, None) == "checking…"
+
+
+def test_to_tk_point_follows_display_scaling(gui, monkeypatch):
+    import ctypes
+
+    class User32:
+        def GetParent(self, hwnd):
+            return 0
+
+        def PhysicalToLogicalPointForPerMonitorDPI(self, hwnd, ref):
+            pt = ref._obj
+            pt.x, pt.y = round(pt.x / 1.25), round(pt.y / 1.25)       # 125% scaling
+            return 1
+    monkeypatch.setattr(ctypes, "windll", types.SimpleNamespace(user32=User32()), raising=False)
+    w = types.SimpleNamespace(winfo_id=lambda: 7)
+    assert gui.to_tk_point(500, 250, w) == (400, 200)
+    monkeypatch.delattr(ctypes, "windll")
+    assert gui.to_tk_point(500, 250, w) == (500, 250)                 # no Windows: unchanged
+
+
+def test_trade_watch_cards_fit_the_gap_with_display_scaling(gui, monkeypatch):
+    # two slots side by side, 200 screen px apart: at 125% the card may be at most 160 - 8 Tk px wide
+    monkeypatch.setattr(gui, "to_tk_point", lambda x, y, w: (int(x / 1.25), int(y / 1.25)))
+    app = gui.App()
+    tw = types.SimpleNamespace(app=app, found=[
+        {"relic": "Axi A1", "ref": None, "tier": "Axi", "box": (100, 300, 40, 12), "name_box": (100, 300, 80, 12)},
+        {"relic": "Lith G1", "ref": None, "tier": "Lith", "box": (300, 300, 40, 12), "name_box": (300, 300, 80, 12)}],
+        by_name={}, tags=[], v_tags=types.SimpleNamespace(get=lambda: True),
+        tree=types.SimpleNamespace(delete=lambda *a: None, get_children=lambda: [], insert=lambda *a, **k: None),
+        lbl=gui.ttk.Label())
+    tw._total_text = lambda hit: gui.TradeWatch._total_text(tw, hit)
+    widths = []
+    monkeypatch.setattr(gui, "RelicTag", lambda master: types.SimpleNamespace(
+        show=lambda x, y, parts, hit, max_w: widths.append(max_w), hide=lambda: None))
+    gui.TradeWatch._draw(tw)
+    assert widths == [152, 152]
+
+
+def test_trade_watch_total_line(gui):
+    app = gui.App()
+    app.cfg["threshold"] = 40
+    row = lambda price: {"known": True, "best": "X", "price": price, "thin": False, "ev_intact": 3.0,
+                         "ev_radiant": 6.0, "ev_by": {}, "ev_thin": False, "outlook": ("", "", "")}
+    tw = types.SimpleNamespace(found=[{"relic": "Axi A1"}, {"relic": "Lith G1"}, {"relic": None}, {"relic": "Neo Z10"}],
+                               by_name={"Axi A1": row(50), "Lith G1": row(20)})
+    hit = lambda r: bool(r and r["price"] >= 40)
+    pay = int(sum(core.max_pay(p, 3.0, 6.0) for p in (50, 20)))
+    assert gui.TradeWatch._total_text(tw, hit) == \
+        f"4 relics  ·  pay up to {pay}p total  ·  1 over your min  ·  1 not read  ·  1 checking"
+    tw.found = []
+    assert gui.TradeWatch._total_text(tw, hit) == "Watching - no relics in the area yet"
+
+
+def test_card_shows_age_of_a_saved_price(gui):
+    r = {"known": True, "best": "Atlas Prime Neuroptics Blueprint", "price": 49, "thin": False, "ev_intact": 6.8,
+         "ev_radiant": 9.0, "ev_by": {}, "ev_thin": False, "outlook": ("", "", ""), "age_min": 3 * 1440 + 5}
+    assert gui.tag_parts(r, None)["price"] == "49p · 3d"
+    assert gui.tag_parts({**r, "age_min": 600}, None)["price"] == "49p"       # under a day: current
+    assert gui.age_short(None) == ""
+
+
+def test_trade_watch_same_relics_in_another_order_keep_their_prices(gui, monkeypatch):
+    monkeypatch.setattr(core, "ScreenReader", FakeReader)
+    monkeypatch.setattr(FakeReader, "lines", ["nothing here"])   # its own reads see no trade
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    monkeypatch.setattr(gui, "WATCH_SECS", 3600)
+    app = gui.App()
+    app._preload()
+    run_queue(app)
+    app.cfg["watch_area"] = [0, 0, 100, 100]
+    app.start_trade_watch()
+    tw = app.trade_watch
+    priced = []
+    monkeypatch.setattr(tw, "_price", lambda: priced.append(tw.price_key))
+    tw.on_read(["AXI A1 RELIC", "LITH G1 RELIC"])
+    tw.on_read(["LITH G1 RELIC", "AXI A1 RELIC"])                # read in the other order: not priced again
+    assert priced == [("Axi A1", "Lith G1")]
+    tw.on_read(["LITH G1 RELIC"])
+    assert priced[-1] == ("Lith G1",)
+    tw.on_error("boom")
+    tw.on_read(["LITH G1 RELIC"])                                # same as before the error: the line comes back
+    assert "Can't read" not in tw.lbl.cget("text")
+    # a stopped Trade watch's last messages don't reach the next one
+    app.stop_trade_watch()
+    app.start_trade_watch()
+    app.q.put(("watch_read", (["AXI A1 RELIC"], None), 0.1, tw))
+    run_queue(app)
+    assert app.trade_watch.relics == []
+    app.stop_trade_watch()
+
+
+def test_preload_runs_one_at_a_time(gui, monkeypatch):
+    app = gui.App()
+    started, go = [], threading.Event()
+    monkeypatch.setattr(app, "_game_data", lambda *a, **k: started.append(1) or go.wait(5))
+    app.preload_in_background()
+    end = time.time() + 5
+    while not started and time.time() < end:
+        pass
+    for _ in range(5):
+        app.preload_in_background()                              # a read every second while it loads
+        app._preload()
+    go.set()
+    end = time.time() + 5
+    while app._preload_lock.locked() and time.time() < end:
+        pass
+    assert started == [1]
+
+
+def test_my_relics_csv_has_matches_after_a_part_search(gui, tmp_path):
+    app = gui.App()
+    app._lookup_tab_active = lambda: False
+    app._mine_tab_active = lambda: True
+    app._runs_tab_active = app._trades_tab_active = lambda: False
+    row = {"relic": "Axi A1", "qty": 2, "best": "Ash Prime Systems Blueprint", "price": 50, "outlook": ("", "", ""),
+           "rarity": "Rare", "ev_intact": 5.0, "ev_radiant": 7.0, "vaulted": False}
+    app._mine_visible = lambda: [row]
+    app._mine_matches = {"Axi A1": ["Ash Prime Systems Blueprint"]}
+    app.export()
+    with open(tmp_path / "export.csv", encoding="utf-8") as f:
+        head, first = f.read().splitlines()[:2]
+    assert head.startswith("relic,matches,owned,") and first.startswith("Axi A1,Ash Prime Systems Blueprint,2,")
+    app._mine_matches = {}
+    app.export()
+    with open(tmp_path / "export.csv", encoding="utf-8") as f:
+        assert f.readline().startswith("relic,owned,")
+
+
+def test_update_keeps_the_old_exe_until_the_new_one_is_up(gui, monkeypatch):
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)          # main() sets its own; put it back after
+    monkeypatch.setattr(core, "can_self_update", lambda: True)
+    monkeypatch.setattr(core, "setup_logging", lambda *a, **k: None)   # no log file handler left behind
+    monkeypatch.setattr(core, "migrate_old_files", lambda: [])
+    cleaned, timers = [], []
+    monkeypatch.setattr(core, "cleanup_old_update", lambda: cleaned.append(1))
+
+    class App(gui.App):
+        def after(self, ms, fn=None, *a):
+            timers.append((ms, fn))
+    monkeypatch.setattr(gui, "App", App)
+    gui.main()
+    assert cleaned == []                                             # not before the window is up...
+    assert (gui.KEEP_OLD_EXE_MS, core.cleanup_old_update) in timers  # ...a minute after

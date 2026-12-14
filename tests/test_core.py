@@ -1483,3 +1483,146 @@ def test_read_trade_combines_passes_and_remembers_slots():
     for _ in range(core.SLOT_FORGET):
         core.read_trade(Reader(), (0, 0, 1400, 300), known, memory)
     assert memory == []
+
+
+def test_read_trade_slows_close_reads_of_a_slot_it_cant_read():
+    known = ["Neo K7"]
+    main = [{"text": "Neo Relic", "pass": 0, "words": [("Neo", 940, 420, 30, 14), ("Relic", 974, 420, 40, 14)]}]
+
+    class Reader:
+        close_reads = 0
+
+        def read(self, *area, passes=None):
+            if passes is None:
+                return main
+            Reader.close_reads += 1
+            return []
+    memory, per_look = [], []
+    for _ in range(20):
+        before = Reader.close_reads
+        core.read_trade(Reader(), (0, 0, 1400, 300), known, memory)
+        per_look.append(Reader.close_reads - before)
+    # every look for the first SLOT_TRIES, then one in SLOT_EVERY
+    assert per_look[:core.SLOT_TRIES] == [1] * core.SLOT_TRIES
+    assert sum(per_look) == core.SLOT_TRIES + len([n for n in range(core.SLOT_TRIES, 20) if n % core.SLOT_EVERY == 0])
+
+
+def test_screen_reader_never_starts_a_helper_after_close(monkeypatch):
+    import subprocess
+    started = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: started.append(a))
+    r = core.ScreenReader()
+    r.close()
+    with pytest.raises(core.OcrError, match="stopped"):
+        r.read(0, 0, 10, 10)                    # Stop pressed mid-look: no new PowerShell nobody would close
+    assert started == []
+
+
+def test_resurgence_kept_when_the_worldstate_doesnt_answer(web, data_dir):
+    web.varzia = ["/Lotus/Types/Game/Projections/T4VoidProjectionE"]          # Axi A1
+    core.load_resurgence()
+    saved = core._read_json(core.RESURGENCE_FILE, {})
+    saved["fetched"] -= core.RESURGENCE_MAX_AGE + 60                           # time to ask again...
+    core._write_json(core.RESURGENCE_FILE, saved)
+    web.http_json = core.http_json = lambda *a, **k: None                      # ...and no answer (site down)
+    got = core.load_resurgence()
+    assert got["refs"] == saved["refs"] and got["refs"]                         # still Varzia's until it ends
+
+
+def test_one_bad_reply_doesnt_stop_the_rest(data_dir, web):
+    items = [i for i in CATALOGUE if core.is_prime_part(i, False)]
+    real = web.http_json
+
+    def flaky(url, *a, **k):
+        if items[0]["slug"] in url:
+            raise ValueError("Expecting value: line 1 column 1")              # an error page, not JSON
+        return real(url, *a, **k)
+    core.http_json = flaky
+    cache = {}
+    core.fetch_prices(items, "pc", cache)
+    assert set(cache) == {i["slug"] for i in items[1:]}
+
+
+def test_http_json_retries_a_page_that_isnt_json(monkeypatch):
+    import io
+    replies = [io.BytesIO(b"<html>Cloudflare</html>"), io.BytesIO(b'{"ok": 1}')]
+
+    class Reply:
+        def __init__(self, body):
+            self.body = body
+
+        def __enter__(self):
+            return self.body
+
+        def __exit__(self, *a):
+            return False
+    monkeypatch.setattr(core.urllib.request, "urlopen", lambda req, timeout=0: Reply(replies.pop(0)))
+    monkeypatch.setattr(core.time, "sleep", lambda s: None)
+    assert core.http_json("https://example.invalid/x") == {"ok": 1}
+
+
+def test_all_fetches_share_one_rate_limit():
+    assert core._LIMITER.interval is None          # follows DELAY, and every _fetch_many uses this one
+
+
+def test_screen_reader_tries_again_after_a_failed_start(monkeypatch):
+    import io
+    import subprocess
+    replies = ['{"error": "no OCR language installed"}\n', '{"ready": true}\n{"lines": []}\n']
+
+    class Proc:
+        def __init__(self, *a, **k):
+            self.stdout, self.stdin = io.StringIO(replies.pop(0)), io.StringIO()
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            pass
+    monkeypatch.setattr(subprocess, "Popen", Proc)
+    r = core.ScreenReader()
+    with pytest.raises(core.OcrError, match="no OCR language"):
+        r.read(0, 0, 10, 10)
+    assert r.read(0, 0, 10, 10) == []           # not stuck on "stopped": the next look starts it again
+
+
+def test_screen_reader_stopped_while_starting_ends_that_helper(monkeypatch):
+    import io
+    import subprocess
+    killed = []
+    r = core.ScreenReader()
+
+    class Proc:
+        def __init__(self, *a, **k):
+            self.stdout, self.stdin = io.StringIO('{"ready": true}\n'), io.StringIO()
+            r.close()                          # Stop lands while PowerShell is starting
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            killed.append(self)
+    monkeypatch.setattr(subprocess, "Popen", Proc)
+    with pytest.raises(core.OcrError, match="stopped"):
+        r._start()
+    assert len(killed) == 1
+
+
+def test_resurgence_kept_when_the_worldstate_sends_an_error(web, data_dir):
+    web.varzia = ["/Lotus/Types/Game/Projections/T4VoidProjectionE"]
+    core.load_resurgence()
+    saved = core._read_json(core.RESURGENCE_FILE, {})
+    saved["fetched"] -= core.RESURGENCE_MAX_AGE + 60
+    core._write_json(core.RESURGENCE_FILE, saved)
+    web.http_json = core.http_json = lambda *a, **k: {"error": "Internal Server Error", "code": 500}
+    assert core.load_resurgence()["refs"] == saved["refs"]
+    assert core._read_json(core.RESURGENCE_FILE, {})["refs"] == saved["refs"]   # saved copy not overwritten
+
+
+def test_a_reply_in_an_odd_shape_doesnt_stop_the_rest(data_dir, web):
+    items = [i for i in CATALOGUE if core.is_prime_part(i, False)]
+    real = web.http_json
+    core.http_json = lambda url, *a, **k: ["odd"] if items[0]["slug"] in url else real(url, *a, **k)
+    cache = {}
+    core.fetch_prices(items, "pc", cache)
+    assert set(cache) == {i["slug"] for i in items[1:]}

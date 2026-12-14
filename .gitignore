@@ -8,6 +8,8 @@ build/
 dist/
 *.spec
 Reliquary.exe
+*.old.exe
+Reliquary.new.exe*
 Reliquary-*.zip
 
 # Personal data and caches - NEVER commit these (token, your relics)

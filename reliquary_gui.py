@@ -1033,6 +1033,7 @@ class App(tk.Tk):
         self._stats = core.load_stats()  # AlecaFrame stats history, saved from the last sync
         self._sync_job, self._stats_syncing, self._sync_thread = None, False, None
         self._data_lock = threading.Lock()
+        self._preload_lock = threading.Lock()
         self._pending_note = ""
 
         self._build_top()
@@ -3827,12 +3828,21 @@ class App(tk.Tk):
 
     def _preload(self):
         """Load the item list + drop tables quietly at startup (no price checks), so the first search is
-        quicker and History can show values straight away. Failures are fine - a search will retry."""
+        quicker and History can show values straight away. Failures are fine - a search will retry.
+        One at a time: a call while one is running returns straight away."""
+        if not self._preload_lock.acquire(blocking=False):
+            return
         try:
             self._game_data(self.cfg["platform"], log=lambda m: None)
             self.q.put(("data_ready",))
         except Exception as e:  # noqa: BLE001
             logger.info("preload skipped: %s", e)
+        finally:
+            self._preload_lock.release()
+
+    def preload_in_background(self):
+        if not self._preload_lock.locked():
+            threading.Thread(target=self._preload, daemon=True).start()
 
     def _run_lookup(self, params, query, force_live=False):
         log = lambda m: self.q.put(("status", m))
@@ -3910,13 +3920,14 @@ class App(tk.Tk):
                 if kind == "status":
                     self.v_status.set(msg[1])
                 elif kind.startswith("watch_"):
-                    if self.trade_watch is not None:
+                    tw = self.trade_watch          # a stopped one's last messages are dropped
+                    if tw is not None and msg[-1] is tw:
                         if kind == "watch_read":
-                            self.trade_watch.on_read(msg[1])
+                            tw.on_read(msg[1], msg[2])
                         elif kind == "watch_rows":
-                            self.trade_watch.show_rows(msg[2], msg[1])
+                            tw.show_rows(msg[2], msg[1])
                         else:
-                            self.trade_watch.on_error(msg[1])
+                            tw.on_error(msg[1])
                 elif kind == "update":
                     info = msg[1]
                     self.lbl_update.config(text=f"⬆ Version {info['version']} available")
@@ -4546,13 +4557,17 @@ class App(tk.Tk):
         if mine:
             with open(path, "w", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
-                w.writerow(["relic", "owned", "intact", "exceptional", "flawless", "radiant", "most_valuable_part",
+                # Matches: the parts a part / frame search matched, as on screen (only when there was one)
+                matches = self._lookup_matches if self._lookup_tab_active() else self._mine_matches
+                w.writerow(["relic"] + (["matches"] if matches else []) +
+                           ["owned", "intact", "exceptional", "flawless", "radiant", "most_valuable_part",
                             "price", "outlook", "rarity", "avg_per_crack", "avg_per_crack_radiant", "vaulted"])
                 detail = self._inv_detail or {}
                 for r in rows:
                     blank = lambda x: "" if x is None else x
                     d = detail.get(r["relic"], {})
-                    w.writerow([r["relic"], r["qty"], *(d.get(x, 0) for x in REFINEMENTS),
+                    w.writerow([r["relic"]] + ([", ".join(matches.get(r["relic"], []))] if matches else []) +
+                               [r["qty"], *(d.get(x, 0) for x in REFINEMENTS),
                                 r["best"] or "", blank(r["price"]), (r.get("outlook") or ("",))[0], r["rarity"],
                                 blank(r.get("ev_intact")), blank(r.get("ev_radiant")),
                                 core.VAULTED_CSV[r["vaulted"]]])
@@ -4573,10 +4588,12 @@ WATCH_COLS = [  # the other player's relics in a trade, read off the screen
     ("own", "You own", 60, "center", True),
 ]
 WATCH_SECS = 1.0          # how often the area is read
+WATCH_IDLE_SECS = 3.0     # ...and how often once no relics have been in it for WATCH_IDLE_AFTER reads
+WATCH_IDLE_AFTER = 10
 WATCH_HELP = ("Trade watch reads the relic names in one part of your screen - pick the other player's side of "
               "the trade window - and prices each relic they put in, up to 6, before you accept.\n\n"
               "It uses Windows' own text recognition (nothing to install) and only looks at the area you "
-              "picked, about once a second, while this window is open. Nothing is clicked or typed in the game.\n\n"
+              "picked, about once a second (every 3 s when no relics have been in it for a bit), while this window is open. Nothing is clicked or typed in the game.\n\n"
               "Run Warframe in Borderless Fullscreen or Windowed so this window can stay on top of it.\n\n"
               "Relic names not showing up? Look at 'Read:' at the bottom - that's the text it saw. Pick a "
               "slightly bigger area, or make sure the relic names are inside it.\n\n"
@@ -4584,7 +4601,9 @@ WATCH_HELP = ("Trade watch reads the relic names in one part of your screen - pi
               "refinement shown, if it's readable), pay up to, and the outlook if there's one worth knowing. "
               "Green = has a part worth your minimum. 'Neo ? · reading' means the code isn't read yet; it "
               "takes another closer look. The labels ignore the mouse, so you can click through "
-              "them. 'List here too' shows the same in this window.")
+              "them. 'List here too' shows the same in this window.\n\n"
+              "The top line adds up pay up to for the whole trade. A price with '2d' on it is a saved one, "
+              "2 days old.")
 REF_SHORT = {"Intact": "Int", "Exceptional": "Exc", "Flawless": "Flaw", "Radiant": "Rad"}
 
 
@@ -4708,6 +4727,11 @@ def short_part(name):
     return (name or "").replace(" Neuroptics", " Neuro").replace(" Blueprint", " BP")
 
 
+def age_short(minutes):
+    """A saved price's age, only once it's a day or more: Steady is a daily price, so younger is current."""
+    return f"{int(minutes // 1440)}d" if minutes is not None and minutes >= 1440 else ""
+
+
 def tag_parts(r, ref):
     """What goes under a relic in the trade window, in pieces for the card: {"price", "part", "details",
     "outlook" (text, kind) or None}. price is None while it's still being checked."""
@@ -4723,7 +4747,9 @@ def tag_parts(r, ref):
     if pay is not None:
         details.append(f"pay up to {core.pay_text(pay).split(' (')[0]}")
     text, _, kind = r.get("outlook") or ("", "", "")
-    return {"price": f"{star(r['price'], r['thin'])}p", "part": short_part(r["best"]), "details": details,
+    age = age_short(r.get("age_min"))
+    price = f"{star(r['price'], r['thin'])}p" + (f" · {age}" if age else "")
+    return {"price": price, "part": short_part(r["best"]), "details": details,
             "outlook": (text, kind) if text and kind != "steady" else None}
 
 
@@ -4914,6 +4940,7 @@ class TradeWatch(tk.Toplevel):
         self.after(300, lambda: exclude_from_capture(self))
 
         self.found, self.relics, self.by_name, self.lines = [], [], {}, None
+        self.price_key = None                        # the relic names being priced (sorted: order doesn't matter)
         self.memory = []                             # slots read so far (core.read_trade)
         self.tags = []                               # RelicTag windows, reused
         self.reader = core.ScreenReader()
@@ -4932,12 +4959,13 @@ class TradeWatch(tk.Toplevel):
         self._draw()
 
     def _loop(self):
-        wait = 0
+        wait, idle = 0, 0
         while not self.stop_evt.wait(wait):
             wait = WATCH_SECS
             area = self.app.cfg.get("watch_area")
             if not area:
                 continue
+            t0 = time.monotonic()
             try:
                 d = self.app._data
                 if d:      # combine passes, re-read unread slots, remember slots (core.read_trade)
@@ -4945,34 +4973,44 @@ class TradeWatch(tk.Toplevel):
                 else:
                     got = (self.reader.read(*area), None)
             except core.OcrError as e:
-                self.app.q.put(("watch_error", str(e)))
+                if not self.stop_evt.is_set():
+                    self.app.q.put(("watch_error", str(e), self))
                 wait = 5
                 continue
             except Exception as e:  # noqa: BLE001 - keep watching; say what went wrong
+                if self.stop_evt.is_set():
+                    break
                 logger.exception("trade watch read failed")
-                self.app.q.put(("watch_error", str(e)))
+                self.app.q.put(("watch_error", str(e), self))
                 wait = 5
                 continue
-            self.app.q.put(("watch_read", got))
+            if self.stop_evt.is_set():
+                break
+            idle = idle + 1 if got[1] == [] else 0              # nothing in the area: look less often
+            wait = WATCH_IDLE_SECS if idle >= WATCH_IDLE_AFTER else WATCH_SECS
+            self.app.q.put(("watch_read", got, time.monotonic() - t0, self))
 
     def on_error(self, text):
         self.lbl.config(text=f"Can't read the screen: {text}")
+        self.lines = None                          # the next good read puts the trade line back, even if unchanged
 
-    def on_read(self, got):
-        """got: (lines, found) from core.read_trade, found None while the relic list isn't loaded."""
+    def on_read(self, got, secs=None):
+        """got: (lines, found) from core.read_trade, found None while the relic list isn't loaded.
+        secs: how long the read took."""
         lines, found = got if isinstance(got, tuple) else (got, None)
-        if (lines, found) == self.lines:
-            return
-        self.lines = (lines, found)
         texts = [x if isinstance(x, str) else x.get("text", "") for x in lines
                  if isinstance(x, str) or not x.get("pass")]                # the first pass; the rest repeat it
         seen = "  ·  ".join(t for t in texts if t.strip())
-        self.lbl_seen.config(text=f"Read: {seen[:300]}" if seen else "Read: (nothing - is the trade window "
-                                                                       "inside the area?)")
+        took = f" in {secs:.1f}s" if secs is not None else ""
+        self.lbl_seen.config(text=f"Read{took}: {seen[:300]}" if seen else
+                             f"Read{took}: (nothing - is the trade window inside the area?)")
+        if (lines, found) == self.lines:
+            return
+        self.lines = (lines, found)
         d = self.app._data
         if not d:                                  # item list + drop tables not loaded yet
             self.lbl.config(text="Loading the relic list…")
-            threading.Thread(target=self.app._preload, daemon=True).start()
+            self.app.preload_in_background()       # one at a time, however many reads come in meanwhile
             self.lines = None                      # look again once it's there
             return
         if found is None:
@@ -4985,27 +5023,27 @@ class TradeWatch(tk.Toplevel):
             logger.info("trade watch read %r -> %s", texts,
                         ", ".join(f"{r or f['tier'] + ' ?'} {ref or ''}".strip() for f, (r, ref) in zip(found, relics))
                         or "no relics")
-            self._price()
+            key = tuple(sorted({r for r, _ in relics if r}))
+            if key != self.price_key:              # the same relics read in another order: keep pricing them
+                self.price_key = key
+                self._price()
         self._draw()                               # labels follow the names if the window moved
-        n = len(relics)
-        self.lbl.config(text=f"{n} relic{'s' if n != 1 else ''} in the trade" if n else
-                        "Watching - no relics in the area yet")
 
     def _price(self):
         """Price the relics now on screen: saved prices at once, stale ones refreshed live (like Relic Lookup)."""
         self.fetch_stop.set()
         self.fetch_stop = stop = threading.Event()
-        names = list(dict.fromkeys(r for r, _ in self.relics if r))
+        names = list(self.price_key or ())
         if not names:
             self.show_rows([])
             return
-        d, c, key = self.app._data, self.app.cfg, tuple(self.relics)
+        d, c, key = self.app._data, self.app.cfg, self.price_key
 
         def work():
             try:
                 core.lookup_relics(names, d["contents"], d["catalogue"], d["platform"], c["by"],
                                    max(c["reuse_min"], c["lookup_hours"] * 60), owned=core.current_inventory()[0],
-                                   on_update=lambda rows, done, total: self.app.q.put(("watch_rows", key, rows)),
+                                   on_update=lambda rows, done, total: self.app.q.put(("watch_rows", key, rows, self)),
                                    stop=stop)
             except core.Stopped:
                 pass
@@ -5014,7 +5052,7 @@ class TradeWatch(tk.Toplevel):
         threading.Thread(target=work, daemon=True).start()
 
     def show_rows(self, rows, key=None):
-        if key is not None and key != tuple(self.relics):
+        if key is not None and key != self.price_key:
             return                                  # prices for relics no longer in the trade
         self.by_name = {r["relic"]: r for r in rows}
         self._draw()
@@ -5036,9 +5074,12 @@ class TradeWatch(tk.Toplevel):
             ev = (r.get("ev_by") or {}).get(ref) if ref else r["ev_intact"]
             self.tree._why[f"w{i}"] = self.app._relic_why(r)
             self.tree.insert("", "end", iid=f"w{i}", tags=("hit",) if hit(r) else (), values=(
-                name, r["best"] or "-", star(r["price"], r["thin"]), star(ev, r["ev_thin"]),
+                name, r["best"] or "-",
+                star(r["price"], r["thin"]) + (f" ({age_short(r.get('age_min'))})" if age_short(r.get("age_min")) else ""),
+                star(ev, r["ev_thin"]),
                 (r.get("outlook") or ("",))[0],
                 core.pay_text(core.max_pay(r["price"], r["ev_intact"], r["ev_radiant"])), r["qty"] or ""))
+        self.lbl.config(text=self._total_text(hit))
         placed = [f for f in self.found if f.get("box")] if self.v_tags.get() else []
         while len(self.tags) < len(placed):
             self.tags.append(RelicTag(self.app))
@@ -5048,14 +5089,39 @@ class TradeWatch(tk.Toplevel):
             # as wide as the gap to the next name on the same row allows (slots side by side), else roomy
             gaps = [abs((o.get("name_box") or o["box"])[0] + (o.get("name_box") or o["box"])[2] / 2 - cx)
                     for o in placed if o is not f and abs(o["box"][1] - f["box"][1]) < nh]
-            max_w = int(min(gaps) - 8) if gaps else 320
             x, y = to_tk_point(cx, ny + nh + 2, self)           # centred just under the name
+            # the gap is in screen pixels, the card's width in Tk's (smaller with display scaling on)
+            scale = (to_tk_point(cx + 100, ny + nh + 2, self)[0] - x) / 100 or 1
+            max_w = int(min(gaps) * scale - 8) if gaps else 320
             r = self.by_name.get(f["relic"]) if f["relic"] else None
             parts = tag_parts(r, f["ref"]) if f["relic"] else \
                 {"price": None, "part": f"{f['tier']} ? · reading", "details": [], "outlook": None}
             tag.show(x, y, parts, hit(r), max(120, max_w))
         for tag in self.tags[len(placed):]:
             tag.hide()
+
+    def _total_text(self, hit):
+        """The top line: '6 relics  ·  pay up to 28p total  ·  2 over your min'."""
+        n = len(self.found)
+        if not n:
+            return "Watching - no relics in the area yet"
+        pay, over, priced, unread = 0, 0, 0, 0
+        for f in self.found:
+            r = self.by_name.get(f["relic"]) if f["relic"] else None
+            if not f["relic"]:
+                unread += 1
+            elif r and r["known"] and r["price"] is not None:
+                priced += 1
+                over += hit(r)
+                pay += core.max_pay(r["price"], r["ev_intact"], r["ev_radiant"]) or 0
+        bits = [f"{n} relic{'s' if n != 1 else ''}"]
+        if priced:
+            bits += [f"pay up to {int(pay)}p total", f"{over} over your min"]   # whole plat, like pay_text
+        if unread:
+            bits.append(f"{unread} not read")
+        if n - priced - unread:
+            bits.append(f"{n - priced - unread} checking")
+        return "  ·  ".join(bits)
 
     def hide_tags(self):
         for tag in self.tags:
@@ -5074,6 +5140,9 @@ class TradeWatch(tk.Toplevel):
         except tk.TclError:
             pass
         self.destroy()
+
+
+KEEP_OLD_EXE_MS = 60_000
 
 
 def report_callback_exception(self, exc, val, tb):
@@ -5097,9 +5166,12 @@ def main():
         except (AttributeError, OSError):
             pass
     App.report_callback_exception = report_callback_exception
+    app = App()
     if core.can_self_update():
-        core.cleanup_old_update()                    # the exe the last update replaced
-    App().mainloop()
+        # the exe the last update replaced: kept until this version has been up a minute, so if it won't start,
+        # Reliquary.old.exe is still there to rename back
+        app.after(KEEP_OLD_EXE_MS, core.cleanup_old_update)
+    app.mainloop()
 
 
 if __name__ == "__main__":
