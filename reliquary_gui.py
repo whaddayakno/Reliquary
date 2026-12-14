@@ -3686,6 +3686,10 @@ class App(tk.Tk):
     # ---------- Trade watch ----------
 
     def toggle_trade_watch(self):
+        if sys.platform != "win32" and self.trade_watch is None:
+            messagebox.showinfo("Trade watch", "Trade watch only works on Windows - it uses Windows' text "
+                                               "recognition to read the screen.")
+            return
         if self.trade_watch is not None:
             self.stop_trade_watch()
         elif not self.cfg.get("watch_area"):
@@ -4592,17 +4596,21 @@ def physical_cursor():
     return None
 
 
-def virtual_screen():
-    """(x, y, width, height) of all monitors together."""
+def virtual_screen(widget=None):
+    """(x, y, width, height) of all monitors together, in the same units as Tk's window positions. Monitors left
+    of or above the main one make x / y negative. Without Windows' monitor info: the screen Tk knows."""
     try:
         import ctypes
         m = ctypes.windll.user32.GetSystemMetrics
-        w, h = m(78), m(79)
+        w, h = m(78), m(79)                     # SM_CXVIRTUALSCREEN / SM_CYVIRTUALSCREEN
         if w and h:
-            return m(76), m(77), w, h
+            return m(76), m(77), w, h           # SM_XVIRTUALSCREEN / SM_YVIRTUALSCREEN
     except (AttributeError, OSError):
         pass
-    return 0, 0, 1920, 1080
+    try:
+        return 0, 0, int(widget.winfo_screenwidth()), int(widget.winfo_screenheight())
+    except (AttributeError, TypeError, ValueError, tk.TclError):
+        return 0, 0, 1920, 1080
 
 
 def exclude_from_capture(win):
@@ -4622,14 +4630,15 @@ class AreaPicker(tk.Toplevel):
     def __init__(self, master, on_done):
         super().__init__(master)
         self.on_done, self.start, self.rect = on_done, None, None
-        x, y, w, h = virtual_screen()
+        x, y, w, h = virtual_screen(master)
         self.overrideredirect(True)
         self.attributes("-topmost", True)
         self.attributes("-alpha", 0.35)
         self.geometry(f"{w}x{h}+{x}+{y}")   # "+-1080": Tk reads "-1080" as from the right edge
         c = self.canvas = tk.Canvas(self, bg="black", highlightthickness=0, cursor="crosshair")
         c.pack(fill="both", expand=True)
-        cx, cy = -x + self.winfo_screenwidth() // 2, -y + 90           # middle of the main screen
+        main_w = self.winfo_screenwidth() or w                          # the main screen starts at (0, 0)
+        cx, cy = -x + main_w // 2, -y + 90                              # middle of the main screen
         c.create_text(cx, cy, fill="white", font=("Segoe UI", 16, "bold"),
                       text="Drag a box around the other player's side of the trade window\n"
                            "(where the names of the relics they offer show up).      Esc = cancel")

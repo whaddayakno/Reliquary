@@ -1659,6 +1659,7 @@ def wait_for(app, kind, timeout=5):
 def test_trade_watch_reads_and_prices_relics(gui, monkeypatch):
     monkeypatch.setattr(core, "ScreenReader", FakeReader)
     monkeypatch.setattr(FakeReader, "lines", list(FakeReader.lines))
+    monkeypatch.setattr(gui.sys, "platform", "win32")               # (the tests also run on Linux)
     monkeypatch.setattr(gui, "WATCH_SECS", 0.05)
     core.record_relic_update({"Axi A1": 2}, None, "AlecaFrame")
     app = gui.App()
@@ -1705,11 +1706,30 @@ def test_trade_watch_reads_and_prices_relics(gui, monkeypatch):
     app.stop_trade_watch()
 
 
-def test_area_picker_covers_monitors_left_of_and_above_the_main_one(gui, monkeypatch):
-    # three monitors: a portrait one left of the main screen, starting above it
-    monkeypatch.setattr(gui, "virtual_screen", lambda: (-1080, -313, 4920, 1920))
+@pytest.mark.parametrize("screens, expected", [
+    ((0, 0, 1920, 1080), "1920x1080+0+0"),                 # one monitor
+    ((-1080, -313, 4920, 1920), "4920x1920+-1080+-313"),   # a portrait monitor left of the main one, higher up
+    ((0, -1440, 2560, 2520), "2560x2520+0+-1440"),         # one above the main monitor
+    ((0, 0, 5760, 1080), "5760x1080+0+0"),                 # three side by side, main on the left
+])
+def test_area_picker_covers_every_monitor(gui, monkeypatch, screens, expected):
+    monkeypatch.setattr(gui, "virtual_screen", lambda widget=None: screens)
     placed = []
     monkeypatch.setattr(gui.AreaPicker, "geometry", lambda self, g: placed.append(g), raising=False)
+    gui.AreaPicker(gui.App(), lambda area: None)
+    assert placed == [expected]            # "-1080" without the + would mean 1080 from the right edge
+
+
+def test_virtual_screen_without_windows_monitor_info(gui, monkeypatch):
+    import ctypes
+    monkeypatch.delattr(ctypes, "windll", raising=False)
+    screen = types.SimpleNamespace(winfo_screenwidth=lambda: 2560, winfo_screenheight=lambda: 1440)
+    assert gui.virtual_screen(screen) == (0, 0, 2560, 1440)
+    assert gui.virtual_screen(None) == (0, 0, 1920, 1080)
+
+
+def test_trade_watch_says_it_needs_windows(gui, monkeypatch):
+    monkeypatch.setattr(gui.sys, "platform", "linux")
     app = gui.App()
-    gui.AreaPicker(app, lambda area: None)
-    assert placed == ["4920x1920+-1080+-313"]          # "-1080" alone would mean 1080 from the right edge
+    app.toggle_trade_watch()
+    assert app.trade_watch is None and "only works on Windows" in gui.messagebox.shown[-1][1]
