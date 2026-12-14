@@ -831,6 +831,41 @@ class UpdateDialog(tk.Toplevel):
 
 # ---------------------------------------------------------------- settings window
 
+def work_area(x, y, widget=None):
+    """(x, y, width, height) of the monitor at that point, minus the taskbar. Without Windows' monitor info:
+    every screen together (virtual_screen)."""
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class MonitorInfo(ctypes.Structure):
+            _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+        u = ctypes.windll.user32
+        u.MonitorFromPoint.argtypes, u.MonitorFromPoint.restype = [wt.POINT, wt.DWORD], ctypes.c_void_p
+        u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(MonitorInfo)]
+        mon = u.MonitorFromPoint(wt.POINT(int(x), int(y)), 2)            # 2: the nearest monitor
+        info = MonitorInfo(cbSize=ctypes.sizeof(MonitorInfo))
+        if mon and u.GetMonitorInfoW(mon, ctypes.byref(info)):
+            r = info.rcWork
+            return r.left, r.top, r.right - r.left, r.bottom - r.top
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+    return virtual_screen(widget)
+
+
+def on_screen(win, x, y, margin=10):
+    """'+x+y' moved up / left as needed so the whole window fits on its monitor, above the taskbar."""
+    try:
+        win.update_idletasks()
+        w, h = int(win.winfo_reqwidth()), int(win.winfo_reqheight())
+        sx, sy, sw, sh = work_area(x, y, win)
+        x = max(sx, min(int(x), sx + sw - w - margin))
+        y = max(sy, min(int(y), sy + sh - h - 40))           # 40: the title bar isn't in reqheight
+    except (TypeError, ValueError, tk.TclError):
+        pass
+    return f"+{x}+{y}"
+
+
 class SettingsDialog(tk.Toplevel):
     def __init__(self, app):
         super().__init__(app)
@@ -853,9 +888,13 @@ class SettingsDialog(tk.Toplevel):
         pad = dict(padx=10, pady=(8, 2))
         body = ttk.Frame(self, padding=10)
         body.pack(fill="both")
+        # two columns, so the window isn't taller than a 1080p screen
+        left, right = ttk.Frame(body), ttk.Frame(body)
+        left.pack(side="left", fill="both", anchor="n")
+        right.pack(side="left", fill="both", anchor="n")
 
         # --- appearance
-        f = ttk.LabelFrame(body, text="Appearance", padding=8)
+        f = ttk.LabelFrame(left, text="Appearance", padding=8)
         f.pack(fill="x", **pad)
         ttk.Label(f, text="Theme").grid(row=0, column=0, sticky="w")
         ttk.Combobox(f, textvariable=self.v_theme, values=[l for l, _ in THEME_CHOICES],
@@ -865,7 +904,7 @@ class SettingsDialog(tk.Toplevel):
             .grid(row=0, column=2, sticky="w", padx=(16, 0))
 
         # --- market
-        f = ttk.LabelFrame(body, text="Market", padding=8)
+        f = ttk.LabelFrame(left, text="Market", padding=8)
         f.pack(fill="x", **pad)
         ttk.Label(f, text="Platform you trade on").grid(row=0, column=0, sticky="w")
         ttk.Combobox(f, textvariable=self.v_platform, values=[l for l, _ in PLATFORMS],
@@ -877,7 +916,7 @@ class SettingsDialog(tk.Toplevel):
             .grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         # --- speed
-        f = ttk.LabelFrame(body, text="Speed  (fine to leave alone)", padding=8)
+        f = ttk.LabelFrame(left, text="Speed  (fine to leave alone)", padding=8)
         f.pack(fill="x", **pad)
         ttk.Label(f, style="Muted.TLabel", wraplength=430, justify="left",
                   text="Checking every price takes a few minutes, so the app remembers prices and "
@@ -906,7 +945,7 @@ class SettingsDialog(tk.Toplevel):
             .grid(row=5, column=1, columnspan=2, sticky="w", pady=(8, 0))
 
         # --- alecaframe
-        f = ttk.LabelFrame(body, text="AlecaFrame (optional)", padding=8)
+        f = ttk.LabelFrame(right, text="AlecaFrame (optional)", padding=8)
         f.pack(fill="x", **pad)
         ttk.Label(f, style="Muted.TLabel", wraplength=430, justify="left",
                   text="Lets 'My Relics' read your relics automatically. In AlecaFrame: Stats tab → "
@@ -929,7 +968,7 @@ class SettingsDialog(tk.Toplevel):
             .grid(row=5, column=0, columnspan=2, sticky="w")
 
         # --- warframe.market
-        f = ttk.LabelFrame(body, text="warframe.market (optional)", padding=8)
+        f = ttk.LabelFrame(right, text="warframe.market (optional)", padding=8)
         f.pack(fill="x", **pad)
         ttk.Label(f, style="Muted.TLabel", wraplength=430, justify="left",
                   text="Your warframe.market name lets Trade Chat list the rivens you're selling there "
@@ -939,7 +978,7 @@ class SettingsDialog(tk.Toplevel):
         ttk.Entry(f, textvariable=self.v_wfm_user, width=30).grid(row=1, column=1, sticky="w", padx=6, pady=(6, 0))
 
         # --- auto-post keys
-        f = ttk.LabelFrame(body, text="Auto-post keys", padding=8)
+        f = ttk.LabelFrame(right, text="Auto-post keys", padding=8)
         f.pack(fill="x", **pad)
         ttk.Label(f, style="Muted.TLabel", wraplength=430, justify="left",
                   text="AutoHotkey key names: F9, ^F9 = Ctrl+F9, !F9 = Alt+F9, +F9 = Shift+F9, ^q = Ctrl+Q, "
@@ -963,7 +1002,7 @@ class SettingsDialog(tk.Toplevel):
         ttk.Button(b, text="Save", command=self.save).pack(side="right", padx=6)
 
         style_plain(self, PALETTES[current_mode()])
-        self.geometry(f"+{app.winfo_rootx() + 80}+{app.winfo_rooty() + 60}")
+        self.geometry(on_screen(self, app.winfo_rootx() + 80, app.winfo_rooty() + 60))
         dark_titlebar(self, current_mode() == "dark")
         self.grab_set()
 
