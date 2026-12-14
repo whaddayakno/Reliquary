@@ -1703,3 +1703,13 @@ def test_trade_watch_reads_and_prices_relics(gui, monkeypatch):
     app.toggle_trade_watch()                                         # area remembered: straight on
     assert app.trade_watch is not None
     app.stop_trade_watch()
+
+
+def test_area_picker_covers_monitors_left_of_and_above_the_main_one(gui, monkeypatch):
+    # three monitors: a portrait one left of the main screen, starting above it
+    monkeypatch.setattr(gui, "virtual_screen", lambda: (-1080, -313, 4920, 1920))
+    placed = []
+    monkeypatch.setattr(gui.AreaPicker, "geometry", lambda self, g: placed.append(g), raising=False)
+    app = gui.App()
+    gui.AreaPicker(app, lambda area: None)
+    assert placed == ["4920x1920+-1080+-313"]          # "-1080" alone would mean 1080 from the right edge

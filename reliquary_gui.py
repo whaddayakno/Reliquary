@@ -4626,7 +4626,7 @@ class AreaPicker(tk.Toplevel):
         self.overrideredirect(True)
         self.attributes("-topmost", True)
         self.attributes("-alpha", 0.35)
-        self.geometry(f"{w}x{h}{x:+d}{y:+d}")
+        self.geometry(f"{w}x{h}+{x}+{y}")   # "+-1080": Tk reads "-1080" as from the right edge
         c = self.canvas = tk.Canvas(self, bg="black", highlightthickness=0, cursor="crosshair")
         c.pack(fill="both", expand=True)
         cx, cy = -x + self.winfo_screenwidth() // 2, -y + 90           # middle of the main screen
