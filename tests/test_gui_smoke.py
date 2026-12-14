@@ -3,6 +3,7 @@ import csv
 import time
 import importlib
 import sys
+import types
 
 import pytest
 from fake_tkinter import build_modules
@@ -273,7 +274,7 @@ def test_headings_line_up_with_their_columns(gui):
     trees = [app.parts, app.relics, app.mine, app.contents, app.lookup, app.lookup_parts, app.history,
              app.hist_parts, app.trades, app.trade_parts, app.runs, app.run_alts, app.run_parts, app.prime_rows]
     for t in trees:
-        names = ("name", "refs", "match", "gave", "got", "what", "with", "host") + \
+        names = ("name", "refs", "match", "outlook", "gave", "got", "what", "with", "host") + \
             (() if t is app.trades else ("best",))  # long text
         for cid in t.cols:
             h, c = t.headings[cid]["anchor"], t.columns[cid]["anchor"]
@@ -1480,7 +1481,7 @@ def test_host_in_vrc_from_my_relics(gui):
     assert app._last_copied == "@relicbot Axi A1 4b4 rad 2/4 SP\nLith G1 4b4 rad 2/4 SP"
     assert core.load_settings()["gui"]["vrc"]["method"] == "4b4"       # remembered for next time
     assert gui.VrcHostDialog(app, ["Neo N5"]).lines() == ["Neo N5 4b4 rad 2/4 SP"]
-    app.parts.insert("", "end", iid="p", values=("Ash Prime Systems Blueprint",) + ("",) * 8)
+    app.parts.insert("", "end", iid="p", values=("Ash Prime Systems Blueprint",) + ("",) * (len(gui.PART_COLS) - 1))
     app.parts.selection_set("p")
     app._row_menu(app.parts, types.SimpleNamespace(x_root=0, y_root=0, y=0))
     assert not any("VRC" in label for label in app.row_menu.labels())                   # parts lists: no
@@ -1587,3 +1588,42 @@ def test_my_tools_websites(gui, monkeypatch):
     app.show_launch_menu()
     app.launch_menu.pick("Example")
     assert opened == ["https://example.com/x"] and "Opened Example" in app.v_status.get()
+
+
+def test_outlook_and_resurgence_in_my_relics_lookup_and_parts(gui, web):
+    web.varzia = ["/Lotus/Types/Game/Projections/T4VoidProjectionE"]          # Varzia sells Axi A1
+    core.record_relic_update({"Axi A1": 2, "Lith G1": 3}, None, "AlecaFrame")
+    app = gui.App()
+    app.v_threshold.set(45)
+    app.nb.cur = 1
+    app._tab_changed()
+    app.start()                                                               # Check my relics
+    run(app)
+    app.v_only_worth.set(False)
+    app._fill_mine()
+    a1 = app.mine.rows["Axi A1"]
+    until = core.resurgence_until_text()
+    assert a1["status"] == f"Resurgence to {until}"                           # Vaulted column
+    assert a1["best"] == "Ash Prime Systems Blueprint" and a1["outlook"] == f"Resurgence → {until}"
+    assert app.mine.rows["Lith G1"]["status"] == "No"
+    # hovering the Outlook cell explains it; anywhere else, nothing
+    app._outlook_tip(app.mine, types.SimpleNamespace(x="outlook", y="Axi A1", x_root=0, y_root=0))
+    assert app.mine._tip is not None and app.mine._tip_key == ("Axi A1", "outlook")
+    app._outlook_tip(app.mine, types.SimpleNamespace(x="price", y="Axi A1", x_root=0, y_root=0))
+    assert app.mine._tip is None
+    assert app.mine._why["Axi A1"].startswith("Ash Prime Systems Blueprint: Varzia sells")
+    # the parts inside show each part's own outlook
+    app.v_show_inside.set(True)
+    app._toggle_pane("mine_inside", app.mine_pw, app.mine_bot, True, app._fill_contents)
+    app.mine.selection_set("Axi A1")
+    app._fill_contents()
+    inside = {r["name"]: r["outlook"] for r in app.contents.rows.values()}
+    assert inside["Ash Prime Systems Blueprint"].startswith("Resurgence")
+    assert inside["Akstiletto Prime Barrel"] == ""             # also in Lith G1 (drops), and no price history
+
+    app.nb.cur = 2
+    app._tab_changed()
+    app.v_lookup.set("a1")                                     # Relic Lookup shows it too
+    app._lookup_now()
+    run(app)
+    assert app.lookup.rows["Axi A1"]["outlook"].startswith("Resurgence")

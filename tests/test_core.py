@@ -869,7 +869,8 @@ def test_steady_price_from_history():
     got = core.summarize_stats({"statistics_closed": {"90days": days}})
     assert got.pop("steady_day") == core._iso_ts(days[-1]["datetime"])           # the day the price is from
     assert got == {"steady": 28.2, "n_steady": 23 + 21 + 54 + 29 + 18 + 19,      # the 40-day-old day isn't counted
-                   "trend": None, "fmt_steady": core.STEADY_FORMAT}              # no price two weeks before
+                   "trend": None, "fmt_steady": core.STEADY_FORMAT,              # no price two weeks before
+                   "shift": None, "month_avg": None}                             # too little history for either
     assert core.summarize_stats({"statistics_closed": {"90days": [_day(2, 1, 20)]}})["steady"] == 20  # no average yet: median
     old_only = core.summarize_stats({"statistics_closed": {"90days": [_day(45, 9, 99, 99.0)]}})
     assert (old_only["steady"], old_only["n_steady"], old_only["trend"]) == (None, 0, None)
@@ -890,7 +891,7 @@ def test_decide_for_steady_prices():
     now = time.time()
     d = lambda e: core.decide(e, "steady", 30, 10, 20, 1800, now)
     assert d({"ts": now, "sell": 40}) == "fetch"                         # live only so far: needs a steady price
-    assert d({"ts_steady": now - 60, "steady": 5, "n_steady": 1, "fmt_steady": 2}) == "reuse"
+    assert d({"ts_steady": now - 60, "steady": 5, "n_steady": 1, "fmt_steady": core.STEADY_FORMAT}) == "reuse"
     # saved before Trend existed: checked once more to get it - unless it's far too cheap anyway
     assert d({"ts_steady": now - 60, "steady": 28, "n_steady": 9}) == "fetch"
     assert d({"ts_steady": now - 60, "steady": 5, "n_steady": 1}) == "skip"
@@ -947,7 +948,7 @@ def test_chat_separator():
 def test_steady_prices_are_reused_until_the_daily_update():
     day = 1_796_515_200                                       # a UTC midnight
     now = day + 15 * 3600                                     # 15:00 UTC: today's update (02:00) is out
-    e = {"steady": 40, "n_steady": 9, "fmt_steady": 2}
+    e = {"steady": 40, "n_steady": 9, "fmt_steady": core.STEADY_FORMAT}
     decide = lambda entry, at=now, reuse=45 * 60: core.decide(entry, "steady", 20, 10, 20, reuse, at)
     assert decide({**e, "ts_steady": day + 3 * 3600}) == "reuse"              # fetched after today's update
     assert decide({**e, "ts_steady": day - 2 * 3600}) == "fetch"              # before it: there's a new day
@@ -1269,3 +1270,96 @@ def test_web_address():
     assert [core.web_address(t) for t in ("", "ppink", "two words.com", "C:\\x.exe")] == [None] * 4
     assert core.site_name("https://www.warframe.market/x") == "warframe.market"
     assert core.is_web_address("HTTPS://a.b") and not core.is_web_address("C:\\tools\\a.ahk")
+
+
+# ---------- Prime Resurgence ----------
+
+def test_projection_ref_matches_market_game_ref():
+    assert core._projection_ref("/Lotus/StoreItems/Types/Game/Projections/T1VoidProjectionSevagothHydroidVaultABronze") \
+        == "/Lotus/Types/Game/Projections/T1VoidProjectionSevagothHydroidVaultA"
+
+
+def test_resurgence_marks_varzias_relics(web, data_dir):
+    web.varzia = ["/Lotus/Types/Game/Projections/T4VoidProjectionE"]          # Axi A1
+    cat = core.fetch_catalogue("pc")                                           # loads Varzia's list too
+    vmap = core.relic_vaulted_map(cat)
+    assert vmap["axi a1"] == core.RESURGENCE and vmap["lith g1"] is False
+    until = core.resurgence_until_text()
+    assert until and core.VAULTED_TEXT[core.RESURGENCE] == f"Resurgence to {until}"
+    assert core.VAULTED_CSV[core.RESURGENCE] == "resurgence"
+    # a part: farmable if any relic still drops, Resurgence if only Varzia's has it, else vaulted
+    assert core.part_vaulted([{"vaulted": core.RESURGENCE}, {"vaulted": True}]) == core.RESURGENCE
+    assert core.part_vaulted([{"vaulted": core.RESURGENCE}, {"vaulted": False}]) is False
+    assert core.part_vaulted([{"vaulted": True}]) is True
+    # saved: the next load doesn't ask again
+    n = len(web.calls)
+    core.load_resurgence()
+    assert len(web.calls) == n
+
+
+def test_resurgence_over_or_unavailable(web, data_dir):
+    web.varzia = ["/Lotus/Types/Game/Projections/T4VoidProjectionE"]
+    web.varzia_until = time.time() - 60                          # rotation already over
+    core.load_resurgence()
+    assert core.relic_vaulted_map(core.CATALOGUE if hasattr(core, "CATALOGUE") else []) == {}
+    assert core._resurgence["refs"] == []
+
+    def broken(*a, **k):
+        raise OSError("offline")
+    web.http_json = broken
+    core.http_json = broken
+    assert core.load_resurgence() == {"refs": [], "until": None}     # never stops a search
+
+
+# ---------- price shifts and outlook ----------
+
+def _series(prices):
+    """Daily history ending yesterday, one day per price (median = moving average)."""
+    n = len(prices)
+    return [_day(n - i, 20, p, p) for i, p in enumerate(prices)]
+
+
+def test_shift_found_and_used_as_the_price():
+    # Mag Prime Blueprint after the Tau update: ~28p for weeks, then 18, 15, 15, 15
+    days = _series([28, 29, 28, 30, 28, 29, 29, 28, 27, 26, 27, 27, 28, 29, 28, 27, 18, 15, 15, 15])
+    for d in days:                                     # the site's 7-day average still remembers 27p
+        d["moving_avg"] = 22.0
+    got = core.summarize_stats({"statistics_closed": {"90days": days}})
+    assert got["shift"]["pct"] == -46 and got["shift"]["day"] == core._iso_ts(days[-4]["datetime"])
+    assert got["steady"] == 15                         # the price since the drop, not the 7-day average
+    text, why, kind = core.outlook(got)
+    assert kind == "drop" and text.startswith("▼46% ") and "new price" in why
+
+
+def test_no_shift_for_one_odd_day_or_a_slow_slide():
+    assert core.find_shift(_series([30] * 15 + [15])) is None              # one day isn't a level
+    assert core.find_shift(_series([30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16])) is None
+    rise = core.find_shift(_series([10] * 15 + [14, 14, 14]))
+    assert rise["pct"] == 40
+
+
+def test_outlook_labels():
+    assert core.outlook(None) == ("", "", "")
+    assert core.outlook({"steady": 20})[2] == ""                                     # no 30-day average
+    assert core.outlook({"steady": 20, "month_avg": 20.5})[0] == "Steady"
+    text, why, kind = core.outlook({"steady": 16, "month_avg": 20})
+    assert (text, kind) == ("↓ falling (-20%)", "falling") and "Don't count on a bounce" in why
+    text, why, kind = core.outlook({"steady": 26, "month_avg": 20})
+    assert (text, kind) == ("↑ high (+30%)", "high") and "good time to sell" in why
+    assert core.outlook({"steady": 16, "month_avg": 20}, core.RESURGENCE)[2] == "resurgence"
+
+
+def test_relic_report_outlook_follows_the_best_part(web, data_dir):
+    web.varzia = ["/Lotus/Types/Game/Projections/T4VoidProjectionE"]          # Axi A1: only relic with Ash Sys
+    cat = core.fetch_catalogue("pc")
+    contents = core.relic_contents(core.load_relic_data())
+    cache = {"ash_prime_systems_blueprint": {"steady": 50, "n_steady": 9, "month_avg": 50},
+             "akstiletto_prime_barrel": {"steady": 30, "n_steady": 9, "month_avg": 20},
+             "soma_prime_barrel": {"steady": 5, "n_steady": 9, "month_avg": 5}}
+    rows = {r["relic"]: r for r in core.relic_report({"Axi A1": 1, "Lith G1": 1}, contents, cat, "pc", "steady",
+                                                       30, cache=cache)}
+    assert rows["Axi A1"]["vaulted"] == core.RESURGENCE
+    assert rows["Axi A1"]["outlook"][2] == "resurgence"            # Ash Prime Systems: only in Varzia's relic
+    parts = {p["name"]: p["outlook"][2] for p in rows["Axi A1"]["parts"]}
+    assert parts["Akstiletto Prime Barrel"] == "high"              # also in Lith G1, which still drops
+    assert rows["Lith G1"]["best"] == "Akstiletto Prime Barrel" and rows["Lith G1"]["outlook"][2] == "high"

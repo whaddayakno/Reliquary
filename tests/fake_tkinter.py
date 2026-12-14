@@ -233,6 +233,14 @@ class Treeview(_W):
     def get_children(self, parent=""):
         return [i for i in self.order if self.parent.get(i, "") == parent]
 
+    def identify_row(self, y):          # tests pass the row id itself as e.y
+        return y if y in self.rows else ""
+
+    def identify_column(self, x):       # ... and the column id as e.x
+        shown = self.cget("displaycolumns")
+        shown = self.cols if not shown or "#all" in shown else list(shown)
+        return f"#{list(shown).index(x) + 1}" if x in shown else ""
+
     def set(self, iid, col, value=None):
         if value is None:
             return self.rows[iid][col]

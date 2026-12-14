@@ -116,17 +116,31 @@ PART_COLS = [  # (id, heading, width, anchor, numeric)
     ("steady", "Price", 52, "center", True),
     ("vs", "× min", 52, "center", True),           # price ÷ your minimum: 2× and up is bold
     ("trend", "Trend", 58, "center", True),        # 2 weeks
+    ("outlook", "Outlook", 118, "w", False),       # core.outlook: Resurgence, new price level, high / falling
     ("sold", "Sold/wk", 62, "center", True),
     ("owned", "Owned", 56, "center", True),        # relics you own that drop it
     ("ducats", "Ducats", 54, "center", True),
     ("vaulted", "Vaulted", 58, "center", False),
     ("age", "Checked", 72, "center", True),
 ]
+OUTLOOK_HELP = ("Outlook = what's coming for the price (hover over it for details):\n"
+                "   Resurgence → Jan 7 = Varzia sells it until then, which keeps the price down; it usually "
+                "picks up after\n"
+                "   ▼45% Dec 10 = fell to a new price that day and stayed there (an update made it easier to get). "
+                "The price shown is the one since then, not the old average\n"
+                "   ↑ high = well over its 30-day average: a good time to sell (these eased back ~7 times in 10)\n"
+                "   ↓ falling = well under its 30-day average. Not a sign it'll bounce: these were higher two "
+                "weeks later less than half the time\n"
+                "   Steady = near its 30-day average\n"
+                "Day-to-day moves can't be predicted: tested on 3 months of warframe.market history, nothing beat "
+                "'it stays about where it is'. Needs the Steady price (⚙ Settings).")
 PART_HELP = ("Price = Steady price: what it has been selling for lately (7-day average of completed sales)\n"
              "Trend = that average now vs two weeks ago (+12% = rising, -8% = falling)\n"
+             f"{OUTLOOK_HELP}\n\n"
              "Sold / week = completed sales on warframe.market in the last 7 days - how popular it is\n"
              "Relics owned = how many relics you own (My Relics) that can drop this part\n"
-             "Vaulted = Yes if none of the relics with this part still drop, No if at least one does\n"
+             "Vaulted = Yes if none of the relics with this part still drop, No if at least one does, "
+             "Resurgence if Varzia sells one of them right now\n"
              "Checked = how long ago its price was fetched\n"
              f"{core.THIN_NOTE}.\n\n"
              "× min = the price compared with your minimum (2.0× = twice it). Parts worth 2× or more are "
@@ -149,6 +163,7 @@ MINE_COLS = [  # the inventory: every relic you own
     ("rad", "Rad", 45, "center", True),
     ("best", "Most valuable part", 230, "w", False),
     ("price", "Price", 54, "center", True),
+    ("outlook", "Outlook", 118, "w", False),       # the most valuable part's
     ("rarity", "Rarity", 72, "center", False),
     ("ev", "Avg/crack", 70, "center", True),
     ("ev_rad", "Avg Rad", 64, "center", True),
@@ -188,6 +203,7 @@ LOOKUP_COLS = [
     ("own", "You own", 65, "center", True),
     ("best", "Most valuable part", 240, "w", False),
     ("price", "Price", 60, "center", True),
+    ("outlook", "Outlook", 118, "w", False),       # the most valuable part's
     ("rarity", "Rarity", 75, "center", False),
     ("ev", "Avg/crack", 70, "center", True),
     ("ev_rad", "Avg Rad", 64, "center", True),
@@ -256,6 +272,7 @@ LOOKUP_PART_COLS = [
     ("intact", "Int", 50, "center", True),      # drop chance
     ("radiant", "Rad", 50, "center", True),
     ("price", "Price", 54, "center", True),
+    ("outlook", "Outlook", 118, "w", False),
     ("ducats", "Ducats", 54, "center", True),
     ("age", "Checked", 72, "center", True),
 ]
@@ -1465,9 +1482,39 @@ class App(tk.Tk):
         t._name_col = next((c[0] for c in cols if c[0] in ("name", "relic")), None) if copyable else None
         if t._name_col:
             t.bind("<Button-3>", lambda e, tr=t: self._row_menu(tr, e))
+        if "outlook" in t._col_ids:                      # hover an Outlook cell: why (core.outlook's explanation)
+            t._why, t._tip, t._tip_key = {}, None, None
+            t.bind("<Motion>", lambda e, tr=t: self._outlook_tip(tr, e), add="+")
+            t.bind("<Leave>", lambda e, tr=t: self._outlook_tip(tr, None), add="+")
         t.box = frame  # the frame holding table + scrollbar, to hide / show the whole thing
         t.frame = frame                                  # to hide / show the whole table
         return t
+
+    def _outlook_tip(self, tree, e):
+        """Show the explanation for the Outlook cell under the mouse (e None: the mouse left the table)."""
+        key = text = None
+        if e is not None:
+            iid, col = tree.identify_row(e.y), tree.identify_column(e.x)
+            shown = tree.cget("displaycolumns")
+            shown = tree._col_ids if not shown or "#all" in shown else list(shown)
+            try:
+                cid = shown[int(col.lstrip("#")) - 1]
+            except (ValueError, IndexError):
+                cid = None
+            text = tree._why.get(iid) if cid == "outlook" else None
+            key = (iid, cid) if text else None
+        if key == tree._tip_key:
+            return
+        if tree._tip is not None:
+            tree._tip.destroy()
+        tree._tip, tree._tip_key = None, key
+        if text:
+            tip = tree._tip = tk.Toplevel(tree)
+            tip.wm_overrideredirect(True)
+            tip.wm_geometry(f"+{e.x_root + 14}+{e.y_root + 18}")
+            pal = PALETTES[current_mode()]
+            tk.Label(tip, text=text, justify="left", background=pal["tip_bg"], foreground=pal["fg"],
+                     relief="solid", borderwidth=1, wraplength=380, padx=6, pady=4).pack()
 
     def _build_parts_tab(self):
         pw = ttk.PanedWindow(self.nb, orient="horizontal")
@@ -3990,6 +4037,7 @@ class App(tk.Tk):
         rows = self._visible_rows()
         owned = core.current_inventory()[0] or {}
         minimum = (self.last_params or {}).get("threshold") or 0
+        self.parts._why = {r["slug"]: (r.get("outlook") or ("", ""))[1] for r in rows}
         for r in rows:
             ratio = (r.get("steady") or 0) / minimum if minimum else None
             tag = "below" if r in self.rows_below else ("high" if ratio and ratio >= HIGH_RATIO else "")
@@ -3997,7 +4045,8 @@ class App(tk.Tk):
             self.parts.insert("", "end", iid=r["slug"], tags=(tag,) if tag else (),
                               values=(r["name"], star(r.get("steady"), r.get("thin_steady")),
                                       f"{ratio:.1f}×" if ratio else "",
-                                      trend_text(r.get("trend")), fmt(r.get("n_steady")), have or "",
+                                      trend_text(r.get("trend")), (r.get("outlook") or ("",))[0],
+                                      fmt(r.get("n_steady")), have or "",
                                       fmt(r["ducats"]), core.VAULTED_TEXT[r["vaulted"]], ago(r["age_min"])))
         under = sum(r in self.rows_below for r in rows)
         self.lbl_count.config(text=f"{len(rows)} parts" + (f" ({under} under the minimum, grey)" if under else ""))
@@ -4063,6 +4112,7 @@ class App(tk.Tk):
         self.mine.delete(*self.mine.get_children())
         detail = getattr(self, "_inv_detail", {}) or {}
         rows = self._mine_visible()
+        self.mine._why = {r["relic"]: self._relic_why(r) for r in rows}
         cols = [c[0] for c in MINE_COLS]
         self.mine.configure(displaycolumns=cols if self._mine_matches else [c for c in cols if c != "match"])
         for r in rows:
@@ -4070,11 +4120,11 @@ class App(tk.Tk):
             d = detail.get(r["relic"], {})
             refs = tuple(d.get(ref) or "" for ref in REFINEMENTS)  # blank instead of 0, easier to scan
             if not r["known"]:
-                vals = (r["relic"], match, r["qty"], *refs, "not in the drop tables", "", "", "", "", "")
+                vals = (r["relic"], match, r["qty"], *refs, "not in the drop tables", "", "", "", "", "", "")
                 tag = "unknown"
             else:
                 vals = (r["relic"], match, r["qty"], *refs, r["best"] or ("…" if not self._data else "-"),
-                        star(r["price"], r["thin"]), r["rarity"], star(r["ev_intact"], r["ev_thin"]),
+                        star(r["price"], r["thin"]), (r.get("outlook") or ("",))[0], r["rarity"], star(r["ev_intact"], r["ev_thin"]),
                         star(r["ev_radiant"], r["ev_thin"]), core.VAULTED_TEXT[r["vaulted"]])
                 tag = "hit" if r["qualifies"] else ""
             self.mine.insert("", "end", iid=r["relic"], tags=(tag,) if tag else (), values=vals)
@@ -4137,12 +4187,13 @@ class App(tk.Tk):
         """Redraw the lookup table, keeping the selected relic selected (it's redrawn as prices arrive)."""
         sel = self.lookup.selection()
         self.lookup.delete(*self.lookup.get_children())
+        self.lookup._why = {r["relic"]: self._relic_why(r) for r in self.lookup_rows}
         for r in self.lookup_rows:
             status = core.VAULTED_TEXT[r["vaulted"]]
             match = ", ".join(self._lookup_matches.get(r["relic"], []))
             self.lookup.insert("", "end", iid=r["relic"],
                                values=(r["relic"], match, r["qty"] or "", r["best"] or "-",
-                                       star(r["price"], r["thin"]), r["rarity"],
+                                       star(r["price"], r["thin"]), (r.get("outlook") or ("",))[0], r["rarity"],
                                        star(r["ev_intact"], r["ev_thin"]), star(r["ev_radiant"], r["ev_thin"]),
                                        "" if not r["known"] else
                                        core.pay_text(core.max_pay(r["price"], r["ev_intact"], r["ev_radiant"])),
@@ -4163,9 +4214,16 @@ class App(tk.Tk):
         self.lbl_lookup_parts.config(text=f"Inside {r['relic']}  (double-click a part to open it on warframe.market)")
         self._render_parts(self.lookup_parts, r)
 
+    @staticmethod
+    def _relic_why(r):
+        """Outlook hover text for a relic row: its most valuable part's outlook."""
+        why = (r.get("outlook") or ("", ""))[1]
+        return f"{r['best']}: {why}" if why and r.get("best") else why
+
     def _render_parts(self, tree, r):
         """Fill a LOOKUP_PART_COLS table with every part in relic row `r` (from core.relic_report)."""
         pct = lambda x: "" if x is None else f"{x:g}%"
+        tree._why = {f"p{i}": (p.get("outlook") or ("", ""))[1] for i, p in enumerate(r["parts"])}
         for i, p in enumerate(r["parts"]):
             if not p["tradable"]:
                 price, age = "-", "can't trade"
@@ -4175,6 +4233,7 @@ class App(tk.Tk):
                 price, age = star(p["price"], p["thin"]), ago(p["age_min"])
             tree.insert("", "end", iid=f"p{i}",
                         values=(p["name"], p["rarity"], pct(p.get("intact")), pct(p.get("radiant")), price,
+                                (p.get("outlook") or ("",))[0],
                                 "" if p.get("ducats") is None else p["ducats"], age))
         self._reapply_sort(tree)  # live price updates redraw this list - keep the user's sort
 
@@ -4426,15 +4485,15 @@ class App(tk.Tk):
             with open(path, "w", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
                 w.writerow(["relic", "owned", "intact", "exceptional", "flawless", "radiant", "most_valuable_part",
-                            "price", "rarity", "avg_per_crack", "avg_per_crack_radiant", "vaulted"])
+                            "price", "outlook", "rarity", "avg_per_crack", "avg_per_crack_radiant", "vaulted"])
                 detail = self._inv_detail or {}
                 for r in rows:
                     blank = lambda x: "" if x is None else x
                     d = detail.get(r["relic"], {})
                     w.writerow([r["relic"], r["qty"], *(d.get(x, 0) for x in REFINEMENTS),
-                                r["best"] or "", blank(r["price"]), r["rarity"],
+                                r["best"] or "", blank(r["price"]), (r.get("outlook") or ("",))[0], r["rarity"],
                                 blank(r.get("ev_intact")), blank(r.get("ev_radiant")),
-                                {True: "yes", False: "no", None: ""}[r["vaulted"]]])
+                                core.VAULTED_CSV[r["vaulted"]]])
         else:
             core.write_csv(path, rows, farmable_only=self.v_hide_vaulted.get(), owned=core.current_inventory()[0])
         self.v_status.set(f"Saved {len(rows)} rows to {path}")
