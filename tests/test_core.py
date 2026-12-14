@@ -1420,3 +1420,29 @@ def test_new_prime_priced_from_latest_days_with_a_falling_outlook():
     assert core.summarize_stats({"statistics_closed": {"90days": rare}})["released"] is None
     quiet = _series([20] * 10, volume=3)                                             # few sales a day
     assert core.summarize_stats({"statistics_closed": {"90days": quiet}})["released"] is None
+
+
+def test_trade_relics_codes_split_by_ocr_and_other_eras():
+    known = ["Lith C1", "Lith C15", "Neo N25", "Meso O5", "Axi A1", "Axi I1", "Axi L1", "Vanguard C1"]
+    read = lambda *lines: core.trade_relics_from_text(list(lines), known)
+    assert read("LITH C1 5 RELIC") == [("Lith C15", None)]            # one code read as two words
+    assert read("Lith C 15 Relic") == [("Lith C15", None)]
+    assert read("Neo N2 5 Relic [Radiant]") == [("Neo N25", "Radiant")]
+    assert read("Lith C1 Relic") == [("Lith C1", None)]               # a real C1 stays C1
+    assert read("Axi A1 x3") == [("Axi A1", None)]                    # a quantity isn't part of the code
+    assert read("Axi l1 Relic") == [("Axi I1", None)]                 # OCR's lowercase l is mostly a capital I
+    assert read("AXI L1 RELIC") == [("Axi L1", None)]
+    assert read("Vanguard C1 Relic", "VanguardC1Relic") == [("Vanguard C1", None)]   # eras from the relic list
+
+
+def test_every_relic_survives_common_ocr_slips():
+    import itertools
+    known = [f"{t} {l}{n}" for t, l, n in itertools.product(["Lith", "Meso", "Neo", "Axi"], "ABCGILOSTZ",
+                                                            [1, 2, 5, 10, 15, 21])]
+    for k in known:
+        tier, code = k.split()
+        letters, digits = code[:1], code[1:]
+        for text in (f"{tier} {code} Relic", f"{tier.upper()}{code}RELIC", f"{tier} {letters} {digits} Relic",
+                     f"{tier} {code.replace('O', '0')} Relic", f"{tier} {letters}{digits.replace('1', 'I')} Relic",
+                     f"{tier} {code[:-1]} {code[-1]} Relic" if len(digits) == 2 else f"{tier} {code} Relic"):
+            assert core.trade_relics_from_text([text], known) == [(k, None)], text

@@ -4862,6 +4862,9 @@ class TradeWatch(tk.Toplevel):
         relics = [(f["relic"], f["ref"]) for f in self.found]
         if relics != self.relics:
             self.relics = relics
+            # what was read and what it became, so a wrong match can be traced (Open log)
+            logger.info("trade watch read %r -> %s", texts, ", ".join(f"{r} {f or ''}".strip() for r, f in relics)
+                        or "no relics")
             self._price()
         self._draw()                               # labels follow the names if the window moved
         n = len(relics)
