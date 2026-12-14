@@ -1733,3 +1733,50 @@ def test_trade_watch_says_it_needs_windows(gui, monkeypatch):
     app = gui.App()
     app.toggle_trade_watch()
     assert app.trade_watch is None and "only works on Windows" in gui.messagebox.shown[-1][1]
+
+
+def test_trade_watch_labels_go_under_each_relic(gui, monkeypatch):
+    monkeypatch.setattr(core, "ScreenReader", FakeReader)
+    monkeypatch.setattr(FakeReader, "lines", [            # what ScreenReader returns: word boxes in screen pixels
+        {"text": "Trade", "words": [("Trade", 300, 300, 40, 12)]},
+        {"text": "Axi A1 Relic [Radiant]", "words": [("Axi", 310, 350, 24, 12), ("A1", 338, 350, 16, 12),
+                                                     ("Relic", 358, 350, 34, 12), ("[Radiant]", 396, 350, 60, 12)]},
+        {"text": "Lith G1 Relic", "words": [("Lith", 310, 390, 28, 12), ("G1", 342, 390, 16, 12),
+                                            ("Relic", 362, 390, 34, 12)]}])
+    monkeypatch.setattr(gui, "WATCH_SECS", 0.05)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    placed = {}
+    monkeypatch.setattr(gui.RelicTag, "geometry", lambda self, g: placed.__setitem__(id(self), g), raising=False)
+    app = gui.App()
+    app._preload()
+    run_queue(app)
+    app.cfg["watch_area"] = [290, 290, 300, 150]
+    app.start_trade_watch()
+    tw = app.trade_watch
+    end = time.time() + 5
+    texts = lambda: [t.lbl.cget("text") for t in tw.tags if t.shown]
+    while not (len(texts()) == 2 and "Ash Prime Systems BP" in texts()[0]) and time.time() < end:
+        time.sleep(0.02)
+        run_queue(app)
+    assert [placed[id(t)] for t in tw.tags] == ["+310+365", "+310+405"]      # 3 px under each name
+    a1, g1 = texts()
+    assert a1.startswith("Ash Prime Systems BP 50p") and " rad" in a1 and "pay up to" in a1
+    assert g1.startswith("Akstiletto Prime Barrel 42p")
+    assert tw.tags[0].lbl.cget("fg") == "#5fd068"         # worth the minimum (40): green
+
+    tw.v_tags.set(False)                                  # labels off: hidden, the rest keeps going
+    tw._apply_options()
+    assert not any(t.shown for t in tw.tags) and app.cfg["watch_tags"] is False
+    app.stop_trade_watch()
+    assert tw.tags == []
+
+
+def test_tag_text_is_short(gui):
+    r = {"known": True, "best": "Atlas Prime Neuroptics Blueprint", "price": 49.1, "thin": False, "ev_intact": 6.8,
+         "ev_radiant": 9.0, "ev_by": {"Radiant": 9.0}, "ev_thin": False,
+         "outlook": ("Resurgence → Jan 7", "", "resurgence")}
+    assert gui.tag_text(r, None).startswith("Atlas Prime Neuro BP 49.1p  ·  avg 6.8  ·  pay up to ")
+    assert gui.tag_text(r, "Radiant").split("  ·  ")[1] == "avg 9 rad"
+    assert gui.tag_text(r, None).endswith("Resurgence → Jan 7")
+    assert gui.tag_text({**r, "outlook": ("Steady", "", "steady")}, None).count("  ·  ") == 2   # steady: left out
+    assert gui.tag_text(None, None) == "checking…"

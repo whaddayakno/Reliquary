@@ -3,9 +3,10 @@
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
 ## 2.41 (2026-12-14)
-- **Trade watch:** prices the relics the other player puts in a trade - read off your screen with Windows'
-  own text recognition, up to 6 at a time, before you accept. Pick the area once (remembered); it only
-  runs while you have it on.
+- **Trade watch:** prices the relics the other player puts in a trade, read off your screen with Windows'
+  own text recognition, up to 6 at a time, before you accept. A label shows right under each relic's name:
+  best part and price, avg per crack, pay up to, outlook. Pick the area once (remembered); it only runs
+  while you have it on.
 - **Prime Resurgence:** relics Varzia sells right now show "Resurgence to Jan 7" instead of just vaulted.
 - **Outlook column** in Prime Parts, My Relics, Relic Lookup and what's inside a relic: Resurgence, a
   price drop that stuck, or high / falling vs the 30 day avg. Hover for details. Only shows what held up
