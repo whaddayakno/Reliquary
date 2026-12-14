@@ -43,6 +43,7 @@ import logging
 import logging.handlers
 import os
 import re
+import statistics
 import sys
 import threading
 import time
@@ -213,7 +214,56 @@ def fetch_catalogue(platform):
     cat = get("/items", platform)
     if not cat or "data" not in cat:
         raise RuntimeError("Couldn't fetch the item list from warframe.market")
+    load_resurgence()   # so relic_vaulted_map knows what Varzia sells right now
     return cat["data"]
+
+
+# ---------- Prime Resurgence (Varzia) ----------
+# Vaulted relics Varzia sells for Aya for a few weeks at a time. They're "vaulted", yet anyone can get them,
+# so their parts are cheap until the rotation ends. The worldstate lists her stock by game path, and
+# warframe.market's catalogue gives each relic's game path (gameRef), so they match exactly.
+
+RESURGENCE = "resurgence"            # the 'vaulted' value for a relic (or part) Varzia sells right now
+RESURGENCE_FILE = os.path.join(HERE, "reliquary_resurgence.json")
+RESURGENCE_URL = "https://api.warframestat.us/pc/vaultTrader/?language=en"   # same stock on every platform
+RESURGENCE_MAX_AGE = 6 * 3600
+_resurgence = {"refs": [], "until": None}
+
+
+def _projection_ref(path):
+    """Varzia's '/Lotus/StoreItems/Types/Game/Projections/T1VoidProjectionXBronze' -> the relic's gameRef."""
+    path = path.replace("/StoreItems/", "/")
+    return re.sub(r"(Bronze|Silver|Gold|Platinum)$", "", path)
+
+
+def load_resurgence(now=None):
+    """Varzia's current relics, from a saved copy if it's recent, else the worldstate. Never raises: if it
+    can't be had, nothing is marked as Resurgence. Returns {"refs": [gameRef, ...], "until": epoch or None}."""
+    global _resurgence
+    now = now or time.time()
+    saved = _read_json(RESURGENCE_FILE, {})
+    current = lambda d: bool(d.get("until")) and d["until"] > now
+    if current(saved) and now - saved.get("fetched", 0) < RESURGENCE_MAX_AGE:
+        _resurgence = saved
+        return saved
+    try:
+        reply = http_json(RESURGENCE_URL, retries=2, timeout=15) or {}
+        refs = sorted({_projection_ref(i.get("uniqueName") or "") for i in reply.get("inventory") or []
+                       if "/Projections/" in (i.get("uniqueName") or "")})
+        data = {"refs": refs, "until": _iso_ts(reply.get("expiry")) or None, "fetched": now}
+        if reply:
+            _write_json(RESURGENCE_FILE, data)
+    except Exception as e:  # noqa: BLE001 - a missing Resurgence list must never stop a search
+        logger.info("Resurgence list unavailable: %s", e)
+        data = saved
+    _resurgence = data if current(data) else {"refs": [], "until": None}
+    return _resurgence
+
+
+def resurgence_until_text():
+    """'Jan 7' - when Varzia's current relics leave."""
+    until = _resurgence.get("until")
+    return time.strftime("%b %d", time.localtime(until)).replace(" 0", " ") if until else ""
 
 
 def is_prime_part(item, include_sets):
@@ -268,12 +318,15 @@ def rarity_from_intact(chance):
 
 
 def relic_vaulted_map(catalogue):
-    """{'axi a1': True/False} from warframe.market's catalogue (relic items carry a 'vaulted' flag)."""
+    """{'axi a1': True/False/RESURGENCE} from warframe.market's catalogue (relic items carry a 'vaulted'
+    flag); relics Varzia sells right now are RESURGENCE."""
     out = {}
+    varzia = set(_resurgence.get("refs") or ())
     for it in catalogue:
         if "relic" in (it.get("tags") or []):
             n = name_of(it).lower()
-            out[n[:-len(" relic")] if n.endswith(" relic") else n] = bool(it.get("vaulted"))
+            v = RESURGENCE if varzia and it.get("gameRef") in varzia else bool(it.get("vaulted"))
+            out[n[:-len(" relic")] if n.endswith(" relic") else n] = v
     return out
 
 
@@ -332,12 +385,24 @@ def part_vaulted(relics, item=None):
     """
     known = [r["vaulted"] for r in relics if r["vaulted"] is not None]
     if known:
-        return all(known)
+        if False in known:
+            return False
+        return RESURGENCE if RESURGENCE in known else True
     flag = (item or {}).get("vaulted")
     return None if flag is None else bool(flag)
 
 
-VAULTED_TEXT = {True: "Yes", False: "No", None: "?"}
+class _VaultedText(dict):
+    """True -> 'Yes', False -> 'No', None -> '?', RESURGENCE -> 'Resurgence to Jan 7'."""
+    def __missing__(self, key):
+        if key == RESURGENCE:
+            until = resurgence_until_text()
+            return f"Resurgence to {until}" if until else "Resurgence"
+        raise KeyError(key)
+
+
+VAULTED_TEXT = _VaultedText({True: "Yes", False: "No", None: "?"})
+VAULTED_CSV = {True: "yes", False: "no", None: "", RESURGENCE: "resurgence"}
 
 
 # ---------- scanning ----------
@@ -395,7 +460,48 @@ def entry_ts(entry, metric):
 
 
 TREND_DAYS = 14      # Trend: today's 7-day average vs the one two weeks earlier
-STEADY_FORMAT = 2    # 2: + trend. Older saved Steady prices are checked again (once) to get it
+STEADY_FORMAT = 3    # 2: + trend; 3: + price drops / jumps (shift) and the 30-day average (outlook).
+                     # Older saved Steady prices are checked again (once) to get them
+
+# A shift: the price moved to a new level in the last few days and stayed there (an update made a prime
+# easier to get, an unvault...). The 7-day average still mixes in the old price for a week, so after a shift
+# the steady price is the average of the days since it instead.
+SHIFT_MIN = 0.25      # at least 25% away from the two weeks before
+SHIFT_DAYS = 10       # looked for in the last 10 days of the history
+SHIFT_KEEP = 0.15     # every day since must stay at least 15% away from the old price
+SHIFT_CALM = 0.2      # and the two weeks before must have been calm (within 20%): a step, not a slow slide
+OUTLOOK_DIP = 0.12    # 7-day average this far from the 30-day one (without a shift) = a dip / spike
+
+
+def _day_price(d):
+    """One day's price for shift detection: the median sale (the moving average smooths a jump away)."""
+    for k in ("median", "avg_price", "moving_avg"):
+        if d.get(k) is not None:
+            return d[k]
+    return None
+
+
+def find_shift(days):
+    """
+    The earliest of the last SHIFT_DAYS days from which every day's price stayed SHIFT_MIN+ away from the two
+    calm weeks before, in the same direction: {"day": epoch, "pct": -45, "price": average since}, or None.
+    Needs 2+ days after the jump, so one odd day isn't a shift.
+    """
+    pts = [(_iso_ts(d.get("datetime")), _day_price(d)) for d in days if _day_price(d) is not None]
+    for k in range(min(SHIFT_DAYS, len(pts) - 7), 1, -1):      # longest run first: the earliest jump
+        post, pre = [p for _, p in pts[-k:]], [p for _, p in pts[-k - 14:-k]]
+        if len(pre) < 5:
+            continue
+        before = statistics.median(pre)
+        if before <= 0 or (max(pre) - min(pre)) / before > SHIFT_CALM:
+            continue
+        drop = all(p <= before * (1 - SHIFT_KEEP) for p in post)
+        rise = all(p >= before * (1 + SHIFT_KEEP) for p in post)
+        now_level = statistics.mean(post[-3:])                   # where it's settled (it may still be sliding)
+        pct = (now_level - before) / before
+        if (drop or rise) and abs(pct) >= SHIFT_MIN:
+            return {"day": pts[-k][0], "pct": round(pct * 100), "price": round(now_level, 1)}
+    return None
 
 
 def summarize_stats(payload, now=None):
@@ -415,6 +521,12 @@ def summarize_stats(payload, now=None):
             steady, latest = round(value(d), 1), _iso_ts(d.get("datetime"))
             break
     week = sum(d.get("volume") or 0 for d in recent if now - _iso_ts(d.get("datetime")) <= 7 * DAY)
+    shift = find_shift(days)
+    if shift and latest:             # a new price level: the 7-day average still remembers the old one
+        steady = shift["price"]
+    # the 30-day average before the last week, for the outlook (is the price now a dip or a spike?)
+    month = [value(d) for d in days if value(d) is not None
+             and 7 * DAY < (latest or now) - _iso_ts(d.get("datetime")) <= 37 * DAY]
     trend = None
     if steady:
         # the day closest to TREND_DAYS before the latest price (within 3 days of it)
@@ -424,7 +536,54 @@ def summarize_stats(payload, now=None):
         if then and then[0] > 0:
             trend = round((steady - then[0]) / then[0] * 100)
     return {"steady": int(steady) if steady is not None and steady == int(steady) else steady, "n_steady": week,
-            "trend": trend, "fmt_steady": STEADY_FORMAT, "steady_day": latest}
+            "trend": trend, "fmt_steady": STEADY_FORMAT, "steady_day": latest, "shift": shift,
+            "month_avg": round(statistics.mean(month), 1) if len(month) >= 10 else None}
+
+
+# Backtested on warframe.market's history (120 parts worth 8p+, Sep-Dec 2026), 2 weeks ahead:
+#   7-day average 12%+ under the 30-day one -> higher 2 weeks later only 44% of the time (20%+ under: 28%),
+#   so a dip is NOT a sign of a bounce; 12%+ over -> lower 2 weeks later 69% of the time;
+#   a shift (new level) -> still at least halfway at the new level 2 weeks later 60% of the time.
+# Day-to-day moves are mostly noise: no rule beat "it stays about where it is".
+OUTLOOK_DIP_UP = 44
+OUTLOOK_SPIKE_DOWN = 69
+
+
+def outlook(entry, vaulted=None):
+    """
+    What a part's price is likely to do next, from its saved Steady price: (short text, explanation, kind).
+    kind: 'resurgence', 'drop', 'jump', 'falling', 'high', 'steady' or '' (not known).
+    Varzia (Prime Resurgence) first: that's the one big, dated thing ahead. Then a recent shift (a new
+    level), then how far it is from its 30-day average - with how often that meant something (see above).
+    """
+    e = entry or {}
+    if vaulted == RESURGENCE:
+        until = resurgence_until_text()
+        return (f"Resurgence → {until}" if until else "Resurgence",
+                "Varzia sells its relics in Prime Resurgence" + (f" until {until}" if until else "") +
+                ", which keeps the price down. Prices usually pick up once it leaves.", "resurgence")
+    shift = e.get("shift")
+    if shift:
+        when = time.strftime("%b %d", time.gmtime(shift["day"])).replace(" 0", " ")
+        pct = shift["pct"]
+        word = "Fell" if pct < 0 else "Rose"
+        return (f"{'▼' if pct < 0 else '▲'}{abs(pct)}% {when}",
+                f"{word} {abs(pct)}% around {when} and has stayed there - a new price, not a blip "
+                f"(an update can make a prime easier or harder to get). The price shown is the one since then.",
+                "drop" if pct < 0 else "jump")
+    steady, month = e.get("steady"), e.get("month_avg")
+    if steady is None or not month:
+        return "", "", ""
+    gap = (steady - month) / month
+    if gap <= -OUTLOOK_DIP:
+        return (f"↓ falling ({round(gap * 100)}%)",
+                f"{abs(round(gap * 100))}% under its 30-day average ({month:g}p). Don't count on a bounce: "
+                f"dips like this were higher 2 weeks later only {OUTLOOK_DIP_UP}% of the time.", "falling")
+    if gap >= OUTLOOK_DIP:
+        return (f"↑ high (+{round(gap * 100)}%)",
+                f"{round(gap * 100)}% over its 30-day average ({month:g}p) - a good time to sell: spikes like "
+                f"this were lower 2 weeks later {OUTLOOK_SPIKE_DOWN}% of the time.", "high")
+    return "Steady", f"Within {round(OUTLOOK_DIP * 100)}% of its 30-day average ({month:g}p).", "steady"
 
 
 def _iso_ts(text):
@@ -646,6 +805,7 @@ def scan(threshold, by="sell", platform="pc", include_sets=False, full=False,
             if not shown and below is None:
                 continue
             relics = (relic_index or {}).get(norm(name_of(item)), [])
+            vaulted = part_vaulted(relics, item)
             (rows if shown else low).append({
                 "name": name_of(item),
                 "slug": s,
@@ -661,7 +821,8 @@ def scan(threshold, by="sell", platform="pc", include_sets=False, full=False,
                 "thin_sell": is_thin(e, "sell"),
                 "thin_buy": is_thin(e, "buy"),
                 "ducats": item.get("ducats"),
-                "vaulted": part_vaulted(relics, item),
+                "vaulted": vaulted,
+                "outlook": outlook(e, vaulted),
                 "age_min": round((time.time() - entry_ts(e, by)) / 60) if entry_ts(e, by) else None,
                 "relics": relics,
                 "farmable": sum(1 for r in relics if r["vaulted"] is False),
@@ -2313,6 +2474,14 @@ def relic_report(owned, contents, catalogue, platform, by, threshold, cache=None
     slug_by_norm = {norm(name_of(i)): i["slug"] for i in catalogue if is_prime_part(i, False)}
     ducats_by_slug = {i["slug"]: i.get("ducats") for i in catalogue}
     now = time.time()
+    # parts Varzia sells right now (in a Resurgence relic) and in no relic that still drops
+    in_varzia, farmable = set(), set()
+    for relic, states in contents.items():
+        v = vmap.get(relic.lower())
+        if v in (RESURGENCE, False):
+            names = {norm(n) for st in states.values() for n in st}
+            (in_varzia if v == RESURGENCE else farmable).update(names)
+    in_varzia -= farmable
 
     def entry(name):
         slug = slug_by_norm.get(norm(name))
@@ -2328,6 +2497,7 @@ def relic_report(owned, contents, catalogue, platform, by, threshold, cache=None
         if not states:
             rows.append({"relic": relic, "qty": qty, "known": False, "best": None, "price": None,
                          "rarity": "", "vaulted": vmap.get(relic.lower()), "qualifies": False, "parts": [],
+                         "outlook": ("", "", ""),
                          "ev_intact": None, "ev_radiant": None, "thin": False, "ev_thin": False})
             continue
         intact = states.get("Intact") or next(iter(states.values()))
@@ -2346,6 +2516,7 @@ def relic_report(owned, contents, catalogue, platform, by, threshold, cache=None
                 "ducats": ducats_by_slug.get(slug),
                 "intact": chance,
                 "radiant": radiant.get(item_name),
+                "outlook": outlook(e, RESURGENCE if norm(item_name) in in_varzia else None),
             })
         parts.sort(key=lambda p: (p["price"] is not None, p["price"] or 0), reverse=True)
         best = parts[0] if parts and parts[0]["price"] is not None else None
@@ -2358,6 +2529,7 @@ def relic_report(owned, contents, catalogue, platform, by, threshold, cache=None
             # the average uses every part's price, so flag it if any of them was thin or unknown
             "ev_thin": any(p["tradable"] and (p["thin"] or p["price"] is None) for p in parts),
             "age_min": best["age_min"] if best else None,
+            "outlook": best["outlook"] if best else ("", "", ""),
             "vaulted": vmap.get(relic.lower()),
             "qualifies": bool(best and best["price"] >= threshold),
             "parts": parts,
@@ -2704,22 +2876,23 @@ def relic_str(relics, farmable_only=False):
     for r in relics:
         if farmable_only and r["vaulted"] is not False:
             continue
-        tag = " (V)" if r["vaulted"] else ""
+        tag = " (R)" if r["vaulted"] == RESURGENCE else (" (V)" if r["vaulted"] else "")
         out.append(f"{r['relic']} {r['rarity'][0]}{tag}")
     return ", ".join(out)
 
 
 def write_csv(path, rows, farmable_only=False, owned=None):
     """Prime Parts as CSV. owned: {relic: how many you have} for the relics_owned column."""
-    fields = ["name", "price", "trend_pct", "sold_per_week", "relics_owned", "ducats", "vaulted", "relics",
+    fields = ["name", "price", "trend_pct", "outlook", "sold_per_week", "relics_owned", "ducats", "vaulted", "relics",
               "age_min", "url"]
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         w.writeheader()
         for r in rows:
-            w.writerow({**r, "price": r.get("steady"), "trend_pct": r.get("trend"), "sold_per_week": r.get("n_steady"),
+            w.writerow({**r, "price": r.get("steady"), "trend_pct": r.get("trend"),
+                        "outlook": (r.get("outlook") or ("",))[0], "sold_per_week": r.get("n_steady"),
                         "relics_owned": sum((owned or {}).get(x["relic"], 0) for x in r["relics"]),
-                        "vaulted": {True: "yes", False: "no", None: ""}[r["vaulted"]],
+                        "vaulted": VAULTED_CSV[r["vaulted"]],
                         "relics": relic_str(r["relics"], farmable_only)})
 
 
@@ -2937,7 +3110,7 @@ def run_mine(args, catalogue, contents, progress, log):
         if not r["known"]:
             print(f"{r['relic']:<12}{r['qty']:>5}  (not in the drop tables - check the name)")
             continue
-        v = {True: "vaulted", False: "farmable", None: "?"}[r["vaulted"]]
+        v = {True: "vaulted", False: "farmable", None: "?", RESURGENCE: "resurgence"}[r["vaulted"]]
         price = "-" if r["price"] is None else f"{r['price']}{'*' if r['thin'] else ''}"
         star = "*" if r["ev_thin"] else ""
         ev = lambda x: "-" if x is None else f"{x:g}{star}"
@@ -2953,7 +3126,7 @@ def run_mine(args, catalogue, contents, progress, log):
                 w.writerow([r["relic"], r["qty"], r["best"] or "", r["price"] if r["price"] is not None else "",
                             r["rarity"], "" if r["ev_intact"] is None else r["ev_intact"],
                             "" if r["ev_radiant"] is None else r["ev_radiant"],
-                            {True: "yes", False: "no", None: ""}[r["vaulted"]], "yes" if r["qualifies"] else ""])
+                            VAULTED_CSV[r["vaulted"]], "yes" if r["qualifies"] else ""])
         log(f"\nWrote {args.csv}")
 
 

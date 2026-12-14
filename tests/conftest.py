@@ -101,8 +101,10 @@ def data_dir(tmp_path, monkeypatch):
                         ("RIVENS_FILE", "reliquary_my_rivens.json"), ("CHAT_FILE", "reliquary_chat_messages.txt"),
                         ("AUTOPOST_FILE", "reliquary_autopost.ahk"),
                         ("AUTOPOST_OWNER_FILE", "reliquary_autopost_owner.txt"),
-                        ("AUTOPOST_LAST_FILE", "reliquary_autopost_last.txt")]:
+                        ("AUTOPOST_LAST_FILE", "reliquary_autopost_last.txt"),
+                        ("RESURGENCE_FILE", "reliquary_resurgence.json")]:
         monkeypatch.setattr(core, const, str(tmp_path / name))
+    monkeypatch.setattr(core, "_resurgence", {"refs": [], "until": None})
     monkeypatch.setattr(core, "DELAY", 0)
     monkeypatch.setattr(core, "GITHUB_REPO", "")                # never ask the real GitHub for releases
     monkeypatch.setattr(core.time, "sleep", lambda s: None)
@@ -146,11 +148,18 @@ class FakeWeb:
         self.sellers = {"axi_a1_relic": (4, 1), "lith_g1_relic": (25, 9)}  # slug -> (sell orders, online)
         self.aleca = aleca_body([aleca_record(3, 0, "A1", 4), aleca_record(0, 3, "G1", 2)])
         self.stats = STATS_REPLY
+        self.varzia = []     # Prime Resurgence: game paths of the relics Varzia sells (none by default)
+        self.varzia_until = time.time() + 20 * 86400
 
     def http_json(self, url, headers=None, retries=5, timeout=30):
         self.calls.append(url)
         if url == core.RELICS_URL:
             return DROP_TABLES
+        if url == core.RESURGENCE_URL:
+            return {"expiry": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(self.varzia_until)),
+                    "inventory": [{"uniqueName": p.replace("/Lotus/Types/", "/Lotus/StoreItems/Types/") + "Bronze",
+                                   "item": "relic"} for p in self.varzia]
+                    + [{"uniqueName": "/Lotus/StoreItems/Powersuits/Pirate/HydroidPrime", "item": "Hydroid Prime"}]}
         if url.endswith("/items"):
             return {"data": CATALOGUE}
         if "/v1/items/" in url and url.endswith("/statistics"):   # price history: steady price = base price
@@ -202,8 +211,10 @@ class FakeWeb:
 
 
 @pytest.fixture
-def web(monkeypatch):
+def web(monkeypatch, tmp_path):
     w = FakeWeb()
+    monkeypatch.setattr(core, "RESURGENCE_FILE", str(tmp_path / "reliquary_resurgence.json"))   # never the real one
+    monkeypatch.setattr(core, "_resurgence", {"refs": [], "until": None})
     monkeypatch.setattr(core, "http_json", w.http_json)
     monkeypatch.setattr(core, "http_bytes", w.http_bytes)
     return w
