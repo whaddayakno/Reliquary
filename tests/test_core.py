@@ -870,7 +870,7 @@ def test_steady_price_from_history():
     assert got.pop("steady_day") == core._iso_ts(days[-1]["datetime"])           # the day the price is from
     assert got == {"steady": 28.2, "n_steady": 23 + 21 + 54 + 29 + 18 + 19,      # the 40-day-old day isn't counted
                    "trend": None, "fmt_steady": core.STEADY_FORMAT,              # no price two weeks before
-                   "shift": None, "month_avg": None}                             # too little history for either
+                   "shift": None, "month_avg": None, "released": None}           # too little history for either
     assert core.summarize_stats({"statistics_closed": {"90days": [_day(2, 1, 20)]}})["steady"] == 20  # no average yet: median
     old_only = core.summarize_stats({"statistics_closed": {"90days": [_day(45, 9, 99, 99.0)]}})
     assert (old_only["steady"], old_only["n_steady"], old_only["trend"]) == (None, 0, None)
@@ -1313,10 +1313,10 @@ def test_resurgence_over_or_unavailable(web, data_dir):
 
 # ---------- price shifts and outlook ----------
 
-def _series(prices):
+def _series(prices, volume=10):
     """Daily history ending yesterday, one day per price (median = moving average)."""
     n = len(prices)
-    return [_day(n - i, 20, p, p) for i, p in enumerate(prices)]
+    return [_day(n - i, volume, p, p) for i, p in enumerate(prices)]
 
 
 def test_shift_found_and_used_as_the_price():
@@ -1397,3 +1397,26 @@ def test_screen_reader_reports_a_missing_helper(monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", Proc)
     with pytest.raises(core.OcrError, match="no OCR language"):
         core.ScreenReader().read(0, 0, 10, 10)
+
+
+def test_new_prime_priced_from_latest_days_with_a_falling_outlook():
+    # Kullervo Prime Blueprint's first 5 days (released Dec 9 2026)
+    days = _series([25, 20, 19, 15, 14], volume=800)
+    for d, ma in zip(days, [25, 22.5, 21.3, 19.8, 18.6]):
+        d["moving_avg"] = ma                          # the site's average lags the fall
+    got = core.summarize_stats({"statistics_closed": {"90days": days}})
+    assert got["released"] == core._iso_ts(days[0]["datetime"])
+    assert got["steady"] == 14.5 and got["shift"] is None      # last 2 days, not 18.6
+    text, why, kind = core.outlook(got)
+    assert kind == "new" and text == f"↓ new: ~{round(core.new_prime_estimate(14.5, 5, 14))}p in 2 wk"
+    assert "released" in why and "in a month" in why
+    # the curve: half gone by day 14, and estimates scale from where the part is now
+    assert core.new_prime_curve(14) == 0.49 and core.new_prime_curve(200) == 0.28
+    assert round(core.new_prime_estimate(14.5, 5, 25), 1) == round(14.5 * 0.45 / 0.76, 1)
+    # a part with a full 90 days of history isn't new
+    old = _series([20] * 89, volume=800)
+    assert core.summarize_stats({"statistics_closed": {"90days": old}})["released"] is None
+    rare = [d for i, d in enumerate(_series([20] * 30, volume=800)) if i % 3 == 0]   # sold now and then
+    assert core.summarize_stats({"statistics_closed": {"90days": rare}})["released"] is None
+    quiet = _series([20] * 10, volume=3)                                             # few sales a day
+    assert core.summarize_stats({"statistics_closed": {"90days": quiet}})["released"] is None

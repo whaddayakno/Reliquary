@@ -460,7 +460,8 @@ def entry_ts(entry, metric):
 
 
 TREND_DAYS = 14      # Trend: today's 7-day average vs the one two weeks earlier
-STEADY_FORMAT = 3    # 2: + trend; 3: + price drops / jumps (shift) and the 30-day average (outlook).
+STEADY_FORMAT = 4    # 2: + trend; 3: + price drops / jumps (shift) and the 30-day average (outlook);
+                     # 4: + new primes (released).
                      # Older saved Steady prices are checked again (once) to get them
 
 # A shift: the price moved to a new level in the last few days and stayed there (an update made a prime
@@ -471,6 +472,51 @@ SHIFT_DAYS = 10       # looked for in the last 10 days of the history
 SHIFT_KEEP = 0.15     # every day since must stay at least 15% away from the old price
 SHIFT_CALM = 0.2      # and the two weeks before must have been calm (within 20%): a step, not a slow slide
 OUTLOOK_DIP = 0.12    # 7-day average this far from the 30-day one (without a shift) = a dip / spike
+
+
+# New primes: price vs the average of their first two days, by days since release (median part). Measured on
+# Citrine, Steflos and Corufell Prime (released Sep 23 2026, 15 parts, 81 days of sales): they lost half by day 14
+# and ~70% by day 81. Parts varied: a month after day 5 they were at 47-75% of their day-5 price.
+NEW_PRIME_CURVE = [(1, 1.0), (3, 0.80), (5, 0.76), (7, 0.64), (10, 0.56), (14, 0.49), (21, 0.48), (30, 0.45),
+                   (45, 0.40), (60, 0.32), (81, 0.28)]
+NEW_PRIME_DAYS = 60       # 'new' while its sales history started this recently (and inside the 90-day window)
+NEW_PRIME_FRESH = 30      # until then the price is the last 2 days, not a 7-day average that lags the fall
+
+
+NEW_PRIME_VOLUME = 20     # sales a day, on average: a release sells hundreds; a rarely traded old part doesn't
+
+
+def _release_day(days, latest, now):
+    """When a new prime came out (its first day of sales), or None. New = the history starts well inside the
+    90-day window, less than NEW_PRIME_DAYS ago, with sales every day since and plenty of them - an old part
+    that just sells rarely has gaps and low volume instead."""
+    if not days or not latest:
+        return None
+    first = _iso_ts(days[0].get("datetime"))
+    span = round((latest - first) / DAY) + 1
+    if not (latest - first < NEW_PRIME_DAYS * DAY and first > (latest or now) - 85 * DAY):
+        return None
+    if len(days) < min(span, 3) or len(days) < span - 1:          # gaps: a rarely traded part
+        return None
+    if statistics.mean(d.get("volume") or 0 for d in days) < NEW_PRIME_VOLUME:
+        return None
+    return first
+
+
+def new_prime_curve(age):
+    """NEW_PRIME_CURVE at `age` days since release, in between points by straight lines."""
+    pts = NEW_PRIME_CURVE
+    if age <= pts[0][0]:
+        return pts[0][1]
+    for (d0, r0), (d1, r1) in zip(pts, pts[1:]):
+        if age <= d1:
+            return r0 + (r1 - r0) * (age - d0) / (d1 - d0)
+    return pts[-1][1]
+
+
+def new_prime_estimate(price, age, ahead):
+    """What a new prime part at `price`, `age` days after release, may be worth `ahead` days later."""
+    return price * new_prime_curve(age + ahead) / new_prime_curve(age)
 
 
 def _day_price(d):
@@ -521,9 +567,16 @@ def summarize_stats(payload, now=None):
             steady, latest = round(value(d), 1), _iso_ts(d.get("datetime"))
             break
     week = sum(d.get("volume") or 0 for d in recent if now - _iso_ts(d.get("datetime")) <= 7 * DAY)
-    shift = find_shift(days)
+    # a brand-new prime (its history starts well inside the 90 days): falls fast, so no 'shift' - and its price
+    # is the last couple of days, since a 7-day average lags the fall
+    released = _release_day(days, latest, now)
+    shift = None if released else find_shift(days)
     if shift and latest:             # a new price level: the 7-day average still remembers the old one
         steady = shift["price"]
+    if released and latest and (latest - released) / DAY < NEW_PRIME_FRESH:
+        last2 = [p for p in (_day_price(d) for d in days[-2:]) if p is not None]
+        if last2:
+            steady = round(statistics.mean(last2), 1)
     # the 30-day average before the last week, for the outlook (is the price now a dip or a spike?)
     month = [value(d) for d in days if value(d) is not None
              and 7 * DAY < (latest or now) - _iso_ts(d.get("datetime")) <= 37 * DAY]
@@ -537,6 +590,7 @@ def summarize_stats(payload, now=None):
             trend = round((steady - then[0]) / then[0] * 100)
     return {"steady": int(steady) if steady is not None and steady == int(steady) else steady, "n_steady": week,
             "trend": trend, "fmt_steady": STEADY_FORMAT, "steady_day": latest, "shift": shift,
+            "released": released,
             "month_avg": round(statistics.mean(month), 1) if len(month) >= 10 else None}
 
 
@@ -552,7 +606,7 @@ OUTLOOK_SPIKE_DOWN = 69
 def outlook(entry, vaulted=None):
     """
     What a part's price is likely to do next, from its saved Steady price: (short text, explanation, kind).
-    kind: 'resurgence', 'drop', 'jump', 'falling', 'high', 'steady' or '' (not known).
+    kind: 'resurgence', 'new', 'drop', 'jump', 'falling', 'high', 'steady' or '' (not known).
     Varzia (Prime Resurgence) first: that's the one big, dated thing ahead. Then a recent shift (a new
     level), then how far it is from its 30-day average - with how often that meant something (see above).
     """
@@ -562,6 +616,21 @@ def outlook(entry, vaulted=None):
         return (f"Resurgence → {until}" if until else "Resurgence",
                 "Varzia sells its relics in Prime Resurgence" + (f" until {until}" if until else "") +
                 ", which keeps the price down. Prices usually pick up once it leaves.", "resurgence")
+    if e.get("released") and e.get("steady"):
+        ago = max(0, round((time.time() - e["released"]) / DAY))
+        # the price is from steady_day: its day number since release (release day = day 1)
+        age = round(((e.get("steady_day") or time.time()) - e["released"]) / DAY) + 1
+        if ago <= NEW_PRIME_DAYS:
+            when = time.strftime("%b %d", time.gmtime(e["released"])).replace(" 0", " ")
+            p = e["steady"]
+            est = lambda ahead: round(new_prime_estimate(p, age, ahead))
+            return (f"↓ new: ~{est(14)}p in 2 wk",
+                    f"New prime: released {when} ({ago} day{'s' if ago != 1 else ''} ago), and new primes fall "
+                    f"fast. Citrine, Steflos and Corufell Prime (Sep 23) lost about half their launch price in "
+                    f"two weeks and ~70% by day 80. From {p:g}p now, that suggests ~{est(14)}p in 2 weeks, "
+                    f"~{est(30)}p in a month, ~{est(60)}p in 2 months. A guide, not a promise: based on one "
+                    f"release, and its parts ranged from about half to three quarters of the curve's drop.",
+                    "new")
     shift = e.get("shift")
     if shift:
         when = time.strftime("%b %d", time.gmtime(shift["day"])).replace(" 0", " ")
