@@ -103,6 +103,7 @@ WHERE TO START
 3.  Relic Lookup - thinking of buying a relic? Type it (e.g. Axi A1) to see what it's worth.
 4.  Trade Chat - make "WTB …" lists of relics, sets or parts to paste into trade chat.
 5.  Relic Runs - paste hosts' messages from recruiting chat to see which runs you have relics for.
+6.  Trade watch (top bar) - prices the relics someone puts in a trade with you, read off your screen.
 
 Stats and Trades use AlecaFrame too: your plat over time and how good your relic buys were.
 On My Relics, History… shows what changed in your relics each time they updated.
@@ -1022,6 +1023,7 @@ class App(tk.Tk):
         self.q = queue.Queue()
         self.stop_evt = threading.Event()
         self.worker = None
+        self.trade_watch = None   # the Trade watch window, while it's on
         self.sort_state = {}
         self._last_sort = {}  # tree -> (column, numeric, descending): re-applied when a table is refilled
         self.last_params = None
@@ -1141,6 +1143,10 @@ class App(tk.Tk):
         b = ttk.Button(f, text="❓ Quick start", command=self.show_quick_start)
         b.pack(side="right", padx=(0, 6))
         Tooltip(b, "What each tab does and where to start")
+        self.b_watch = ttk.Button(f, text="👁 Trade watch", command=self.toggle_trade_watch)
+        self.b_watch.pack(side="right", padx=(0, 6))
+        Tooltip(self.b_watch, "Prices the relics the other player puts in a trade, read off your screen, before "
+                              "you accept. Click again to stop. Never starts by itself.")
         self.b_launch = ttk.Button(f, text="My tools ▾", command=self.show_launch_menu)
         self.b_launch.pack(side="right", padx=(0, 6))
         Tooltip(self.b_launch, "Optional: start your own programs and scripts (AutoHotkey, tools...) from here - "
@@ -3669,11 +3675,53 @@ class App(tk.Tk):
 
     def _on_close(self):
         try:
+            if self.trade_watch is not None:
+                self.stop_trade_watch()
             self.save_cfg()
             if self._autopost_live:
                 core.clear_autopost_owner()  # the auto-post script notices and closes too
         finally:
             self.destroy()
+
+    # ---------- Trade watch ----------
+
+    def toggle_trade_watch(self):
+        if self.trade_watch is not None:
+            self.stop_trade_watch()
+        elif not self.cfg.get("watch_area"):
+            self.pick_watch_area(then_start=True)           # first time: where to look
+        else:
+            self.start_trade_watch()
+
+    def start_trade_watch(self):
+        if self.trade_watch is None:
+            self.trade_watch = TradeWatch(self)
+            self.b_watch.config(text="👁 Trade watch: on", style="Accent.TButton")
+
+    def stop_trade_watch(self):
+        tw, self.trade_watch = self.trade_watch, None
+        if tw is not None:
+            tw.close()
+        self.b_watch.config(text="👁 Trade watch", style="TButton")
+
+    def pick_watch_area(self, then_start=False):
+        """Hide Reliquary, let the user drag a box over the game, remember it."""
+        self.iconify()
+        if self.trade_watch is not None:
+            self.trade_watch.withdraw()
+
+        def done(area):
+            self.deiconify()
+            if self.trade_watch is not None:
+                self.trade_watch.deiconify()
+                self.trade_watch.lines = None                # read the new area afresh
+            if area:
+                self.cfg["watch_area"] = list(area)
+                self.save_cfg()
+                self.v_status.set(f"Trade watch reads a {area[2]}×{area[3]} area at ({area[0]}, {area[1]}).")
+                if then_start:
+                    self.start_trade_watch()
+        self.after(300, lambda: AreaPicker(self, done))     # give the window time to get out of the way
 
     # ---------- worker ----------
 
@@ -3855,6 +3903,14 @@ class App(tk.Tk):
                 kind = msg[0]
                 if kind == "status":
                     self.v_status.set(msg[1])
+                elif kind.startswith("watch_"):
+                    if self.trade_watch is not None:
+                        if kind == "watch_read":
+                            self.trade_watch.on_read(msg[1])
+                        elif kind == "watch_rows":
+                            self.trade_watch.show_rows(msg[2], msg[1])
+                        else:
+                            self.trade_watch.on_error(msg[1])
                 elif kind == "update":
                     info = msg[1]
                     self.lbl_update.config(text=f"⬆ Version {info['version']} available")
@@ -4497,6 +4553,254 @@ class App(tk.Tk):
         else:
             core.write_csv(path, rows, farmable_only=self.v_hide_vaulted.get(), owned=core.current_inventory()[0])
         self.v_status.set(f"Saved {len(rows)} rows to {path}")
+
+
+# ---------------------------------------------------------------- Trade watch
+
+WATCH_COLS = [  # the other player's relics in a trade, read off the screen
+    ("relic", "Relic", 120, "center", False),
+    ("best", "Most valuable part", 220, "w", False),
+    ("price", "Price", 54, "center", True),
+    ("ev", "Avg/crack", 70, "center", True),        # at the refinement shown in the trade, if it was read
+    ("outlook", "Outlook", 118, "w", False),
+    ("pay", "Pay up to", 100, "center", True),
+    ("own", "You own", 60, "center", True),
+]
+WATCH_SECS = 1.0          # how often the area is read
+WATCH_HELP = ("Trade watch reads the relic names in one part of your screen - pick the other player's side of "
+              "the trade window - and prices each relic they put in, up to 6, before you accept.\n\n"
+              "It uses Windows' own text recognition (nothing to install) and only looks at the area you "
+              "picked, about once a second, while this window is open. Nothing is clicked or typed in the game.\n\n"
+              "Run Warframe in Borderless Fullscreen or Windowed so this window can stay on top of it.\n\n"
+              "Relic names not showing up? Look at 'Read:' at the bottom - that's the text it saw. Pick a "
+              "slightly bigger area, or make sure the relic names are inside it.\n\n"
+              "Price, Avg/crack, Outlook and Pay up to are the same as in Relic Lookup. Green = has a part "
+              "worth your minimum.")
+REF_SHORT = {"Intact": "Int", "Exceptional": "Exc", "Flawless": "Flaw", "Radiant": "Rad"}
+
+
+def physical_cursor():
+    """The mouse position in real screen pixels - what a screen grab uses, even with display scaling on."""
+    try:
+        import ctypes
+        import ctypes.wintypes
+        pt = ctypes.wintypes.POINT()
+        if ctypes.windll.user32.GetPhysicalCursorPos(ctypes.byref(pt)):
+            return pt.x, pt.y
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def virtual_screen():
+    """(x, y, width, height) of all monitors together."""
+    try:
+        import ctypes
+        m = ctypes.windll.user32.GetSystemMetrics
+        w, h = m(78), m(79)
+        if w and h:
+            return m(76), m(77), w, h
+    except (AttributeError, OSError):
+        pass
+    return 0, 0, 1920, 1080
+
+
+def exclude_from_capture(win):
+    """Keep a window out of screen grabs (Windows 10 2004+), so Trade watch never reads its own text."""
+    try:
+        import ctypes
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+        ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x11)   # WDA_EXCLUDEFROMCAPTURE
+    except (AttributeError, OSError, tk.TclError):
+        pass
+
+
+class AreaPicker(tk.Toplevel):
+    """A see-through layer over every screen: drag a box, and on_done gets (x, y, w, h) in screen pixels
+    (None if cancelled with Esc or a click without dragging)."""
+
+    def __init__(self, master, on_done):
+        super().__init__(master)
+        self.on_done, self.start, self.rect = on_done, None, None
+        x, y, w, h = virtual_screen()
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.attributes("-alpha", 0.35)
+        self.geometry(f"{w}x{h}{x:+d}{y:+d}")
+        c = self.canvas = tk.Canvas(self, bg="black", highlightthickness=0, cursor="crosshair")
+        c.pack(fill="both", expand=True)
+        cx, cy = -x + self.winfo_screenwidth() // 2, -y + 90           # middle of the main screen
+        c.create_text(cx, cy, fill="white", font=("Segoe UI", 16, "bold"),
+                      text="Drag a box around the other player's side of the trade window\n"
+                           "(where the names of the relics they offer show up).      Esc = cancel")
+        c.bind("<ButtonPress-1>", self._press)
+        c.bind("<B1-Motion>", self._drag)
+        c.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Escape>", lambda e: self._finish(None))
+        self.focus_force()
+
+    def _press(self, e):
+        self.start = (e.x, e.y, physical_cursor() or (e.x_root, e.y_root))
+        self.rect = self.canvas.create_rectangle(e.x, e.y, e.x, e.y, outline="#4fc3f7", width=3, fill="white")
+
+    def _drag(self, e):
+        if self.rect:
+            self.canvas.coords(self.rect, self.start[0], self.start[1], e.x, e.y)
+
+    def _release(self, e):
+        if not self.start:
+            return
+        (x0, y0), (x1, y1) = self.start[2], physical_cursor() or (e.x_root, e.y_root)
+        area = (min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
+        self._finish(area if area[2] >= 20 and area[3] >= 10 else None)
+
+    def _finish(self, area):
+        self.destroy()
+        self.on_done(area)
+
+
+class TradeWatch(tk.Toplevel):
+    """
+    While open: reads the picked part of the screen every WATCH_SECS (core.ScreenReader, on its own thread),
+    finds relic names in it (core.trade_relics_from_text) and prices them like Relic Lookup. Messages come
+    back through the app's queue ('watch_read', 'watch_error', 'watch_rows').
+    """
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("Reliquary - Trade watch")
+        self.attributes("-topmost", True)
+        if app.cfg.get("watch_pos"):
+            self.geometry(app.cfg["watch_pos"])
+        body = ttk.Frame(self, padding=8)
+        body.pack(fill="both", expand=True)
+        bar = ttk.Frame(body)
+        bar.pack(fill="x", pady=(0, 6))
+        self.lbl = ttk.Label(bar, text="Starting…")
+        self.lbl.pack(side="left")
+        ttk.Button(bar, text="Stop", command=app.stop_trade_watch).pack(side="right")
+        b = ttk.Button(bar, text="Pick area…", command=app.pick_watch_area)
+        b.pack(side="right", padx=6)
+        Tooltip(b, "Choose the part of the screen to read again (remembered)")
+        help_icon(bar, WATCH_HELP).pack(side="right")
+        table = ttk.Frame(body, height=170)
+        table.pack(fill="both", expand=True)
+        self.tree = app._tree(table, WATCH_COLS, sortable=False, copyable=False)
+        self.tree.configure(height=6)
+        p = PALETTES[current_mode()]
+        self.tree.tag_configure("hit", foreground=p["green"])
+        self.lbl_seen = ttk.Label(body, text="", style="Muted.TLabel", wraplength=700, justify="left")
+        self.lbl_seen.pack(fill="x", pady=(6, 0))
+        style_plain(self, p)
+        dark_titlebar(self, current_mode() == "dark")
+        self.protocol("WM_DELETE_WINDOW", app.stop_trade_watch)
+        self.after(300, lambda: exclude_from_capture(self))
+
+        self.relics, self.rows, self.lines = [], [], None
+        self.reader = core.ScreenReader()
+        self.stop_evt = threading.Event()
+        self.fetch_stop = threading.Event()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        wait = 0
+        while not self.stop_evt.wait(wait):
+            wait = WATCH_SECS
+            area = self.app.cfg.get("watch_area")
+            if not area:
+                continue
+            try:
+                lines = self.reader.read(*area)
+            except core.OcrError as e:
+                self.app.q.put(("watch_error", str(e)))
+                wait = 5
+                continue
+            except Exception as e:  # noqa: BLE001 - keep watching; say what went wrong
+                logger.exception("trade watch read failed")
+                self.app.q.put(("watch_error", str(e)))
+                wait = 5
+                continue
+            self.app.q.put(("watch_read", lines))
+
+    def on_error(self, text):
+        self.lbl.config(text=f"Can't read the screen: {text}")
+
+    def on_read(self, lines):
+        if lines == self.lines:
+            return
+        self.lines = lines
+        seen = "  ·  ".join(x for x in lines if x.strip())
+        self.lbl_seen.config(text=f"Read: {seen[:300]}" if seen else "Read: (nothing - is the trade window "
+                                                                       "inside the area?)")
+        d = self.app._data
+        if not d:                                  # item list + drop tables not loaded yet
+            self.lbl.config(text="Loading the relic list…")
+            threading.Thread(target=self.app._preload, daemon=True).start()
+            self.lines = None                      # look again once it's there
+            return
+        relics = core.trade_relics_from_text(lines, d["contents"])
+        if relics != self.relics:
+            self.relics = relics
+            self._price()
+        n = len(relics)
+        self.lbl.config(text=f"{n} relic{'s' if n != 1 else ''} in the trade" if n else
+                        "Watching - no relics in the area yet")
+
+    def _price(self):
+        """Price the relics now on screen: saved prices at once, stale ones refreshed live (like Relic Lookup)."""
+        self.fetch_stop.set()
+        self.fetch_stop = stop = threading.Event()
+        names = list(dict.fromkeys(r for r, _ in self.relics))
+        if not names:
+            self.show_rows([])
+            return
+        d, c, key = self.app._data, self.app.cfg, tuple(self.relics)
+
+        def work():
+            try:
+                core.lookup_relics(names, d["contents"], d["catalogue"], d["platform"], c["by"],
+                                   max(c["reuse_min"], c["lookup_hours"] * 60), owned=core.current_inventory()[0],
+                                   on_update=lambda rows, done, total: self.app.q.put(("watch_rows", key, rows)),
+                                   stop=stop)
+            except core.Stopped:
+                pass
+            except Exception:  # noqa: BLE001
+                logger.exception("trade watch pricing failed")
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_rows(self, rows, key=None):
+        if key is not None and key != tuple(self.relics):
+            return                                  # prices for relics no longer in the trade
+        by_name = {r["relic"]: r for r in rows}
+        self.tree.delete(*self.tree.get_children())
+        threshold = self.app.cfg.get("threshold") or 0
+        self.tree._why = {}
+        for i, (relic, ref) in enumerate(self.relics):
+            r = by_name.get(relic)
+            name = f"{relic} {REF_SHORT[ref]}" if ref else relic
+            if not r or not r["known"]:
+                self.tree.insert("", "end", iid=f"w{i}", values=(name, "…", "", "", "", "", ""))
+                continue
+            ev = (r.get("ev_by") or {}).get(ref) if ref else r["ev_intact"]
+            self.tree._why[f"w{i}"] = self.app._relic_why(r)
+            tag = ("hit",) if r["price"] is not None and r["price"] >= threshold else ()
+            self.tree.insert("", "end", iid=f"w{i}", tags=tag, values=(
+                name, r["best"] or "-", star(r["price"], r["thin"]), star(ev, r["ev_thin"]),
+                (r.get("outlook") or ("",))[0],
+                core.pay_text(core.max_pay(r["price"], r["ev_intact"], r["ev_radiant"])), r["qty"] or ""))
+
+    def close(self):
+        self.stop_evt.set()
+        self.fetch_stop.set()
+        threading.Thread(target=self.reader.close, daemon=True).start()   # may wait up to a moment
+        try:
+            self.app.cfg["watch_pos"] = f"+{self.winfo_x()}+{self.winfo_y()}"
+            self.app.save_cfg()
+        except tk.TclError:
+            pass
+        self.destroy()
 
 
 def report_callback_exception(self, exc, val, tb):

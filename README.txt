@@ -77,10 +77,27 @@ PRIME PARTS tab
      so each is checked once a day, after they update.
   3. "× min" compares each price with your minimum (2.0× = twice it); parts worth 2× or more are bold.
      Click a part to see which relics drop it. Double-click to open it on warframe.market.
-  Columns: Price (Steady), Trend (that price now vs two weeks ago), Sold / week (completed sales
-  on warframe.market - how popular it is), Relics owned (your relics that can drop it), Ducats,
-  Vaulted, Checked.
+  Columns: Price (Steady), Trend (that price now vs two weeks ago), Outlook (below), Sold / week
+  (completed sales on warframe.market - how popular it is), Relics owned (your relics that can drop
+  it), Ducats, Vaulted, Checked.
   * after a price = fewer than 3 sales in the last week, treat with caution.
+  A price that suddenly drops (or jumps) to a new level and stays there - like after an update makes
+  primes easier to get - is noticed: the price shown is the one since then, not a week's average
+  that still remembers the old price.
+
+OUTLOOK and PRIME RESURGENCE (Prime Parts, My Relics, Relic Lookup)
+  Outlook says what's coming for a price - for a relic, for its most valuable part. Hover over it
+  for the details:
+    Resurgence -> Jan 7   Varzia sells it in Prime Resurgence until then, which keeps the price
+                          down. Prices usually pick up once it leaves.
+    ▼45% Dec 10           Fell to a new price that day and stayed there (▲ = rose).
+    ↑ high (+20%)         Well over its 30-day average: a good time to sell.
+    ↓ falling (-15%)      Well under its 30-day average. Not a sign it'll bounce back.
+    Steady                Near its 30-day average.
+  Day-to-day prices can't be predicted - tested on 3 months of warframe.market history, nothing
+  beat "it stays about where it is" - so Outlook only flags what has a track record.
+  It needs the Steady price (the default).
+  Relics Varzia sells right now show "Resurgence to <date>" in the Vaulted column.
 
 MY RELICS tab
   Set up AlecaFrame once in Settings, then press "Get from AlecaFrame" to load every relic you own.
@@ -92,6 +109,19 @@ MY RELICS tab
   Relics you trade count straight away (AlecaFrame's relic list only updates at loading screens).
   Tick "Show what's inside" to see every part of the relic you click (it follows as you click others).
   No AlecaFrame? "Open file..." loads a text list instead (one relic per line, e.g. "Axi A1 x3").
+
+TRADE WATCH (top bar: "Trade watch")
+  Prices the relics the other player puts in a trade, before you accept: up to 6 at a time, as they
+  add them. It reads relic names off your screen with Windows' own text recognition (nothing to
+  install) - only the area you pick, about once a second, and only while it's on. It never clicks or
+  types anything in the game, and never starts by itself.
+  1. In Warframe, open a trade (Borderless Fullscreen or Windowed, so Reliquary can stay on top).
+  2. Press "Trade watch". The first time, drag a box around the other player's side of the trade
+     window, where the relic names show. It's remembered; "Pick area…" changes it.
+  3. A small window stays on top showing each relic's best part, price, Avg/crack (at the
+     refinement shown in the trade, if any), Outlook, Pay up to and how many you own.
+  "Read:" at the bottom shows the text it saw - if a relic is missing, check its name is inside the
+  area. Press Stop (or "Trade watch" again) to turn it off.
 
 RELIC LOOKUP tab
   Thinking of buying a relic? Type its code (e.g. C6) - it searches as you type (or press Enter /

@@ -24,6 +24,7 @@ reliquary_chat_messages.txt
 reliquary_autopost.ahk
 reliquary_autopost_owner.txt
 reliquary_autopost_last.txt
+reliquary_resurgence.json
 *.tmp
 Reliquary.log*
 
