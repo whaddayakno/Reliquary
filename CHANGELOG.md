@@ -2,6 +2,20 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.41 (2026-12-14)
+- **Trade watch:** prices the relics the other player puts in a trade - read off your screen with Windows'
+  own text recognition, up to 6 at a time, before you accept. Pick the area once (remembered); it only
+  runs while you have it on.
+- **Prime Resurgence:** relics Varzia sells right now show "Resurgence to Jan 7" instead of just vaulted.
+- **Outlook column** in Prime Parts, My Relics, Relic Lookup and what's inside a relic: Resurgence, a new
+  price level, or high / falling against the 30-day average - hover for details. Only signals that held up
+  when tested on 3 months of price history.
+- **Sudden price drops are priced right:** when a price falls to a new level and stays there (like many
+  primes after the Dec 10 update), the price is the one since then instead of a 7-day average that still
+  remembers the old one. Saved prices are checked again once to pick this up.
+- My Relics: searching a part or frame (octavia) lists every relic you own with it, whatever it's worth,
+  and a Matches column shows which part.
+
 ## 2.40 (2026-12-08)
 - **My tools opens websites too:** "Add a website…" (a market profile, a wiki page...) - it opens in your
   browser, and can have its own top-bar button like any tool.

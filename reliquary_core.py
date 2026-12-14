@@ -52,7 +52,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "2.40.0"
+__version__ = "2.41.0"
 
 # Where the app looks for new releases (shows "⬆ Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -1976,6 +1976,195 @@ def write_autopost_script(keys=None):
     with open(AUTOPOST_FILE, "w", encoding="utf-8-sig", newline="\r\n") as f:  # BOM: AutoHotkey reads it as UTF-8
         f.write(text)
     return AUTOPOST_FILE
+
+
+# ---------- Trade watch: read relic names off the screen (Windows' built-in OCR) ----------
+# A PowerShell helper (Windows' own text recognition, nothing to install) stays running while Trade watch is on:
+# it gets "x y w h scale" per line on stdin, grabs that part of the screen, and answers one JSON line with the
+# text it read. It's passed with -EncodedCommand, so no script file and no execution policy to trip over.
+
+OCR_PS1 = r"""$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+Add-Type -Namespace Rq -Name Dpi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
+try { [void][Rq.Dpi]::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch { [void][Rq.Dpi]::SetProcessDPIAware() }
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Await($op, [Type]$t) { $task = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); $task.Wait(-1) | Out-Null; $task.Result }
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if (-not $engine) { [Console]::Out.WriteLine('{"error":"no OCR language installed"}'); exit 1 }
+[Console]::Out.WriteLine('{"ready":true}'); [Console]::Out.Flush()
+while ($true) {
+    $cmd = [Console]::In.ReadLine()
+    if ($cmd -eq $null -or $cmd -eq 'quit') { break }
+    try {
+        $p = $cmd.Split(' ') | ForEach-Object { [int]$_ }
+        $x, $y, $w, $h, $scale = $p
+        $shot = New-Object System.Drawing.Bitmap $w, $h
+        $g = [System.Drawing.Graphics]::FromImage($shot)
+        $g.CopyFromScreen($x, $y, 0, 0, $shot.Size)
+        $g.Dispose()
+        $big = New-Object System.Drawing.Bitmap ($w * $scale), ($h * $scale)
+        $g = [System.Drawing.Graphics]::FromImage($big)
+        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $g.DrawImage($shot, 0, 0, $w * $scale, $h * $scale)
+        $g.Dispose(); $shot.Dispose()
+        $ms = New-Object System.IO.MemoryStream
+        $big.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp); $big.Dispose()
+        $ms.Position = 0
+        $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
+        $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        $res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+        $lines = @($res.Lines | ForEach-Object { $_.Text })
+        $bmp.Dispose(); $ms.Dispose()
+        [Console]::Out.WriteLine((@{ lines = $lines } | ConvertTo-Json -Compress))
+    } catch {
+        [Console]::Out.WriteLine((@{ error = $_.Exception.Message } | ConvertTo-Json -Compress))
+    }
+    [Console]::Out.Flush()
+}
+"""
+OCR_SCALE = 2          # the screen grab is enlarged this much first: game text is small
+
+
+class OcrError(RuntimeError):
+    pass
+
+
+class ScreenReader:
+    """Reads the text in a part of the screen. One helper process, started on first use; close() ends it."""
+
+    def __init__(self):
+        self.proc = None
+        self.lock = threading.Lock()
+
+    def _start(self):
+        import base64
+        import subprocess
+        enc = base64.b64encode(OCR_PS1.encode("utf-16-le")).decode()
+        self.proc = subprocess.Popen(
+            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        first = self._reply()
+        if not first.get("ready"):
+            self.close()
+            raise OcrError(first.get("error") or "Windows text recognition didn't start")
+
+    def _reply(self):
+        line = self.proc.stdout.readline()
+        if not line:
+            raise OcrError("Windows text recognition stopped")
+        try:
+            return json.loads(line)
+        except ValueError:
+            raise OcrError(f"unexpected reply: {line[:80]}") from None
+
+    def read(self, x, y, w, h, scale=OCR_SCALE):
+        """The lines of text in that rectangle (screen pixels), top to bottom."""
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                self._start()
+            try:
+                self.proc.stdin.write(f"{int(x)} {int(y)} {max(1, int(w))} {max(1, int(h))} {scale}\n")
+                self.proc.stdin.flush()
+            except OSError as e:
+                self.proc = None
+                raise OcrError(f"Windows text recognition stopped: {e}") from None
+            reply = self._reply()
+        if reply.get("error"):
+            raise OcrError(reply["error"])
+        lines = reply.get("lines") or []
+        return [lines] if isinstance(lines, str) else [str(x) for x in lines]
+
+    def close(self):
+        p, self.proc = self.proc, None
+        if p and p.poll() is None:
+            try:
+                p.stdin.write("quit\n")
+                p.stdin.flush()
+                p.wait(timeout=2)
+            except (OSError, ValueError, Exception):  # noqa: BLE001 - it's going away either way
+                p.kill()
+
+
+_OCR_TIERS = ["LITH", "MESO", "NEO", "AXI"]
+_OCR_REFS = ["INTACT", "EXCEPTIONAL", "FLAWLESS", "RADIANT"]
+_AS_LETTER = str.maketrans("0158267", "OISBZGT")
+_AS_DIGIT = str.maketrans("OQDILJSBZGT", "00011158267")
+
+
+def _close(word, choices, cutoff):
+    import difflib
+    m = difflib.get_close_matches(word, choices, n=1, cutoff=cutoff)
+    return m[0] if m else None
+
+
+def _ocr_codes(token):
+    """Relic codes an OCR'd token could be: '05' -> O5, 'AI' -> A1, 'N25RELIC' -> N25 (1 or 2 letters)."""
+    token = re.sub(r"RELIC.*$", "", token.upper())
+    token = re.sub(r"[^A-Z0-9]", "", token)
+    out = []
+    # the whole token first (A10, not A1 + a stray 0), then the longest
+    for letters, digits in sorted(((a, b) for a in (1, 2) for b in (1, 2) if a + b <= len(token)),
+                                  key=lambda ab: (ab[0] + ab[1] != len(token), -(ab[0] + ab[1]))):
+        head, tail = token[:letters], token[letters:letters + digits]
+        code = head.translate(_AS_LETTER) + tail.translate(_AS_DIGIT)
+        if re.fullmatch(r"[A-Z]{1,2}\d{1,2}", code) and code not in out:
+            out.append(code)
+    return out
+
+
+def trade_relics_from_text(lines, known, limit=6):
+    """
+    Relics named in OCR'd text, in reading order: [(relic, refinement or None)], at most `limit`.
+    known: every relic name ('Axi A1', ...) - only those count, which weeds out OCR noise. Forgiving about
+    what OCR gets wrong: 'AXl A1', 'Meso 05', 'NEO N25 RELIC [RADIANT]', 'AXIA1RELIC'.
+    """
+    known_up = {k.upper(): k for k in known}
+    words = re.findall(r"[A-Za-z0-9]+", " ".join(lines).upper())
+    found = []
+
+    def add(relic, ref):
+        if (relic, ref) not in found and len(found) < limit:
+            found.append((relic, ref))
+
+    i = 0
+    while i < len(words):
+        w, hit = words[i], None
+        tier = _close(w, _OCR_TIERS, 0.6) if 2 <= len(w) <= 8 else None
+        glued = re.match(r"(LITH|MESO|NEO|AXI)(.+)", w)          # "AXIA1" / "AXIA1RELIC": no space read
+        tries = []
+        if tier and i + 1 < len(words):
+            tries.append((tier, words[i + 1], 2))
+        if glued:
+            tries.append((glued.group(1), glued.group(2), 1))
+        for t, tok, used in tries:
+            for code in _ocr_codes(tok):
+                name = known_up.get(f"{t} {code}")
+                if name:
+                    hit = (name, used)
+                    break
+            if hit:
+                break
+        if not hit:
+            i += 1
+            continue
+        relic, used = hit
+        i += used
+        ref = None
+        for w2 in words[i:i + 3]:                                 # "RELIC [RADIANT]" right after it
+            r = _close(w2, _OCR_REFS, 0.75) if len(w2) >= 5 else None
+            if r:
+                ref = r.capitalize()
+                break
+            if _close(w2, _OCR_TIERS, 0.6):
+                break
+        add(relic, ref)
+    return found
 
 
 # ---------- your rivens for sale (warframe.market auctions) ----------

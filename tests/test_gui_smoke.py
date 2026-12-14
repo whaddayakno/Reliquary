@@ -1627,3 +1627,77 @@ def test_outlook_and_resurgence_in_my_relics_lookup_and_parts(gui, web):
     app._lookup_now()
     run(app)
     assert app.lookup.rows["Axi A1"]["outlook"].startswith("Resurgence")
+
+
+class FakeReader:
+    """Stands in for core.ScreenReader: 'reads' whatever the test puts in .lines."""
+    lines = ["Trade with Tenno", "AXI A1 RELIC [RADIANT]", "LITH G1 RELIC", "40 Platinum"]
+    areas = []
+
+    def read(self, *area):
+        FakeReader.areas.append(area)
+        return list(FakeReader.lines)
+
+    def close(self):
+        pass
+
+
+def wait_for(app, kind, timeout=5):
+    """Process queue messages until one of `kind` has been handled."""
+    end = time.time() + timeout
+    while time.time() < end:
+        msg = app.q.get(timeout=timeout)
+        app.q.put(msg)
+        run_queue(app)
+        if msg[0] == kind:
+            return msg
+    raise AssertionError(f"no {kind}")
+
+
+def test_trade_watch_reads_and_prices_relics(gui, monkeypatch):
+    monkeypatch.setattr(core, "ScreenReader", FakeReader)
+    monkeypatch.setattr(FakeReader, "lines", list(FakeReader.lines))
+    monkeypatch.setattr(gui, "WATCH_SECS", 0.05)
+    core.record_relic_update({"Axi A1": 2}, None, "AlecaFrame")
+    app = gui.App()
+    app._preload()
+    run_queue(app)
+    assert app.trade_watch is None                                   # never on by itself
+
+    picked = []
+    monkeypatch.setattr(gui, "AreaPicker", lambda master, done: picked.append(done))
+    monkeypatch.setattr(app, "after", lambda ms, fn: fn() if ms == 300 else None)
+    app.toggle_trade_watch()                                         # first time: pick the area first
+    assert app.trade_watch is None and len(picked) == 1
+    picked[-1]((100, 200, 400, 300))
+    assert app.cfg["watch_area"] == [100, 200, 400, 300] and core.load_settings()["gui"]["watch_area"]
+    tw = app.trade_watch
+    assert tw is not None and app.b_watch.cget("text") == "👁 Trade watch: on"
+
+    wait_for(app, "watch_read")
+    assert FakeReader.areas[-1] == (100, 200, 400, 300)
+    assert tw.relics == [("Axi A1", "Radiant"), ("Lith G1", None)]
+    rows = lambda: [tw.tree.rows[i] for i in tw.tree.order]
+    end = time.time() + 5                                            # saved prices first, then live ones
+    while not (rows() and rows()[0]["best"] == "Ash Prime Systems Blueprint") and time.time() < end:
+        time.sleep(0.02)                                             # (until A1's best part has its price)
+        run_queue(app)
+    rows = rows()
+    assert [r["relic"] for r in rows] == ["Axi A1 Rad", "Lith G1"]
+    a1 = rows[0]
+    assert a1["best"] == "Ash Prime Systems Blueprint" and a1["own"] == 2 and a1["pay"] != ""
+    assert "Read: Trade with Tenno" in tw.lbl_seen.cget("text")
+
+    FakeReader.lines = ["nothing here"]                              # trade closed
+    end = time.time() + 5
+    while tw.relics and time.time() < end:
+        time.sleep(0.02)
+        run_queue(app)
+    assert tw.relics == [] and tw.tree.order == []
+
+    app.toggle_trade_watch()                                         # off again
+    assert app.trade_watch is None and tw.stop_evt.is_set()
+    assert app.b_watch.cget("text") == "👁 Trade watch"
+    app.toggle_trade_watch()                                         # area remembered: straight on
+    assert app.trade_watch is not None
+    app.stop_trade_watch()

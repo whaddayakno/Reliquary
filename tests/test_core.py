@@ -1363,3 +1363,37 @@ def test_relic_report_outlook_follows_the_best_part(web, data_dir):
     parts = {p["name"]: p["outlook"][2] for p in rows["Axi A1"]["parts"]}
     assert parts["Akstiletto Prime Barrel"] == "high"              # also in Lith G1, which still drops
     assert rows["Lith G1"]["best"] == "Akstiletto Prime Barrel" and rows["Lith G1"]["outlook"][2] == "high"
+
+
+# ---------- Trade watch: relic names from OCR'd text ----------
+
+def test_trade_relics_from_text_forgives_ocr_slips():
+    known = ["Axi A1", "Axi A10", "Neo N25", "Lith S20", "Meso O5", "Lith G1"]
+    read = lambda *lines: core.trade_relics_from_text(list(lines), known)
+    assert read("AXI A1 RELIC", "NEO N25 RELIC [RADIANT]", "LITH S20 RELIC", "Meso 05 Relic") == \
+        [("Axi A1", None), ("Neo N25", "Radiant"), ("Lith S20", None), ("Meso O5", None)]
+    assert read("AXl AI RELlC") == [("Axi A1", None)]                       # l for i, I for 1
+    assert read("AXIA1RELIC  NE0 N25") == [("Axi A1", None), ("Neo N25", None)]   # no space read
+    assert read("x2 Axi A10 Relic [Flawless]") == [("Axi A10", "Flawless")]   # A10, not A1
+    assert read("LITH G1 RELIC", "LITH G1 RELIC") == [("Lith G1", None)]      # once
+    assert read("Lith G1 Relic", "Lith G1 Relic [Radiant]") == [("Lith G1", None), ("Lith G1", "Radiant")]
+    assert read("Trade with Tenno: 40 platinum", "Neo Z99 Relic") == []      # not a relic that exists
+    six = core.trade_relics_from_text([f"Axi A{n} Relic" for n in range(1, 9)], [f"Axi A{n}" for n in range(1, 9)])
+    assert len(six) == 6
+
+
+def test_screen_reader_reports_a_missing_helper(monkeypatch):
+    import subprocess
+
+    class Proc:
+        stdin = None
+
+        def __init__(self, *a, **k):
+            import io
+            self.stdout = io.StringIO('{"error": "no OCR language installed"}\n')
+
+        def poll(self):
+            return 1
+    monkeypatch.setattr(subprocess, "Popen", Proc)
+    with pytest.raises(core.OcrError, match="no OCR language"):
+        core.ScreenReader().read(0, 0, 10, 10)

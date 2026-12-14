@@ -38,6 +38,10 @@ your token and data stay on your PC.
 | Trades | Every trade AlecaFrame recorded, relic buys rated Bad / OK / Good / Great |
 | Trade Chat | Builds trade chat messages to copy into the game, with an optional auto-poster |
 | Relic Runs | Paste hosts' messages from recruiting chat to see which runs you can join |
+| Trade watch (top bar) | Prices the relics someone puts in a trade with you, read off the screen with Windows' own OCR |
+
+Prime Parts, My Relics and Relic Lookup also show an **Outlook** (Prime Resurgence end date, a new price
+level, or high / falling vs the 30-day average) and mark relics Varzia sells as **Resurgence**.
 
 Stats, Trades and My Relics' History need AlecaFrame (step 3).
 
@@ -70,6 +74,10 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
   Up to 3 requests in flight, but request starts are spaced by `DELAY` (0.35 s) so it never exceeds ~3/second.
 - **Relic contents:** DE's official drop tables via WFCD (`drops.warframestat.us/data/relics.json`), cached for 24 h.
 - **Vaulted status:** warframe.market's item catalogue (`vaulted` flag on relic items).
+- **Prime Resurgence:** Varzia's stock from the worldstate (`api.warframestat.us/pc/vaultTrader`), matched to
+  relics by game path (the catalogue's `gameRef`). Saved for 6 h in `reliquary_resurgence.json`.
+- **Trade watch:** Windows.Media.Ocr through a PowerShell helper (`-EncodedCommand`, no script file), reading
+  only the screen area the user picked, while it's on.
 - **Stats history:** AlecaFrame `/api/stats/public?token=` (same public token): `generalDataPoints` with
   plat, credits, endo, ducats, aya, vitus (balances) and relicOpened, trades (per-point counts), about one a day.
 - **Owned relics:** AlecaFrame relic inventory API (`/api/stats/public/getRelicInventory?publicToken=`), a JSON string of base64-encoded binary, decoded in `decode_aleca_relics`.
@@ -77,7 +85,7 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
 ## Files the app creates (next to the script / exe, git-ignored)
 
 `reliquary_settings.json` (preferences + AlecaFrame token), `reliquary_my_relics.txt`,
-`reliquary_price_cache.json`, `reliquary_drop_tables.json`, `reliquary_relic_history.json` (History tab), `reliquary_stats.json` (Stats and Trades tabs), `Reliquary.log` (errors and tracebacks;
+`reliquary_price_cache.json`, `reliquary_drop_tables.json`, `reliquary_resurgence.json`, `reliquary_relic_history.json` (History tab), `reliquary_stats.json` (Stats and Trades tabs), `Reliquary.log` (errors and tracebacks;
 "Open log" in the app).
 
 The app used to be called "Prime Prices" and used `wfm_*` file names. On first launch,
