@@ -614,8 +614,8 @@ def outlook(entry, vaulted=None):
     if vaulted == RESURGENCE:
         until = resurgence_until_text()
         return (f"Resurgence → {until}" if until else "Resurgence",
-                "Varzia sells its relics in Prime Resurgence" + (f" until {until}" if until else "") +
-                ", which keeps the price down. Prices usually pick up once it leaves.", "resurgence")
+                "In Prime Resurgence" + (f" until {until}" if until else "") +
+                ". Price is usually low while Varzia has it and goes up after.", "resurgence")
     if e.get("released") and e.get("steady"):
         ago = max(0, round((time.time() - e["released"]) / DAY))
         # the price is from steady_day: its day number since release (release day = day 1)
@@ -625,20 +625,18 @@ def outlook(entry, vaulted=None):
             p = e["steady"]
             est = lambda ahead: round(new_prime_estimate(p, age, ahead))
             return (f"↓ new: ~{est(14)}p in 2 wk",
-                    f"New prime: released {when} ({ago} day{'s' if ago != 1 else ''} ago), and new primes fall "
-                    f"fast. Citrine, Steflos and Corufell Prime (Sep 23) lost about half their launch price in "
-                    f"two weeks and ~70% by day 80. From {p:g}p now, that suggests ~{est(14)}p in 2 weeks, "
-                    f"~{est(30)}p in a month, ~{est(60)}p in 2 months. A guide, not a promise: based on one "
-                    f"release, and its parts ranged from about half to three quarters of the curve's drop.",
+                    f"Released {when}. New primes drop fast. Last release (Citrine, Steflos, Corufell) lost "
+                    f"about half in 2 weeks and ~70% by day 80. Going off that, from {p:g}p now: ~{est(14)}p in "
+                    f"2 weeks, ~{est(30)}p in a month, ~{est(60)}p in 2 months. Only one release to go off, so "
+                    f"it's a rough guess.",
                     "new")
     shift = e.get("shift")
     if shift:
         when = time.strftime("%b %d", time.gmtime(shift["day"])).replace(" 0", " ")
         pct = shift["pct"]
-        word = "Fell" if pct < 0 else "Rose"
+        word = "Dropped" if pct < 0 else "Went up"
         return (f"{'▼' if pct < 0 else '▲'}{abs(pct)}% {when}",
-                f"{word} {abs(pct)}% around {when} and has stayed there - a new price, not a blip "
-                f"(an update can make a prime easier or harder to get). The price shown is the one since then.",
+                f"{word} {abs(pct)}% around {when} and stayed there. Price shown is since then.",
                 "drop" if pct < 0 else "jump")
     steady, month = e.get("steady"), e.get("month_avg")
     if steady is None or not month:
@@ -646,13 +644,13 @@ def outlook(entry, vaulted=None):
     gap = (steady - month) / month
     if gap <= -OUTLOOK_DIP:
         return (f"↓ falling ({round(gap * 100)}%)",
-                f"{abs(round(gap * 100))}% under its 30-day average ({month:g}p). Don't count on a bounce: "
-                f"dips like this were higher 2 weeks later only {OUTLOOK_DIP_UP}% of the time.", "falling")
+                f"{abs(round(gap * 100))}% under its 30 day avg ({month:g}p). Dips like this were back up "
+                f"2 weeks later only {OUTLOOK_DIP_UP}% of the time.", "falling")
     if gap >= OUTLOOK_DIP:
         return (f"↑ high (+{round(gap * 100)}%)",
-                f"{round(gap * 100)}% over its 30-day average ({month:g}p) - a good time to sell: spikes like "
-                f"this were lower 2 weeks later {OUTLOOK_SPIKE_DOWN}% of the time.", "high")
-    return "Steady", f"Within {round(OUTLOOK_DIP * 100)}% of its 30-day average ({month:g}p).", "steady"
+                f"{round(gap * 100)}% over its 30 day avg ({month:g}p). Spikes like this came back down "
+                f"within 2 weeks {OUTLOOK_SPIKE_DOWN}% of the time.", "high")
+    return "Steady", f"Within {round(OUTLOOK_DIP * 100)}% of its 30 day avg ({month:g}p).", "steady"
 
 
 def _iso_ts(text):

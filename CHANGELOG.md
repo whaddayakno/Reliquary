@@ -7,15 +7,15 @@ The important changes to Reliquary, newest first. Small fixes and polish aren't 
   own text recognition, up to 6 at a time, before you accept. Pick the area once (remembered); it only
   runs while you have it on.
 - **Prime Resurgence:** relics Varzia sells right now show "Resurgence to Jan 7" instead of just vaulted.
-- **Outlook column** in Prime Parts, My Relics, Relic Lookup and what's inside a relic: Resurgence, a new
-  price level, or high / falling against the 30-day average - hover for details. Only signals that held up
+- **Outlook column** in Prime Parts, My Relics, Relic Lookup and what's inside a relic: Resurgence, a
+  price drop that stuck, or high / falling vs the 30 day avg. Hover for details. Only shows what held up
   when tested on 3 months of price history.
-- **New primes** (Kullervo, Rauta, Vitrica): Outlook estimates where the price is heading - "↓ new: ~9p in
-  2 wk", with 1- and 2-month figures on hover - from how the last release (Citrine, Steflos, Corufell)
-  fell. Their price is the last 2 days' sales, not a 7-day average that lags behind.
-- **Sudden price drops are priced right:** when a price falls to a new level and stays there (like many
-  primes after the Dec 10 update), the price is the one since then instead of a 7-day average that still
-  remembers the old one. Saved prices are checked again once to pick this up.
+- **New primes** (Kullervo, Rauta, Vitrica): Outlook guesses where the price is going, like "↓ new: ~9p in
+  2 wk", with 1 and 2 month guesses on hover. Based on how the last release (Citrine, Steflos, Corufell)
+  dropped. Price for these is the last 2 days of sales, since the 7 day avg lags behind.
+- **Price drops that stick are priced right:** when a price drops and stays there (lots of primes after
+  the Dec 10 update), the price is the one since then, not a 7 day avg still mixing in the old one. Saved
+  prices get checked again once to pick this up.
 - My Relics: searching a part or frame (octavia) lists every relic you own with it, whatever it's worth,
   and a Matches column shows which part.
 
