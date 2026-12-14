@@ -2056,6 +2056,45 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 Add-Type -Namespace Rq -Name Dpi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
 try { [void][Rq.Dpi]::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch { [void][Rq.Dpi]::SetProcessDPIAware() }
+Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+using System; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices;
+public static class RqPrep {
+    // One pass's picture: enlarged sx times across and sy down (stretching across helps a narrow font), then p = as is, g = gray, i = gray stretched to full
+    // contrast (1% cut each end) and inverted - dark text on white, which reads some fonts better.
+    public static Bitmap Make(Bitmap src, int sx, int sy, char mode) {
+        var big = new Bitmap(src.Width * sx, src.Height * sy, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(big)) {
+            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            g.DrawImage(src, 0, 0, big.Width, big.Height);
+        }
+        if (mode == 'p') return big;
+        var r = new Rectangle(0, 0, big.Width, big.Height);
+        var d = big.LockBits(r, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+        var px = new byte[d.Stride * big.Height];
+        Marshal.Copy(d.Scan0, px, 0, px.Length);
+        var hist = new int[256]; int n = big.Width * big.Height;
+        for (int i = 0; i < px.Length; i += 4) {
+            int v = (px[i] * 11 + px[i + 1] * 59 + px[i + 2] * 30) / 100;
+            px[i] = px[i + 1] = px[i + 2] = (byte)v; hist[v]++;
+        }
+        if (mode == 'i') {
+            int lo = 0, hi = 255, c = 0;
+            while (lo < 255 && (c += hist[lo]) < n / 100) lo++;
+            c = 0;
+            while (hi > 0 && (c += hist[hi]) < n / 100) hi--;
+            if (hi <= lo) hi = lo + 1;
+            for (int i = 0; i < px.Length; i += 4) {
+                int v = (px[i] - lo) * 255 / (hi - lo);
+                v = 255 - Math.Max(0, Math.Min(255, v));
+                px[i] = px[i + 1] = px[i + 2] = (byte)v;
+            }
+        }
+        Marshal.Copy(px, 0, d.Scan0, px.Length);
+        big.UnlockBits(d);
+        return big;
+    }
+}
+'@
 $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
 $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
 $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
@@ -2067,29 +2106,33 @@ while ($true) {
     $cmd = [Console]::In.ReadLine()
     if ($cmd -eq $null -or $cmd -eq 'quit') { break }
     try {
-        $p = $cmd.Split(' ') | ForEach-Object { [int]$_ }
-        $x, $y, $w, $h, $scale = $p
+        $parts = $cmd.Split(' ')
+        $x, $y, $w, $h = $parts[0..3] | ForEach-Object { [int]$_ }
         $shot = New-Object System.Drawing.Bitmap $w, $h
         $g = [System.Drawing.Graphics]::FromImage($shot)
         $g.CopyFromScreen($x, $y, 0, 0, $shot.Size)
         $g.Dispose()
-        $big = New-Object System.Drawing.Bitmap ($w * $scale), ($h * $scale)
-        $g = [System.Drawing.Graphics]::FromImage($big)
-        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-        $g.DrawImage($shot, 0, 0, $w * $scale, $h * $scale)
-        $g.Dispose(); $shot.Dispose()
-        $ms = New-Object System.IO.MemoryStream
-        $big.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp); $big.Dispose()
-        $ms.Position = 0
-        $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
-        $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-        $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-        $res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
-        $lines = @($res.Lines | ForEach-Object {
-            @{ text = $_.Text; words = @($_.Words | ForEach-Object {
-                $r = $_.BoundingRect
-                ,@($_.Text, [int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height) }) } })
-        $bmp.Dispose(); $ms.Dispose()
+        $lines = @()
+        $n = 0
+        foreach ($pass in $parts[4].Split(',')) {
+            $size = $pass.Substring(0, $pass.Length - 1).Split('x')
+            $sx = [int]$size[0]; $sy = if ($size.Count -gt 1) { [int]$size[1] } else { $sx }
+            $big = [RqPrep]::Make($shot, $sx, $sy, $pass[-1])
+            $ms = New-Object System.IO.MemoryStream
+            $big.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp); $big.Dispose()
+            $ms.Position = 0
+            $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
+            $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+            $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+            $res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+            $lines += @($res.Lines | ForEach-Object {
+                @{ text = $_.Text; pass = $n; words = @($_.Words | ForEach-Object {
+                    $r = $_.BoundingRect
+                    ,@($_.Text, ($r.X / $sx), ($r.Y / $sy), ($r.Width / $sx), ($r.Height / $sy)) }) } })
+            $bmp.Dispose(); $ms.Dispose()
+            $n++
+        }
+        $shot.Dispose()
         [Console]::Out.WriteLine((@{ lines = $lines } | ConvertTo-Json -Compress -Depth 6))
     } catch {
         [Console]::Out.WriteLine((@{ error = $_.Exception.Message } | ConvertTo-Json -Compress))
@@ -2097,7 +2140,10 @@ while ($true) {
     [Console]::Out.Flush()
 }
 """
-OCR_SCALE = 2          # the screen grab is enlarged this much first: game text is small
+# Each read looks at the grab several ways and combines them: Windows' reader drops short codes like 'K7' in
+# Warframe's trade window font in one treatment and not another. <scale><p plain | g gray | i contrast+invert>.
+# Picked on a real trade window: these four between them read all 6 slots; 2x alone read none of the codes.
+OCR_PASSES = "1p,1i,1g,3p"
 
 
 class OcrError(RuntimeError):
@@ -2133,7 +2179,7 @@ class ScreenReader:
         except ValueError:
             raise OcrError(f"unexpected reply: {line[:80]}") from None
 
-    def read(self, x, y, w, h, scale=OCR_SCALE):
+    def read(self, x, y, w, h, passes=OCR_PASSES):
         """
         The text in that rectangle (screen pixels), top to bottom: [{"text": line, "words": [(word, x, y, w, h)]}],
         each word's box in screen pixels (so a label can go right under it).
@@ -2142,7 +2188,7 @@ class ScreenReader:
             if self.proc is None or self.proc.poll() is not None:
                 self._start()
             try:
-                self.proc.stdin.write(f"{int(x)} {int(y)} {max(1, int(w))} {max(1, int(h))} {scale}\n")
+                self.proc.stdin.write(f"{int(x)} {int(y)} {max(1, int(w))} {max(1, int(h))} {passes}\n")
                 self.proc.stdin.flush()
             except OSError as e:
                 self.proc = None
@@ -2150,7 +2196,7 @@ class ScreenReader:
             reply = self._reply()
         if reply.get("error"):
             raise OcrError(reply["error"])
-        return [_ocr_line(line, x, y, scale) for line in _as_list(reply.get("lines"))]
+        return [_ocr_line(line, x, y) for line in _as_list(reply.get("lines"))]
 
     def close(self):
         p, self.proc = self.proc, None
@@ -2168,16 +2214,17 @@ def _as_list(v):
     return [] if v is None else v if isinstance(v, list) else [v]
 
 
-def _ocr_line(line, x0, y0, scale):
-    """One line from the OCR helper, word boxes moved from the enlarged grab back to screen pixels."""
+def _ocr_line(line, x0, y0):
+    """One line from the OCR helper (word boxes relative to the grab, already unscaled) in screen pixels."""
     if isinstance(line, str):
-        return {"text": line, "words": []}
+        return {"text": line, "words": [], "pass": 0}
     words = []
     for w in _as_list(line.get("words")):
         if isinstance(w, list) and len(w) == 5:
             t, bx, by, bw, bh = w
-            words.append((str(t), x0 + bx / scale, y0 + by / scale, bw / scale, bh / scale))
-    return {"text": str(line.get("text") or " ".join(w[0] for w in words)), "words": words}
+            words.append((str(t), x0 + bx, y0 + by, bw, bh))
+    return {"text": str(line.get("text") or " ".join(w[0] for w in words)), "words": words,
+            "pass": int(line.get("pass") or 0)}
 
 
 _OCR_TIERS = ["LITH", "MESO", "NEO", "AXI"]   # plus any other era in the relic list (Vanguard...)
@@ -2196,6 +2243,8 @@ def _ocr_codes(token):
     """Relic codes an OCR'd token could be: '05' -> O5, 'AI' -> A1, 'N25RELIC' -> N25, 'l1' -> I1 then L1
     (1 or 2 letters). Case matters only for 'l', which OCR mostly writes for a capital I."""
     token = re.sub(r"[^A-Za-z0-9]", "", re.sub(r"(?i)RELIC.*$", "", token))
+    # lowercase g/q in a code are a 9 read badly ('Gg' is G9); l is mostly a capital I, sometimes an L
+    token = re.sub(r"(?<=.)[gq]", "9", token)
     spellings = [token.replace("l", "I").upper(), token.upper()] if "l" in token else [token.upper()]
     out = []
     for tok in spellings:
@@ -2233,19 +2282,16 @@ def _union(a, b):
     return (x, y, max(a[0] + a[2], b[0] + b[2]) - x, max(a[1] + a[3], b[1] + b[3]) - y)
 
 
-def trade_relics_on_screen(lines, known, limit=6):
+def _read_pass(lines, known_up, tiers, proper):
     """
-    Relics named in OCR'd text, in reading order: [{"relic", "ref" (refinement or None), "box" (x, y, w, h of
-    its name on screen, or None)}], at most `limit`, each relic + refinement once.
-    lines: strings, or ScreenReader lines (with word boxes). known: every relic name ('Axi A1', ...) - only
-    those count, which weeds out OCR noise. Forgiving about what OCR gets wrong: 'AXl A1', 'Meso 05',
-    'NEO N25 RELIC [RADIANT]', 'AXIA1RELIC'.
+    One OCR pass: [{"relic", "ref", "box", "tier"}] in reading order, every relic named (duplicates kept - two
+    slots can hold the same relic). A tier word followed by 'Relic' with the code lost ('Neo Relic') is a slot
+    too, with relic None, so a card can still go there and another pass or an earlier read can fill it in.
     """
-    known_up = {k.upper(): k for k in known}
-    tiers = sorted(set(_OCR_TIERS) | {k.split()[0].upper() for k in known if " " in k}, key=len, reverse=True)
     toks = _ocr_tokens(lines)
     orig = [t for t, _ in toks]                                   # as read ('l' vs 'I' matters for codes)
     words = [t.upper() for t in orig]
+    is_relic = lambda w: len(w) >= 4 and _close(w, ["RELIC"], 0.7)
     found = []
     i = 0
     while i < len(words):
@@ -2262,23 +2308,26 @@ def trade_relics_on_screen(lines, known, limit=6):
             # "Axi A1 x3" stays A1. Tried first: "C1 5" is C15, not C1.
             nxt = orig[i + used] if i + used < len(words) else ""
             joined = []
-            if 1 <= len(nxt) <= 2 and not _close(nxt, ["RELIC"], 0.6):
+            if 1 <= len(nxt) <= 2 and not _close(nxt.upper(), ["RELIC"], 0.6):
                 joined = [c for c in _ocr_codes(tok + nxt) if c not in _ocr_codes(tok)]
             for code, n in [(c, used + 1) for c in joined] + [(c, used) for c in _ocr_codes(tok)]:
                 name = known_up.get(f"{t} {code}")
                 if name:
-                    hit = (name, n)
+                    hit = (name, n, t)
                     break
             if hit:
                 break
+        if not hit and tier and i + 1 < len(words) and is_relic(words[i + 1]):
+            hit = (None, 1, tier)                                 # "Neo Relic": the code wasn't read
         if not hit:
             i += 1
             continue
-        relic, used = hit
+        relic, used, t = hit
         box = None
         for _, b in toks[i:i + used]:
             box = _union(box, b)
         i += used
+        name_box = _union(box, toks[i][1]) if i < len(words) and is_relic(words[i]) else box
         ref = None
         for w2, b in toks[i:i + 3]:                               # "RELIC [RADIANT]" right after it
             w2 = w2.upper()
@@ -2288,14 +2337,114 @@ def trade_relics_on_screen(lines, known, limit=6):
                 break
             if _close(w2, tiers, 0.6):
                 break
-        if len(found) < limit and not any(f["relic"] == relic and f["ref"] == ref for f in found):
-            found.append({"relic": relic, "ref": ref, "box": box})
+        found.append({"relic": relic, "ref": ref, "box": box, "name_box": name_box,
+                      "tier": proper.get(t, t.capitalize())})
     return found
 
 
+def _same_slot(a, b):
+    """Two reads of one name on screen: their boxes start at about the same spot."""
+    if not a or not b:
+        return False
+    h = max(a[3], b[3], 1)
+    return abs(a[1] - b[1]) < h * 0.8 and abs(a[0] - b[0]) < h * 2
+
+
+def trade_relics_on_screen(lines, known, limit=6):
+    """
+    Relics named in OCR'd text, in reading order: [{"relic" (None if only 'Neo … Relic' was made out), "tier",
+    "ref" (refinement or None), "box" (x, y, w, h of its name on screen, or None)}], at most `limit`.
+    lines: strings, or ScreenReader lines (with word boxes and the pass they came from). Passes are combined
+    slot by slot: the relic most passes agree on wins. Without boxes, each relic + refinement once.
+    known: every relic name ('Axi A1', ...) - only those count, which weeds out OCR noise. Forgiving about
+    what OCR gets wrong: 'AXl A1', 'Meso 05', 'NEO N25 RELIC [RADIANT]', 'AXIA1RELIC', 'Neo Sl 8'.
+    """
+    known_up = {k.upper(): k for k in known}
+    proper = {k.split()[0].upper(): k.split()[0] for k in known if " " in k}
+    tiers = sorted(set(_OCR_TIERS) | set(proper), key=len, reverse=True)
+    passes = {}
+    for line in lines:
+        passes.setdefault(0 if isinstance(line, str) else line.get("pass", 0), []).append(line)
+    slots = []                                    # [{"box", "tier", "votes": Counter, "ref"}]
+    for n in sorted(passes):
+        for f in _read_pass(passes[n], known_up, tiers, proper):
+            slot = next((s for s in slots if f["box"] and _same_slot(s["box"], f["box"])), None)
+            if slot is None or not f["box"]:
+                slot = {"box": f["box"], "name_box": f["name_box"], "tier": f["tier"], "votes": {}, "ref": None}
+                slots.append(slot)
+            if f["name_box"] and slot["name_box"] and f["name_box"][2] > slot["name_box"][2]:
+                slot["name_box"] = f["name_box"]                  # the read that saw the whole name
+            if f["relic"]:
+                slot["votes"][f["relic"]] = slot["votes"].get(f["relic"], 0) + 1
+                slot["box"] = f["box"] if slot["box"] is None else slot["box"]
+            slot["ref"] = slot["ref"] or f["ref"]
+    out = []
+    for s in slots:
+        relic = max(s["votes"], key=s["votes"].get) if s["votes"] else None
+        out.append({"relic": relic, "ref": s["ref"], "box": s["box"], "name_box": s["name_box"] or s["box"],
+                    "tier": s["tier"]})
+    if not any(s["box"] for s in slots):           # plain text: each relic + refinement once, unread ones dropped
+        seen, uniq = set(), []
+        for f in out:
+            if f["relic"] and (f["relic"], f["ref"]) not in seen:
+                seen.add((f["relic"], f["ref"]))
+                uniq.append(f)
+        out = uniq
+    else:
+        out.sort(key=lambda f: (round(f["box"][1] / max(f["box"][3], 1) / 1.5), f["box"][0]) if f["box"] else (0, 0))
+    return out[:limit]
+
+
+SLOT_PASSES = "4x3i,5x3i,3x2p,4x3p"   # one name, stretched: reads codes the whole-area passes lose ('K7')
+SLOT_FORGET = 3                         # reads in a row a remembered slot can be missing before it's dropped
+
+
+def read_trade(reader, area, known, memory, limit=6):
+    """
+    One look at the trade: (lines read, [{"relic", "tier", "ref", "box", "name_box"}]).
+    A slot whose code wasn't made out ('Neo … Relic') gets what was read there before (memory: a list this
+    keeps between calls - so a card doesn't flicker when one read misses), or else a closer, stretched read of
+    just that name. relic stays None if neither works.
+    """
+    lines = reader.read(*area)
+    found = trade_relics_on_screen(lines, known, limit)
+    seen = set()
+    for f in found:
+        if not f["box"]:
+            continue
+        m = next((m for m in memory if m["tier"] == f["tier"] and _same_slot(m["box"], f["box"])), None)
+        if f["relic"] is None and m and m["relic"]:
+            f["relic"], f["ref"] = m["relic"], f["ref"] or m["ref"]
+        if f["relic"] is None:
+            bx, by, bw, bh = f["box"]
+            try:
+                got = trade_relics_on_screen(reader.read(bx - bh, by - bh * 0.6, bw + bh * 8, bh * 2.2,
+                                                         passes=SLOT_PASSES), known)
+            except OcrError:
+                got = []
+            got = [g for g in got if g["relic"] and g["tier"] == f["tier"]]
+            if got:
+                f["relic"], f["ref"] = got[0]["relic"], f["ref"] or got[0]["ref"]
+        if m is None:
+            m = {"tier": f["tier"]}
+            memory.append(m)
+        m.update(box=f["box"], miss=0, relic=f["relic"] or m.get("relic"), ref=f["ref"] or m.get("ref"))
+        seen.add(id(m))
+    for m in list(memory):
+        if id(m) not in seen:
+            m["miss"] = m.get("miss", 0) + 1
+            if m["miss"] >= SLOT_FORGET:
+                memory.remove(m)
+    return lines, found
+
+
 def trade_relics_from_text(lines, known, limit=6):
-    """trade_relics_on_screen without the boxes: [(relic, refinement or None)]."""
-    return [(f["relic"], f["ref"]) for f in trade_relics_on_screen(lines, known, limit)]
+    """trade_relics_on_screen without the boxes: [(relic, refinement or None)], each once, read ones only."""
+    out = []
+    for f in trade_relics_on_screen(lines, known, limit=99):
+        if f["relic"] and (f["relic"], f["ref"]) not in out:
+            out.append((f["relic"], f["ref"]))
+    return out[:limit]
 
 
 # ---------- your rivens for sale (warframe.market auctions) ----------

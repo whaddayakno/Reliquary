@@ -1446,3 +1446,40 @@ def test_every_relic_survives_common_ocr_slips():
                      f"{tier} {code.replace('O', '0')} Relic", f"{tier} {letters}{digits.replace('1', 'I')} Relic",
                      f"{tier} {code[:-1]} {code[-1]} Relic" if len(digits) == 2 else f"{tier} {code} Relic"):
             assert core.trade_relics_from_text([text], known) == [(k, None)], text
+
+
+def test_read_trade_combines_passes_and_remembers_slots():
+    known = ["Lith G9", "Neo K6", "Neo K7", "Neo S18"]
+    line = lambda n, *words: {"text": " ".join(w[0] for w in words), "pass": n, "words": list(words)}
+    # pass 0 loses K7, pass 1 loses K6 - like the real trade window; G9 read as 'Gg'
+    main = [line(0, ("Lith", 250, 420, 30, 14), ("Gg", 284, 420, 18, 14), ("Relic", 306, 420, 40, 14),
+                 ("Neo", 480, 420, 30, 14), ("K6", 514, 420, 18, 14), ("Relic", 536, 420, 40, 14),
+                 ("Neo", 940, 420, 30, 14), ("Relic", 974, 420, 40, 14)),
+            line(1, ("Neo", 480, 420, 30, 14), ("Relic", 514, 420, 40, 14),
+                 ("Neo", 941, 421, 30, 14), ("K7", 975, 421, 18, 14), ("Relic", 997, 421, 40, 14))]
+
+    class Reader:
+        calls = []
+
+        def read(self, *area, passes=None):
+            Reader.calls.append(passes)
+            return main if passes is None else []          # close re-reads find nothing here
+
+    memory = []
+    lines, found = core.read_trade(Reader(), (0, 0, 1400, 300), known, memory)
+    assert [f["relic"] for f in found] == ["Lith G9", "Neo K6", "Neo K7"]
+    assert found[0]["name_box"][2] > found[0]["box"][2]       # the whole name, 'Relic' included
+    # next read: K7 lost by every pass - the slot keeps what it was, without a close re-read
+    main[:] = [line(0, ("Neo", 940, 420, 30, 14), ("Relic", 974, 420, 40, 14))]
+    Reader.calls.clear()
+    _, found = core.read_trade(Reader(), (0, 0, 1400, 300), known, memory)
+    assert [f["relic"] for f in found] == ["Neo K7"] and Reader.calls == [None]
+    # a slot never read: a close read of just that name
+    memory.clear()
+    _, found = core.read_trade(Reader(), (0, 0, 1400, 300), known, memory)
+    assert found[0]["relic"] is None and Reader.calls[-1] == core.SLOT_PASSES
+    # slots gone for a few reads are forgotten
+    main[:] = []
+    for _ in range(core.SLOT_FORGET):
+        core.read_trade(Reader(), (0, 0, 1400, 300), known, memory)
+    assert memory == []
