@@ -1932,3 +1932,55 @@ def test_update_keeps_the_old_exe_until_the_new_one_is_up(gui, monkeypatch):
     gui.main()
     assert cleaned == []                                             # not before the window is up...
     assert (gui.KEEP_OLD_EXE_MS, core.cleanup_old_update) in timers  # ...a minute after
+
+
+def test_aleca_dat_off_reads_nothing(gui, monkeypatch):
+    app = gui.App()
+    read = []
+    monkeypatch.setattr(core, "import_aleca_dat", lambda *a, **k: read.append(1))
+    app.check_aleca_dat()
+    app.check_aleca_dat(force=True)
+    assert read == [] and app.cfg["aleca_dat"] is False                     # off unless turned on
+
+
+def test_aleca_dat_on_updates_relics_parts_and_history(gui, monkeypatch, data_dir):
+    import json
+    from test_core import DAT_INVENTORY, DE_NAMES
+    dat = data_dir / "AlecaFrame" / "lastData.dat"
+    dat.parent.mkdir()
+    dat.write_text(json.dumps(DAT_INVENTORY), encoding="utf-8")
+    monkeypatch.setattr(core, "aes_cbc_decrypt", lambda data, key, iv: data)
+    monkeypatch.setattr(core, "de_relic_names", lambda: DE_NAMES)
+    app = gui.App()
+    app.cfg["aleca_dat"] = True
+
+    def check(force=False):
+        app.check_aleca_dat(force)
+        end = time.time() + 5
+        while app._dat_busy and time.time() < end:
+            time.sleep(0.01)
+        run_queue(app)
+    check()
+    totals, detail, _ts, source = core.current_inventory()
+    assert totals == {"Axi A1": 5, "Lith G1": 4} and detail["Axi A1"] == {"Intact": 3, "Radiant": 2}
+    assert source == "AlecaFrame file" and "Inventory from AlecaFrame's file: 9 relics" in app.v_status.get()
+    assert core.my_parts() == {"Akstiletto Prime Barrel": 5}
+    reads = []
+    monkeypatch.setattr(core, "read_aleca_dat", lambda *a, **k: reads.append(1))
+    check()
+    assert reads == []                                                       # file unchanged: not read again
+    dat.unlink()
+    check(force=True)
+    assert "lastData.dat not found" in app.v_status.get()
+
+
+def test_prime_parts_have_column(gui, monkeypatch):
+    monkeypatch.setattr(core, "my_parts", lambda: {"Akstiletto Prime Barrel": 5})
+    app = gui.App()
+    app.v_threshold.set("10")
+    app.start()
+    run(app)
+    cols = [c[0] for c in gui.PART_COLS]
+    vals = {app.parts.rows[i]["name"]: app.parts.rows[i] for i in app.parts.order}
+    assert vals["Akstiletto Prime Barrel"]["have"] == 5 and vals["Ash Prime Systems Blueprint"]["have"] == ""
+    assert "have" in cols

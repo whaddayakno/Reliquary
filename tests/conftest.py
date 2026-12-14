@@ -120,7 +120,9 @@ def data_dir(tmp_path, monkeypatch):
                         ("AUTOPOST_FILE", "reliquary_autopost.ahk"),
                         ("AUTOPOST_OWNER_FILE", "reliquary_autopost_owner.txt"),
                         ("AUTOPOST_LAST_FILE", "reliquary_autopost_last.txt"),
-                        ("RESURGENCE_FILE", "reliquary_resurgence.json")]:
+                        ("RESURGENCE_FILE", "reliquary_resurgence.json"),
+                        ("MY_PARTS_FILE", "reliquary_my_parts.json"), ("DE_RELICS_FILE", "reliquary_de_relics.json"),
+                        ("ALECA_DAT_FILE", "AlecaFrame/lastData.dat")]:   # never the real AlecaFrame file
         monkeypatch.setattr(core, const, str(tmp_path / name))
     monkeypatch.setattr(core, "_resurgence", {"refs": [], "until": None})
     monkeypatch.setattr(core, "DELAY", 0)

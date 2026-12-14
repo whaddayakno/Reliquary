@@ -9,6 +9,10 @@ The important changes to Reliquary, newest first. Small fixes and polish aren't 
   while you have it on. The top line adds up the trade: "6 relics · pay up to 28p total · 2 over your min".
   A saved price a day or more old shows its age on the card ("49p · 3d"). Reads every 3 s once the area
   has had no relics for a while, and a slot it can't make out gets a close look less often.
+- **AlecaFrame's saved inventory:** turn it on in Settings and Reliquary reads AlecaFrame's lastData.dat on
+  this PC whenever it changes (AlecaFrame updates it at loading screens). Relics with refinements go into My
+  Relics and History, Vanguard ones too, and Prime Parts gets a Have column. No token needed. New relics the
+  market doesn't list yet (Meso V21) get their names from DE's own export.
 - **Prime Resurgence:** relics Varzia sells right now show "Resurgence to Jan 7" instead of just vaulted.
 - **Outlook column** in Prime Parts, My Relics, Relic Lookup and what's inside a relic: Resurgence, a
   price drop that stuck, or high / falling vs the 30 day avg. Hover for details. Only shows what held up

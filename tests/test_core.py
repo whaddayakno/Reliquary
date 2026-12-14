@@ -1,3 +1,5 @@
+import json
+import sys
 import threading
 import time
 import urllib.error
@@ -1626,3 +1628,86 @@ def test_a_reply_in_an_odd_shape_doesnt_stop_the_rest(data_dir, web):
     cache = {}
     core.fetch_prices(items, "pc", cache)
     assert set(cache) == {i["slug"] for i in items[1:]}
+
+
+# ---------- AlecaFrame's lastData.dat ----------
+
+DAT_INVENTORY = {"PremiumCredits": 1234, "MiscItems": [
+    {"ItemType": "/Lotus/Types/Game/Projections/T4VoidProjectionEBronze", "ItemCount": 3},      # Axi A1 Intact
+    {"ItemType": "/Lotus/Types/Game/Projections/T4VoidProjectionEPlatinum", "ItemCount": 2},    # Axi A1 Radiant
+    {"ItemType": "/Lotus/Types/Game/Projections/T1VoidProjectionGOneSilver", "ItemCount": 4},   # not on the market
+    {"ItemType": "/Lotus/Types/Game/Projections/T5VoidProjectionReqBronze", "ItemCount": 9},    # Requiem: left out
+    {"ItemType": "/Lotus/Types/Recipes/Weapons/WeaponParts/AkstilettoPrimeBarrel", "ItemCount": 5},
+    {"ItemType": "/Lotus/Types/Items/MiscItems/Ferrite", "ItemCount": 900}]}
+DE_NAMES = {"/Lotus/Types/Game/Projections/T1VoidProjectionGOneSilver": "Lith G1",
+            "/Lotus/Types/Game/Projections/T5VoidProjectionReqBronze": "Requiem I"}
+
+
+def test_aleca_dat_relics_and_parts():
+    totals, detail, unknown = core.aleca_dat_relics(DAT_INVENTORY, CATALOGUE)
+    assert totals == {"Axi A1": 5} and len(unknown) == 2                    # Lith G1 has no gameRef on the market
+    totals, detail, unknown = core.aleca_dat_relics(DAT_INVENTORY, CATALOGUE, DE_NAMES)
+    assert totals == {"Axi A1": 5, "Lith G1": 4} and unknown == []
+    assert sorted(detail) == [("Axi A1", "Intact", 3), ("Axi A1", "Radiant", 2), ("Lith G1", "Exceptional", 4)]
+    assert core.aleca_dat_parts(DAT_INVENTORY, CATALOGUE) == {"Akstiletto Prime Barrel": 5}
+
+
+def test_import_aleca_dat_only_when_it_changed(data_dir, web, monkeypatch):
+    path = data_dir / "lastData.dat"
+    path.write_text(json.dumps(DAT_INVENTORY), encoding="utf-8")
+    monkeypatch.setattr(core, "aes_cbc_decrypt", lambda data, key, iv: data)       # (the real one: Windows test)
+    monkeypatch.setattr(core, "de_relic_names", lambda: DE_NAMES)
+    got = core.import_aleca_dat(CATALOGUE, path=str(path))
+    assert got["totals"] == {"Axi A1": 5, "Lith G1": 4} and got["plat"] == 1234
+    assert core.my_parts() == {"Akstiletto Prime Barrel": 5}
+    assert core.import_aleca_dat(CATALOGUE, path=str(path), last_mtime=got["mtime"]) is None
+    path.write_text(json.dumps({"MiscItems": "nope"}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        core.read_aleca_dat(str(path))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' own crypto")
+def test_aes_cbc_decrypt_reads_what_aes_cbc_wrote():
+    import ctypes
+    import ctypes.wintypes as wt
+    plain = json.dumps(DAT_INVENTORY).encode()
+    bc = ctypes.WinDLL("bcrypt")                      # encrypt the way AlecaFrame does, with Windows' AES
+    alg, key = wt.HANDLE(), wt.HANDLE()
+    bc.BCryptOpenAlgorithmProvider(ctypes.byref(alg), "AES", None, 0)
+    mode = "ChainingModeCBC\0".encode("utf-16-le")
+    bc.BCryptSetProperty(alg, "ChainingMode", mode, len(mode), 0)
+    k = core._ALECA_DAT_KEY
+    bc.BCryptGenerateSymmetricKey(alg, ctypes.byref(key), None, 0, ctypes.create_string_buffer(k, len(k)), len(k), 0)
+    n = wt.ULONG()
+    out = ctypes.create_string_buffer(len(plain) + 16)
+    iv = ctypes.create_string_buffer(core._ALECA_DAT_IV, 16)
+    assert bc.BCryptEncrypt(key, ctypes.create_string_buffer(plain, len(plain)), len(plain), None, iv, 16,
+                            out, len(out), ctypes.byref(n), 1) == 0
+    bc.BCryptDestroyKey(key)
+    bc.BCryptCloseAlgorithmProvider(alg, 0)
+    assert core.aes_cbc_decrypt(out.raw[:n.value], core._ALECA_DAT_KEY, core._ALECA_DAT_IV) == plain
+    with pytest.raises(OSError):
+        core.aes_cbc_decrypt(b"x" * 32, core._ALECA_DAT_KEY, core._ALECA_DAT_IV)   # bad padding: not a crash
+
+
+def test_de_relic_names_from_the_public_export(data_dir, web):
+    import lzma
+    index = lzma.compress(b"ExportCustoms_en.json!00_x\r\nExportRelicArcane_en.json!00_abc\r\n", format=lzma.FORMAT_ALONE)
+    export = json.dumps({"ExportRelicArcane": [
+        {"uniqueName": "/Lotus/Types/Game/Projections/T2VoidProjectionKullervoPrimeEBronze", "name": "Meso V21 Relic"},
+        {"uniqueName": "/Lotus/Upgrades/CosmeticEnhancers/Offensive/X", "name": "Arcane X"}]}).encode()
+    asked = []
+
+    def http_bytes(url, timeout=30):
+        asked.append(url)
+        return index if url == core.DE_EXPORT_INDEX else export
+    web.http_bytes = core.http_bytes = http_bytes
+    names = core.de_relic_names()
+    assert names == {"/Lotus/Types/Game/Projections/T2VoidProjectionKullervoPrimeEBronze": "Meso V21"}
+    assert asked[1].endswith("ExportRelicArcane_en.json!00_abc")
+    assert core.de_relic_names() == names and len(asked) == 2                     # saved for a day
+
+    def offline(url, timeout=30):
+        raise OSError("offline")
+    core.http_bytes = offline
+    assert core.de_relic_names(max_age=0) == names                                # stale copy beats nothing

@@ -36,7 +36,8 @@ PLATFORMS = [("PC", "pc"), ("PlayStation", "ps4"), ("Xbox", "xbox"), ("Switch", 
 DEFAULTS = dict(threshold=40, by="steady", platform="pc", include_sets=False,
                 week_margin=10, month_margin=20, reuse_min=30, aleca_auto=False, theme="system",
                 lookup_hours=2, steady_hours=6, stats_sync_min=15, seen_intro=False, chat_custom="", show_tips=True,
-                autopost_keys={})
+                autopost_keys={}, aleca_dat=False)
+DAT_CHECK_MS = 60_000     # how often AlecaFrame's lastData.dat is looked at (only its time; read when it changed)
 
 # The tabs, in order (History lives in a window opened from My Relics)
 TAB_PARTS, TAB_MINE, TAB_LOOKUP, TAB_STATS, TAB_TRADES, TAB_CHAT, TAB_RUNS = range(7)
@@ -120,6 +121,7 @@ PART_COLS = [  # (id, heading, width, anchor, numeric)
     ("outlook", "Outlook", 118, "w", False),       # core.outlook: Resurgence, new price level, high / falling
     ("sold", "Sold/wk", 62, "center", True),
     ("owned", "Owned", 56, "center", True),        # relics you own that drop it
+    ("have", "Have", 48, "center", True),          # copies of the part itself (AlecaFrame's lastData.dat)
     ("ducats", "Ducats", 54, "center", True),
     ("vaulted", "Vaulted", 58, "center", False),
     ("age", "Checked", 72, "center", True),
@@ -918,6 +920,13 @@ class SettingsDialog(tk.Toplevel):
             .grid(row=2, column=1, sticky="w", padx=6)
         ttk.Checkbutton(f, text="Get my relics from AlecaFrame every time I press 'Check my relics'",
                         variable=self.v_auto).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.v_dat = tk.BooleanVar(value=s.get("aleca_dat", False))
+        ttk.Checkbutton(f, text="Read AlecaFrame's saved inventory on this PC (relics + prime parts you have)",
+                        variable=self.v_dat).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(f, style="Muted.TLabel", wraplength=430, justify="left",
+                  text="Reads lastData.dat whenever AlecaFrame updates it (at loading screens). No token needed. "
+                       "Only as fresh as AlecaFrame's last sync.") \
+            .grid(row=5, column=0, columnspan=2, sticky="w")
 
         # --- warframe.market
         f = ttk.LabelFrame(body, text="warframe.market (optional)", padding=8)
@@ -966,6 +975,7 @@ class SettingsDialog(tk.Toplevel):
         self.v_month.set(str(d["month_margin"]))
         self.v_sync.set(f"{d['stats_sync_min']:g}")
         self.v_auto.set(d["aleca_auto"])
+        self.v_dat.set(d["aleca_dat"])
         self.v_theme.set(next(l for l, k in THEME_CHOICES if k == d["theme"]))
         self.v_tips.set(True)
         for action, key in core.AUTOPOST_KEYS.items():
@@ -992,6 +1002,7 @@ class SettingsDialog(tk.Toplevel):
             return
         self.app.cfg.update(platform=dict(PLATFORMS)[self.v_platform.get()], include_sets=self.v_sets.get(),
                             week_margin=week, month_margin=month, aleca_auto=self.v_auto.get(),
+                            aleca_dat=bool(self.v_dat.get()),
                             stats_sync_min=sync,
                             theme=dict(THEME_CHOICES)[self.v_theme.get()],
                             autopost_keys={a: k for a, k in keys.items() if k != core.AUTOPOST_KEYS[a]})
@@ -1002,6 +1013,8 @@ class SettingsDialog(tk.Toplevel):
         self.destroy()
         self.app.apply_theme()
         self.app._schedule_stats_sync()
+        if self.app.cfg["aleca_dat"]:
+            self.app.check_aleca_dat(force=True)      # just turned on (or saved): read it now
 
 
 # ---------------------------------------------------------------- main window
@@ -1061,6 +1074,8 @@ class App(tk.Tk):
         self.after(1500, self._check_updates)
         self.after(300, lambda: threading.Thread(target=self._preload, daemon=True).start())
         self._schedule_stats_sync()
+        self._dat_mtime, self._dat_busy, self._dat_error = None, False, None
+        self.after(2000, self._watch_aleca_dat)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.v_threshold.trace_add("write", lambda *_: self._threshold_changed())
         self._ready = True
@@ -3662,9 +3677,9 @@ class App(tk.Tk):
 
     def _run_aleca_only(self, tok):
         try:
-            totals, detail = core.fetch_aleca_relics(tok, log=lambda m: self.q.put(("status", m)))
+            totals, detail, source, when = self._aleca_relics(tok, log=lambda m: self.q.put(("status", m)))
             core.save_inventory_text(core.owned_to_text(totals, detail))  # also used by the command line
-            entry = self._record_history(totals, detail, "AlecaFrame", note_later=False)
+            entry = self._record_history(totals, detail, source, note_later=False, now=when)
             self.q.put(("inventory",))
             self._sync_stats(tok)
             self.q.put(("status", f"Got {sum(totals.values())} relics ({len(totals)} kinds) from AlecaFrame"
@@ -3673,6 +3688,60 @@ class App(tk.Tk):
         except Exception as e:  # noqa: BLE001
             logger.exception("AlecaFrame import failed")
             self.q.put(("error", str(e)))
+
+    # ---------- AlecaFrame's saved inventory (lastData.dat) ----------
+
+    def _watch_aleca_dat(self):
+        """Every DAT_CHECK_MS while open, if turned on in Settings: read lastData.dat when AlecaFrame changed it."""
+        self.check_aleca_dat()
+        self.after(DAT_CHECK_MS, self._watch_aleca_dat)
+
+    def check_aleca_dat(self, force=False):
+        if not self.cfg.get("aleca_dat") or self._dat_busy:
+            return
+        try:
+            mtime = os.path.getmtime(core.ALECA_DAT_FILE)
+        except OSError:
+            mtime = None
+        if not force and (mtime is None or mtime == self._dat_mtime):
+            return                                    # (no file: said once, when turned on)
+        self._dat_busy = True
+        threading.Thread(target=self._read_aleca_dat, args=(None if force else self._dat_mtime,), daemon=True).start()
+
+    def _read_aleca_dat(self, last_mtime):
+        try:
+            catalogue = self._game_data(self.cfg["platform"], log=lambda m: None)[0]
+            got = core.import_aleca_dat(catalogue, last_mtime=last_mtime)
+            if got:
+                self._dat_mtime = got["mtime"]
+                core.save_inventory_text(core.owned_to_text(got["totals"], got["detail"]))
+                entry = self._record_history(got["totals"], got["detail"], "AlecaFrame file", note_later=False,
+                                             now=got["mtime"])
+                self.q.put(("inventory",))
+                self.q.put(("dat_read", got, entry, True))
+            self._dat_error = None
+        except Exception as e:  # noqa: BLE001 - say it once, keep the last list
+            text = str(e) if not isinstance(e, FileNotFoundError) else "lastData.dat not found - is AlecaFrame installed?"
+            if text != self._dat_error:
+                logger.warning("lastData.dat not read: %s", e)
+                self.q.put(("status", f"Couldn't read AlecaFrame's saved inventory: {text}"))
+            self._dat_error = text
+        finally:
+            self._dat_busy = False
+
+    def _aleca_relics(self, token, log):
+        """Your relics for a refresh: from lastData.dat when that's turned on and readable (it has more, and
+        the two never fight in History), else AlecaFrame's public API. -> (totals, detail, source, when or None)."""
+        if self.cfg.get("aleca_dat"):
+            try:
+                got = core.import_aleca_dat(self._game_data(self.cfg["platform"], log)[0])
+                self._dat_mtime = got["mtime"]
+                self.q.put(("dat_read", got, None, False))      # (the refresh reports it)
+                return got["totals"], got["detail"], "AlecaFrame file", got["mtime"]
+            except Exception as e:  # noqa: BLE001
+                logger.warning("lastData.dat not read, using AlecaFrame's API: %s", e)
+        totals, detail = core.fetch_aleca_relics(token, log=log)
+        return totals, detail, "AlecaFrame", None
 
     def _on_close(self):
         try:
@@ -3880,9 +3949,9 @@ class App(tk.Tk):
         log = lambda m: self.q.put(("status", m))
         try:
             if token:
-                totals, detail = core.fetch_aleca_relics(token, log=log)
+                totals, detail, source, when = self._aleca_relics(token, log)
                 core.save_inventory_text(core.owned_to_text(totals, detail))
-                self._record_history(totals, detail, "AlecaFrame")
+                self._record_history(totals, detail, source, now=when)
                 self.q.put(("inventory",))
                 self._sync_stats(token)
                 owned = totals
@@ -3972,6 +4041,13 @@ class App(tk.Tk):
                     self.v_status.set(f"Compared your relics with {msg[2]}'s.")
                 elif kind == "inventory":
                     self._refresh_inventory()
+                elif kind == "dat_read":
+                    got, entry, announce = msg[1:]
+                    if self.rows or self.rows_below:
+                        self._fill_parts()                # the Have column
+                    if announce:
+                        self.v_status.set(f"Inventory from AlecaFrame's file: {sum(got['totals'].values())} relics, "
+                                          f"{sum(got['parts'].values())} prime parts{self._history_note(entry)}.")
                 elif kind == "hist_parts" and self.history is not None:   # (window closed: nothing to update)
                     relic, row, done, total = msg[1:]
                     if self._history_selected_relic() == relic:
@@ -4109,6 +4185,7 @@ class App(tk.Tk):
         fmt = lambda v: "" if v is None else v
         rows = self._visible_rows()
         owned = core.current_inventory()[0] or {}
+        parts_had = core.my_parts()
         minimum = (self.last_params or {}).get("threshold") or 0
         self.parts._why = {r["slug"]: (r.get("outlook") or ("", ""))[1] for r in rows}
         for r in rows:
@@ -4119,7 +4196,7 @@ class App(tk.Tk):
                               values=(r["name"], star(r.get("steady"), r.get("thin_steady")),
                                       f"{ratio:.1f}×" if ratio else "",
                                       trend_text(r.get("trend")), (r.get("outlook") or ("",))[0],
-                                      fmt(r.get("n_steady")), have or "",
+                                      fmt(r.get("n_steady")), have or "", parts_had.get(r["name"]) or "",
                                       fmt(r["ducats"]), core.VAULTED_TEXT[r["vaulted"]], ago(r["age_min"])))
         under = sum(r in self.rows_below for r in rows)
         self.lbl_count.config(text=f"{len(rows)} parts" + (f" ({under} under the minimum, grey)" if under else ""))
@@ -4320,14 +4397,14 @@ class App(tk.Tk):
 
     # ---------- History ----------
 
-    def _record_history(self, totals, detail, source, note_later=True):
+    def _record_history(self, totals, detail, source, note_later=True, now=None):
         """
         Safe from any thread: saves the change and tells the window (via the queue) to refresh.
         note_later: show the '+30 / −1' summary with the next search result (callers that report
         the change themselves pass False).
         """
         try:
-            entry = core.record_relic_update(totals, detail, source)
+            entry = core.record_relic_update(totals, detail, source, now=now)
         except OSError as e:
             logger.warning("couldn't save relic history: %s", e)
             return None

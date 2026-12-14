@@ -2501,6 +2501,162 @@ def trade_relics_from_text(lines, known, limit=6):
     return out[:limit]
 
 
+# ---------- AlecaFrame's saved inventory (lastData.dat) ----------
+# AlecaFrame keeps the inventory it last got from the game in %LOCALAPPDATA%\AlecaFrame\lastData.dat, AES
+# encrypted. AlecaFrame's developers said (2026-12-14) the file is the player's own account data, free to use.
+# Reliquary only reads it when the user turns this on (Settings), and decrypts it with Windows' own crypto.
+# Same key as github.com/Sainan/alecaframe-inventory-parser. It's only as fresh as AlecaFrame's last sync.
+
+ALECA_DAT_FILE = os.path.join(os.environ.get("LOCALAPPDATA", ""), "AlecaFrame", "lastData.dat")
+_ALECA_DAT_KEY = b"LEO-ALEC\tEO-ALEC"
+_ALECA_DAT_IV = b"12FGB36-LE3-q=9\x00"
+MY_PARTS_FILE = os.path.join(HERE, "reliquary_my_parts.json")      # prime parts you have, from lastData.dat
+DE_RELICS_FILE = os.path.join(HERE, "reliquary_de_relics.json")    # relic names by game path (DE's export)
+DE_EXPORT_INDEX = "https://origin.warframe.com/PublicExport/index_en.txt.lzma"
+DE_EXPORT_FILE = "http://content.warframe.com/PublicExport/Manifest/{name}"
+REFINE_BY_TIER = {"Bronze": "Intact", "Silver": "Exceptional", "Gold": "Flawless", "Platinum": "Radiant"}
+
+
+def aes_cbc_decrypt(data, key, iv):
+    """AES-CBC with PKCS7 padding, by Windows' own crypto (bcrypt.dll) - Python has no AES built in.
+    Raises OSError where that isn't there (not Windows) or the data doesn't decrypt."""
+    import ctypes
+    import ctypes.wintypes as wt
+    try:
+        bc = ctypes.WinDLL("bcrypt")
+    except (AttributeError, OSError) as e:
+        raise OSError(f"needs Windows ({e})") from None
+    alg, hkey = wt.HANDLE(), wt.HANDLE()
+
+    def ok(status, what):
+        if status != 0:
+            raise OSError(f"{what} failed (0x{status & 0xFFFFFFFF:08x})")
+    ok(bc.BCryptOpenAlgorithmProvider(ctypes.byref(alg), "AES", None, 0), "open AES")
+    try:
+        mode = "ChainingModeCBC\0".encode("utf-16-le")
+        ok(bc.BCryptSetProperty(alg, "ChainingMode", mode, len(mode), 0), "set CBC")
+        ok(bc.BCryptGenerateSymmetricKey(alg, ctypes.byref(hkey), None, 0, ctypes.create_string_buffer(key, len(key)),
+                                         len(key), 0), "key")
+        try:
+            out, n = ctypes.create_string_buffer(len(data)), wt.ULONG()
+            ok(bc.BCryptDecrypt(hkey, ctypes.create_string_buffer(data, len(data)), len(data), None,
+                                ctypes.create_string_buffer(iv, len(iv)), len(iv), out, len(data), ctypes.byref(n),
+                                1), "decrypt")                                    # 1 = BCRYPT_BLOCK_PADDING
+            return out.raw[:n.value]
+        finally:
+            bc.BCryptDestroyKey(hkey)
+    finally:
+        bc.BCryptCloseAlgorithmProvider(alg, 0)
+
+
+def read_aleca_dat(path=None):
+    """The inventory in AlecaFrame's lastData.dat (DE's inventory JSON as a dict). Raises OSError / ValueError."""
+    with open(path or ALECA_DAT_FILE, "rb") as f:
+        raw = f.read()
+    data = json.loads(aes_cbc_decrypt(raw, _ALECA_DAT_KEY, _ALECA_DAT_IV).decode("utf-8-sig"))
+    if isinstance(data, dict) and isinstance(data.get("InventoryJson"), str):     # some versions wrap it
+        data = json.loads(data["InventoryJson"])
+    if not isinstance(data, dict) or not isinstance(data.get("MiscItems"), list):
+        raise ValueError("lastData.dat doesn't hold an inventory")
+    return data
+
+
+def _lzma_alone(b):
+    """DE's .lzma files: the old 'alone' format, which Python's lzma refuses as corrupt - decoded raw instead."""
+    import lzma
+    props, size = b[:5], int.from_bytes(b[5:13], "little")
+    d = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[{
+        "id": lzma.FILTER_LZMA1, "dict_size": int.from_bytes(props[1:5], "little"),
+        "lc": props[0] % 9, "lp": (props[0] // 9) % 5, "pb": props[0] // 45}])
+    return d.decompress(b[13:], max_length=-1 if size == 2 ** 64 - 1 else size)   # all ones: size not stored
+
+
+def de_relic_names(max_age=DAY):
+    """{game path (with refinement): 'Axi K14'} from DE's Public Export - names relics warframe.market doesn't
+    list yet (a new prime's). Saved for a day; a stale copy (or {}) if it can't be had. Never raises."""
+    saved = _read_json(DE_RELICS_FILE, {})
+    if saved.get("names") and time.time() - saved.get("ts", 0) < max_age:
+        return saved["names"]
+    try:
+        index = _lzma_alone(http_bytes(DE_EXPORT_INDEX)).decode("utf-8")
+        name = next(l.strip() for l in index.splitlines() if l.startswith("ExportRelicArcane_en.json"))
+        data = json.loads(http_bytes(DE_EXPORT_FILE.format(name=name), timeout=60).decode("utf-8", "replace"),
+                          strict=False)
+        names = {r["uniqueName"]: re.sub(r"\s+Relic$", "", r["name"]).strip()
+                 for r in data.get("ExportRelicArcane") or []
+                 if "/Projections/" in r.get("uniqueName", "") and r.get("name")}
+        if names:
+            _write_json(DE_RELICS_FILE, {"ts": time.time(), "names": names})
+            return names
+    except Exception as e:  # noqa: BLE001 - warframe.market's list still names almost every relic
+        logger.info("DE relic names unavailable: %s", e)
+    return saved.get("names") or {}
+
+
+def aleca_dat_relics(inv, catalogue, de_names=None):
+    """Relics in a lastData.dat inventory -> ({'Axi A1': total}, [(relic, refinement, qty)]) like
+    fetch_aleca_relics; Requiem left out. Names from warframe.market's catalogue (gameRef), else DE's export.
+    Also returns the game paths neither knew."""
+    by_ref = {i.get("gameRef"): name_of(i) for i in catalogue if "relic" in (i.get("tags") or []) and i.get("gameRef")}
+    totals, detail, unknown = {}, [], []
+    for m in inv.get("MiscItems") or []:
+        path, qty = m.get("ItemType") or "", int(m.get("ItemCount") or 0)
+        if "/Projections/" not in path or qty <= 0:
+            continue
+        hit = re.match(r"(.*?)(Bronze|Silver|Gold|Platinum)$", path)
+        base, ref = (hit.group(1), REFINE_BY_TIER[hit.group(2)]) if hit else (path, "Intact")
+        name = by_ref.get(base) or (de_names or {}).get(path)
+        if not name:
+            unknown.append(path)
+            continue
+        relic = re.sub(r"\s+Relic$", "", name).strip()
+        if relic.startswith("Requiem"):
+            continue
+        detail.append((relic, ref, qty))
+        totals[relic] = totals.get(relic, 0) + qty
+    return totals, detail, unknown
+
+
+def aleca_dat_parts(inv, catalogue):
+    """{prime part name: how many you have} from a lastData.dat inventory (parts and blueprints, not sets)."""
+    by_ref = {i.get("gameRef"): i for i in catalogue if i.get("gameRef")}
+    out = {}
+    for coll in ("MiscItems", "Recipes"):
+        for m in inv.get(coll) or []:
+            item = by_ref.get(m.get("ItemType"))
+            qty = int(m.get("ItemCount") or 0)
+            if item and qty > 0 and is_prime_part(item, False):
+                out[name_of(item)] = out.get(name_of(item), 0) + qty
+    return out
+
+
+def import_aleca_dat(catalogue, path=None, last_mtime=None):
+    """
+    Read lastData.dat if it changed since last_mtime: saves the prime parts you have (MY_PARTS_FILE) and returns
+    {"mtime", "totals", "detail", "parts", "plat", "unknown"} for the relic list - or None if unchanged.
+    Raises OSError / ValueError if it can't be read.
+    """
+    path = path or ALECA_DAT_FILE
+    mtime = os.path.getmtime(path)
+    if last_mtime and mtime <= last_mtime:
+        return None
+    inv = read_aleca_dat(path)
+    totals, detail, unknown = aleca_dat_relics(inv, catalogue)
+    if unknown:                                   # a relic warframe.market doesn't list yet: ask DE's export
+        totals, detail, unknown = aleca_dat_relics(inv, catalogue, de_relic_names())
+    if unknown:
+        logger.info("lastData.dat: %d relic paths not known, e.g. %s", len(unknown), unknown[0])
+    parts = aleca_dat_parts(inv, catalogue)
+    plat = inv.get("PremiumCredits")
+    _write_json(MY_PARTS_FILE, {"ts": mtime, "parts": parts, "plat": plat})
+    return {"mtime": mtime, "totals": totals, "detail": detail, "parts": parts, "plat": plat, "unknown": unknown}
+
+
+def my_parts():
+    """{prime part name: how many you have}, from the last lastData.dat read ({} if never)."""
+    return _read_json(MY_PARTS_FILE, {}).get("parts") or {}
+
+
 # ---------- your rivens for sale (warframe.market auctions) ----------
 # The v2 API has no auctions yet, so this uses the older v1 one: a user's auctions are public by username.
 
