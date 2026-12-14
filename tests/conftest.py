@@ -90,6 +90,24 @@ def aleca_body(records, header_count=None):
     return json.dumps(base64.b64encode(data).decode()).encode()
 
 
+@pytest.fixture(autouse=True)
+def nothing_starts_for_real(monkeypatch):
+    """No test may open files, programs or web pages on the real PC: os.startfile (auto-post's AutoHotkey
+    script, My tools) and webbrowser.open only record what they were asked to open. Tests that check what
+    was opened monkeypatch them again with their own list."""
+    import webbrowser
+    opened = []
+    monkeypatch.setattr(os, "startfile", lambda *a, **k: opened.append(a), raising=False)
+    monkeypatch.setattr(webbrowser, "open", lambda *a, **k: opened.append(a))
+    monkeypatch.setattr(webbrowser, "open_new_tab", lambda *a, **k: opened.append(a))
+
+    def no_programs(*a, **k):
+        raise AssertionError(f"a test tried to start a real program: {a[:1]}")
+    import subprocess
+    monkeypatch.setattr(subprocess, "Popen", no_programs)   # the updater's restart, Trade watch's OCR helper
+    return opened
+
+
 @pytest.fixture
 def data_dir(tmp_path, monkeypatch):
     """Point every file the app writes at a temp folder."""

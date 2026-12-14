@@ -978,7 +978,7 @@ def test_trade_chat_my_rivens(gui, web):
     assert app.v_chat_order.get() == "Weapon type" and app.v_chat_prices.get() is True
 
 
-def test_trade_chat_autopost(gui, web, data_dir):
+def test_trade_chat_autopost(gui, web, data_dir, nothing_starts_for_real):
     import os
     app = gui.App()
     app._preload()
@@ -995,6 +995,8 @@ def test_trade_chat_autopost(gui, web, data_dir):
     with open(gui.core.CHAT_FILE, encoding="utf-8") as f:
         assert f.read().splitlines() == app._chat_messages
     assert os.path.exists(gui.core.AUTOPOST_FILE) and "F9 sends the next one" in app.v_status.get()
+    if sys.platform == "win32":                             # would start AutoHotkey (blocked in tests)
+        assert nothing_starts_for_real == [(gui.core.AUTOPOST_FILE,)]
     app.v_chat_start.set("WTB cheap")                       # list changes while it runs: file follows
     with open(gui.core.CHAT_FILE, encoding="utf-8") as f:
         assert f.read().splitlines()[0].startswith("WTB cheap [")
