@@ -9,10 +9,13 @@ Data sources (stdlib only, no login):
     GET /v2/orders/item/{slug}/top    -> top 5 buy + top 5 sell orders from ONLINE users
   DE's official drop tables, as JSON by WFCD
     https://drops.warframestat.us/data/relics.json  -> what each relic contains + chances
+  DE's official drop tables page
+    https://www.warframe.com/droptables              -> which relics drop anywhere (= not vaulted)
 
-Caches (next to this script):
+Files (next to this script, or the exe): reliquary_*.json / .txt - settings, saved prices, drop tables,
+relic history, stats, chat messages. The two that matter most here:
   reliquary_price_cache.json   prices per part; drives the skip rules below
-  reliquary_drop_tables.json  relic contents; refreshed once every 24h
+  reliquary_drop_tables.json   relic contents; refreshed once every 24h
 
 Skip rules (per part, based on its last saved price):
   saved within --reuse minutes (any price)            -> use saved price, no request
@@ -33,17 +36,20 @@ Owned relics (which of YOUR relics contain a part worth >= threshold):
   python reliquary_core.py 40 --mine my_relics.txt   # any text list: "Axi A1 x3", "3x Lith G1", ...
   python reliquary_core.py 40 --mine                 # use the list saved from the GUI
   python reliquary_core.py 40 --mine --all           # also show relics below the threshold
-  python reliquary_core.py 40 --alecaframe TOKEN     # pull relics live from AlecaFrame (token remembered)
-  python reliquary_core.py 40 --alecaframe           # ...using the saved token
+  python reliquary_core.py 40 --alecaframe           # pull relics live from AlecaFrame (saved token, or
+                                                     # RELIQUARY_ALECA_TOKEN; remembered after use)
 """
 import argparse
 import csv
+import gzip
 import http.client
 import json
 import logging
 import logging.handlers
+import math
 import os
 import re
+import sqlite3
 import statistics
 import sys
 import threading
@@ -53,9 +59,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "2.41.0"
+__version__ = "2.42.0"
 
-# Where the app looks for new releases (shows "⬆ Version X available"); "" = no check.
+# Where the app looks for new releases (shows "Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
 
 API = "https://api.warframe.market/v2"
@@ -137,15 +143,16 @@ class Stopped(Exception):
 
 # ---------- HTTP ----------
 
-def _retry_after(e, default):
+def _retry_after(e, default, most=10.0):
     """Seconds a 429 / 503 asks us to wait (Retry-After), within reason; else default."""
     try:
-        return min(10.0, max(float(e.headers.get("Retry-After")), default))   # capped: Stop has to wait it out
+        return min(most, max(float(e.headers.get("Retry-After")), default))   # capped: Stop has to wait it out
     except (AttributeError, TypeError, ValueError):
         return default
 
 
-def http_json(url, headers=None, retries=5, timeout=30):
+def http_json(url, headers=None, retries=5, timeout=30, on_limit=None):
+    """on_limit(seconds): does the waiting itself when the site says we ask too much (429), as long as it asks for."""
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": UA, **(headers or {})})
     backoff = 2
     for _ in range(retries):
@@ -153,6 +160,11 @@ def http_json(url, headers=None, retries=5, timeout=30):
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
+            if e.code == 429 and on_limit:
+                wait_s = _retry_after(e, 30, most=180)
+                logger.warning("HTTP 429 from %s - waiting %ss", url, wait_s)
+                on_limit(wait_s)
+                continue
             if e.code == 429 or e.code >= 500:
                 wait_s = _retry_after(e, backoff)
                 logger.warning("HTTP %s from %s - retrying in %ss", e.code, url, wait_s)
@@ -183,16 +195,23 @@ def _read_json(path, default):
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (OSError, ValueError):  # missing, locked (antivirus / OneDrive), not JSON, not UTF-8
         return default
 
 
 def _write_json(path, data):
     with _file_lock:
         tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f)
-        os.replace(tmp, path)  # atomic: an interrupted run can't corrupt the file
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, path)  # atomic: an interrupted run can't corrupt the file
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def _update_json(path, fn):
@@ -226,7 +245,140 @@ def fetch_catalogue(platform):
     if not cat or "data" not in cat:
         raise RuntimeError("Couldn't fetch the item list from warframe.market")
     load_resurgence()   # so relic_vaulted_map knows what Varzia sells right now
+    load_relic_drops()  # ...and which relics still drop
+    try:
+        save_art_index(cat["data"])
+    except OSError as e:
+        logger.info("couldn't save the picture index: %s", e)
     return cat["data"]
+
+
+# ---------- pictures (warframe.market's item art) ----------
+# Every item in the catalogue names a 128px picture of itself ('thumb': the frame or weapon) and most parts
+# a generic one of the part ('subIcon': chassis, neuroptics, barrel...). The GUI shows the part icon in lists
+# and both on the part card. Downloaded once into IMAGE_DIR; the index (name -> paths) is saved with the
+# catalogue so lists have icons before the item list loads.
+
+ASSET_URL = "https://warframe.market/static/assets/"
+IMAGE_DIR = os.path.join(HERE, "reliquary_images")
+ART_INDEX = "index.json"
+_art = {"index": None}
+
+
+def _art_paths(item):
+    en = (item.get("i18n") or {}).get("en") or {}
+    return en.get("thumb") or "", en.get("subIcon") or ""
+
+
+def build_art_index(catalogue):
+    """{"parts": {norm(name): [thumb, part icon]}, "relics": {era: thumb}} from the item list."""
+    parts, relics = {}, {}
+    for it in catalogue:
+        thumb, sub = _art_paths(it)
+        tags = set(it.get("tags") or [])
+        if "relic" in tags:
+            era = name_of(it).split(" ")[0]
+            if thumb and era not in relics:
+                relics[era] = thumb
+        elif "prime" in tags and (thumb or sub) and not tags & {"mod", "arcane_enhancement"}:
+            parts[norm(name_of(it))] = [thumb, sub]
+    return {"parts": parts, "relics": relics}
+
+
+def save_art_index(catalogue):
+    idx = build_art_index(catalogue)
+    if idx == art_index():
+        return
+    os.makedirs(IMAGE_DIR, exist_ok=True)
+    _write_json(os.path.join(IMAGE_DIR, ART_INDEX), idx)
+    _art["index"] = idx
+
+
+def art_index():
+    if _art["index"] is None:
+        _art["index"] = _read_json(os.path.join(IMAGE_DIR, ART_INDEX), {}) or {"parts": {}, "relics": {}}
+    return _art["index"]
+
+
+def part_art(name):
+    """(thumb, part icon) asset paths for a part name, '' where there's none."""
+    got = (art_index().get("parts") or {}).get(norm(name or ""))
+    return (got[0], got[1]) if got else ("", "")
+
+
+def relic_art(relic):
+    """Asset path of an era's relic picture ('Axi C11' -> the Axi one)."""
+    return (art_index().get("relics") or {}).get(str(relic or "").split(" ")[0], "")
+
+
+def image_file(rel):
+    """Where asset `rel` is (or would be) saved."""
+    return os.path.join(IMAGE_DIR, re.sub(r"[^A-Za-z0-9._-]", "_", rel))
+
+
+def fetch_image(rel):
+    """Download asset `rel` into IMAGE_DIR once. Returns its path, or None if it couldn't be had."""
+    path = image_file(rel)
+    if os.path.exists(path):
+        return path
+    if not rel.endswith(".png"):
+        return None
+    try:
+        data = http_bytes(ASSET_URL + rel, timeout=20)
+    except Exception as e:  # noqa: BLE001 - offline, 404: no picture, nothing else breaks
+        logger.info("no picture for %s: %s", rel, e)
+        return None
+    if not data.startswith(b"\x89PNG"):
+        return None
+    os.makedirs(IMAGE_DIR, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+    return path
+
+
+# ---------- which relics still drop (DE's drop tables) ----------
+# warframe.market's 'vaulted' flag lags: a relic it doesn't list yet has none (Meso V21 the week it came
+# out), and an old one can stay unvaulted on it. DE's drop tables page lists every mission, bounty and
+# enemy drop; a relic named in a reward cell there drops somewhere, one that isn't is vaulted. Requiem
+# and Vanguard relics come from elsewhere, so those keep the market's flag (see relic_vaulted_map).
+
+DROPTABLES_URL = "https://www.warframe.com/droptables"
+RELIC_DROPS_FILE = os.path.join(HERE, "reliquary_relic_drops.json")
+RELIC_DROPS_MIN = 20                          # fewer found than this: the page changed, don't trust it
+DROP_TABLE_TIERS = ("Lith", "Meso", "Neo", "Axi")
+_relic_drops = {"names": None, "tried": 0}    # names: lowercase relic names that drop, or None if unknown
+_DROP_CELL_RE = re.compile(r"<td>([^<>]+?) Relic</td>")
+
+
+def parse_relic_drops(html):
+    """Every relic named in a reward cell ('<td>Meso V21 Relic</td>'), lowercase. The relic contents part
+    of the page names relics in headers ('Meso V20 Relic (Intact)'), which don't count."""
+    return {n.strip().lower() for n in _DROP_CELL_RE.findall(html or "")}
+
+
+def load_relic_drops(max_age=DAY, now=None):
+    """The relics that drop somewhere, from a saved copy under a day old, else DE's drop tables page (about
+    5 MB). Never raises; falls back to an older copy, else None (then the market's flag is used). After a
+    failed download it waits an hour before trying again."""
+    now = now or time.time()
+    saved = _read_json(RELIC_DROPS_FILE, {})
+    names = set(saved.get("relics") or []) or None
+    if names and now - saved.get("ts", 0) < max_age or now - _relic_drops["tried"] < 3600:
+        _relic_drops["names"] = names
+        return names
+    _relic_drops["tried"] = now
+    try:
+        found = parse_relic_drops(http_bytes(DROPTABLES_URL, timeout=60).decode("utf-8", "replace"))
+        if len(found) < RELIC_DROPS_MIN:
+            raise ValueError(f"only {len(found)} relics found")
+        _write_json(RELIC_DROPS_FILE, {"ts": now, "relics": sorted(found)})
+        names = found
+    except Exception as e:  # noqa: BLE001 - no drop tables: fall back to the market's flags
+        logger.info("DE drop tables unavailable: %s", e)
+    _relic_drops["names"] = names
+    return names
 
 
 # ---------- Prime Resurgence (Varzia) ----------
@@ -330,15 +482,24 @@ def rarity_from_intact(chance):
 
 
 def relic_vaulted_map(catalogue):
-    """{'axi a1': True/False/RESURGENCE} from warframe.market's catalogue (relic items carry a 'vaulted'
-    flag); relics Varzia sells right now are RESURGENCE."""
+    """{'axi a1': True/False/RESURGENCE}. Lith / Meso / Neo / Axi: vaulted unless DE's drop tables have it
+    dropping somewhere (load_relic_drops) - relics the market doesn't list yet included. Other tiers, or
+    without the drop tables: warframe.market's 'vaulted' flag. Relics Varzia sells right now are RESURGENCE."""
     out = {}
     varzia = set(_resurgence.get("refs") or ())
+    drops = _relic_drops["names"]
+    from_de = lambda n: drops is not None and n.split(" ")[0] in (t.lower() for t in DROP_TABLE_TIERS)
     for it in catalogue:
         if "relic" in (it.get("tags") or []):
             n = name_of(it).lower()
-            v = RESURGENCE if varzia and it.get("gameRef") in varzia else bool(it.get("vaulted"))
-            out[n[:-len(" relic")] if n.endswith(" relic") else n] = v
+            n = n[:-len(" relic")] if n.endswith(" relic") else n
+            if varzia and it.get("gameRef") in varzia:
+                out[n] = RESURGENCE
+            else:
+                out[n] = n not in drops if from_de(n) else bool(it.get("vaulted"))
+    for n in drops or ():
+        if from_de(n):
+            out.setdefault(n, False)                # drops, but not on warframe.market yet
     return out
 
 
@@ -606,6 +767,42 @@ def summarize_stats(payload, now=None):
             "month_avg": round(statistics.mean(month), 1) if len(month) >= 10 else None}
 
 
+VARIANT_KEYS = ("subtype", "amber_stars", "cyan_stars")      # fish sizes, Ayatan stars: separate prices
+
+
+def summarize_ranked(payload, now=None, max_rank=None):
+    """
+    summarize_stats for anything. A mod's / arcane's daily history mixes unranked and maxed rows (one per rank a
+    day), so they're priced apart: the unranked (R0) price as usual, the maxed one in "max" ({"steady",
+    "n_steady", "trend"}). Fish sizes and Ayatan star counts are mixed the same way: the cheapest one is the
+    price, "variants" says how many there were. Always marked "split" so it isn't fetched again for this.
+    """
+    days = ((payload or {}).get("statistics_closed") or {}).get("90days") or []
+    keep = lambda rows: {"statistics_closed": {"90days": rows}}
+    groups = {}
+    for d in days:
+        groups.setdefault(tuple(d.get(k) for k in VARIANT_KEYS), []).append(d)
+    variants = None
+    if len(groups) > 1:
+        picks = [(summarize_stats(keep(rows), now), rows) for rows in groups.values()]
+        priced = [pr for pr in picks if pr[0]["steady"] is not None]
+        days = min(priced, key=lambda pr: pr[0]["steady"])[1] if priced else days
+        variants = len(groups)
+    ranks = {d.get("mod_rank") for d in days} - {None}
+    if not ranks and not max_rank:
+        out = summarize_stats(keep(days), now)
+    else:
+        top_rank = max_rank or max(ranks)
+        out = summarize_stats(keep([d for d in days if not d.get("mod_rank")]), now)
+        top = summarize_stats(keep([d for d in days if d.get("mod_rank") == top_rank]), now)
+        out["max"] = {k: top[k] for k in ("steady", "n_steady", "trend")}
+        out["max_rank"] = top_rank
+    out["split"] = True
+    if variants:
+        out["variants"] = variants
+    return out
+
+
 # Backtested on warframe.market's history (120 parts worth 8p+, Sep-Dec 2026), 2 weeks ahead:
 #   7-day average 12%+ under the 30-day one -> higher 2 weeks later only 44% of the time (20%+ under: 28%),
 #   so a dip is NOT a sign of a bounce; 12%+ over -> lower 2 weeks later 69% of the time;
@@ -680,7 +877,7 @@ def skewed_avg(entry):
 
 
 # Steady is a 7-day average of completed sales from a daily history: it only changes when the history gains a
-# day, so a saved one is reused until then (steady_fresh). An explicit 0 (↻ Refresh) still re-checks.
+# day, so a saved one is reused until then (steady_fresh). An explicit 0 (Refresh) still re-checks.
 STEADY_ROLLOVER_UTC = 2   # hour (UTC) by which warframe.market has added yesterday to its daily history
 
 
@@ -707,7 +904,7 @@ def decide(entry, metric, threshold, week_margin, month_margin, reuse_secs, now)
     age = now - entry_ts(entry, metric)
     old_format = steady and entry.get("fmt_steady", 1) < STEADY_FORMAT   # saved before Trend: get it once
     if reuse_secs > 0 and not old_format and (steady_fresh(entry, now) if steady else age < reuse_secs):
-        return "reuse"                       # (reuse_secs 0 = ↻ Refresh: always get it live)
+        return "reuse"                       # (reuse_secs 0 = Refresh: always get it live)
     price = entry.get(metric)
     if steady:
         price = price or 0  # no sales lately: as good as worthless - and the history only changes daily,
@@ -724,7 +921,7 @@ def decide(entry, metric, threshold, week_margin, month_margin, reuse_secs, now)
     return "fetch"
 
 
-_LIMITER = RateLimiter()   # one for the whole app: a search and Trade watch pricing at once share the limit
+_LIMITER = RateLimiter()   # one for the whole app: a search and Trade Watch pricing at once share the limit
 
 
 def _fetch_many(items, request, handle, save, progress=None, stop=None):
@@ -779,34 +976,254 @@ def _fetch_many(items, request, handle, save, progress=None, stop=None):
         save()
 
 
-def fetch_prices(items, platform, cache, progress=None, stop=None, by="avg"):
+def fetch_prices(items, platform, cache, progress=None, stop=None, by="avg", split=False):
     """
     Fetch prices for `items` into `cache` (dict slug -> entry) and save it: the steady price from the price
     history when by == 'steady', otherwise live orders. Each kind keeps its own time, and fetching one never
-    removes the other.
+    removes the other. split (Sets, Mods, Arcanes, Misc): ranks / sizes / stars priced apart (summarize_ranked) - not for
+    relics and parts, whose price is every refinement's sales together, as it always was.
     """
+    days = {}     # slug -> daily prices for the price history, saved in batches
+
+    def save():
+        save_cache(platform, cache)
+        if len(days) >= 200:
+            record_price_history(platform, days)
+            days.clear()
+
     if by == "steady":
         def handle(item, reply):
             payload = reply.get("payload")
             if payload is not None:
-                cache[item["slug"]] = {**cache.get(item["slug"], {}), "ts_steady": time.time(),
-                                       **summarize_stats(payload)}
+                old = {k: v for k, v in cache.get(item["slug"], {}).items()
+                       if k not in ("max", "max_rank", "variants", "split")}
+                got = summarize_ranked(payload, max_rank=item.get("maxRank")) if split else summarize_stats(payload)
+                cache[item["slug"]] = {**old, "ts_steady": time.time(), **got}
+                if not split:
+                    days[item["slug"]] = history_points(payload)
         request = lambda it: get_v1(f"/items/{it['slug']}/statistics", platform)
     else:
         def handle(item, top):
             if top.get("data"):
                 cache[item["slug"]] = {**cache.get(item["slug"], {}), "ts": time.time(), **summarize(top)}
         request = lambda it: get(f"/orders/item/{it['slug']}/top", platform)
-    _fetch_many(items, request, handle, lambda: save_cache(platform, cache), progress, stop)
+    try:
+        _fetch_many(items, request, handle, save, progress, stop)
+    finally:
+        if days:
+            record_price_history(platform, days)
 
 
-def get_v1(path, platform):
+# ---------- price history ----------
+# warframe.market's statistics only go back 90 days. Every price check saves those days and keeps them, and
+# relics.run (a community archive of warframe.market's daily statistics, every item, back to Sep 2021) fills
+# in the years before: tools/backfill_history.py. Kept in SQLite, one row per item per day, since years of
+# every prime part and relic are too big to rewrite as JSON on every save.
+
+PRICE_HISTORY_DB = os.path.join(HERE, "reliquary_price_history.db")
+_OLD_HISTORY_JSON = os.path.join(HERE, "reliquary_price_history.json")   # 2.42 test builds kept it as JSON
+
+
+def _closed_points(rows):
+    """{day: (7-day avg, median, sales, lowest, highest)} from warframe.market's daily statistics rows (sales
+    only, not buy / sell order rows). Items priced by rank or refinement have several rows a day: the one with
+    the most sales is kept."""
+    out = {}
+    for d in rows or []:
+        if d.get("order_type", "closed") != "closed":
+            continue
+        ts = _iso_ts(d.get("datetime"))
+        avg = d.get("moving_avg") if d.get("moving_avg") is not None else d.get("median")
+        if not ts or avg is None:
+            continue
+        day, vol = int(ts // DAY), d.get("volume") or 0
+        if day not in out or vol > out[day][2]:
+            out[day] = (round(avg, 1), d.get("median"), vol, d.get("min_price"), d.get("max_price"))
+    return out
+
+
+def history_points(payload):
+    """Price history days from a /statistics reply (see _closed_points)."""
+    return _closed_points(((payload or {}).get("statistics_closed") or {}).get("90days"))
+
+
+def _history_db():
+    db = sqlite3.connect(PRICE_HISTORY_DB, timeout=60)
+    db.execute("CREATE TABLE IF NOT EXISTS daily (platform TEXT, slug TEXT, day INTEGER, avg REAL, median REAL, "
+               "volume INTEGER, low REAL, high REAL, PRIMARY KEY (platform, slug, day)) WITHOUT ROWID")
+    return db
+
+
+def record_price_history(platform, new):
+    """Save {slug: {day: (avg, median, sales, lowest, highest)}}; a day seen again is replaced."""
+    rows = [(platform, slug, day, *(tuple(v) + (None,) * 5)[:5])
+            for slug, days in new.items() for day, v in (days or {}).items()]
+    if not rows:
+        return
+    with _file_lock:
+        db = _history_db()
+        try:
+            with db:
+                db.executemany("INSERT OR REPLACE INTO daily VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        finally:
+            db.close()
+        if os.path.exists(_OLD_HISTORY_JSON):
+            _import_old_history_json()
+
+
+def _import_old_history_json():
+    old = _read_json(_OLD_HISTORY_JSON, {})
+    try:
+        os.remove(_OLD_HISTORY_JSON)
+    except OSError:
+        return
+    for platform, slugs in old.items():
+        record_price_history(platform, {slug: {e["day0"] + i: (p, m, v) for i, (p, m, v)
+                                               in enumerate(zip(e["p"], e["m"], e["v"])) if p is not None}
+                                        for slug, e in slugs.items()})
+
+
+def price_history(platform, slug):
+    """[(day start epoch, 7-day avg, median, sales)] oldest first, [] if never checked."""
+    if not os.path.exists(PRICE_HISTORY_DB):
+        return []
+    try:
+        db = sqlite3.connect(PRICE_HISTORY_DB, timeout=10)
+        try:
+            rows = db.execute("SELECT day, avg, median, volume FROM daily WHERE platform = ? AND slug = ? "
+                              "ORDER BY day", (platform, slug)).fetchall()
+        finally:
+            db.close()
+    except sqlite3.Error as e:     # locked by a long backfill write, or not set up yet: no graph this time
+        logger.info("price history for %s: %s", slug, e)
+        return []
+    return [(d * DAY, a, m, v) for d, a, m, v in rows]
+
+
+def fetch_price_history(slug, platform):
+    """One item's 90 days from warframe.market into the history, without touching the price cache."""
+    reply = get_v1(f"/items/{slug}/statistics", platform)
+    record_price_history(platform, {slug: history_points((reply or {}).get("payload"))})
+    return price_history(platform, slug)
+
+
+# ---------- older price history: relics.run ----------
+# One file a day with every item's statistics for that day (sales, buy and sell orders), PC only, from
+# 2021-09-12. ~3-4 MB each and not compressed, so: one at a time, a pause between, and each file kept
+# gzipped in HISTORY_ARCHIVE_DIR (everything in it, not just what Reliquary uses) so it's never fetched twice.
+
+RELICS_RUN_DAY = "https://relics.run/history/price_history_{day}.json"
+RELICS_RUN_FIRST = "2021-09-12"
+HISTORY_ARCHIVE_DIR = os.path.join(HERE, "reliquary_history_archive")
+
+
+def backfill_days(today=None):
+    """Every day relics.run should have, in the order to get them: one day a week across all the years first
+    (the whole shape, even if stopped early), then every day of the last year, then the year before, and so
+    on back. Newest first within each."""
+    import datetime as dt
+    last = (today or dt.datetime.now(dt.timezone.utc).date()) - dt.timedelta(days=1)
+    first = dt.date.fromisoformat(RELICS_RUN_FIRST)
+    days = [last - dt.timedelta(days=n) for n in range((last - first).days + 1)]
+    rank = lambda d: (0 if (last - d).days % 7 == 0 else 1 + (last - d).days // 365, (last - d).days)
+    return [d.isoformat() for d in sorted(days, key=rank)]
+
+
+def archive_file(day):
+    return os.path.join(HISTORY_ARCHIVE_DIR, f"{day}.json.gz")
+
+
+def archive_day(day, timeout=180):
+    """relics.run's file for `day` ('2024-06-01'): from the archive, or downloaded and archived.
+    Returns (its JSON, downloaded?); (None, True) if relics.run has no file for that day."""
+    path = archive_file(day)
+    if os.path.exists(path):
+        with gzip.open(path, "rb") as f:
+            return json.loads(f.read()), False
+    try:
+        raw = http_bytes(RELICS_RUN_DAY.format(day=day), timeout=timeout)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None, True
+        raise
+    data = json.loads(raw)                       # don't keep a broken or cut-off file
+    if not isinstance(data, dict):
+        raise ValueError(f"relics.run {day}: not an item list")
+    os.makedirs(HISTORY_ARCHIVE_DIR, exist_ok=True)
+    tmp = path + ".tmp"
+    with gzip.open(tmp, "wb", compresslevel=6) as f:
+        f.write(raw)
+    os.replace(tmp, path)
+    return data, True
+
+
+def archive_slugs(catalogue):
+    """relics.run's item names -> slug, for prime parts / sets and relics. Its older files name blueprint
+    parts without ' Blueprint' ('Limbo Prime Chassis'); norm() matches both."""
+    out = {}
+    for it in catalogue:
+        tags = set(it.get("tags") or [])
+        if tags & {"prime", "relic"} and not tags & {"mod", "arcane_enhancement"}:
+            out[norm(name_of(it))] = it["slug"]
+    return out
+
+
+def import_archive_day(data, slugs, platform="pc"):
+    """Put one relics.run day into the price history. Returns how many items it had a price for."""
+    new = {}
+    for name, rows in (data or {}).items():
+        slug = slugs.get(norm(name))
+        if slug and isinstance(rows, list):
+            pts = _closed_points(rows)
+            if pts:
+                new[slug] = pts
+    record_price_history(platform, new)
+    return len(new)
+
+
+def backfill_history(catalogue, days=None, delay=2.0, progress=None, stop=None):
+    """
+    Fill the price history from relics.run, PC only (its other platforms aren't kept long). Days already in
+    the archive are just read back. A day that fails is skipped and tried again next run.
+    progress(done, total, day, note). Returns {"downloaded", "from_archive", "missing", "failed"}.
+    """
+    slugs = archive_slugs(catalogue)
+    days = backfill_days() if days is None else days
+    got = {"downloaded": 0, "from_archive": 0, "missing": 0, "failed": 0}
+    last_fetch = 0.0
+    for n, day in enumerate(days, 1):
+        if stop is not None and stop.is_set():
+            raise Stopped
+        if not os.path.exists(archive_file(day)):
+            time.sleep(max(0.0, last_fetch + delay - time.time()))    # be gentle: a community-run host
+            last_fetch = time.time()
+        try:
+            data, downloaded = archive_day(day)
+        except Exception as e:  # noqa: BLE001 - a timeout or a bad file: skip it, the next run retries
+            logger.warning("relics.run %s: %s", day, e)
+            got["failed"] += 1
+            if progress:
+                progress(n, len(days), day, f"failed: {e}")
+            continue
+        if data is None:
+            got["missing"] += 1
+            note = "no file"
+        else:
+            got["downloaded" if downloaded else "from_archive"] += 1
+            note = f"{import_archive_day(data, slugs)} items" + ("" if downloaded else " (archive)")
+        if progress:
+            progress(n, len(days), day, note)
+    return got
+
+
+def get_v1(path, platform, **k):
     """warframe.market's older API (price history, riven auctions) - the newer one doesn't have them yet."""
-    return http_json(f"https://api.warframe.market/v1{path}", {"Platform": platform, "Language": "en"})
+    return http_json(f"https://api.warframe.market/v1{path}", {"Platform": platform, "Language": "en"}, **k)
 
 
-# ---------- popularity: how many people sell an item ----------
-# Used to put common relics first in trade chat lists (more sellers = more likely to get replies).
+# ---------- popularity: how many people sell an item, and how often it trades ----------
+# Used to put common relics first in trade chat lists (more sellers = more likely to get replies), and for
+# relics' Popular only: trades in the last 90 days matched the relics people actually buy best.
 
 POPULARITY_FILE = os.path.join(HERE, "reliquary_popularity.json")
 POPULARITY_MAX_AGE = DAY  # seller counts change slowly; re-check once a day
@@ -826,35 +1243,57 @@ def count_sellers(reply):
     return {"sellers": len(sells), "online": online}
 
 
-def popularity_stale(entry, now=None):
-    return not entry or (now or time.time()) - entry.get("ts", 0) > POPULARITY_MAX_AGE
+def count_trades(payload):
+    """Sales in the last 90 days from warframe.market's price history (/v1/items/{slug}/statistics)."""
+    days = (((payload or {}).get("payload") or payload or {}).get("statistics_closed") or {}).get("90days") or []
+    return sum(d.get("volume") or 0 for d in days)
 
 
-def fetch_popularity(slugs, platform, progress=None, stop=None):
-    """Count sellers for each slug (one request each, rate limited) and save them. Returns the saved dict."""
-    pop = load_popularity(platform)
+def popularity_stale(entry, now=None, trades=False):
+    """Needs a re-count: never counted, over a day old, or (trades=True) no 90 day trade count yet."""
+    now = now or time.time()
+    return (not entry or now - entry.get("ts", 0) > POPULARITY_MAX_AGE
+            or (trades and now - entry.get("ts_trades", 0) > POPULARITY_MAX_AGE))
+
+
+def fetch_popularity(slugs, platform, progress=None, stop=None, trades=False):
+    """Count sellers for each slug (one request each, rate limited) and save them. trades=True also gets each
+    one's 90 day trade count (a second request each; used for relics). Returns the saved dict."""
+    pop, now = load_popularity(platform), time.time()
+    slugs = list(slugs)
 
     def handle(slug, reply):
-        pop[slug] = {"ts": time.time(), **count_sellers(reply)}
+        pop[slug] = {**pop.get(slug, {}), "ts": time.time(), **count_sellers(reply)}
+
+    def handle_trades(slug, reply):
+        pop[slug] = {**pop.get(slug, {}), "ts_trades": time.time(), "trades": count_trades(reply)}
 
     def save():
         _update_json(POPULARITY_FILE, lambda d: d.__setitem__(platform, dict(pop)))
-    _fetch_many(list(slugs), lambda slug: get(f"/orders/item/{slug}", platform), handle, save, progress, stop)
+    todo = [s for s in slugs if popularity_stale(pop.get(s), now)]
+    jobs = [(s, "sellers") for s in todo]
+    if trades:
+        jobs += [(s, "trades") for s in slugs if now - pop.get(s, {}).get("ts_trades", 0) > POPULARITY_MAX_AGE]
+    request = lambda j: (get(f"/orders/item/{j[0]}", platform) if j[1] == "sellers"
+                         else get_v1(f"/items/{j[0]}/statistics", platform))
+    _fetch_many(jobs, request, lambda j, r: (handle if j[1] == "sellers" else handle_trades)(j[0], r),
+                save, progress, stop)
     return pop
 
 
-# ---------- set caps ----------
-PRICE_KEYS = ("sell", "avg", "buy", "steady")
+# ---------- search ----------
+
 def scan(threshold, by="sell", platform="pc", include_sets=False, full=False,
          week_margin=10, month_margin=20, reuse_min=30,
          catalogue=None, relic_index=None, progress=None, log=print, stop=None, only_names=None, below=None,
-         preview=None):
+         preview=None, saved=False):
     """
     Run a search. Returns a list of row dicts sorted by the chosen price, highest first.
     progress(done, total) is called during live checks; stop is a threading.Event (or None).
     only_names: optional set of norm() part names - check only those (used for owned relics).
     below: optional list - gets the parts under the threshold, at their last known price (for search boxes).
     preview(rows, below): called with saved prices before live checks start, and now and then during them.
+    saved: only the prices saved so far, straight away and without any request.
     """
     progress = progress or (lambda d, t: None)
     if catalogue is None:
@@ -874,12 +1313,13 @@ def scan(threshold, by="sell", platform="pc", include_sets=False, full=False,
     plan = {i["slug"]: ("fetch" if full else decide(cache.get(i["slug"]), by, threshold,
                                                     week_margin, month_margin, reuse_secs, now))
             for i in parts}
-    to_fetch = [i for i in parts if plan[i["slug"]] == "fetch"]
+    to_fetch = [] if saved else [i for i in parts if plan[i["slug"]] == "fetch"]
     msg = (f"{len(parts)} prime items: {len(to_fetch)} to check live, "
            f"{sum(v == 'skip' for v in plan.values())} skipped (cheap last time), "
            f"{sum(v == 'reuse' for v in plan.values())} reused  (~{len(to_fetch) * DELAY / 60:.1f} min)")
-    logger.info("scan threshold=%s by=%s platform=%s: %s", threshold, by, platform, msg)
-    log(msg)
+    if not saved:
+        logger.info("scan threshold=%s by=%s platform=%s: %s", threshold, by, platform, msg)
+        log(msg)
     key = {"sell": "sell", "buy": "buy", "avg": "avg3_sell", "steady": "steady"}[by]
 
     def collect():
@@ -1174,12 +1614,6 @@ def current_inventory():
     return totals, detail, snap["ts"], f"{snap.get('source') or 'your list'} + {trades} trade{'s' * (trades > 1)}"
 
 
-def refinement_text(refs):
-    """{'Intact': 35, 'Radiant': 1} -> '35 Intact, 1 Radiant' (most common first)."""
-    order = {r: i for i, r in enumerate(["Intact", "Exceptional", "Flawless", "Radiant"])}
-    return ", ".join(f"{q} {r}" for r, q in sorted(refs.items(), key=lambda kv: order.get(kv[0], 9)) if q)
-
-
 TRADE_CARRY_SECONDS = 86400  # a trade can show up in a later relic update (AlecaFrame updates at loading screens)
 
 
@@ -1438,7 +1872,7 @@ def owned_to_text(totals, detail=None):
     return "\n".join(lines) + "\n"
 
 
-# ---------- sharing relic lists with friends (My Relics > Share / Compare) ----------
+# ---------- sharing relic lists with friends (Relics > More: Share / Compare) ----------
 
 SHARE_HEADER = "# Reliquary relics"
 _SHARE_REF = re.compile(r"(\d+)\s+(Intact|Exceptional|Flawless|Radiant)", re.I)
@@ -1454,7 +1888,7 @@ def share_relics_text(totals, detail=None, who=""):
     """The relic list to send a friend: 'Axi A1 x5   # 3 Intact, 2 Radiant' per relic (any relic list
     reader can open it; Reliquary's Compare also reads the refinements)."""
     lines = [f"{SHARE_HEADER}{' - ' + who if who else ''} {time.strftime('%Y-%m-%d %H:%M')}",
-             "# Open it in Reliquary: My Relics > Compare with a friend..."]
+             "# Open it in Reliquary: Relics > More > Compare with a friend..."]
     for relic in sorted((r for r, q in totals.items() if q), key=_relic_sort_key):
         refs = (detail or {}).get(relic) or {}
         note = ", ".join(f"{refs[r]} {r}" for r in RUN_REFINEMENTS if refs.get(r))
@@ -1577,7 +2011,7 @@ def custom_messages(text):
     """Your own messages: one per line, blank lines skipped, sent exactly as typed."""
     return [line.strip() for line in (text or "").splitlines() if line.strip()]
 CHAT_TYPES = ["Any type", "Warframes", "Weapons", "Companions & other"]
-CHAT_VAULTED = ["Vaulted or not", "Vaulted only", "Not vaulted only"]
+CHAT_VAULTED = ["Vaulted or not", "Vaulted", "Not vaulted"]
 CHAT_MAX_LEN = 180  # characters per trade chat message, as the game counts them (see chat_length)
 LINK_EXTRA = 6      # the game counts every [link] as 6 characters longer than it looks
 _LINK_RE = re.compile(r"\[[^\[\]]+\]")
@@ -1600,9 +2034,10 @@ def item_type(item):
     return "Companions & other"
 
 
-def _is_set(item):
+def _is_set(item, prime_only=True):
     tags = set(item.get("tags") or [])
-    return "prime" in tags and (bool(item.get("setRoot")) or "set" in tags or item.get("slug", "").endswith("_set"))
+    return ("prime" in tags or not prime_only) and (bool(item.get("setRoot")) or "set" in tags
+                                                     or item.get("slug", "").endswith("_set"))
 
 
 def set_parts(catalogue):
@@ -1647,7 +2082,7 @@ def chat_candidates(kind, catalogue, relic_index, contents, ptype="Any type", va
     for relics, the relic name and the matching prime part items inside it; for sets and parts, the item itself.
     Vaulted: relics by their own flag, parts by their relics, sets when all their parts are vaulted.
     """
-    want_v = {"Vaulted only": True, "Not vaulted only": False}.get(vaulted)
+    want_v = {"Vaulted": True, "Not vaulted": False}.get(vaulted)
     by_norm = {norm(name_of(i)): i for i in catalogue if is_prime_part(i, False)}
     pv = lambda it: part_vaulted(relic_index.get(norm(name_of(it)), []), it)
     type_ok = lambda it: ptype == "Any type" or item_type(it) == ptype
@@ -1691,13 +2126,17 @@ def natural_key(name):
     return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", name)]
 
 
-def chat_rows(candidates, cache, by, min_price, popularity=None, order=CHAT_ORDERS[1]):
+def chat_rows(candidates, cache, by, min_price, popularity=None, order=CHAT_ORDERS[1], popular_only=False,
+              min_sellers=0):
     """
     Apply saved prices: each row gets 'price' (the item's price, or for relics the best matching part's)
     and 'best' (that part's name, relics only). Rows below min_price are dropped; with min_price 0 unpriced
     rows stay (e.g. 'every vaulted Warframe set'). Each row also gets 'sellers' / 'online' from `popularity`
     (None if not checked yet). Sorted by price, highest first - or with order 'Most sellers first', by
     how many people sell the item (common first, rare last, not checked yet at the end), then price.
+    'trades' = sales in the last 90 days (relics; None if not checked yet).
+    popular_only (relics): only the most traded and most sold relics for each part worth min_price,
+    with at least min_sellers sellers (see popular_relics).
     """
     popularity = popularity or {}
     rows = []
@@ -1708,8 +2147,13 @@ def chat_rows(candidates, cache, by, min_price, popularity=None, order=CHAT_ORDE
             continue
         thin = bool(best) and is_thin(cache[best["slug"]], by)
         pop = popularity.get(c.get("slug")) or {}
+        hits = [(v, p["slug"]) for v, p in priced if v >= min_price] if min_price > 0 else \
+            [(cache.get(p["slug"], {}).get(by), p["slug"]) for p in c["parts"]]
         rows.append({**c, "price": price, "thin": thin, "sellers": pop.get("sellers"), "online": pop.get("online"),
-                     "best": name_of(best) if best is not None and c["item"] is None else ""})
+                     "trades": pop.get("trades"),
+                     "best": name_of(best) if best is not None and c["item"] is None else "", "hits": hits})
+    if popular_only:
+        rows = popular_relics(rows, min_sellers)
     by_price = lambda r: -(r["price"] if r["price"] is not None else -1)
     if order == CHAT_ORDERS[0]:
         rows.sort(key=lambda r: (-(r["sellers"] if r["sellers"] is not None else -1), by_price(r), r["name"]))
@@ -1718,6 +2162,38 @@ def chat_rows(candidates, cache, by, min_price, popularity=None, order=CHAT_ORDE
     else:
         rows.sort(key=lambda r: (by_price(r), r["name"]))
     return rows
+
+
+POPULAR_MIN_SELLERS = 8   # fewer sellers than this and a relic is hard to find (checked against relics people bought)
+
+
+def popular_relics(rows, min_sellers=POPULAR_MIN_SELLERS):
+    """
+    Cut the junk from a relic list but keep every part with a relic worth asking for. For each part a row has
+    in 'hits': of its relics with at least min_sellers sellers, keep the most traded one (90 days) and the one
+    with the most sellers - often the same relic. A part whose relics all have fewer sellers is dropped.
+    Ties: a relic already kept wins (fewer links), then one with more such parts, then the higher price,
+    then the name. A part whose relics haven't been counted yet (Check prices) keeps them all.
+    """
+    by_part, worth = {}, {}
+    for r in rows:
+        for v, slug in r.get("hits") or []:
+            by_part.setdefault(slug, []).append(r)
+            worth[slug] = max(worth.get(slug, -1), v if v is not None else -1)
+    keep = set()
+    num = lambda v: v if v is not None else -1
+    for slug in sorted(by_part, key=lambda s: (-worth[s], s)):
+        relics = by_part[slug]
+        if all(r["sellers"] is None for r in relics):
+            keep.update(id(r) for r in relics)
+            continue
+        ok = [r for r in relics if num(r["sellers"]) >= min_sellers]
+        if not ok:
+            continue
+        rest = lambda r: (id(r) not in keep, -len(r["hits"]), -num(r["price"]), natural_key(r["name"]))
+        keep.add(id(min(ok, key=lambda r: (-num(r.get("trades")), -num(r["sellers"]), *rest(r)))))
+        keep.add(id(min(ok, key=lambda r: (-num(r["sellers"]), -num(r.get("trades")), *rest(r)))))
+    return [r for r in rows if id(r) in keep or not r.get("hits")]
 
 
 def chat_separator(between):
@@ -1763,7 +2239,9 @@ CHAT_FILE = os.path.join(HERE, "reliquary_chat_messages.txt")
 AUTOPOST_FILE = os.path.join(HERE, "reliquary_autopost.ahk")
 AUTOPOST_OWNER_FILE = os.path.join(HERE, "reliquary_autopost_owner.txt")
 AUTOPOST_LAST_FILE = os.path.join(HERE, "reliquary_autopost_last.txt")
-AUTOPOST_VERSION = 8
+WHISPER_FILE = os.path.join(HERE, "reliquary_whispers.txt")            # there = the send key whispers buyers (Trade Watch)
+WHISPER_SENT_FILE = os.path.join(HERE, "reliquary_whispers_sent.txt")
+AUTOPOST_VERSION = 9
 
 
 def save_chat_messages(msgs):
@@ -1781,7 +2259,8 @@ AUTOPOST_AHK = r"""#Requires AutoHotkey v2.0
 ; one at a time, going through the whole list and then starting again from message 1.
 ;
 ;   __L_NEXT__   send the next message now (one key press = one message, no wait - in trade chat, press it at
-;        most once per 2 minutes: the game drops messages sent sooner, and that one gets skipped)
+;        most once per 2 minutes: the game drops messages sent sooner, and that one gets skipped).
+;        With "whispers buyers" ticked in Reliquary's Trade Watch it sends the next buyer's whisper instead.
 ;   __L_AUTO__   automatic posting on / off: one message every INTERVAL_SEC seconds, when you haven't touched the
 ;        keyboard or mouse for 2 seconds. Stops by itself after MAX_MINUTES. With BACKGROUND on, Warframe
 ;        doesn't have to be in front: for each message it's brought forward, the message is sent, and the
@@ -1811,6 +2290,9 @@ BACKGROUND   := true             ; automatic: true = post even while another win
 
 MSG_FILE := A_ScriptDir "\reliquary_chat_messages.txt"
 LAST_FILE := A_ScriptDir "\reliquary_autopost_last.txt"   ; the last message sent, for Reliquary to show
+WHISPER_FILE := A_ScriptDir "\reliquary_whispers.txt"     ; buyers to whisper, one per line: number, tab, message
+WHISPER_SENT := A_ScriptDir "\reliquary_whispers_sent.txt" ; the numbers sent, for Reliquary to tick off
+whispered := Map(), busy := false
 idx := 0, lastSig := "", lastSent := 0, lastMsg := "", lastTotal := 0, auto := false, autoUntil := 0
 CoordMode "ToolTip", "Screen"
 SetKeyDelay 15, 25                ; games miss keys that are pressed for 0 ms: hold each one briefly
@@ -1829,6 +2311,8 @@ if FileExist(OWNER_FILE) {
     else
         try FileDelete OWNER_FILE       ; left over from a Reliquary that crashed: run on our own
 }
+if !FileExist(OWNER_FILE)
+    try FileDelete WHISPER_FILE         ; those buyers are long gone
 
 __K_LAST__:: ShowLast()
 __K_NEXT__:: SendNext()
@@ -1850,6 +2334,8 @@ LoadMessages() {
 
 SendNext() {
     global idx, lastSig, lastSent, lastMsg, lastTotal
+    if FileExist(WHISPER_FILE)            ; Reliquary's Trade Watch: whisper the next buyer instead
+        return SendWhisper()
     msgs := LoadMessages()
     if (msgs.Length = 0) {
         Tip("No messages yet - make a list in Reliquary's Trade Chat tab first.")
@@ -1862,19 +2348,63 @@ SendNext() {
         lastSig := sig
         idx := 0
     }
+    idx := Mod(idx, msgs.Length) + 1
+    msg := msgs[idx]
+    if !SendChat(msg) {
+        idx -= 1
+        return false
+    }
+    lastSent := A_TickCount
+    lastMsg := msg, lastTotal := msgs.Length
+    try {                                ; for Reliquary: number, of how many, when, the message
+        f := FileOpen(LAST_FILE, "w", "UTF-8")
+        f.Write(idx "`n" msgs.Length "`n" A_Now "`n" msg "`n")
+        f.Close()
+    }
+    Tip("Sent " idx " of " msgs.Length ":  " msg)
+    return true
+}
+
+; One key press = one whisper, to the first buyer in the list who hasn't had theirs. Never sent automatically.
+SendWhisper() {
+    global lastSent, lastMsg, lastTotal
+    todo := []
+    try {
+        for line in StrSplit(FileRead(WHISPER_FILE, "UTF-8"), "`n", "`r") {
+            part := StrSplit(line, "`t", , 2)
+            if (part.Length = 2 && !whispered.Has(part[1]))
+                todo.Push(part)
+        }
+    }
+    if (todo.Length = 0) {
+        Tip("Nobody left to whisper - click a buyer in Reliquary to whisper them anyway.")
+        return
+    }
+    if !SendChat(todo[1][2])
+        return
+    whispered[todo[1][1]] := true
+    try FileAppend todo[1][1] "`n", WHISPER_SENT, "UTF-8-RAW"
+    lastSent := A_TickCount, lastMsg := todo[1][2], lastTotal := 0
+    Tip("Sent:  " todo[1][2] "`n" (todo.Length > 1 ? "Next:  " todo[2][2] : "Nobody else yet."))
+}
+
+; Open chat, paste msg, press Enter.
+SendChat(msg) {
+    global busy
+    if busy                               ; still sending the last one
+        return false
     if !WinActive(GAME) {
         Tip("Warframe isn't the active window - nothing sent.")
         return false
     }
-    idx := Mod(idx, msgs.Length) + 1
-    msg := msgs[idx]
+    busy := true
     saved := ClipboardAll()
     A_Clipboard := ""
     A_Clipboard := msg
     if !ClipWait(1) {
         A_Clipboard := saved
+        busy := false
         Tip("Couldn't use the clipboard - nothing sent.")
-        idx -= 1
         return false
     }
     Send OPEN_CHAT
@@ -1894,19 +2424,16 @@ SendNext() {
     Send "{Enter}"
     Sleep 300
     A_Clipboard := saved
-    lastSent := A_TickCount
-    lastMsg := msg, lastTotal := msgs.Length
-    try {                                ; for Reliquary: number, of how many, when, the message
-        f := FileOpen(LAST_FILE, "w", "UTF-8")
-        f.Write(idx "`n" msgs.Length "`n" A_Now "`n" msg "`n")
-        f.Close()
-    }
-    Tip("Sent " idx " of " msgs.Length ":  " msg)
+    busy := false
     return true
 }
 
 ToggleAuto() {
     global auto, autoUntil
+    if (!auto && FileExist(WHISPER_FILE)) {
+        Tip("__L_NEXT__ is whispering buyers now. Untick that in Reliquary's Trade Watch to post automatically.")
+        return
+    }
     auto := !auto
     if auto {
         autoUntil := A_TickCount + MAX_MINUTES * 60000
@@ -1926,6 +2453,10 @@ AutoTick() {
         SetTimer AutoTick, 0
         ToolTip(, , , 2)
         Tip("Auto-post stopped after " MAX_MINUTES " minutes.  __L_AUTO__ to start again.")
+        return
+    }
+    if FileExist(WHISPER_FILE) {          ; a whisper can leave chat on that player's tab: don't post there
+        ToolTip("Auto-post paused - __L_NEXT__ is whispering buyers   (__L_AUTO__ = stop)", 20, 60, 2)
         return
     }
     wait := lastSent ? INTERVAL_SEC * 1000 - (A_TickCount - lastSent) : 0
@@ -1973,7 +2504,8 @@ ShowLast() {
         return
     }
     ago := Round((A_TickCount - lastSent) / 60000)
-    ToolTip("Last sent (" idx " of " lastTotal ", " (ago < 1 ? "just now" : ago " min ago") "):`n" lastMsg, 20, 20, 1)
+    ToolTip("Last sent (" (lastTotal ? idx " of " lastTotal ", " : "") (ago < 1 ? "just now" : ago " min ago") "):`n"
+            . lastMsg, 20, 20, 1)
     SetTimer(() => ToolTip(, , , 1), -12000)
 }
 
@@ -1999,6 +2531,31 @@ def read_autopost_last():
                 "when": time.mktime(time.strptime(when, "%Y%m%d%H%M%S"))}   # the PC's local time
     except (OSError, ValueError):
         return None
+
+
+def save_whispers(lines):
+    """[(number, '/w ...')] for the send key, the next one first; None: the key sends the Trade Chat messages again."""
+    with _file_lock:
+        if lines is None:
+            for path in (WHISPER_FILE, WHISPER_SENT_FILE):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            return
+        tmp = WHISPER_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\r\n") as f:
+            f.writelines(f"{n}\t{' '.join(text.split())}\n" for n, text in lines)
+        os.replace(tmp, WHISPER_FILE)
+
+
+def read_whispers_sent():
+    """The numbers (save_whispers) the auto-post script has sent."""
+    try:
+        with open(WHISPER_SENT_FILE, encoding="utf-8") as f:
+            return {int(x) for x in f.read().split() if x.isdigit()}
+    except OSError:
+        return set()
 
 
 def set_autopost_owner(pid):
@@ -2069,10 +2626,11 @@ def write_autopost_script(keys=None):
     return AUTOPOST_FILE
 
 
-# ---------- Trade watch: read relic names off the screen (Windows' built-in OCR) ----------
-# A PowerShell helper (Windows' own text recognition, nothing to install) stays running while Trade watch is on:
+# ---------- Trade Watch: read relic names off the screen (Windows' built-in OCR) ----------
+# A PowerShell helper (Windows' own text recognition, nothing to install) stays running while Trade Watch is on:
 # it gets "x y w h scale" per line on stdin, grabs that part of the screen, and answers one JSON line with the
-# text it read. It's passed with -EncodedCommand, so no script file and no execution policy to trip over.
+# text it read. It's passed with -EncodedCommand, so no script file and no execution policy to trip over; its C# part
+# goes first on stdin (_helper_parts).
 
 OCR_PS1 = r"""$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -2084,9 +2642,12 @@ Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices;
 public static class RqPrep {
     // One pass's picture: enlarged sx times across and sy down (stretching across helps a narrow font), then p = as is, g = gray, i = gray stretched to full
-    // contrast (1% cut each end) and inverted - dark text on white, which reads some fonts better.
-    public static Bitmap Make(Bitmap src, int sx, int sy, char mode) {
-        var big = new Bitmap(src.Width * sx, src.Height * sy, PixelFormat.Format32bppArgb);
+    // contrast (1% cut each end) and inverted - dark text on white, which reads some fonts better. m = like i but
+    // from the brightest channel (gray all but drops blue: blue text on navy fades), x = m not inverted.
+    // s = m of a picture that went through Space (chat), n = that picture as is.
+    public static Bitmap Make(Bitmap src, double sx, double sy, char mode) {
+        var big = new Bitmap(Math.Max(1, (int)Math.Round(src.Width * sx)), Math.Max(1, (int)Math.Round(src.Height * sy)),
+                             PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(big)) {
             g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
             g.DrawImage(src, 0, 0, big.Width, big.Height);
@@ -2098,10 +2659,11 @@ public static class RqPrep {
         Marshal.Copy(d.Scan0, px, 0, px.Length);
         var hist = new int[256]; int n = big.Width * big.Height;
         for (int i = 0; i < px.Length; i += 4) {
-            int v = (px[i] * 11 + px[i + 1] * 59 + px[i + 2] * 30) / 100;
+            int v = (mode == 'm' || mode == 'x' || mode == 's') ? Math.Max(px[i], Math.Max(px[i + 1], px[i + 2]))
+                                                 : (px[i] * 11 + px[i + 1] * 59 + px[i + 2] * 30) / 100;
             px[i] = px[i + 1] = px[i + 2] = (byte)v; hist[v]++;
         }
-        if (mode == 'i') {
+        if (mode == 'i' || mode == 'm' || mode == 'x' || mode == 's') {
             int lo = 0, hi = 255, c = 0;
             while (lo < 255 && (c += hist[lo]) < n / 100) lo++;
             c = 0;
@@ -2109,13 +2671,412 @@ public static class RqPrep {
             if (hi <= lo) hi = lo + 1;
             for (int i = 0; i < px.Length; i += 4) {
                 int v = (px[i] - lo) * 255 / (hi - lo);
-                v = 255 - Math.Max(0, Math.Min(255, v));
+                v = Math.Max(0, Math.Min(255, v));
+                if (mode != 'x') v = 255 - v;
                 px[i] = px[i + 1] = px[i + 2] = (byte)v;
             }
         }
         Marshal.Copy(px, 0, d.Scan0, px.Length);
         big.UnlockBits(d);
         return big;
+    }
+    // Chat with a gap put before every [ and after every ]: the reader skips a long run of links without spaces
+    // ('[Magistar]300,[Akarius]280,[Verglas][Torid]...'). A bracket is a line taller than the letters with a short
+    // tick at both ends on one side. Each row of text moves on its own, so x no longer matches the screen; y does.
+    // It also wipes the pictures: the platform icon after a player's name with its ':' (read as a letter or two of the
+    // name, otherwise), and emoji - the platinum one ('10' and a coin was read 106) becomes a p.
+    class Row { public int Y, From, At, Start, End; public string Shape; }
+    class Line { public int Top, From; public System.Collections.Generic.List<int[]> Cuts = new System.Collections.Generic.List<int[]>(); }
+    static readonly System.Collections.Generic.List<Row> named = new System.Collections.Generic.List<Row>();
+    // For the row at y: where the name starts and ends in the picture Space gave, and Shape's letters. '' without a name.
+    public static string Named(double y) {
+        foreach (var at in named) if (Math.Abs(at.Y - y) < 6) return at.Start + " " + at.End + " " + at.Shape;
+        return "";
+    }
+    public static Bitmap Space(Bitmap src) {
+        named.Clear();
+        int W = src.Width, H = src.Height;
+        var img = new Bitmap(W, H, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(img)) g.DrawImage(src, new Rectangle(0, 0, W, H), 0, 0, W, H, GraphicsUnit.Pixel);
+        var all = new Rectangle(0, 0, W, H);
+        var d = img.LockBits(all, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        int S = d.Stride;
+        var px = new byte[S * H];
+        Marshal.Copy(d.Scan0, px, 0, px.Length);
+        img.UnlockBits(d);
+        var v = new int[W + 8, H];                       // brightest channel, 4 empty columns each side
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            int i = y * S + x * 4;
+            v[x + 4, y] = Math.Max(px[i], Math.Max(px[i + 1], px[i + 2]));
+        }
+        var found = new System.Collections.Generic.List<int[]>();       // x, top, bottom, 1 = [ or -1 = ]
+        for (int x = 3; x < W + 4; x++) for (int y = 0; y < H; y++) {
+            int y0 = y;                                  // a line can fall between two columns: both together
+            while (y < H && (v[x, y] >= 110 || v[x, y] + v[x + 1, y] >= 230)) y++;
+            int L = y - y0;
+            if (L < 10 || L > 60) continue;
+            for (int s = 1; s >= -1; s -= 2) {
+                if (!Ticks(v, x + (s > 0 ? 2 : -2), y0, L) && !Ticks(v, x + (s > 0 ? 3 : -1), y0, L)) continue;
+                if (Ticks(v, x + (s > 0 ? -2 : 3), y0, L)) continue;                                  // an I
+                bool dup = false;
+                for (int k = found.Count - 1; k >= 0 && found[k][0] >= x - 2; k--)
+                    if (found[k][3] == s && Math.Abs(found[k][1] - y0) < 4) dup = true;
+                if (!dup) found.Add(new[] { x, y0, y, s });
+                break;
+            }
+        }
+        if (found.Count < 2) return img;
+        found.Sort((a, b) => (a[2] - a[1]).CompareTo(b[2] - b[1]));
+        int tall = found[found.Count * 9 / 10][2] - found[found.Count * 9 / 10][1], gap = Math.Max(4, tall / 2), most = 0;
+        found.RemoveAll(b => b[2] - b[1] < tall * 0.82);  // t and 0 look the same, only shorter (every row has its [04:14])
+        found.Sort((a, b) => (a[1] + a[2]).CompareTo(b[1] + b[2]));
+        var rows = new System.Collections.Generic.List<System.Collections.Generic.List<int[]>>();
+        foreach (var b in found) {
+            var last = rows.Count > 0 ? rows[rows.Count - 1][0] : null;
+            if (last == null || (b[1] + b[2]) - (last[1] + last[2]) > tall * 1.2)
+                rows.Add(new System.Collections.Generic.List<int[]>());
+            rows[rows.Count - 1].Add(b);
+            most = Math.Max(most, rows[rows.Count - 1].Count);
+        }
+        var lines = new System.Collections.Generic.List<Line>();         // rows, with those that have no link
+        int apart = tall * 5 / 4;
+        using (var g = Graphics.FromImage(img)) foreach (var row in rows) {
+            row.Sort((a, b) => a[0].CompareTo(b[0]));
+            var t = row[0];                              // [04:14] at the left; its [ can be cut off, its ] missed
+            if (lines.Count == 0 && t[1] >= apart) lines.Add(new Line { Top = t[1] - apart });
+            int above = lines.Count > 0 ? lines[lines.Count - 1].Top : t[1], more = (int)Math.Round((t[1] - above) / (double)apart);
+            for (int k = 1; k < more; k++) lines.Add(new Line { Top = above + (t[1] - above) * k / more });
+            var line = new Line { Top = t[1], Cuts = row };
+            lines.Add(line);
+            if (t[0] > (t[3] > 0 ? 2.5 : 3.5) * tall) continue;
+            int time = t[3] < 0 ? t[0] : row.Count > 1 && row[1][3] < 0 ? row[1][0] : t[0] + (int)(tall * 2.7);
+            if (t[3] > 0 && Math.Abs(time - t[0] - tall * 2.7) > tall * 0.5) time = t[0] + (int)(tall * 2.7);
+            var icon = Icon(px, S, W, time, t[1], t[2], tall);
+            if (icon == null) continue;
+            g.FillRectangle(Brushes.Black, icon[0], t[1] - 2, icon[2] - icon[0] + 1, t[2] - t[1] + 4);
+            line.From = icon[2] + 1;
+            named.Add(new Row { Y = (t[1] + t[2]) / 2, From = time - 1, At = icon[0], Shape = Shape(px, S, time - 1, icon[0], t[1], t[2], tall) });
+        }
+        lines.Add(new Line { Top = lines[lines.Count - 1].Top + apart });
+        using (var g = Graphics.FromImage(img)) using (var font = new Font("Arial", tall * 0.92f, GraphicsUnit.Pixel))
+            foreach (var line in lines) for (int x = line.From, at = x, y0 = line.Top, y1 = Math.Min(H, y0 + tall); x <= W; x++) {
+                if (x < W && Ink(px, S, x, y0, y1, 110) > 0) continue;
+                int w = x - at, n = 0, r = 0, e = 0, b = 0;
+                if (w > tall * 0.65 && w < tall * 1.35) {                    // about as wide as it's tall
+                    for (int k = at; k < x; k++) for (int y = y0; y < y1; y++) {
+                        int i = y * S + k * 4;
+                        if (Math.Max(px[i], Math.Max(px[i + 1], px[i + 2])) < 110) continue;
+                        n++; b += px[i]; e += px[i + 1]; r += px[i + 2];
+                    }
+                    int hue = Math.Max(r, Math.Max(e, b)) - Math.Min(r, Math.Min(e, b));
+                    // solid, or a colour that's not text's (white, and light blue links)
+                    if (n > w * tall * 0.5 || hue > n * 22 && !(b > e && e > r + n * 40 && b > r + n * 70)) {
+                        g.FillRectangle(Brushes.Black, at - 1, y0 - 2, w + 2, tall + 4);
+                        if (n > w * tall * 0.7 && Math.Abs(b - r) < n * 40)
+                            g.DrawString("p", font, Brushes.White, at - tall / 4f, y0 - tall * 0.2f, StringFormat.GenericTypographic);
+                    }
+                }
+                at = x + 1;
+            }
+        var wide = new Bitmap(W + most * gap, H, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(wide)) {
+            g.Clear(Color.Black);
+            for (int r = 0, top = 0; r < lines.Count; r++) {
+                int end = r + 1 < lines.Count ? (lines[r].Top + lines[r + 1].Top + tall) / 2 : H;
+                var cuts = lines[r].Cuts;
+                int from = 0, to = 0;
+                for (int k = 0; k <= cuts.Count && end > top; k++) {
+                    int cut = k == cuts.Count ? W : Math.Max(from, Math.Min(W, cuts[k][0] - 4 + (cuts[k][3] > 0 ? -1 : 3)));
+                    foreach (var at in named) if (at.Y > top && at.Y < end && at.At >= from && at.At < cut) {
+                        at.End = at.At + to - from; at.Start = Math.Max(from, at.From) + to - from;
+                    }
+                    if (cut > from)
+                        g.DrawImage(img, new Rectangle(to, top, cut - from, end - top), from, top, cut - from, end - top, GraphicsUnit.Pixel);
+                    to += cut - from + gap;
+                    from = cut;
+                }
+                top = Math.Max(top, end);
+            }
+        }
+        img.Dispose();
+        return wide;
+    }
+    // The platform icon between a name and its ':' - the last solid block, as wide as the text is tall, before the first
+    // white letter (the name is coloured, the message isn't). {left, right, right end of the ':'} or null.
+    static int[] Icon(byte[] px, int S, int W, int from, int y0, int y1, int tall) {
+        int wide = (int)Math.Round(tall * 0.875), white = -1;
+        for (int x = from + 2; x < Math.Min(W, from + tall * 30) && white < 0; x++) {
+            int n = 0;
+            for (int y = y0; y < y1; y++) { int i = y * S + x * 4; if (Math.Min(px[i], Math.Min(px[i + 1], px[i + 2])) >= 150) n++; }
+            if (n >= 2) white = x;
+        }
+        if (white < 0) return null;
+        Func<int, bool> ink = x => {
+            for (int y = y0; y < y1; y++) { int i = y * S + x * 4; if (Math.Max(px[i], Math.Max(px[i + 1], px[i + 2])) >= 110) return true; }
+            return false;
+        };
+        int right = white - 1;
+        for (int k = 0; k < 2; k++) {                    // left over the ':' (when it isn't quite white) and gaps
+            int at = right;
+            while (at > from && right - at <= tall / 4 && ink(at)) at--;
+            if (right - at <= tall / 4) right = at;
+            while (right > from && white - right <= tall && !ink(right)) right--;
+        }
+        int left = right;
+        while (left > from && right - left < wide * 1.5 && ink(left - 1)) left--;
+        int w = right - left + 1;
+        if (w < wide * 0.8) return null;
+        if (w > wide * 1.2) left = right - wide + 1;                                      // touching the name's last letter
+        int dots = right + 1, stop = right;
+        while (dots < Math.Min(W - 1, right + tall / 2) && !ink(dots)) dots++;
+        for (int x = dots; x < W && x <= dots + tall / 4; x++) if (!ink(x)) { stop = x; break; }
+        return new[] { left - 1, right, stop };
+    }
+    static int Ink(byte[] px, int S, int x, int y0, int y1, int light) {
+        int n = 0;
+        for (int y = y0; y < y1; y++) { int i = y * S + x * 4; if (Math.Max(px[i], Math.Max(px[i + 1], px[i + 2])) >= light) n++; }
+        return n;
+    }
+    // What the reader mixes up in a name, by width: 1 or l (a 1 is three times as wide as an l or I), 0 or O, o (it
+    // starts lower), _ or -. A letter for each, . for the rest, ~ for a space (' if not after a 1); cut apart at several levels, as letters can touch.
+    static string Shape(byte[] px, int S, int from, int to, int y0, int y1, int tall) {
+        var all = new System.Collections.Generic.List<string>();
+        foreach (int light in new[] { 120, 110, 130, 100, 140 }) {
+            var s = new System.Text.StringBuilder();
+            for (int x = Math.Max(0, from), at = x, last = x; x <= to; x++) {
+                if (x < to && Ink(px, S, x, y0, y1, light) > 0) continue;
+                if (x > at) {
+                    bool one = s.Length > 0 && s[s.Length - 1] == '1';
+                    if (s.Length > 0 && at - last > tall * (one ? 0.24 : 0.27)) s.Append(one && at - last < tall * 0.45 ? '\'' : '~');
+                    last = x;
+                    int top = y1, low = y0, most = 61; double wide = 0;
+                    for (int k = Math.Max(0, at - 1); k <= x; k++) for (int y = y0; y < y1; y++) {
+                        int i = y * S + k * 4, v = Math.Max(px[i], Math.Max(px[i + 1], px[i + 2]));
+                        most = Math.Max(most, v);
+                        if (v >= light) { top = Math.Min(top, y); low = Math.Max(low, y); }
+                    }
+                    for (int k = Math.Max(0, at - 1); k <= x; k++) {
+                        int v = 0;
+                        for (int y = y0; y < y1; y++) { int i = y * S + k * 4; v = Math.Max(v, Math.Max(px[i], Math.Max(px[i + 1], px[i + 2]))); }
+                        wide += Math.Max(0, v - 60.0) / (most - 60);
+                    }
+                    wide /= tall; double start = (top - y0) / (double)tall;
+                    s.Append(low - top < tall / 5 ? (start > 0.62 ? '_' : '-') : wide < 0.15 ? 'l' : wide < 0.28 ? '1'
+                             : start > 0.21 && wide < 0.75 ? 'o' : wide < 0.38 ? '.' : wide < 0.485 ? '0' : wide < 0.62 ? 'O' : '.');
+                }
+                at = x + 1;
+            }
+            if (!all.Contains(s.ToString())) all.Add(s.ToString());
+        }
+        return string.Join(" ", all.ToArray());
+    }
+    // Light at the top and bottom of a column, and nothing in between.
+    static bool Ticks(int[,] v, int x, int y0, int L) {
+        if (x < 0 || x >= v.GetLength(0)) return false;
+        bool top = false, low = false;
+        for (int k = 0; k < 3; k++) { top |= v[x, y0 + k] >= 110; low |= v[x, y0 + L - 1 - k] >= 110; }
+        for (int k = Math.Max(3, L / 4); k < L - Math.Max(3, L / 4); k++) if (v[x, y0 + k] >= 110) return false;
+        return top && low;
+    }
+}
+// Trade chat by the shapes of the game's own letters (CHAT_FONT, at the size chat has on a 1920x1080 screen): right to
+// the letter where Windows' reader guesses, and many times faster. Rows seen the last time aren't read again.
+public static class RqRead {
+    public const int Tall = 20, Low = 16, Ph = 4;        // rows of pixels per text row, those with letters; pen positions per pixel
+    class Glyph { public char Ch; public byte[] T; public int[] N; public int From, Wide, Step; }
+    static Glyph[][] font;                               // [pen's quarter pixel][letter]
+    static RqRead() { Load("__CHAT_FONT__"); }
+    static void Load(string packed) {
+        var from = new System.IO.MemoryStream(Convert.FromBase64String(packed)); var to = new System.IO.MemoryStream();
+        using (var z = new System.IO.Compression.DeflateStream(from, System.IO.Compression.CompressionMode.Decompress)) z.CopyTo(to);
+        Load(to.ToArray());
+    }
+    // one letter: char, advance in 1/64 px, first row, rows, first column (quarter px from the pen, +32), columns, then the picture
+    static void Load(byte[] d) {
+        var all = new System.Collections.Generic.List<Glyph>[Ph];
+        for (int k = 0; k < Ph; k++) all[k] = new System.Collections.Generic.List<Glyph>();
+        for (int i = 0; i < d.Length; ) {
+            char ch = (char)(d[i] | d[i + 1] << 8); double adv = (d[i + 2] | d[i + 3] << 8) / 64.0;
+            int r0 = d[i + 4], rows = d[i + 5], c0 = d[i + 6] - 32, cols = d[i + 7]; i += 8;
+            for (int ph = 0; ph < Ph; ph++) {
+                int a = (int)Math.Round(ph / (double)Ph, MidpointRounding.AwayFromZero), b = (int)Math.Round(ph / (double)Ph + adv, MidpointRounding.AwayFromZero);
+                var g = new Glyph { Ch = ch, From = a, Wide = b - a, Step = (int)Math.Round((ph / (double)Ph + adv) * Ph), T = new byte[(b - a) * Tall] };
+                for (int x = a; x < b; x++) {
+                    int c = x * Ph - ph - c0;
+                    if (c >= 0 && c < cols) for (int y = 0; y < rows; y++) g.T[(x - a) * Tall + r0 + y] = d[i + c * rows + y];
+                }
+                g.N = Norms(g.T);
+                all[ph].Add(g);
+            }
+            i += rows * cols;
+        }
+        font = new Glyph[Ph][];
+        for (int k = 0; k < Ph; k++) font[k] = all[k].ToArray();
+    }
+    // How much ink each column holds (a length: two columns differ at least as much as their lengths do).
+    static int[] Norms(byte[] o) {
+        var n = new int[o.Length / Tall];
+        for (int x = 0; x < n.Length; x++) { int e = 0; for (int k = x * Tall; k < (x + 1) * Tall; k++) e += o[k] * o[k]; n[x] = (int)Math.Round(Math.Sqrt(e)); }
+        return n;
+    }
+    // The 20 rows of pixels of the text whose [ ends at y1, as 0 (background) to 255 (letter), column by column.
+    static byte[] Ink(byte[] px, int S, int W, int H, int y1) {
+        var v = new byte[W * Tall];
+        var peak = new int[W];
+        for (int y = 0; y < Low; y++) {                   // (further down: only a picture on the row below)
+            int at = y1 - 15 + y;
+            if (at < 0 || at >= H) continue;
+            for (int x = 0; x < W; x++) {
+                int i = at * S + x * 4, m = Math.Max(px[i], Math.Max(px[i + 1], px[i + 2]));
+                v[x * Tall + y] = (byte)m; if (m > peak[x] && y > 1) peak[x] = m;
+            }
+        }
+        var hist = new int[256]; int n = 0;              // the middle brightness of the 31 columns around: what's behind the text
+        for (int x = 0; x < Math.Min(15, W); x++) for (int y = 0; y < Tall; y++) { hist[v[x * Tall + y]]++; n++; }
+        var o = new byte[W * Tall];
+        for (int x = 0; x < W; x++) {
+            if (x + 15 < W) for (int y = 0; y < Tall; y++) { hist[v[(x + 15) * Tall + y]]++; n++; }
+            if (x - 16 >= 0) for (int y = 0; y < Tall; y++) { hist[v[(x - 16) * Tall + y]]--; n--; }
+            int back = 0, c = 0; while (back < 255 && (c += hist[back]) * 2 < n) back++;
+            int hi = 150; for (int k = Math.Max(0, x - 9); k <= Math.Min(W - 1, x + 9); k++) hi = Math.Max(hi, peak[k]);
+            int lo = Math.Min(Math.Max(50, back + 12), hi - 60);
+            for (int y = 0; y < Tall; y++) o[x * Tall + y] = (byte)Math.Max(0, Math.Min(255, (v[x * Tall + y] - lo) * 255 / (hi - lo)));
+        }
+        return o;
+    }
+    const int Bad = 6, One = 255 * 255;                        // a pixel that's all wrong
+    // The letters that fit best, left to right: text, where each starts (quarter px), and the misfit (in wrong pixels).
+    // \u0001 stands for a picture, \u0002 for what isn't a letter it knows.
+    static string Read(byte[] o, int W, out int[] pens, out double cost) {
+        int N = W * Ph + 1, end = 0;
+        for (int x = 0; x < W; x++) for (int y = 0; y < Tall; y++) if (o[x * Tall + y] > 120) end = x + 2;
+        end = Math.Min(W, end);
+        var ink = Norms(o);
+        var best = new int[N + 128]; var from = new int[N + 128]; var by = new char[N + 128];
+        for (int p = 0; p < best.Length; p++) best[p] = int.MaxValue;
+        var junk = new int[N + 128]; var jfrom = new int[N + 128];
+        for (int p = 0; p < junk.Length; p++) junk[p] = int.MaxValue;
+        for (int p = 0; p < 6 * Ph && p < N; p++) best[p] = p * One / 40;
+        int beam = 7 * One, last = end * Ph;
+        for (int p = 0; p < last; p++) {
+            // a picture: any run of columns, at a price
+            if (junk[p] < int.MaxValue) {
+                int c = junk[p] + One * 28 / 100 / Ph;
+                if (c < junk[p + 1]) { junk[p + 1] = c; jfrom[p + 1] = jfrom[p]; }
+                if (junk[p] < best[p]) { best[p] = junk[p]; from[p] = jfrom[p]; by[p] = '\u0001'; }
+            }
+            if (best[p] == int.MaxValue) continue;
+            int low = best[p];
+            for (int q = Math.Max(0, p - 10); q <= p + 10; q++) if (best[q] < low) low = best[q];
+            if (best[p] > low + beam) continue;
+            if (best[p] + 3 * One < junk[p + 1]) { junk[p + 1] = best[p] + 3 * One; jfrom[p + 1] = p; }
+            int x0 = p / Ph;
+            foreach (var g in font[p % Ph]) {
+                int a = x0 + g.From, b = a + g.Wide, c = best[p], to = x0 * Ph + g.Step, most = Math.Min(Math.Max(best[to], Math.Max(best[to + 1], best[to - 1])), c + Bad * One);
+                char was = by[p];
+                if (g.Ch == 'I' && was >= 'a' && was <= 'z' || g.Ch == 'l' && was >= 'A' && was <= 'Z') c += One / 10;
+                int least = c;                       // skip what can't fit without looking at each pixel
+                for (int x = a; x < b && least < most; x++) { int z = (x < W ? ink[x] : 0) - g.N[x - a]; least += z * z - (z < 0 ? -z : z); }
+                if (least >= most) continue;
+                int k = a * Tall, stop = Math.Min(b, W) * Tall, t = 0;
+                while (k < stop) {
+                    int e = 0;
+                    for (int y = 0; y < Tall; y++) { int z = o[k++] - g.T[t++]; e += z * z; }
+                    c += e;
+                    if (c >= most) break;
+                }
+                if (k < stop || c >= most) continue;
+                for (int d = -2; d <= 2; d++) {
+                    int q = to + d, cc = c + (d == 0 ? 0 : d * d == 1 ? One * 15 / 100 : One * 6 / 10);
+                    if (q > p && cc < best[q]) { best[q] = cc; from[q] = p; by[q] = g.Ch; }
+                }
+            }
+        }
+        int at = last; for (int p = last; p < last + 60 && p < best.Length; p++) if (best[p] < best[at]) at = p;
+        for (int p = Math.Max(0, last - 3 * Ph); p < last; p++) if (best[p] < best[at] - One) at = p;
+        cost = best[at] / (double)One;
+        var s = new System.Text.StringBuilder(); var pen = new System.Collections.Generic.List<int>();
+        while (at > 0 && by[at] != 0) { s.Insert(0, by[at]); pen.Insert(0, from[at]); at = from[at]; }
+        pens = pen.ToArray();
+        return s.ToString();
+    }
+    // Where the rows are: the bottoms of the brackets (a line 15 or 16 px tall with ticks at both ends), then every 20 px.
+    static int[] Rows(byte[] px, int S, int W, int H) {
+        var n = new int[20]; var low = new int[H + 20]; 
+        Func<int, int, int> v = (x, y) => { int i = y * S + x * 4; return x < 0 || x >= W ? 0 : Math.Max(px[i], Math.Max(px[i + 1], px[i + 2])); };
+        for (int x = 1; x < W - 4; x++) for (int y = 0; y < H; y++) {
+            int y0 = y; while (y < H && (v(x, y) >= 110 || v(x, y) + v(x + 1, y) >= 230)) y++;
+            int L = y - y0; if (L < 14 || L > 17) continue;
+            foreach (int s in new[] { 1, -1 }) {
+                bool ok = false;
+                foreach (int dx in s > 0 ? new[] { 2, 3 } : new[] { -2, -1 }) {
+                    bool ends = v(x + dx, y0) + v(x + dx, y0 + 1) >= 150 && v(x + dx, y - 1) + v(x + dx, y - 2) >= 150;
+                    for (int k = y0 + 4; k < y - 4 && ends; k++) if (v(x + dx, k) >= 110) ends = false;
+                    ok |= ends;
+                }
+                if (ok) { n[y % 20]++; low[y]++; break; }
+            }
+        }
+        int best = 0; for (int k = 0; k < 20; k++) if (n[k] + n[(k + 19) % 20] / 2 > n[best] + n[(best + 19) % 20] / 2) best = k;
+        if (n[best] < 2) return new int[0];
+        var rows = new System.Collections.Generic.List<int>(); int first = -1, end = -1;
+        for (int y = best; y < H + 20; y += 20) { int c = low[y] + (y > 0 ? low[y - 1] : 0) + (y + 1 < low.Length ? low[y + 1] : 0); if (c > 0) { if (first < 0) first = y; end = y; } }
+        if (first < 0) return new int[0];
+        for (int y = first - 20; y <= end + 20; y += 20) if (y - 15 >= -2 && y <= H + 2) rows.Add(y);
+        return rows.ToArray();
+    }
+    class Row { public int Y; public byte[] Ink; public string Text; }
+    static Row[] last = new Row[0];
+    // Nothing a letter could hide in differs between two rows?
+    static bool Same(byte[] a, byte[] b) {
+        if (a.Length != b.Length) return false;
+        int n = 0;
+        for (int k = 0; k < a.Length; k++) if ((a[k] > b[k] ? a[k] - b[k] : b[k] - a[k]) > 70 && ++n > 2) return false;
+        return true;
+    }
+    // Chat in that picture as JSON: [[y, "text", where its last letter ends], ...] top to bottom, y the middle of the row.
+    public static string Look(Bitmap shot) {
+        int W = shot.Width, H = shot.Height;
+        var d = shot.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        int S = d.Stride; var px = new byte[S * H];
+        Marshal.Copy(d.Scan0, px, 0, px.Length);
+        shot.UnlockBits(d);
+        var ys = Rows(px, S, W, H); var now = new Row[ys.Length]; var before = last;
+        System.Threading.Tasks.Parallel.For(0, ys.Length, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 4 }, n => {
+            var row = new Row { Y = ys[n], Ink = Ink(px, S, W, H, ys[n]) };
+            foreach (var old in before) if (Same(old.Ink, row.Ink)) { row.Text = old.Text; break; }
+            if (row.Text == null) row.Text = Said(px, S, W, H, row);
+            now[n] = row;
+        });
+        last = now;
+        var s = new System.Text.StringBuilder("[");
+        foreach (var row in now) { if (s.Length > 1) s.Append(','); s.Append('[').Append(row.Y - 8).Append(',').Append(row.Text).Append(']'); }
+        return s.Append(']').ToString();
+    }
+    static string Said(byte[] px, int S, int W, int H, Row row) {
+        int[] pens; double cost; string text = Read(row.Ink, W, out pens, out cost);
+        // a dot or two far behind the last word is the game showing through
+        text = System.Text.RegularExpressions.Regex.Replace(text, "(?:\\s{4,}\\S{1,2}|\\s+['\"`~_,.|=+*\\-\u0001])*\\s*$", "");
+        var s = new System.Text.StringBuilder("\"");
+        for (int i = 0; i < text.Length; i++) {
+            char c = text[i]; int from = pens[i] / Ph, to = i + 1 < pens.Length ? pens[i + 1] / Ph : Math.Min(W, from + 9);
+            if (c == '\u0001' && Platinum(px, S, H, from, to, row.Y)) c = '\u0002';
+            if (c == '\u0001' && to - from > 22) s.Append("\\u0001");      // wider than a picture, or much narrower: something
+            if (c == '\u0001' && to - from < 12) c = '\u0003';             // lies over the text
+            if (c == '"' || c == '\\') s.Append('\\').Append(c); else if (c < ' ' || c > '~') s.Append("\\u").Append(((int)c).ToString("x4")); else s.Append(c);
+        }
+        int n = text.Length;
+        return s.Append("\",").Append(n == 0 ? 0 : n < pens.Length ? pens[n] / Ph : Math.Min(W, pens[n - 1] / Ph + 9)).ToString();
+    }
+    // The platinum picture is about the only solid grey one.
+    static bool Platinum(byte[] px, int S, int H, int from, int to, int y1) {
+        int n = 0, r = 0, b = 0, first = to, end = from;
+        for (int x = from; x < to; x++) for (int y = Math.Max(0, y1 - 15); y < Math.Min(H, y1); y++) {
+            int i = y * S + x * 4;
+            if (Math.Max(px[i], Math.Max(px[i + 1], px[i + 2])) < 110) continue;
+            n++; b += px[i]; r += px[i + 2]; first = Math.Min(first, x); end = Math.Max(end, x + 1);
+        }
+        return end - first > 11 && end - first < 22 && n > (end - first) * 15 * 0.6 && Math.Abs(b - r) < n * 40;
     }
 }
 '@
@@ -2135,13 +3096,33 @@ while ($true) {
         $shot = New-Object System.Drawing.Bitmap $w, $h
         $g = [System.Drawing.Graphics]::FromImage($shot)
         $g.CopyFromScreen($x, $y, 0, 0, $shot.Size)
+        if ($parts.Count -gt 5) {
+            foreach ($box in $parts[5].Split(';')) {
+                $a = [int[]]$box.Split(',')
+                $g.FillRectangle([System.Drawing.Brushes]::Black, $a[0], $a[1], $a[2], $a[3])
+            }
+        }
         $g.Dispose()
+        if ($parts[4] -eq 't') {
+            $said = [RqRead]::Look($shot); $shot.Dispose()
+            [Console]::Out.WriteLine('{"chat":' + $said + '}'); [Console]::Out.Flush()
+            continue
+        }
         $lines = @()
         $n = 0
+        $spaced = $null
         foreach ($pass in $parts[4].Split(',')) {
             $size = $pass.Substring(0, $pass.Length - 1).Split('x')
-            $sx = [int]$size[0]; $sy = if ($size.Count -gt 1) { [int]$size[1] } else { $sx }
-            $big = [RqPrep]::Make($shot, $sx, $sy, $pass[-1])
+            $inv = [Globalization.CultureInfo]::InvariantCulture
+            $sx = [double]::Parse($size[0], $inv); $sy = if ($size.Count -gt 1) { [double]::Parse($size[1], $inv) } else { $sx }
+            # never past the biggest picture Windows' reader takes (a big area at 4x would fail outright)
+            $most = [Windows.Media.Ocr.OcrEngine]::MaxImageDimension - 1
+            $chat = 'sn'.Contains([string]$pass[-1])
+            if ($chat -and -not $spaced) { $spaced = [RqPrep]::Space($shot) }
+            $from = if ($chat) { $spaced } else { $shot }
+            if ($from.Width * $sx -gt $most) { $sx = $most / $from.Width }
+            if ($shot.Height * $sy -gt $most) { $sy = $most / $shot.Height }
+            $big = [RqPrep]::Make($from, $sx, $sy, $pass[-1])
             $ms = New-Object System.IO.MemoryStream
             $big.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp); $big.Dispose()
             $ms.Position = 0
@@ -2150,13 +3131,16 @@ while ($true) {
             $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
             $res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
             $lines += @($res.Lines | ForEach-Object {
-                @{ text = $_.Text; pass = $n; words = @($_.Words | ForEach-Object {
+                $at = @($_.Words)[0].BoundingRect
+                @{ text = $_.Text; pass = $n; named = $(if ($chat) { [RqPrep]::Named(($at.Y + $at.Height / 2) / $sy) } else { '' })
+                   words = @($_.Words | ForEach-Object {
                     $r = $_.BoundingRect
                     ,@($_.Text, ($r.X / $sx), ($r.Y / $sy), ($r.Width / $sx), ($r.Height / $sy)) }) } })
             $bmp.Dispose(); $ms.Dispose()
             $n++
         }
         $shot.Dispose()
+        if ($spaced) { $spaced.Dispose() }
         [Console]::Out.WriteLine((@{ lines = $lines } | ConvertTo-Json -Compress -Depth 6))
     } catch {
         [Console]::Out.WriteLine((@{ error = $_.Exception.Message } | ConvertTo-Json -Compress))
@@ -2165,13 +3149,167 @@ while ($true) {
 }
 """
 # Each read looks at the grab several ways and combines them: Windows' reader drops short codes like 'K7' in
-# Warframe's trade window font in one treatment and not another. <scale><p plain | g gray | i contrast+invert>.
-# Picked on a real trade window: these four between them read all 6 slots; 2x alone read none of the codes.
-OCR_PASSES = "1p,1i,1g,3p"
+# Warframe's trade window font in one treatment and not another. <scale across>x<down><p plain | g gray |
+# i contrast+invert | m brightest channel, contrast+invert | x brightest channel, contrast | s like m and n like p, for
+# trade chat: links spaced apart, pictures wiped; "named" says where in a line the buyer's name is (_name_at)>.
+# Picked on a 22-relic inventory grid (2026-12-15): '1p,1i,1g,3p' got 15 right and 7 wrong (N26 read as N2...);
+# these two got 21 right, none wrong. Gray all but drops blue, and the names are light blue on navy.
+OCR_PASSES = "4x3x,4x3m"
+# How each letter looks in the game's chat at 1920x1080 (rows 20 px apart), for RqRead: measured on 12 screenshots with
+# a typed-out copy (2026-12-22), 4 positions per pixel across. Letters nobody typed there are Roboto's, which is close.
+# With it 99.8% of 18,000 letters came out right, against 97% with Windows' reader.
+CHAT_FONT = (
+    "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"
+    "s/8qDjekJkfNPZPV/wc="
+)
 
 
 class OcrError(RuntimeError):
     pass
+
+
+def _helper_parts():
+    """OCR_PS1 as (what goes on the command line, first line for its stdin): Windows takes at most 32,767 characters
+    of command line, so the C# in it is sent over stdin."""
+    import base64
+    head, rest = OCR_PS1.split("@'\n", 1)
+    source, tail = rest.split("\n'@\n", 1)
+    source = source.replace("__CHAT_FONT__", CHAT_FONT)
+    script = head + "([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine())))\n" + tail
+    return base64.b64encode(script.encode("utf-16-le")).decode(), base64.b64encode(source.encode()).decode()
 
 
 class ScreenReader:
@@ -2182,11 +3320,11 @@ class ScreenReader:
         self.proc = None
         self.closed = False
         self.lock = threading.Lock()
+        self.skip = []                          # [(x, y, w, h)] on screen that's painted over before it's read
 
     def _start(self):
-        import base64
         import subprocess
-        enc = base64.b64encode(OCR_PS1.encode("utf-16-le")).decode()
+        enc, source = _helper_parts()
         proc = subprocess.Popen(
             ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
@@ -2196,6 +3334,11 @@ class ScreenReader:
             self._end(proc)
             raise OcrError("stopped")
         try:
+            try:
+                proc.stdin.write(source + "\n")
+                proc.stdin.flush()
+            except OSError:
+                raise OcrError("Windows text recognition didn't start") from None
             first = self._reply(proc)
         except OcrError:
             self._end(proc)
@@ -2228,6 +3371,14 @@ class ScreenReader:
         The text in that rectangle (screen pixels), top to bottom: [{"text": line, "words": [(word, x, y, w, h)]}],
         each word's box in screen pixels (so a label can go right under it).
         """
+        return [_ocr_line(line, x, y) for line in _as_list(self._ask(x, y, w, h, passes).get("lines"))]
+
+    def read_chat(self, x, y, w, h):
+        """Trade chat by the shapes of the game's letters (RqRead): [(middle of the row, text, where it ends)], top to
+        bottom. Nothing where chat has another size. In the text the character 1 is a picture, 2 the platinum one."""
+        return [(y + mid, text, x + end) for mid, text, end in self._ask(x, y, w, h, "t").get("chat") or []]
+
+    def _ask(self, x, y, w, h, passes):
         with self.lock:
             if self.closed:
                 raise OcrError("stopped")
@@ -2236,8 +3387,10 @@ class ScreenReader:
             proc = self.proc                    # close() may clear self.proc while this waits for the reply
             if proc is None:
                 raise OcrError("stopped")
+            x, y, w, h = int(x), int(y), max(1, int(w)), max(1, int(h))
+            skip = ";".join(f"{a - x},{b - y},{c},{d}" for a, b, c, d in self.skip if overlap((a, b, c, d), (x, y, w, h)))
             try:
-                proc.stdin.write(f"{int(x)} {int(y)} {max(1, int(w))} {max(1, int(h))} {passes}\n")
+                proc.stdin.write(f"{x} {y} {w} {h} {passes} {skip}".rstrip() + "\n")
                 proc.stdin.flush()
             except (OSError, ValueError) as e:
                 self.proc = None
@@ -2245,7 +3398,7 @@ class ScreenReader:
             reply = self._reply(proc)
         if reply.get("error"):
             raise OcrError(reply["error"])
-        return [_ocr_line(line, x, y) for line in _as_list(reply.get("lines"))]
+        return reply
 
     def close(self):
         self.closed = True
@@ -2257,6 +3410,11 @@ class ScreenReader:
                 p.wait(timeout=2)
             except (OSError, ValueError, Exception):  # noqa: BLE001 - it's going away either way
                 p.kill()
+
+
+def overlap(a, b):
+    """Do two (x, y, w, h) boxes overlap?"""
+    return a[0] < b[0] + b[2] and b[0] < a[0] + a[2] and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
 
 
 def _as_list(v):
@@ -2274,13 +3432,34 @@ def _ocr_line(line, x0, y0):
             t, bx, by, bw, bh = w
             words.append((str(t), x0 + bx, y0 + by, bw, bh))
     return {"text": str(line.get("text") or " ".join(w[0] for w in words)), "words": words,
-            "pass": int(line.get("pass") or 0)}
+            "pass": int(line.get("pass") or 0), "named": _name_at(line.get("named"), x0)}
+
+
+def _name_at(said, x0):
+    """RqPrep.Named's '52 143 .l1.0 .110' -> (52 and 143 on screen, ['.l1.0', '.110']), or None."""
+    start, end, *shapes = [*str(said or "").split(), "", ""]
+    return (x0 + int(start), x0 + int(end), [x for x in shapes if x]) if start.isdigit() and end.isdigit() else None
 
 
 _OCR_TIERS = ["LITH", "MESO", "NEO", "AXI"]   # plus any other era in the relic list (Vanguard...)
 _OCR_REFS = ["INTACT", "EXCEPTIONAL", "FLAWLESS", "RADIANT"]
 _AS_LETTER = str.maketrans("0158267", "OISBZGT")
 _AS_DIGIT = str.maketrans("OQDILJSBZGT", "00011158267")
+_AS_DIGIT_ALT = str.maketrans("OQDILJSBZGT", "00011158261")   # a thin 1 read as T ('Neo DI T' is D11)
+
+
+_IL_GUESS = set("1l|")    # what an I or an L can come out as: Windows' reader never reads Warframe's I as I
+                          # (a capital I read as I - chat's font - is an I)
+
+
+def _il_alts(name, raw, known_up):
+    """A relic named from a code whose letter was read as '1' or 'l' ('Neo 12'): it could be the I or the L one.
+    [I name, L name] when both are relics, else None (a clean 'L' read, or no sibling: no doubt)."""
+    tier, code = name.split(" ", 1)
+    if not raw or code[0] not in "IL" or raw[0] not in _IL_GUESS:
+        return None
+    pair = [known_up.get(f"{tier} {c}{code[1:]}".upper()) for c in "IL"]
+    return pair if all(pair) else None
 
 
 def _close(word, choices, cutoff):
@@ -2302,9 +3481,10 @@ def _ocr_codes(token):
         for letters, digits in sorted(((a, b) for a in (1, 2) for b in (1, 2) if a + b <= len(tok)),
                                       key=lambda ab: (ab[0] + ab[1] != len(tok), -(ab[0] + ab[1]))):
             head, tail = tok[:letters], tok[letters:letters + digits]
-            code = head.translate(_AS_LETTER) + tail.translate(_AS_DIGIT)
-            if re.fullmatch(r"[A-Z]{1,2}\d{1,2}", code) and code not in out:
-                out.append(code)
+            for table in (_AS_DIGIT, _AS_DIGIT_ALT):           # T as 7 first, then as 1
+                code = head.translate(_AS_LETTER) + tail.translate(table)
+                if re.fullmatch(r"[A-Z]{1,2}\d{1,2}", code) and code not in out:
+                    out.append(code)
     return out
 
 
@@ -2312,6 +3492,7 @@ def _ocr_tokens(lines):
     """[(token, box or None)]: the words of OCR'd lines (strings, or ScreenReader lines with word boxes), split
     the way the parser wants ('[RADIANT]' -> RADIANT), each piece keeping its word's box."""
     out = []
+    lines = _in_screen_order(lines)
     for line in lines:
         if isinstance(line, str):
             out += [(t, None) for t in re.findall(r"[A-Za-z0-9]+", line)]
@@ -2323,6 +3504,27 @@ def _ocr_tokens(lines):
     return out
 
 
+def _in_screen_order(lines):
+    """OCR'd lines row by row, left to right. Windows' reader sometimes hands a grid back as 'Axi', 'Lith',
+    'B13 Relic', 'N27 Relic' (each era word a line of its own, out of place); by position, 'Axi' meets 'B13'."""
+    def top(line):
+        w = (line.get("words") or [None])[0] if isinstance(line, dict) else None
+        return (w[2], w[4], w[1]) if w and len(w) == 5 else None
+    tops = [top(x) for x in lines]
+    if not lines or None in tops:
+        return lines                                 # plain text: as given
+    order = sorted(range(len(lines)), key=lambda n: tops[n][0] + tops[n][1] / 2)
+    rows, row = [], []
+    for n in order:
+        yc, h = tops[n][0] + tops[n][1] / 2, tops[n][1]
+        if row and yc - (tops[row[0]][0] + tops[row[0]][1] / 2) > max(h, tops[row[0]][1]) * 0.6:
+            rows.append(row)
+            row = []
+        row.append(n)
+    rows.append(row)
+    return [lines[n] for r in rows for n in sorted(r, key=lambda n: tops[n][2])]
+
+
 def _union(a, b):
     if not a:
         return b
@@ -2332,11 +3534,13 @@ def _union(a, b):
     return (x, y, max(a[0] + a[2], b[0] + b[2]) - x, max(a[1] + a[3], b[1] + b[3]) - y)
 
 
-def _read_pass(lines, known_up, tiers, proper):
+def _read_pass(lines, known_up, tiers, proper, strict=False):
     """
     One OCR pass: [{"relic", "ref", "box", "tier"}] in reading order, every relic named (duplicates kept - two
     slots can hold the same relic). A tier word followed by 'Relic' with the code lost ('Neo Relic') is a slot
     too, with relic None, so a card can still go there and another pass or an earlier read can fill it in.
+    strict (chat, where people write prose): an era word that's only close ('one' ~ Neo, 'Mesa') counts only
+    with 'Relic' right after the code - 'the expensive one f...' isn't Neo F2.
     """
     toks = _ocr_tokens(lines)
     orig = [t for t, _ in toks]                                   # as read ('l' vs 'I' matters for codes)
@@ -2357,22 +3561,37 @@ def _read_pass(lines, known_up, tiers, proper):
             # the code split in two by OCR ("C1 5", "C 15"): only codes that need the second piece, so
             # "Axi A1 x3" stays A1. Tried first: "C1 5" is C15, not C1.
             nxt = orig[i + used] if i + used < len(words) else ""
-            joined = []
+            nxt2 = orig[i + used + 1] if i + used + 1 < len(words) else ""
+            joined, joined3 = [], []
             if 1 <= len(nxt) <= 2 and not _close(nxt.upper(), ["RELIC"], 0.6):
                 joined = [c for c in _ocr_codes(tok + nxt) if c not in _ocr_codes(tok)]
-            for code, n in [(c, used + 1) for c in joined] + [(c, used) for c in _ocr_codes(tok)]:
+                if len(tok) <= 2 and len(nxt) == 1 and len(nxt2) == 1 and nxt2.isdigit():   # "B 1 4": B14
+                    joined3 = [c for c in _ocr_codes(tok + nxt + nxt2) if c not in _ocr_codes(tok + nxt)]
+            for code, n in [(c, used + 2) for c in joined3] + [(c, used + 1) for c in joined] + \
+                    [(c, used) for c in _ocr_codes(tok)]:
                 name = known_up.get(f"{t} {code}")
                 if name:
-                    hit = (name, n, t)
+                    hit = (name, n, t, _il_alts(name, re.sub(r"[^A-Za-z0-9|]", "", tok), known_up))
+                    if strict and tok[:1] in "158267":      # chat: '23' is Z3 only if the S wasn't just lost
+                        hit = (None, n, t, None)
                     break
             if hit:
                 break
         if not hit and tier and i + 1 < len(words) and is_relic(words[i + 1]):
-            hit = (None, 1, tier)                                 # "Neo Relic": the code wasn't read
+            hit = (None, 1, tier, None)                           # "Neo Relic": the code wasn't read
+        elif not hit and tier:                                    # "Meso 4 Relic", "Meso xn 9 Relic": code misread
+            k = next((k for k in (1, 2) if i + k + 1 < len(words) and is_relic(words[i + k + 1])
+                      and all(len(x) <= 3 for x in words[i + 1:i + k + 1])), None)
+            if k:
+                hit = (None, k + 1, tier, None)
         if not hit:
             i += 1
             continue
-        relic, used, t = hit
+        relic, used, t, alts = hit
+        if strict and w not in tiers and not glued and \
+                not (i + used < len(words) and is_relic(words[i + used])):
+            i += 1
+            continue
         box = None
         for _, b in toks[i:i + used]:
             box = _union(box, b)
@@ -2388,7 +3607,7 @@ def _read_pass(lines, known_up, tiers, proper):
             if _close(w2, tiers, 0.6):
                 break
         found.append({"relic": relic, "ref": ref, "box": box, "name_box": name_box,
-                      "tier": proper.get(t, t.capitalize())})
+                      "tier": proper.get(t, t.capitalize()), "maybe": alts, "raw": " ".join(orig[i - used:i])})
     return found
 
 
@@ -2400,10 +3619,10 @@ def _same_slot(a, b):
     return abs(a[1] - b[1]) < h * 0.8 and abs(a[0] - b[0]) < h * 2
 
 
-def trade_relics_on_screen(lines, known, limit=6):
+def trade_relics_on_screen(lines, known, limit=6, strict=False):
     """
     Relics named in OCR'd text, in reading order: [{"relic" (None if only 'Neo … Relic' was made out), "tier",
-    "ref" (refinement or None), "box" (x, y, w, h of its name on screen, or None)}], at most `limit`.
+    "ref" (refinement or None), "box" (x, y, w, h of its name on screen, or None)}], at most `limit` (None: all).
     lines: strings, or ScreenReader lines (with word boxes and the pass they came from). Passes are combined
     slot by slot: the relic most passes agree on wins. Without boxes, each relic + refinement once.
     known: every relic name ('Axi A1', ...) - only those count, which weeds out OCR noise. Forgiving about
@@ -2417,23 +3636,34 @@ def trade_relics_on_screen(lines, known, limit=6):
         passes.setdefault(0 if isinstance(line, str) else line.get("pass", 0), []).append(line)
     slots = []                                    # [{"box", "tier", "votes": Counter, "ref"}]
     for n in sorted(passes):
-        for f in _read_pass(passes[n], known_up, tiers, proper):
+        for f in _read_pass(passes[n], known_up, tiers, proper, strict):
             slot = next((s for s in slots if f["box"] and _same_slot(s["box"], f["box"])), None)
             if slot is None or not f["box"]:
-                slot = {"box": f["box"], "name_box": f["name_box"], "tier": f["tier"], "votes": {}, "ref": None}
+                slot = {"box": f["box"], "name_box": f["name_box"], "tier": f["tier"], "votes": {}, "ref": None,
+                        "maybe": None, "raw": f["raw"]}
                 slots.append(slot)
             if f["name_box"] and slot["name_box"] and f["name_box"][2] > slot["name_box"][2]:
                 slot["name_box"] = f["name_box"]                  # the read that saw the whole name
-            if f["relic"]:
+            if f["maybe"]:                                        # 'Neo 12': I2 or L2 - a guess, not a vote
+                slot["maybe"] = slot["maybe"] or f["maybe"]
+                slot["box"] = f["box"] if slot["box"] is None else slot["box"]
+            elif f["relic"]:
                 slot["votes"][f["relic"]] = slot["votes"].get(f["relic"], 0) + 1
                 slot["box"] = f["box"] if slot["box"] is None else slot["box"]
             slot["ref"] = slot["ref"] or f["ref"]
     out = []
+    boxed = any(s["box"] for s in slots)
     for s in slots:
-        relic = max(s["votes"], key=s["votes"].get) if s["votes"] else None
+        # a code cut short ('N2' of N26: the last digit lost) loses to the whole one read by another pass
+        votes = {r: v for r, v in s["votes"].items()
+                 if not any(o != r and o.startswith(r) and o[len(r):].isdigit() for o in s["votes"])}
+        relic = max(votes, key=votes.get) if votes else None
+        maybe = None if relic else s["maybe"]     # one clean read ('L2') settles it, whatever the guesses say
+        if maybe and not boxed:
+            relic = maybe[0]                        # plain text, nothing to look at again: the I one, as before
         out.append({"relic": relic, "ref": s["ref"], "box": s["box"], "name_box": s["name_box"] or s["box"],
-                    "tier": s["tier"]})
-    if not any(s["box"] for s in slots):           # plain text: each relic + refinement once, unread ones dropped
+                    "tier": s["tier"], "maybe": maybe, "raw": s["raw"]})
+    if not boxed:                                   # plain text: each relic + refinement once, unread ones dropped
         seen, uniq = set(), []
         for f in out:
             if f["relic"] and (f["relic"], f["ref"]) not in seen:
@@ -2442,47 +3672,112 @@ def trade_relics_on_screen(lines, known, limit=6):
         out = uniq
     else:
         out.sort(key=lambda f: (round(f["box"][1] / max(f["box"][3], 1) / 1.5), f["box"][0]) if f["box"] else (0, 0))
-    return out[:limit]
+    return out[:limit] if limit else out
 
 
-SLOT_PASSES = "4x3i,5x3i,3x2p,4x3p"   # one name, stretched: reads codes the whole-area passes lose ('K7')
+SLOT_PASSES = "6x4x,8x6x,4x3x"   # one name, bigger: reads codes the whole-area passes lose ('Meso 4' = B14)
+TEXT_H = 17   # how tall the names were (px) where OCR_PASSES and SLOT_PASSES were picked. On a bigger screen the
+              # same enlargement overshoots: at 1920 wide 4x3 got 17 of 22, scaled to the text 20 (2560: 18 -> 22)
 SLOT_FORGET = 3                         # reads in a row a remembered slot can be missing before it's dropped
 SLOT_TRIES = 3                          # close reads of a slot that never gets read, before slowing down...
-SLOT_EVERY = 5                          # ...to one every 5 looks (each close read is 4 more OCR passes)
+SLOT_EVERY = 5                          # ...to one every 5 looks (each close read is 3 more OCR passes)
+CLOSE_PER_LOOK = 3                      # close reads in one look at most (an inventory grid has 20+ names)
+IL_SETTLE = 3     # looks in a row a slot reads only '12' (I or L) before it's taken as I: an L reads cleanly
+                  # in about 1 pass in 3, so 3 looks of 4 passes + close reads without one is an I
 
 
-def read_trade(reader, area, known, memory, limit=6):
+def _scaled(passes, k):
+    """Passes enlarged k times more: '4x3x' at k=0.5 -> '2x1.5x'."""
+    out = []
+    for p in passes.split(","):
+        sx, _, sy = p[:-1].partition("x")
+        num = lambda v: f"{max(0.5, min(float(v) * k, 12)):.2f}".rstrip("0").rstrip(".")
+        out.append(f"{num(sx)}x{num(sy or sx)}{p[-1]}")
+    return ",".join(out)
+
+
+def _text_height(lines):
+    """How tall the names are on screen (px): the middle height of the 'Relic' words read. None if none."""
+    hs = sorted(w[4] for x in lines if not isinstance(x, str) and not x.get("pass")
+                for w in x.get("words") or [] if len(w) == 5 and w[4] and _close(str(w[0]).upper()[:5], ["RELIC"], 0.7))
+    return hs[len(hs) // 2] if hs else None
+
+
+def _longer(relic, known_set):
+    """Neo D1 when Neo D10-D19 exist too: the last digit may have been lost ('D11' read as 'D1')."""
+    return any(f"{relic}{d}" in known_set for d in "0123456789")
+
+
+def _extends(long, short):
+    return bool(long and short and long != short and long.startswith(short) and long[len(short):].isdigit())
+
+
+def _close_read(reader, f, known, strict=False):
+    """A closer read of one name, enlarged for its size: what it says, if it's a relic of that era."""
+    bx, by, bw, bh = f["box"]
+    try:
+        got = trade_relics_on_screen(reader.read(bx - bh, by - bh * 0.6, bw + bh * 8, bh * 2.2,
+                                                 passes=_scaled(SLOT_PASSES, TEXT_H / max(bh, 1))), known, None, strict)
+    except OcrError:
+        return None
+    got = [g for g in got if g["relic"] and g["tier"] == f["tier"] and (not f["maybe"] or g["relic"] in f["maybe"])]
+    if f["relic"]:                                  # checking a short code: only a longer one changes it
+        got = [g for g in got if _extends(g["relic"], f["relic"])]
+    return got[0] if got else None
+
+
+def read_trade(reader, area, known, memory, limit=6, chat=False):
     """
     One look at the trade: (lines read, [{"relic", "tier", "ref", "box", "name_box"}]).
     A slot whose code wasn't made out ('Neo … Relic') gets what was read there before (memory: a list this
     keeps between calls - so a card doesn't flicker when one read misses), or else a closer, stretched read of
     just that name. relic stays None if neither works.
+    chat=True: a chat window - no cap, nothing filled in from where it was before (chat scrolls: that spot is
+    another message now), and names not made out are dropped. Close reads still happen (they see the screen as it
+    is now); what they made of a name is kept by its text and place, so a still grid isn't read again and again.
+    The enlargement follows the size of the names (reader.text_h, measured each look).
     """
-    lines = reader.read(*area)
+    h = getattr(reader, "text_h", None)
+    lines = reader.read(*area, passes=_scaled(OCR_PASSES, TEXT_H / h) if h else OCR_PASSES)
+    reader.text_h = _text_height(lines) or h
+    if chat:
+        return lines, _read_chat(reader, lines, known, memory)
     found = trade_relics_on_screen(lines, known, limit)
-    seen = set()
+    seen, close_left, known_set = set(), CLOSE_PER_LOOK, set(known)
     for f in found:
         if not f["box"]:
             continue
         m = next((m for m in memory if m["tier"] == f["tier"] and _same_slot(m["box"], f["box"])), None)
-        if f["relic"] is None and m and m["relic"]:
-            f["relic"], f["ref"] = m["relic"], f["ref"] or m["ref"]
-        looks = (m or {}).get("unread", 0)          # looks in a row this slot's code hasn't been made out
-        if f["relic"] is None and (looks < SLOT_TRIES or looks % SLOT_EVERY == 0):
-            bx, by, bw, bh = f["box"]
-            try:
-                got = trade_relics_on_screen(reader.read(bx - bh, by - bh * 0.6, bw + bh * 8, bh * 2.2,
-                                                         passes=SLOT_PASSES), known)
-            except OcrError:
-                got = []
-            got = [g for g in got if g["relic"] and g["tier"] == f["tier"]]
+        if m and _extends(m.get("relic"), f["relic"]):
+            f["relic"] = m["relic"]                  # read whole here before ('D11'): the short read lost a digit
+        if f["relic"] and close_left and _longer(f["relic"], known_set) and (m or {}).get("checked") != f["relic"]:
+            close_left -= 1                          # 'D1' with D10-D19 around: one closer look to be sure
+            got = _close_read(reader, f, known)
+            checked = f["relic"]
             if got:
-                f["relic"], f["ref"] = got[0]["relic"], f["ref"] or got[0]["ref"]
+                f["relic"], f["ref"] = got["relic"], f["ref"] or got["ref"]
+            if m is None:
+                m = {"tier": f["tier"], "box": f["box"]}
+                memory.append(m)
+            m["checked"] = checked
+        if f["relic"] is None and m and m["relic"] and (not f["maybe"] or m["relic"] in f["maybe"]):
+            f["relic"], f["ref"] = m["relic"], f["ref"] or m["ref"]       # read cleanly here before
+            f["maybe"] = None
+        looks = (m or {}).get("unread", 0)          # looks in a row this slot's code hasn't been made out
+        due = f["relic"] is None and (looks < SLOT_TRIES or looks % SLOT_EVERY == 0)
+        waiting = due and not close_left              # its close read waits for a look with room: not counted
+        if due and close_left:
+            close_left -= 1
+            got = _close_read(reader, f, known)
+            if got:
+                f["relic"], f["ref"], f["maybe"] = got["relic"], f["ref"] or got["ref"], None
+        if f["relic"] is None and f["maybe"] and looks + 1 >= IL_SETTLE and not waiting:
+            f["relic"], f["maybe"] = f["maybe"][0], None     # never a clean L: it's the I one (a clean L still wins)
         if m is None:
             m = {"tier": f["tier"]}
             memory.append(m)
         m.update(box=f["box"], miss=0, relic=f["relic"] or m.get("relic"), ref=f["ref"] or m.get("ref"),
-                 unread=looks + 1 if f["relic"] is None and not m.get("relic") else 0)
+                 unread=(looks if waiting else looks + 1) if f["relic"] is None and not m.get("relic") else 0)
         seen.add(id(m))
     for m in list(memory):
         if id(m) not in seen:
@@ -2492,13 +3787,1073 @@ def read_trade(reader, area, known, memory, limit=6):
     return lines, found
 
 
-def trade_relics_from_text(lines, known, limit=6):
+def _read_chat(reader, lines, known, memory):
+    """read_trade for chat: clean reads only (a guess added there stays; chat's font reads I as I)."""
+    state = next((m for m in memory if "chat_look" in m), None)
+    if state is None:
+        state = {"chat_look": 0, "tried": {}}
+        memory.append(state)
+    state["chat_look"] += 1
+    out, close_left, known_set = [], CLOSE_PER_LOOK, set(known)
+    for f in trade_relics_on_screen(lines, known, None, strict=True):
+        if not f["box"] or (f["relic"] and not _longer(f["relic"], known_set)):
+            out += [f] if f["relic"] else []
+            continue
+        h = max(f["box"][3], 1)
+        key = (f["tier"], f.get("raw"), round(f["box"][0] / h), round(f["box"][1] / h))
+        if f["relic"]:                                  # 'D1' with D10-D19 around: one closer look, kept
+            if key not in state["tried"] and close_left:
+                close_left -= 1
+                got = _close_read(reader, f, known, strict=True)
+                state["tried"][key] = (got["relic"] if got else f["relic"], state["chat_look"])
+            out.append({**f, "relic": state["tried"].get(key, (f["relic"],))[0]})
+            continue
+        relic, when = state["tried"].get(key, (None, None))
+        if relic is None and close_left and (when is None or state["chat_look"] - when >= SLOT_EVERY):
+            close_left -= 1
+            got = _close_read(reader, f, known, strict=True)
+            relic = got["relic"] if got else None
+            state["tried"][key] = (relic, state["chat_look"])
+            if got:
+                f["ref"] = f["ref"] or got["ref"]
+        if relic:
+            out.append({**f, "relic": relic, "maybe": None})
+    if len(state["tried"]) > 500:                       # chat scrolled a long way: forget the oldest
+        state["tried"] = dict(list(state["tried"].items())[-250:])
+    return out
+
+
+def trade_relics_from_text(lines, known, limit=6, strict=False):
     """trade_relics_on_screen without the boxes: [(relic, refinement or None)], each once, read ones only."""
     out = []
-    for f in trade_relics_on_screen(lines, known, limit=99):
+    for f in trade_relics_on_screen(lines, known, None, strict):
         if f["relic"] and (f["relic"], f["ref"]) not in out:
             out.append((f["relic"], f["ref"]))
-    return out[:limit]
+    return out[:limit] if limit else out
+
+
+# ---------- Trade Watch, Buyers: WTB messages in trade chat for things you have ----------
+# The chat box is read like Trade Watch reads relics, put back together into messages ('[22:51] Name: WTB ...'),
+# and every item named after a WTB is looked up in what you own: your items (lastData.dat), your relics, and your
+# rivens for sale on warframe.market. How people really write was checked on 150 messages (2026-12-22).
+
+_FOLD = str.maketrans({"l": "i", "1": "i", "|": "i", "0": "o", "5": "s"})   # what the reader mixes up
+_TIME_RE = re.compile(r"([01]\s?\d|2\s?[0-3]|\d)\s?[:.;,]\s?([0-5]\s?\d)(?!\d\d)|\[([01]\d|2[0-3])\s?([0-5]\s?\d)\]")
+_W = r"(?:w\s?|vv|v['s]?/)"                              # the reader's W: 'W TB', 'VVTB', "V'/TB"
+_BUY = rf"{_W}t[b8](?:uy)?|buying|want(?:ing)?\s+to\s+buy"
+_SIDE_RE = re.compile(rf"(?<![a-z])(?:(?P<buy>{_BUY})|{_W}[ti]?t[s5t](?:ell)?|selling|trading)(?![a-z])", re.I)
+# a time that wasn't made out: '[04 6] ', '[04:1 41 ', '04-181 ', "5) " - still the start of a message
+_BAD_TIME_RE = re.compile(r"\W{0,3}(?=[^A-Za-z]{0,3}[\dOolIi])(?:[\dOolIih]{1,4}(?=[\s:.\-)\]}])[\s:.\-)\]}]{1,3}){1,4}"
+                          r"|(?=.{0,8}\d)[^\])]{1,9}[\])]\s*")
+_NAME_RE = re.compile(r"\s*([_.\-]{0,3}[A-Za-z0-9|][^:;•\[]{1,34}?)\s*[:;•]\s*(.*)$")         # names can have spaces
+_NAME_ONLY_RE = re.compile(rf"\s*([_.\-]{{0,3}}[A-Za-z0-9|][^:;•\[]{{1,34}}?)\s((?:{_BUY})(?![a-z]).*)$", re.I)   # its colon not read
+_NO_TIME_RE = re.compile(rf"\W*([A-Za-z0-9|][^:;•\[]{{1,34}}?)\s*[:;•]\s*((?:{_BUY})(?![a-z]).*)$", re.I)
+_LINK = r"\[[^\[\]]*\]"
+# names side by side share what follows: '[A][B] 310', '[A]/[B]riven mod200p', '[A] & [B] Riven mod 250'
+_SHARED_RE = re.compile(rf"\]?(?:\s*(?:[/&,+|\\]|and\b)?\s*(?:{_LINK}|[/|\\]\s*\w+))+", re.I)
+_RANK = r"r(?:ank)?\s?(\d{1,2}|[Oo])(?:\s?/\s?\d+)?(?![\w])|(max(?:ed)?(?:\s+rank)?|full(?:y)?\s+ranked)\b|(singles?|unranked)\b"
+_RANK_BEFORE_RE = re.compile(rf"(?:{_RANK})\s*\[?$", re.I)
+_RANK_AFTER_RE = re.compile(rf"[\s\]]*(?:{_RANK})", re.I)
+_PRICE_RE = re.compile(r"(?:\b(?:for|at|max|only|each|offer(?:ing)?|paying|full|set|blueprint|bp|unrolled|trash|mods?|"
+                       r"r[i1l]v(?:en)?s?|x\s?\d+|\d+x)(?=[\W\d])|[\s=:~\-(@\]])*"
+                       r"(\d\s\d\d(?!\d)|\d[\dOo]{0,4})\s?(p(?:l(?:at)?s?|latinum)?\b)?(?:each\b|ea\b)?(?![\dA-Za-z/:]|,\d{3})", re.I)
+_DEAL_RE = re.compile(r"(?:x\s?6\s*(?:for|=|:)|\b6\s*x?\s*(?:for\b|[:=]))\s*(\d{1,3})(?![\d/])", re.I)      # '6:12', 'x6 for 10'
+# right after a name: 'Full 6x:30p', '6 for 30plat' - a price for several
+_SEVERAL_RE = re.compile(r"[\s\])]*(?:relics?\s*)?(?:full\s*)?(?:x\s?)?(?:([2-9]|1\d)\s?x?\s*(?:for\b|[:=])|(6)\s?/(?=\s?(?:[7-9]|\d\d)))\s*(\d{1,3})(?![\d/:])", re.I)
+_TOTAL_RE = re.compile(r"((?:\[[^\[\]]+\][\s,&+/]*(?:and\s+)?){2,9})(?:for\s*)?(\d{1,4})\s?p\w*\s*"
+                       r"(?:in\s+)?(?:total|(?:for\s+)?(?:all|both|everything)\b|(?:al)?together)", re.I)
+_SHORT = {"bp": "blueprint", "bps": "blueprint", "neuro": "neuroptics", "neuros": "neuroptics", "sys": "systems",
+          "syst": "systems", "chas": "chassis", "p": "prime", "system": "systems", "neuroptic": "neuroptics",
+          "nuro": "neuroptics", "nuros": "neuroptics", "recvr": "receiver", "recv": "receiver", "rec": "receiver"}
+# 'riven', 'rivs', 'AnyRivenOf' - and what's only said of rivens
+_RIVEN_WORD = re.compile(r"(?<![a-z])(?:any)?r[il1(]v(?:e-?n)?s?(?:of\w?)?(?![a-z])|(?<![a-z])(?:unroll|g?roll|spliced)", re.I)
+_NOT_VEILED = re.compile(r"(?<![a-z])(?:unveil|(?:un)?roll|spliced|trash|stats?|r1?[80])", re.I)
+_VARIANTS = {"coda", "kuva", "tenet", "prisma", "mara", "rakta", "sancti", "secura", "synoid", "teios", "vaykor", "dex"}   # (folded)
+_RELIC_WORD = re.compile(r"(?<![a-z])relics?(?![a-z])|(?<![a-z])any\s+(?:lith|meso|neo|axi)(?![a-z])", re.I)
+RIVEN_TYPES = ("rifle", "shotgun", "pistol", "melee", "kitgun", "zaw", "archgun")
+# picked on 14 chat screenshots (374 messages, 2026-12-22): 99% of what people wanted and 93% of the names right
+CHAT_PASSES = "4x3n,4x3p,5x4s"
+NAME_WORDS = 8        # longest item name, in words
+CHAT_BLIND = 60       # looks without any chat after which Windows' reader gets a try (the game's resolution changed?)
+
+
+def _fold(word):
+    return re.sub(r"[^a-z0-9]", "", word.lower().translate(_FOLD))
+
+
+def _chat_rows(lines):
+    """One pass's lines as [(middle, height, text, head)], one per row on screen (Windows' reader can split a row
+    in pieces). head: (time, who, message) of a row whose name's place is known (_name_at; the icon and ':' after it
+    were wiped), else None. Plain strings count as rows one under the other."""
+    if any(isinstance(x, str) or not x.get("words") for x in lines):
+        return [(n * 20, 16, x if isinstance(x, str) else x.get("text", ""), None) for n, x in enumerate(lines)]
+    rows = []
+    for x in _in_screen_order(lines):
+        _, _, y, _, h = x["words"][0]
+        mid = y + h / 2
+        if rows and abs(mid - rows[-1][0]) <= max(h, rows[-1][1]) * 0.6:
+            rows[-1][2].append(x)
+        else:
+            rows.append([mid, h, [x]])
+    out = []
+    for mid, h, pieces in rows:
+        at = next((x["named"] for x in pieces if x.get("named")), None)
+        head = None
+        if at:
+            start, end, shapes = at
+            parts = ["", "", ""]
+            for word, x, _, w, _ in (w for piece in pieces for w in piece["words"]):
+                parts[(x + w / 2 >= start) + (x + w / 2 >= end)] += word + " "
+            t = _TIME_RE.search(parts[0][:12])
+            head = _clock(t) if t else "", _shaped_name(parts[1], shapes), parts[2].strip()
+        out.append((mid, h, " ".join(x["text"] for x in pieces), head))
+    return out
+
+
+def _clock(t):
+    """'04:14' of a _TIME_RE match."""
+    return f"{int((t[1] or t[3]).replace(' ', '')):02d}:{(t[2] or t[4]).replace(' ', '')}"
+
+
+def _chat_name(raw):
+    """
+    A buyer's name as Windows' reader gives it, without the platform icon that follows every name: it comes out as a
+    letter or two stuck to it - 'Falcon650', 'marbleO', 'MasonTiG', 'kai.leegä' - or as a word of its own.
+    """
+    name = _name_letters(raw)
+    whole = re.sub(r"\s+(?=\d)", "", name)               # 'Yoko 1575' is one name; 'OlaPeoia Mi' isn't
+    name = re.sub(r"(?:\s+[^\s]{1,3})+$", "", whole)
+    if name == whole or not name:                         # no word of its own: it's stuck to the name
+        junk = re.search(r"[^A-Za-z0-9_.\-]*[äåöÄÅ]?[^A-Za-z0-9_\-]*$", whole)[0]
+        name = whole[:len(whole) - len(junk)] if junk else whole
+        if len(name) > 3 and not re.search(r"[@&<©®™%€]", junk):
+            name = re.sub(r"[0OoeGgKCar]$", "", name)
+    name = re.sub(r"[^\w\-]+$", "", name)
+    return re.sub(r"(?<=\d)[lI]|[lI](?=\d)", "1", name)
+
+
+def _name_letters(raw):
+    """An l or I before a gap ('Strl de') is a 1, a dash as wide as an underscore is one."""
+    name = raw.strip().replace("]", "1").replace("|", "I").replace("—", "_")
+    return re.sub(r"(?<=\w)[lI]\s+(?=[a-z\d])", "1", name)
+
+
+# what RqPrep.Shape gives for a letter of a name (0 or . for the others): checked on 374 names
+# (1, l and I, and 0, O and o can be each other: that's what the shape settles)
+_LETTER_SHAPE = {c: x for x, cs in (("l1", "1lIi|!j"), ("1", "frt"), ("o", "acegmnpqsuvwxyz"), ("0Oo", "0Oo"), ("O", "ACGNQV"),
+                                    ("0O", "XYZ"), ("-_", "-_~"), ("_", ".")) for c in cs}
+
+
+def _shaped_name(raw, shapes):
+    """
+    A buyer's name read without the icon. The letters' shapes (RqPrep.Shape) tell 1 from l and 0 from O, where a
+    space is, and that a letter too many was read ('LSomebody' for the ] before the name).
+    """
+    name = re.sub(r"[^\w\-.]+$", "", re.sub(r"\s+(?=[\d_\-])", "", _name_letters(raw)))
+    name = re.sub(r"-[-2]-$", "-_-", name)
+    fits = []
+    for shape in shapes:
+        plain = re.sub("[~']", "", shape)
+        for text in (name, *([name[:-1].strip()] if name[-1:] in "1lIijtrZ" else []), *([name[1:].strip()] if name[:1] in "1lIjtJLC" else [])):
+            letters = text.replace(" ", "")
+            if len(letters) == len(plain):
+                wrong = sum(x not in _LETTER_SHAPE.get(c, "0.") for c, x in zip(letters, plain))
+                if wrong <= (len(plain) / 3 if text == name else 0):
+                    fits.append((wrong, text != name, text, shape))
+    if not fits:                                          # its letters touch too much to tell them apart
+        return re.sub(r"(?<=\d)[lI]|[lI](?=\d)", "1", name)
+    _, _, name, shape = min(fits, key=lambda x: x[:2])
+    seen, out = iter(shape), ""
+    for c in name.replace(" ", ""):
+        x = next(seen)
+        if x in "~'":
+            out, x = out + (" " if x == "~" or out[-1] in "rtf" else ""), next(seen)
+        out += _as_shaped(c, x)
+    return out
+
+
+def _as_shaped(c, shape):
+    """The letter of a name, by its shape on screen where the reader mixes it up."""
+    if c in "1lI|i!" and shape == "1":
+        return "1"
+    if c in "1|!" and shape == "l":
+        return "l"
+    if c in "0Oo" and shape in "0Oo":
+        return shape
+    return shape if c in "-_~" and shape in "-_" else c
+
+
+def _header(text):
+    """(who, message) of a row whose time is cut off, or None."""
+    m = _NAME_RE.match(text)
+    if not m or _SIDE_RE.search(m[1]):                    # no colon after the name, only one further on
+        m = _NAME_ONLY_RE.match(text)
+    return (_chat_name(m[1]), m[2]) if m else None
+
+
+def _row_start(row):
+    """(time 'HH:MM' or '', who, message) if a message starts in this row; who is '' if only its time was made
+    out. None: the message above goes on here."""
+    t = _TIME_RE.search(row[:12])
+    if t:
+        got = _header(re.sub(r"^\s?[\])}|1IlJj]?(?=[\s\w])", "", row[t.end():], count=1))
+        return (_clock(t), *(got or ("", row[t.end():])))
+    bad = _BAD_TIME_RE.match(row)                        # still a message of its own, not the last one's next row
+    got = _header(row[bad.end():]) if bad else None
+    if got:
+        return ("", *got)
+    m = _NO_TIME_RE.match(row)                           # timestamps turned off in the game
+    return ("", _chat_name(m[1]), m[2]) if m else None
+
+
+def _join_rows(rows):
+    """The rows of one message as one text. A narrow chat breaks '...mod60p.wtb[Aya]' after 'wt' and
+    '[Nidus][Vauban][Khora]' before a ]."""
+    text = ""
+    for row in map(str.strip, rows):
+        split = re.search(r"(?<![A-Za-z])(?:w|wt)$", text, re.I)
+        split = split and re.match(r"t?[bs8](?![A-Za-z])", row, re.I) and len(split[0]) + len(re.match(r"\w+", row)[0]) == 3
+        text += ("" if not text or split or row[:1] == "]" or text[-1] == "[" else " ") + row
+    return text
+
+
+def chat_buy_messages(passes):
+    """
+    Every message on screen: [(time 'HH:MM' or '', who, [its text as each pass read it])], top to bottom.
+    passes: _chat_rows of each pass. They're lined up by where the rows are: a row is a message's first if any pass
+    saw a name there, and the name most passes agree on wins (the ones read without the icon, if any).
+    """
+    starts = []                                           # [middle, [(time, who, read without the icon?)]]
+    for rows in passes:
+        for mid, h, row, head in rows:
+            got = head or _row_start(row)
+            if got:
+                at = next((x for x in starts if abs(x[0] - mid) <= h * 0.6), None)
+                if at is None:
+                    at = [mid, []]
+                    starts.append(at)
+                at[1].append((*got[:2], bool(head)))
+    starts.sort(key=lambda x: x[0])
+    most = lambda vals: max(vals, key=vals.count) if vals else ""
+    out = []
+    for n, (top, reads) in enumerate(starts):
+        end = starts[n + 1][0] if n + 1 < len(starts) else float("inf")
+        texts = []
+        for rows in passes:
+            mine = [(head or _row_start(row) or ("", "", row))[2] for mid, h, row, head in rows
+                    if top - h * 0.6 <= mid < end - h * 0.6 and not row.strip().lower().startswith("type /")]
+            if mine:
+                texts.append(_join_rows(mine))
+        who = most([w for _, w, clean in reads if w and clean]) or most([w for _, w, _ in reads if w])
+        if who:
+            out.append((most([t for t, _, _ in reads if t]), who, texts))
+    return out
+
+
+# a row that starts a message, as RqRead gives it: '[13:08] some.name\x01 : WTB ...' (\x01: the platform icon)
+# (no colon: a picture right at the start of the message ran into it)
+# (before the time: whatever lies over the left edge, like the mouse)
+_ROW_RE = re.compile(r"(?:.{0,4}?|.{0,24}?\[)(\d\d):(\d\d)\]\s*(?:([\w.\- ]{2,40}?)(?:\x01\s*:|\x01\x01?(?=\s*(?i:WT[BST]|LF|buying|selling)))\s*(.*))?")
+# the mouse, a menu or a tip lies over the start of a row: what's left of a name still ends in its picture and a colon
+_COVERED_ROW = re.compile(r"[^\[]*\w\s*[\x01\x03]+\s*:\s|.{0,24}?\[\d?\d:\d|[^\[]{0,24}?:\s?\d\d\]")
+_SYSTEM_ROW = re.compile(r"\W*(?:No online player|You are now|You have been|.{2,40} (?:is now|has) (?:online|offline|joined|left))", re.I)
+
+
+def messages_in_chat(rows):
+    """Every message on screen from ScreenReader.read_chat's rows: [(time, who, text)], top to bottom."""
+    out, last = [], None                                  # last: where the row above ended, when more can follow
+    right = max((end for _, text, end in rows if re.search(r"\w{3}", text)), default=0)
+    for mid, text, end in rows:
+        text = text.lstrip()                              # (the area can start well left of the chat)
+        m = _ROW_RE.match(text)
+        if m:
+            last = None
+            if m[3]:                                      # (half a name is no use: the next look gets all of it)
+                out.append([f"{m[1]}:{m[2]}", m[3].strip(), [m[4]]])
+                last = (mid, end)
+        elif last and text.strip(" \x01\x03") and not _SYSTEM_ROW.match(text) and not _COVERED_ROW.match(text) \
+                and 0 < mid - last[0] < 30:
+            word = len(re.match(r"\W*\w*\W?", text)[0])
+            cut = re.match(r"[^\[]*\]", text) and re.search(r"\[[^\]]*$", out[-1][2][-1])       # '... [Hammer' / 'Shot] PMO'
+            if cut or last[1] + word * 8 + 12 >= right:   # its first word didn't fit on the row above
+                out[-1][2].append(text)
+                last = (mid, end)
+            else:
+                last = None
+        else:
+            last = None
+    return [(when, who, _chat_text(_join_rows(texts))) for when, who, texts in out]
+
+
+def _chat_text(text):
+    """A message as people would type it: the platinum picture as p, other pictures left out."""
+    text = re.sub(r"\d+[\x01\x03]+(?=\s?(?:p\b|\x02))|\x03+\d+(?=\s?(?:p\b|\x02))", "? ", text)     # part of a price is covered
+    text = re.sub(r"(?<=\d)\s*\x02", "p", text).replace("\x02", " p ").replace("\x01", " ").replace("\x03", " ").replace("\xd7", "x").replace("''", '"')
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _fix_numbers(text):
+    """Numbers as Windows' reader gives them: 'rl O' r10, 'ro' r0, '1 Op' 10p, '1 oop' 100p, 'IO' 10, '1 65' 165."""
+    digits = lambda t: re.sub(r"\s", "", t).translate(str.maketrans("lIiOo", "11100"))
+    text = re.sub(r"(?<![A-Za-z])([rR])\s?([l1I])\s?([O0o])(?![A-Za-z0-9])", r"\g<1>10", text)
+    text = re.sub(r"(?<![A-Za-z])([rR])[Oo](?![A-Za-z0-9])", r"\g<1>0", text)
+    text = re.sub(r"(?<=\d,)[O0o]{3}(?![A-Za-z0-9])", "000", text)
+    text = re.sub(r"(?<![A-Za-z0-9])(\d(?:\s?\d)?)\s?[Oo]\s?(?=p(?:\W|$))", lambda m: digits(m[1]) + "0", text)      # '11 op' 110p
+    text = re.sub(r"(?<![A-Za-z])forl\s?(?=\d\s?p(?:\W|$))", "for 1", text, flags=re.I)                             # 'forl 5p'
+    text = re.sub(r"(?<![A-Za-z])(mods?|r[il1]v(?:en)?s?)\s?[lI1]\s?([O0o\d]{2})(?=\s?p)",          # 'modl 50p': mod150p
+                  lambda m: f"{m[1]} 1{digits(m[2])}", text, flags=re.I)
+    text = re.sub(r"(?<![A-Za-z0-9])[l1I]\s?[Oo0-9]{1,2}(?=\s?(?:p|e)|\W|$)(?![Oo0-9])|(?<![A-Za-z0-9])[2-9][Oo]{1,2}(?=\s?p)",
+                  lambda m: digits(m[0]), text, flags=re.I)
+    return text
+
+
+def _fix_links(text, known):
+    """
+    Close the [links] whose ] was read as something else: '[Hammer Shotl 55p', '[Weeping Wounds) 4p',
+    '[Torid1200p' (] as 1, then 200p). known(words): is that a name? Used to pick the right letter.
+    """
+    text = re.sub(r"(?<=[\])}lJj])\s4\s(?=[\[(])", " / ", text)        # '[A] / [B]'
+    text = re.sub(r"((?:lith|meso|neo|axi)\s[A-Z])\s(?=\d{1,2}\srelic)", r"\1", text, flags=re.I)              # 'Axi N 14 Relic'
+    text = re.sub(r"\[((?:lith|meso|neo|axi)\s\w{2,4}\srelic)[)}lJj1I|](?![A-Za-z])", r"[\1]", text, flags=re.I)
+    text = re.sub(r"\(([^()\[\]]{3,40}?)[)\]lJj1I|](?![A-Za-z])", lambda m: f"[{m[1]}]" if known(m[1]) else m[0], text)
+    text = re.sub(r"\[([A-Za-z&' ]{3,40}?)(?=\s\d)", lambda m: f"[{m[1]}]" if known(m[1]) else m[0], text)      # no ] at all
+    text = re.sub(r"(?<=\w)\sI\s(?=[A-Z])", " | ", text)              # 'Akaten | Lacerten'
+    text = re.sub(r"(?<![A-Za-z0-9\[])[1lIt]\s?([A-Z0][A-Za-z0-9 '&]{2,38}?)[)}\]lJj1I|](?![A-Za-z0-9])",       # 'tOcucorl', '10kinaJ'
+                  lambda m: f"[{m[1]}]" if known(m[1]) or re.fullmatch(r"[A-Z0][a-z]{3,}", m[1]) else m[0], text)
+    out, at = [], 0
+    for m in re.finditer(r"\[", text):
+        if m.start() < at:
+            continue
+        nxt = text.find("[", m.end())
+        part = text[m.end():nxt if nxt >= 0 else None]
+        inside = part[:part.index("]")] if "]" in part else None
+        if inside is not None and not re.search(r"[)}]", inside) and not _SIDE_RE.search(inside):
+            continue                                      # closed, and nothing in it says that ] is another link's
+        ends = [e.start() for e in re.finditer(r"[)}](?!\w{2}[a-z])|[)}\]lJj1Ii|](?=\W|\d|[lI1]\s?[O0o\d]|r[il1]v|[Rr]\d|$)", part[:48])
+                if e.start() >= 3]
+        end = next((e for e in ends if known(part[:e])), None)
+        if end is None:                                   # a name not known here: where a price, link or riven follows
+            end = next((e for e in ends if re.match(r"\s*(?:$|[\d/,&+]|r[il1]v)", part[e + 1:], re.I)), None)
+        if end is None:
+            end = next((e for e in ends if part[e] in ")}]" and "(" not in part[:e]), None)
+        if end is None:
+            continue
+        out.append(text[at:m.end()] + part[:end] + "]")
+        at = m.end() + end + 1
+    return "".join(out) + text[at:]
+
+
+# what warframe.market tags an augment mod with besides its warframe
+_AUGMENT_TAGS = {"mod", "augment", "warframe", "archwing", "prime", "pvp", "common", "uncommon", "rare", "legendary"}
+
+
+def _augment_re(frames):
+    """Finds '[Hydroid Prime] mods', 'mag, nova augments', 'augment mods for [Ash]': the names are in group 1 or 2."""
+    if not frames:
+        return re.compile(r"(?!)")
+    one = r"\[?(?<![A-Za-z])(?:" + "|".join(re.escape(f) if f != "excaliburumbra" else r"excalibur\s+umbra"
+                                           for f in sorted(frames, key=len, reverse=True)) + r")(?:\s+prime)?(?![A-Za-z])\]?"
+    names = rf"({one}(?:\s*(?:[/&,+|]|and(?![a-z])|or(?![a-z]))?\s*{one})*)"
+    aug = r"(?:augment(?:ation|ed|s)?s?|augs?)(?:\s+mods?)?(?![A-Za-z])"
+    return re.compile(rf"{names}\s*(?:'?s\s+)?(?:(?:warframe|ability|exilus|syndicate|\d(?:st|nd|rd|th))\s+)*(?:{aug}|mods?(?![A-Za-z]))"
+                      rf"|(?:(?<![A-Za-z]){aug}\s*(?:for|of|:|-)?|(?<![A-Za-z])mods?\s+(?:for|of))\s*{names}", re.I)
+
+
+class BuyerBook:
+    """Every name buyers can ask for, and what you have of it. Made once per item list; own() again when
+    your inventory changes."""
+
+    def __init__(self, catalogue, contents):
+        self.known = list(contents)
+        self.items = {it["slug"]: it for it in catalogue}
+        self.keys, self.words, self._fixed = {}, set(), {}
+        self.have, self.relics, self.rivens, self.in_build, self._read = {}, {}, {}, {}, {}
+        self.weapons = {}                                # every weapon a riven can be for: {'fulmin': 'Fulmin'}
+        self.vaulted = {r for r, v in relic_vaulted_map(catalogue).items() if v}
+        named = [(it, name_of(it)) for it in catalogue if "relic" not in (it.get("tags") or [])]
+        for it, name in named:
+            self._add(name, it)
+        self.primes = {_fold(name.split()[0]) for _, name in named if name.split()[1:2] == ["Prime"]}
+        for it, name in named:                           # [Ash Prime] is the set...
+            if _is_set(it, False) and name.endswith(" Set"):
+                self._add(name[:-len(" Set")], it)
+        for it, name in named:                           # ...[Ash Prime Systems] the blueprint
+            if name.endswith(" Blueprint"):
+                self._add(name[:-len(" Blueprint")], it)
+            for end in (" (Veiled)", " Mod (Veiled)"):   # 'Rifle Riven 20p': the veiled one
+                if name.endswith(end):
+                    self._add(name[:-len(end)], it)
+        # 'khora neuro', 'khora set', '[Khora]': of a warframe only the Prime one trades. Not so for weapons: '[Boltor] bp'
+        # can be the plain one's (but a 'cernos grip' is only ever the Prime's)
+        self.prime_sets = set()
+        for it, name in named:
+            short, tags = name.replace(" Prime ", " ", 1), set(it.get("tags") or [])
+            if "warframe" in tags and name.endswith(" Prime Set"):
+                self._add(name[:-len(" Prime Set")], it)
+                self.prime_sets.add(it["slug"])
+            if "weapon" in tags and name.endswith(" Prime Blueprint"):
+                continue
+            if short != name and " " in short:
+                self._add(short, it)
+                self._add(short.removesuffix(" Blueprint") if short.count(" ") > 1 else short, it)
+        self.augments = {}                               # {'hydroid': [its augment mods]}, by warframe.market's tags
+        for it in catalogue:
+            tags = set(it.get("tags") or [])
+            if {"mod", "augment"} <= tags:
+                for tag in tags - _AUGMENT_TAGS:
+                    self.augments.setdefault(re.sub("[^a-z]", "", tag.lower()), []).append(it["slug"])
+        self.augment_re = _augment_re(self.augments)
+        self.part_relics, self.frame_relics, self.frames = {}, {}, {}     # which relics hold a part / a prime's parts
+        for relic, states in contents.items():
+            for reward in {x for st in (states or {}).values() for x in st}:
+                self.part_relics.setdefault(norm(reward), set()).add(relic)
+                base, prime, _ = reward.partition(" Prime ")
+                if prime:
+                    self.frame_relics.setdefault(_fold(base), set()).add(relic)
+                    self.frames[_fold(base)] = base
+        self.have, self.relics, self.rivens = {}, {}, {}
+
+    def _add(self, name, it):
+        words = [w for w in map(_fold, name.split()) if w]
+        self.words.update(words)
+        self.keys.setdefault("".join(words), (it["slug"], len(words)))
+
+    def own(self, items, relics, rivens):
+        """items: {slug: Inventory row}, relics: {'Axi A1': 3}, rivens: your rivens (rivens_you_have).
+        Only what you could sell: built gear can't be traded, and a mod or arcane in a build is in use."""
+        have = {}
+        for slug, r in items.items():
+            n = r.get("complete", 0) if r["tab"] == "Sets" else r["have"] - (r.get("equipped") or 0)
+            if n > 0:
+                have[slug] = (n, r)
+        self.have, self.relics, self.rivens = have, {r: n for r, n in relics.items() if n}, {}
+        self.in_build, self._read = {}, {}
+        for r in rivens:
+            if r.get("equipped") and not r.get("price"):     # (one you list you'd take out of its build)
+                self.in_build.setdefault(_fold(re.sub(r"\s*\([^)]*\)$", "", r["weapon"])), []).append(r)
+                continue
+            self.rivens.setdefault(_fold(re.sub(r"\s*\([^)]*\)$", "", r["weapon"])), []).append(r)   # 'Vinquibus (Melee)'
+            self.words.update(filter(None, map(_fold, r["weapon"].split())))
+        self._fixed = {}
+
+    def add_weapons(self, names):
+        """Every weapon's name: buyers want rivens you don't have too. A variant's riven is its base weapon's."""
+        for name in names:
+            words = name.split()
+            while len(words) > 1 and _fold(words[0]) in _VARIANTS:
+                words = words[1:]
+            while len(words) > 1 and _fold(words[-1]) in ("prime", "wraith", "vandal"):
+                words = words[:-1]
+            self.weapons.setdefault("".join(map(_fold, words)), " ".join(words))
+            self.words.update(filter(None, map(_fold, words)))
+
+    def wants(self, text):
+        """buyer_wants of a message, things you don't have included. Chat is read every second: each message once."""
+        if text not in self._read:
+            if len(self._read) > 2000:
+                self._read = {}
+            self._read[text] = buyer_wants(text, self, missing=True)
+        return self._read[text]
+
+    def weapon_like(self, start):
+        """The one weapon whose name starts with that, as people shorten it ('magi': Magistar), or None."""
+        start = _fold(start)
+        if start in self.words or start in self.weapons:
+            return None
+        full = [name for key, name in self.weapons.items() if key.startswith(start)]
+        return full[0] if len(full) == 1 else None
+
+    def word(self, w):
+        """A read word as one that's in an item name, when it's nearly one ('Neuroptlcs')."""
+        import difflib
+        f = _fold(w)
+        f = _fold(_SHORT[w.lower()]) if w.lower() in _SHORT else f
+        if f in self.words or len(f) < 5 or w[:1].isdigit():
+            return f
+        if f not in self._fixed:
+            if len(self._fixed) > 5000:
+                self._fixed = {}
+            m = difflib.get_close_matches(f, self.words, n=1, cutoff=0.82)
+            self._fixed[f] = m[0] if m else f
+        return self._fixed[f]
+
+    def knows(self, name):
+        """Is that exactly an item's name, or a weapon you have a riven for?"""
+        joined = "".join(map(_fold, name.split()))
+        return joined in self.keys or joined in self.rivens
+
+    def at_rank(self, slug, rank):
+        """How many you can sell at the rank asked for ('max': its top rank), the ones to rank up first included."""
+        return sum(self.copies(slug, rank)[:2])
+
+    def copies(self, slug, rank):
+        """(how many you have at the rank asked for, how many more you can make by ranking up, the lower ones for that
+        {rank: copies}). A mod takes Endo, an arcane other copies of it: 21 at R0 make one R5, and one at R4 takes 6
+        more."""
+        n, r = self.have[slug]
+        top, used = r.get("max_rank"), r.get("equipped") or 0
+        if rank is None or not top:
+            return n, 0, {}
+        rank = top if rank == "max" else min(rank, top)
+        ranks = dict(r.get("ranks") or {})
+        for k in sorted(ranks, reverse=True):               # the ones in use are the best ones
+            take = min(used, ranks[k])
+            ranks[k], used = ranks[k] - take, used - take
+        ready, lower = ranks.get(rank, 0), {k: q for k, q in ranks.items() if k < rank and q}
+        if r["tab"] != "Arcanes":
+            return ready, sum(lower.values()), lower
+        worth = lambda k: (k + 1) * (k + 2) // 2            # copies in one of that rank: 1, 3, 6, 10, 15, 21
+        made, loose, of = 0, lower.get(0, 0), {0: lower.get(0, 0)}
+        for k in sorted(lower, reverse=True):               # the ones that need the fewest copies first
+            n = min(lower[k], loose // (worth(rank) - worth(k))) if k else loose // worth(rank)
+            made, loose = made + n, loose - n * (worth(rank) - worth(k) if k else worth(rank))
+            if k and n:
+                of[k] = n
+        return ready, made, of if made else lower
+
+    def only_copy(self, slug, rank):
+        """Would they get your only one? For an arcane at a rank: your only one at that rank or higher, when your lower
+        ones don't make another. Copies in a build are yours too."""
+        r = self.have[slug][1]
+        if r["have"] == 1:
+            return True
+        if r["tab"] != "Arcanes" or not rank or not r.get("max_rank"):
+            return False
+        rank = r["max_rank"] if rank == "max" else min(rank, r["max_rank"])
+        return sum(q for k, q in (r.get("ranks") or {}).items() if k >= rank) == 1 and not self.copies(slug, rank)[1]
+
+    def rank_note(self, slug, rank):
+        """What it takes before you can sell one at that rank: 'none at R5 yet, rank one up first (30\u00d7 R0 make 1)',
+        or '' when you have one."""
+        ready, made, of = self.copies(slug, rank)
+        if ready or not of:
+            return ""
+        top, arcane = self.have[slug][1]["max_rank"], self.have[slug][1]["tab"] == "Arcanes"
+        none = f"none at R{top if rank == 'max' else min(rank, top)} yet"
+        return f"{none}, rank one up first ({rank_text(of, top)}{f' make {made}' if arcane else ''})" if made else \
+            f"{none}, and {rank_text(of, top)} is too few to make one"
+
+
+def _price_after(text):
+    """The plat offered right after a name. Names side by side share it: '[A][B] 310' is 310 for each."""
+    shared = _SHARED_RE.match(text)
+    for rest in (text, text[shared.end():] if shared else None):
+        if rest is None:
+            continue
+        rank = _RANK_AFTER_RE.match(rest)
+        m = _PRICE_RE.match(rest[rank.end():] if rank else rest)
+        if m and (m[2] or len(m[1]) >= 2):               # '30' counts without a p, '6' could be anything
+            return int(re.sub("[Oo]", "0", m[1]).replace(" ", "")) or None       # '1 50p': 150
+    return None
+
+
+def _several(text):
+    """{'deal': '6 for 30p', 'offer': None} when what follows a name is a price for several, else {}."""
+    m = _SEVERAL_RE.match(text)
+    return {"deal": f"{m[1] or m[2]} for {m[3]}p", "offer": None} if m else {}
+
+
+def _totals(text):
+    """'[Augur Secrets] [Growing Power] 55p total': [(where the names start, end, '55p for 2')]."""
+    return [(m.start(), m.end(1), f"{m[2]}p for {m[1].count('[')}") for m in _TOTAL_RE.finditer(text)]
+
+
+def deal_each(deal):
+    """Plat for one of '6 for 30p' or '55p for 2' (different things together), None for no deal."""
+    m = re.match(r"(\d+) for (\d+)p|(\d+)p for (\d+)", deal or "")
+    return None if not m else int(m[2]) / int(m[1]) if m[1] else int(m[3]) / int(m[4])
+
+
+def _rank_wanted(text, start, end):
+    """The rank asked for with the name at start:end - 'r10 [Primed Flow]', '[A][B] R5 50p' - or None."""
+    shared = _SHARED_RE.match(text[end:])
+    for m in (_RANK_BEFORE_RE.search(text[:start]), _RANK_AFTER_RE.match(text[end:]),
+              _RANK_AFTER_RE.match(text[end + shared.end():]) if shared else None):
+        if m:
+            return _rank_of(m)
+    return None
+
+
+def _rank_of(m):
+    return int(m[1].replace("O", "0").replace("o", "0")) if m[1] else "max" if m[2] else 0
+
+
+def _parts_of(set_slug, book):
+    """What you have of a set's parts."""
+    base = set_slug.removesuffix("set")
+    return [{"kind": "item", "key": k, "name": r["name"], "slug": k, "have": n}
+            for k, (n, r) in book.have.items() if k.startswith(base) and k != set_slug and r["tab"] == "Misc"]
+
+
+def _wants_augments(text, book, missing=False):
+    """'[Hydroid Prime] mods', 'augments for ash': (that frame's augment mods, the text without it - it isn't the frame
+    they're after)."""
+    out = []
+    for m in book.augment_re.finditer(text):
+        named = [f for f in re.split(r"[^a-z]+", re.sub(r"excalibur\s+umbra", "excaliburumbra", (m[1] or m[2]).lower()))
+                 if f in book.augments]
+        text = text[:m.start()] + " " * (m.end() - m.start()) + text[m.end():]
+        mods = [slug for f in named for slug in book.augments[f]]
+        if any(_fold(name_of(book.items[slug])) in _fold(text) for slug in mods):
+            continue                                      # '[Tidal Impunity] hydroid augment': only that one
+        offer = _price_after(text[m.end():])
+        for slug in mods:
+            n = book.have[slug][0] if slug in book.have else 0
+            if n or missing:
+                out.append({"kind": "item", "key": slug, "name": name_of(book.items[slug]), "slug": slug, "have": n,
+                            "offer": offer, **_several(text[m.end():])})
+    return out, text
+
+
+# 'nidus pmo', 'frost and ember': still a name by itself
+_AND_BEFORE = re.compile(r"(?<![A-Za-z])(?:and|or)$", re.I)
+_AND_AFTER = re.compile(r"(?:pmo?|pl[sz]|please|and|or)(?![A-Za-z])", re.I)
+# what isn't the frame itself: '[Titania] skin'
+_LOOKS_RE = re.compile(r"[\s\]]*(?:[A-Za-z']+\s+)?(?:skins?|helm(?:et)?s?|noggles?|prex|glyphs?|deluxe|statues?|syandanas?|ephemeras?|"
+                       r"signas?|sigils?|cosmetics?|bundle|art)(?![a-z])", re.I)
+
+
+def _find_names(text, find):
+    """[(start, end, what)]: names in text, longest first at each word. A [link] is matched whole or not at all:
+    '[Arcane Esprit Helmet]' isn't an arcane. find(words, linked, alone) -> what, or None."""
+    toks = [(m[0], m.start(), m.end()) for m in re.finditer(r"[A-Za-z0-9&'’|]+", text) if _fold(m[0])]
+    links = [m.span() for m in re.finditer(r"\[[^\[\]]+\]", text)]
+    out, i = [], 0
+    while i < len(toks):
+        hit = None
+        for n in range(min(NAME_WORDS, len(toks) - i), 0, -1):
+            start, end = toks[i][1], toks[i + n - 1][2]
+            inside = [t for t in toks if any(a < t[1] < b and a < end and start < b for a, b in links)]
+            if any(t[1] < start or t[2] > end for t in inside) or "/" in text[start:end]:
+                continue                                  # would cut a link in two, or 'Sys/Bp': two parts
+            before, after = text[:start].rstrip(), text[end:].lstrip()
+            alone = (not before or not before[-1].isalnum() or bool(_AND_BEFORE.search(before))) and \
+                (not after or not after[0].isalpha() or bool(_AND_AFTER.match(after)))
+            what = find([t[0] for t in toks[i:i + n]], bool(inside), alone)
+            if what:
+                hit = (start, end, what, n)
+                break
+        if hit:
+            out.append(hit[:3])
+            i += hit[3]
+        else:
+            i += 1
+    return out
+
+
+# what kind of thing a buyer wants, for the filter: {want's "group": its name on screen}
+WANT_GROUPS = {"rivens": "Rivens", "relics": "Relics", "sets": "Sets", "parts": "Prime parts", "mods": "Mods",
+               "arcanes": "Arcanes", "other": "Other"}
+
+
+def want_group(want, book):
+    """Which of WANT_GROUPS one of buyer_wants is."""
+    key = want["key"]
+    if want["kind"] == "riven" or key == "veiled rivens" or key.endswith("_riven_mod_veiled"):
+        return "rivens"
+    if want["kind"] == "relic" or "relics" in key:
+        return "relics"
+    if key == "prime sets":
+        return "sets"
+    item = book.items.get(key)
+    tab = _tab_of(item) if item else "Misc"
+    return tab.lower() if tab != "Misc" else "parts" if key == "prime junk" or "_prime_" in key else "other"
+
+
+MISSING = "you don't have"
+
+
+def filter_words(text):
+    """'rivens, Saryn' -> ['rivens', 'saryn']"""
+    return [w for w in (" ".join(x.lower().split()) for x in re.split(r"[,;]", text or "")) if w]
+
+
+def want_passes(want, who, off=(), only=(), hide=()):
+    """Does one of buyer_wants pass the filters? off: WANT_GROUPS not wanted. only / hide: words (filter_words) from
+    the start of any word in the item's name or its group, or a buyer's whole name."""
+    if want["group"] in off:
+        return False
+    name = f"{want['name']} | {WANT_GROUPS[want['group']]}".lower()
+    has = lambda w: w == who.lower() or re.search(rf"(?<![a-z0-9]){re.escape(w)}", name)
+    return (not only or any(map(has, only))) and not any(map(has, hide))
+
+
+def wants_text(wants, most=4):
+    """A buyer's whole list in one line: 'Saryn Prime Set, Magistar, Torid rivens (+3 you don't have)'."""
+    mine = [w for w in wants if w["have"]]
+    shown = mine or wants[:most]
+    rivens = [w["name"].removesuffix(" riven") for w in shown if w["kind"] == "riven"]
+    out = []
+    for w in shown:
+        if w["kind"] != "riven":
+            out.append(w["name"])
+        elif rivens:                                      # all of them together, where the first one is
+            out.append(", ".join(rivens) + (" rivens" if len(rivens) > 1 else " riven"))
+            rivens = None
+    more = len(wants) - len(shown)
+    return ", ".join(out) + (f"  (+{more} {MISSING if mine else 'more'})" if more else "")
+
+
+def buyer_wants(message, book, missing=False):
+    """
+    What a chat message wants to buy that you have: [{"kind" ('item' / 'relic' / 'riven'), "key", "name", "slug",
+    "have", "offer" (plat, or None), "rank" (asked for: number, 'max' or None), "deal" ('6 for 12p'),
+    "detail" (which relics), "group" (WANT_GROUPS)}]. Only what follows a WTB counts: 'WTS [A] WTB [B]' is after B.
+    missing: also what you don't have ("have" 0).
+    """
+    message = re.sub(r"(?<![A-Za-z])(W ?T[BS])(?:(?=[A-Z][a-z]|ANY)|[J'](?=\s?[\[(]))", r"\1 ", message)      # 'WTBAnyRivenOf', 'WTSJ ['
+    message = re.sub(r"\{\s*([A-Za-z][A-Za-z' ]*?)\W*\}", r"[\1]", message)           # '{Akaten}'
+    message = _fix_numbers(_fix_links(message, book.knows))
+    out, marks = [], list(_SIDE_RE.finditer(message))
+    for n, m in enumerate(marks):
+        if m["buy"]:
+            out += _wants(message[m.end():marks[n + 1].start() if n + 1 < len(marks) else None], book, missing)
+    if not out and marks and marks[0]["buy"] and message[:marks[0].start()].strip():      # 'boar prime wtb 70p'
+        out = _wants(message[:marks[0].start()] + message[marks[0].end():marks[1].start() if marks[1:] else None], book,
+                     missing)
+    seen, uniq = set(), []
+    for w in out:
+        if w["key"] not in seen:
+            seen.add(w["key"])
+            uniq.append({"rank": None, "deal": "", "detail": "", "offer": None, "group": want_group(w, book), **w})
+    return uniq
+
+
+def _name_finder(book, riven_msg, missing=False):
+    """The find() for _find_names: item names as people write them, and your rivens' weapons (missing: every weapon)."""
+    base = [""]                                           # the last prime named: '[Khora Prime Neuroptics] and bp'
+
+    def riven(words):
+        tries = [words]
+        if len(words) > 1 and _fold(words[0]) in _VARIANTS:       # [Coda Bubonico] takes the Bubonico's
+            tries.append(words[1:])                               # (but Coda Bassocyst has its own)
+        for ws in tries:
+            joined = "".join(map(book.word, ws))
+            for name in (joined, joined[:-len("prime")] if riven_msg and joined.endswith("prime") else ""):
+                if name in book.rivens or missing and name in book.weapons:
+                    return ("riven", name)
+        return None
+
+    def item(words):
+        fixed = [book.word(w) for w in words]
+        hit = book.keys.get("".join(fixed))
+        if not hit and fixed[1:2] == ["prime"] and len(fixed[0]) > 3 and fixed[0] not in book.words:    # 'kull prime neuro'
+            full = {n for n in book.primes if n.startswith(fixed[0])}
+            hit = book.keys.get("".join([*full, *fixed[1:]])) if len(full) == 1 else None
+        if not hit and "and" in fixed[1:-1]:              # 'cobra and crane prime' is Cobra & Crane
+            hit = book.keys.get("".join(w for w in fixed if w != "and"))
+            if hit and "&" not in name_of(book.items[hit[0]]):
+                hit = None                                # 'khora neuro and bp' is two parts
+        return hit or (None, 0)
+
+    def find(words, linked, alone):
+        slug, size = item(words)
+        if slug is None and not linked and base[0]:
+            slug = item(base[0].split() + words)[0]
+            size = 2
+        exact = all(_fold(w) == book.word(w) for w in words)
+        if size == 1 and not (linked or (exact and alone and len(_fold(words[0])) > 3)
+                              and not (riven_msg and slug in book.prime_sets)):
+            slug = None                                   # 'rage', 'flow', 'reach' are also just words
+        name = name_of(book.items[slug]) if slug else ""
+        tags = set(book.items[slug].get("tags") or []) if slug else set()
+        if riven_msg and not tags & {"mod", "arcane_enhancement"}:     # [Laetum] is its riven here, not its blueprint
+            hit = riven(words) or (("item", slug) if slug and "prime" in tags else None)
+        elif slug:
+            hit = ("item", slug)
+        else:
+            hit = riven(words) if linked else None       # [Magistar] 310: only its riven can be traded
+        if hit and slug and " Prime " in name:
+            base[0] = name.partition(" Prime ")[0] + " Prime"
+        elif linked:
+            base[0] = ""
+        return hit
+    return find
+
+
+def _rivens_text(rivens, most=5):
+    """Your rivens for the weapon a buyer asks about, each with its stats, for the line under the list."""
+    if not any(r.get("pos") for r in rivens):
+        return ""
+    more = f"\n+ {len(rivens) - most} more in Inventory, Rivens" if len(rivens) > most else ""
+    return "\n".join(riven_text(r) for r in rivens[:most]) + more
+
+
+_SHORT_WEAPON = re.compile(r"(?<![A-Za-z\[])([A-Za-z]{4,})(?=\s+r[il1]v(?:en)?s?(?![a-z]))", re.I)
+
+
+def _wants(text, book, missing=False):
+    junk = re.search(r"(?<![a-z])prime\s+(?:(?P<frames>(?:war)?frames?)\s+|weapons?\s+)?(?:junk|trash|parts?)(?![a-z])|(?<![a-z])ducats?(?![a-z])", text, re.I)
+    trash = re.search(r"(?<![a-z])trash(?![a-z])", text, re.I) and "[" in text      # 'WTB trash [Torid]': rivens
+    riven_msg = bool(_RIVEN_WORD.search(text) or trash) and not junk
+    if riven_msg:                                         # 'magi riven': the only weapon that starts like that
+        text = _SHORT_WEAPON.sub(lambda m: book.weapon_like(m[1]) or m[0], text)
+    relics = _wants_relics(text, book, missing)
+    out, text = ([], text) if riven_msg or relics else _wants_augments(text, book, missing)
+    not_veiled = _NOT_VEILED.search(text)
+    totals, veiled = _totals(text), False
+    first = re.match(rf"\W*(?:{_RANK})", text, re.I)      # 'WTB R5 [Arcane Fury] 20p [Arcane Aegis] 50p': both R5
+    for start, end, (kind, key) in _find_names(text, _name_finder(book, riven_msg, missing)):
+        offer, several = _price_after(text[end:]), _several(text[end:])
+        for a, z, deal in totals:
+            if a < start < z:
+                offer, several = None, {"deal": deal, "offer": None}
+        veiled = veiled or key.endswith("_veiled")
+        if kind == "riven":
+            if not riven_msg and re.match(r"[\s\]]*(?:(?:kuva\s|tenet\s)?(?:lich|sister)|bps?(?![a-z])|blueprint)", text[end:], re.I):
+                continue                                  # '[Zarr] Lich': the weapon off a lich, not a riven. '[Boltor] bp'
+            mine, used = book.rivens.get(key) or [], book.in_build.get(key)
+            weapon = mine[0]["weapon"] if mine else used[0]["weapon"] if used else book.weapons.get(key)
+            if mine or missing:
+                out.append({"kind": kind, "key": f"riven {key}", "name": f"{weapon} riven", "slug": None, "have": len(mine),
+                            "offer": offer, "detail": _rivens_text(mine) if mine else "in a build" if used else ""})
+        elif key.endswith("_set") and re.match(r"[\s\]]*parts(?![a-z])", text[end:], re.I):    # '[Okina Prime] parts'
+            out += _parts_of(key, book)
+            junk = None
+        elif key in book.have or missing:
+            it = book.items[key]
+            if key in book.prime_sets and "prime" not in text[start:end].lower() and _LOOKS_RE.match(text[end:]):
+                continue
+            r = book.have[key][1] if key in book.have else \
+                {"tab": _tab_of(it), "name": name_of(it), "max_rank": it.get("maxRank"), "prime": "prime" in (it.get("tags") or [])}
+            if riven_msg and r["tab"] == "Sets":          # '[Epitaph] status riv' isn't after the weapon
+                rest = text[end:]
+                shared = _SHARED_RE.match(rest)
+                rest = rest[shared.end():] if shared else rest
+                if "_prime_" not in key or trash or re.match(r"[\s\]]*r[il1]v", rest, re.I):
+                    continue
+            if relics and r.get("prime", "_prime_" in key):
+                continue                                  # 'relic Limbo chassis' wants the relic, not the part
+            if key.endswith("_veiled") and not_veiled and not (text[:start].endswith("[") and (offer or several)):
+                continue                                  # (with a price it's that one: '[Rifle Riven Mod] 15p, [Torid] trash')
+            rank = _rank_wanted(text, start, end) if r.get("max_rank") else None
+            if rank is None and first and r.get("max_rank"):
+                rank = _rank_of(first)
+            n = book.at_rank(key, rank) if key in book.have else 0
+            if n or missing:
+                label = "" if rank is None else f" R{r['max_rank'] if rank == 'max' else rank}"
+                out.append({"kind": kind, "key": key, "name": r["name"] + label, "slug": key, "have": n,
+                            "offer": offer, "rank": rank, **several})
+    if not veiled:                                        # 'veiled rivens [Rifle Riven Mod] 5p': only those named
+        out += _wants_veiled(text, book)
+    if junk:
+        frames = junk["frames"] or re.search(r"\b(?:only\s+(?:war)?frames?|(?:no|not)\s+weapons?)\b", text, re.I)
+        n = sum(q for slug, (q, r) in book.have.items() if r["tab"] == "Misc" and "_prime_" in slug
+                and (not frames or slug.partition("_prime_")[0] + "_prime_neuroptics_blueprint" in book.items))
+        if n:
+            out.append({"kind": "any", "key": "prime junk", "name": f"Prime {'warframe ' if frames else ''}parts (any)",
+                        "slug": None, "have": n})
+    elif re.search(r"(?<![a-z])(?:any|random)\s+prime\s+sets?(?![a-z])", text, re.I):
+        n = sum(q for slug, (q, r) in book.have.items() if r["tab"] == "Sets" and "_prime_" in slug)
+        if n:
+            out.append({"kind": "any", "key": "prime sets", "name": "Prime sets (any)", "slug": None, "have": n})
+    return out + relics
+
+
+def _wants_veiled(text, book):
+    """'WTB Veiled rivens (shotgun, pistol)', 'veiled Rivens (no zaw or kitgun)': one line for the types asked for."""
+    if not re.search(r"(?<![a-z])veil(?:ed)?(?![a-z])", text, re.I) or not re.search(r"r[il1]v", text, re.I):
+        return []
+    named = [t for t in RIVEN_TYPES if re.search(rf"(?<![a-z]){t}", text, re.I)]
+    without = re.search(r"(?<![a-z])(?:no|not|except|but)\s[^)\-.]*", text, re.I)
+    no = [t for t in RIVEN_TYPES if without and re.search(rf"(?<![a-z]){t}", without[0], re.I)]
+    types = [t for t in (named if set(named) - set(no) else RIVEN_TYPES) if t not in no]
+    mine = [(t, book.have[f"{t}_riven_mod_veiled"][0]) for t in types if f"{t}_riven_mod_veiled" in book.have]
+    if not mine:
+        return []
+    one = f"{mine[0][0]}_riven_mod_veiled" if len(mine) == 1 else None
+    return [{"kind": "item" if one else "any", "key": one or "veiled rivens", "slug": one,
+             "name": book.have[one][1]["name"] if one else "Veiled rivens", "have": sum(n for _, n in mine),
+             "detail": "" if one else ", ".join(f"{t} x{n}" for t, n in mine)}]
+
+
+def _wants_relics(text, book, missing=False):
+    """Relics by name, 'any Lith/Meso relic', and relics for a prime: 'relic Limbo chassis', '[Khora][Wukong] relics'."""
+    out = []
+    for relic, _ref in trade_relics_from_text([text], book.known, None, strict=True):
+        if book.relics.get(relic) or missing:
+            at = re.search(re.escape(relic.split()[1]) + r"(?:\s*relics?)?\]?", text, re.I)
+            slug = relic.lower().replace(" ", "_") + "_relic"
+            out.append({"kind": "relic", "key": relic, "name": f"{relic} Relic",
+                        "slug": slug if slug in book.items else None, "have": book.relics.get(relic, 0),
+                        **({"offer": _price_after(text[at.end():]), **_several(text[at.end():])} if at else {})})
+    prose = re.sub(r"\[?\b(?:Lith|Meso|Neo|Axi|Requiem)\s+\w{1,4}\s+Relic\]?", " ", text, flags=re.I)
+    if not _RELIC_WORD.search(prose):
+        return out
+    without = re.search(r"(?<![a-z])(?:no|not|except|without)\s(.*)", prose, re.I)
+    keep, drop = (prose[:without.start()], without[1]) if without else (prose, "")
+
+    def holding(part):
+        """[(what, relics holding it)] for each prime or prime part named."""
+        def find(words, linked, alone):
+            fixed = [book.word(w) for w in words]
+            slug = book.keys.get("".join(fixed), (None,))[0]
+            got = book.part_relics.get(norm(name_of(book.items[slug]))) if slug else None
+            if got:
+                return (name_of(book.items[slug]).removesuffix(" Blueprint"), got)
+            frame = "".join(fixed)
+            frame = frame[:-len("prime")] if frame.endswith("prime") and len(fixed) > 1 else frame
+            exact = "".join(map(_fold, words)).removesuffix("prime") == frame or len(frame) > 5
+            return (book.frames[frame], book.frame_relics[frame]) if frame in book.frames and exact else None
+        return [what for _, _, what in _find_names(part, find)]
+
+    wanted, unwanted = holding(keep), set().union(*(r for _, r in holding(drop)))
+    m = _DEAL_RE.search(prose)                           # (keys stay the same however many names were made out)
+    deal = f"6 for {m[1]}p" if m else ""
+    if wanted:
+        names = list(dict.fromkeys(n for n, _ in wanted))
+        relics = set().union(*(r for _, r in wanted)) - unwanted
+        key, label = "relics with", "Relics with " + ", ".join(names[:3]) + (f" +{len(names) - 3}" if len(names) > 3 else "")
+    elif re.search(r"(?<![a-z])(?:any|all|random|vaulted)(?![a-z])|(?<![a-z])(?:lith|meso|neo|axi)\s+relics(?![a-z])",
+                   prose, re.I):                          # 'any relic', 'Neo relics 5p per stack'
+        eras = [e for e in ("Lith", "Meso", "Neo", "Axi") if re.search(rf"(?<![a-z]){e}(?![a-z])", keep, re.I)]
+        vaulted = re.search(r"(?<![a-z])vaulted(?![a-z])", prose, re.I)
+        relics = {r for r in book.relics if (not eras or r.split()[0] in eras) and r not in unwanted
+                  and (not vaulted or r.lower() in book.vaulted)}
+        key, label = "any relics", " ".join(filter(None, ["Any", "vaulted" if vaulted else "", "/".join(eras), "relics"]))
+    else:
+        return out
+    mine = sorted(((book.relics[r], r) for r in relics if book.relics.get(r)), key=lambda x: (-x[0], x[1]))
+    if mine:
+        out.append({"kind": "any", "key": key, "name": label, "slug": None, "have": sum(n for n, _ in mine),
+                    "deal": deal, "detail": ", ".join(f"{r} x{n}" for n, r in mine[:10])
+                    + (f" +{len(mine) - 10} more" if len(mine) > 10 else "")})
+    return out
+
+
+def same_buyer(a, b):
+    """Two reads of one name: a letter or two may differ."""
+    import difflib
+    a, b = _fold(a), _fold(b)
+    return a == b or difflib.SequenceMatcher(None, a, b).ratio() >= 0.8
+
+
+def _merge_wants(reads):
+    """What each pass made of one message -> one list: an item any pass saw, with the offer most of them saw.
+    Of a list ('Relics with ...') the read that made out the most."""
+    out = {}
+    for w in (w for wants in reads for w in wants):
+        out.setdefault(w["key"], []).append(w)
+    merged = []
+    for key, same in out.items():
+        more = "relics with" if key == "any relics" else f"primed_{key}"
+        if more in out and len(same) < len(reads) and not any({key, more} <= {w["key"] for w in r} for r in reads):
+            continue                                      # a pass lost the rest of 'any relics of [Khora]', '[Prinsed Flow]'
+        if key.endswith("_prime_set") and len(same) < len(reads) and any(
+                k.startswith(key[:-3]) and not any({k, key} <= {w["key"] for w in r} for r in reads) for k in out if k != key):
+            continue                                      # one read '[Hydroid Prime', the others '[Hydroid Prime Systems]'
+        offers = [w["offer"] for w in same if w["offer"] is not None]
+        best = next((w for w in same if w["rank"] is not None), max(same, key=lambda w: (w["have"], bool(w["deal"]))))
+        deal = best["deal"] or next((w["deal"] for w in same if w["deal"]), "")
+        merged.append({**best, "deal": deal, "offer": _likely(offers)})
+    return merged
+
+
+def _likely(offers):
+    """The offer most reads agree on. In doubt the bigger one ('1 40' was read as 40), but not over 1000 (']225' as 1225)."""
+    return max(offers, key=lambda n: (offers.count(n), n < 1000, n)) if offers else None
+
+
+def buyers_in_chat(lines, book):
+    """OCR'd chat lines (every pass) -> [{"time", "who", "text", + what buyer_wants gives}]: each buyer and item
+    once, the newest post."""
+    passes = {}
+    for x in lines:
+        passes.setdefault(0 if isinstance(x, str) else x.get("pass", 0), []).append(x)
+    return _buyers(chat_buy_messages([_chat_rows(passes[n]) for n in sorted(passes)]), book, same_buyer)
+
+
+def _buyers(messages, book, same):
+    """messages: [(time, who, [its text as each pass read it])]. same(a, b): is that one buyer?"""
+    out = []
+    for when, who, texts in messages:
+        reads = [book.wants(t) for t in texts]
+        for w in _merge_wants(reads):
+            old = next((o for o in out if o["key"] == w["key"] and same(o["who"], who)), None)
+            if old:
+                out.remove(old)                           # posted twice on one screen: the lower one is newer
+            text = texts[next(n for n, r in enumerate(reads) if any(x["key"] == w["key"] for x in r))]
+            out.append({"time": when, "who": who, "text": text, **w})
+    return out
+
+
+def read_buyers(reader, area, book):
+    """
+    One look at trade chat: (its lines, [] when no chat was seen; buyers_in_chat, things you don't have included, or None:
+    couldn't tell). By the shapes of the game's letters; Windows' reader is for chat of another size, which that can't read.
+    """
+    if hasattr(reader, "read_chat"):
+        messages = messages_in_chat(reader.read_chat(*area))
+        if messages:
+            reader.exact, reader.blind = True, 0
+            return ([f"[{when}] {who}: {text}" for when, who, text in messages],
+                    _buyers([(when, who, [text]) for when, who, text in messages], book, str.__eq__))
+        if getattr(reader, "exact", False):               # another chat tab, or something in front of it
+            reader.blind += 1
+            if reader.blind < CHAT_BLIND or reader.blind % 10:
+                return [], []
+    h = getattr(reader, "chat_h", None)                   # enlarged for the size of the chat's text
+    lines = reader.read(*area, passes=_scaled(CHAT_PASSES, TEXT_H / h) if h else CHAT_PASSES)
+    hs = sorted(w[4] for x in lines if not isinstance(x, str) and not x.get("pass")
+                for w in x.get("words") or [] if len(w) == 5 and w[4] and len(str(w[0])) >= 4)
+    reader.chat_h = hs[len(hs) // 2] if hs else h
+    found = buyers_in_chat(lines, book)
+    if found:
+        reader.exact = False                              # names can be a letter off from here on
+    return lines, found
+
+
+WHISPER_TEXT = "Hi! WTS {items}"
+
+
+def round_price(price, step):
+    """To the nearest 5 or 10 plat (halves up, never down to 0); step 0: as it is."""
+    return price if not price or not step else max(step, int(price / step + 0.5) * step)
+
+
+def _whisper_item(want, price=None, prices=True):
+    """'[Primed Flow] R10 60p': what you're selling, at the buyer's price or yours."""
+    name = want["name"]
+    if want["kind"] == "item":
+        name, _, rank = name.partition(" R") if want.get("rank") is not None else (name, "", "")
+        name = game_link(name[:-len(" Set")] if name.endswith(" Set") else name) + (f" R{rank}" if rank else "")
+    elif want["kind"] == "relic":
+        name = f"[{name}]"
+    if not prices:
+        return name
+    if not want.get("offer") and want.get("deal"):        # '6 for 30p', but its share of '55p for 2' different things
+        if "p for " not in want["deal"]:
+            return f"{name} {want['deal']}"
+        price = deal_each(want["deal"])
+    price = want.get("offer") or price
+    return name + (f" {int(round(price))}p" if price else "")
+
+
+def whisper_to(who):
+    """'/w Syruplite', or "/w 'Some Player'": the game needs quotes around a name with a space in it."""
+    return f"/w '{who}'" if " " in who else f"/w {who}"
+
+
+def whisper_line(who, wants, price=None, text="", prices=True):
+    """
+    What to paste in game to answer a buyer: '/w Syruplite Hi! WTS [Kullervo Prime Neuroptics] 30p'.
+    wants: one of buyer_wants, or a list of (one, your price) - as many as fit in a chat message.
+    text: your own message, {items} is where they go (at the end without it). prices=False: only what you have.
+    """
+    wants = wants if isinstance(wants, list) else [(wants, price)]
+    items = [_whisper_item(w, p, prices) for w, p in wants if w["kind"] != "any"]
+    text = " ".join((text or "").split()) or WHISPER_TEXT
+    if not items:                                         # 'Relics with Limbo Prime Chassis': say it's about those
+        name = wants[0][0]["name"].removesuffix(" (any)")
+        return f"{whisper_to(who)} Hi! Still buying {name[:1].lower() + name[1:]}?"
+    text = text if "{items}" in text else text + " {items}"
+    line = lambda what: f"{whisper_to(who)} " + text.replace("{items}", what)
+    what = items[0]
+    for x in items[1:]:
+        if chat_length(line(f"{what}, {x}")) > CHAT_MAX_LEN:
+            break
+        what += f", {x}"
+    return line(what)
 
 
 # ---------- AlecaFrame's saved inventory (lastData.dat) ----------
@@ -2571,6 +4926,17 @@ def _lzma_alone(b):
     return d.decompress(b[13:], max_length=-1 if size == 2 ** 64 - 1 else size)   # all ones: size not stored
 
 
+def _de_index():
+    return _lzma_alone(http_bytes(DE_EXPORT_INDEX)).decode("utf-8")
+
+
+def _de_export(kind, index=None):
+    """One of DE's Public Export files ('ExportRelicArcane', 'ExportWeapons', ...), English, as a dict."""
+    index = index or _de_index()
+    name = next(l.strip() for l in index.splitlines() if l.startswith(kind + "_en.json"))
+    return json.loads(http_bytes(DE_EXPORT_FILE.format(name=name), timeout=60).decode("utf-8", "replace"), strict=False)
+
+
 def de_relic_names(max_age=DAY):
     """{game path (with refinement): 'Axi K14'} from DE's Public Export - names relics warframe.market doesn't
     list yet (a new prime's). Saved for a day; a stale copy (or {}) if it can't be had. Never raises."""
@@ -2578,10 +4944,7 @@ def de_relic_names(max_age=DAY):
     if saved.get("names") and time.time() - saved.get("ts", 0) < max_age:
         return saved["names"]
     try:
-        index = _lzma_alone(http_bytes(DE_EXPORT_INDEX)).decode("utf-8")
-        name = next(l.strip() for l in index.splitlines() if l.startswith("ExportRelicArcane_en.json"))
-        data = json.loads(http_bytes(DE_EXPORT_FILE.format(name=name), timeout=60).decode("utf-8", "replace"),
-                          strict=False)
+        data = _de_export("ExportRelicArcane")
         names = {r["uniqueName"]: re.sub(r"\s+Relic$", "", r["name"]).strip()
                  for r in data.get("ExportRelicArcane") or []
                  if "/Projections/" in r.get("uniqueName", "") and r.get("name")}
@@ -2649,12 +5012,337 @@ def import_aleca_dat(catalogue, path=None, last_mtime=None):
     parts = aleca_dat_parts(inv, catalogue)
     plat = inv.get("PremiumCredits")
     _write_json(MY_PARTS_FILE, {"ts": mtime, "parts": parts, "plat": plat})
+    try:                                          # Sets, Mods, Arcanes, Rivens, Misc
+        info = de_item_info()
+        save_my_items(inventory_items(inv, catalogue, info), mtime, inventory_rivens(inv, info))
+    except Exception:  # noqa: BLE001 - the relic list still counts
+        logger.exception("inventory items not saved")
     return {"mtime": mtime, "totals": totals, "detail": detail, "parts": parts, "plat": plat, "unknown": unknown}
 
 
 def my_parts():
     """{prime part name: how many you have}, from the last lastData.dat read ({} if never)."""
     return _read_json(MY_PARTS_FILE, {}).get("parts") or {}
+
+
+# ---------- Sets, Mods, Arcanes, Rivens, Misc: everything tradable you have (from lastData.dat) ----------
+
+ITEM_TABS = ["Mods", "Arcanes", "Sets", "Misc"]
+MY_ITEMS_FILE = os.path.join(HERE, "reliquary_my_items.json")   # those lists, from lastData.dat
+DE_ITEMS_FILE = os.path.join(HERE, "reliquary_de_items.json")   # max ranks + parts per set, from DE's export
+BUILT = ("Suits", "LongGuns", "Pistols", "Melee", "Sentinels", "SentinelWeapons", "SpaceSuits", "SpaceGuns",
+         "SpaceMelee", "KubrowPets", "MoaPets", "MechSuits", "OperatorAmps", "Hoverboards")   # built gear
+_OID = re.compile(r"^[0-9a-f]{24}$")
+
+
+def de_item_info(max_age=DAY):
+    """{"caps": {item path: max rank, where it isn't 30}, "qty": {built path: {part path: how many it takes}},
+    "weapons": {path: [name, riven disposition]}, "rivens": {riven type: {stat tag: base value}}} from DE's Public
+    Export, saved for a day (stale copy, or empty, if it can't be had). Never raises."""
+    saved = _read_json(DE_ITEMS_FILE, {})
+    if saved.get("caps") is not None and "rivens" in saved and time.time() - saved.get("ts", 0) < max_age:
+        return saved
+    try:
+        caps, weapons, index = {}, {}, _de_index()
+        for kind in ("ExportWeapons", "ExportWarframes", "ExportSentinels"):
+            for w in _de_export(kind, index).get(kind) or []:
+                if w.get("maxLevelCap") and w["maxLevelCap"] != 30:
+                    caps[w["uniqueName"]] = w["maxLevelCap"]
+                if w.get("omegaAttenuation") and w.get("name"):
+                    weapons[w["uniqueName"]] = [re.sub(r"<[^>]*>\s*", "", w["name"]).strip(), w["omegaAttenuation"]]
+        qty = {}
+        for r in _de_export("ExportRecipes", index).get("ExportRecipes") or []:
+            need = {}
+            for ing in r.get("ingredients") or []:
+                need[ing.get("ItemType")] = need.get(ing.get("ItemType"), 0) + int(ing.get("ItemCount") or 1)
+            many = {k: n for k, n in need.items() if n > 1 and k}
+            if many and r.get("resultType"):
+                qty[r["resultType"]] = many
+        rivens = {}
+        for u in _de_export("ExportUpgrades", index).get("ExportUpgrades") or []:
+            if u.get("uniqueName") in _UNVEILED_TYPES:
+                rivens[_UNVEILED_TYPES[u["uniqueName"]]] = {
+                    e["tag"]: abs(e["upgradeValues"][0]["value"]) for e in u.get("upgradeEntries") or [] if e.get("upgradeValues")}
+        info = {"ts": time.time(), "caps": caps, "qty": qty, "weapons": weapons, "rivens": rivens}
+        _write_json(DE_ITEMS_FILE, info)
+        return info
+    except Exception as e:  # noqa: BLE001 - without it: everything maxes at 30, every set takes one of each part
+        logger.info("DE item info unavailable: %s", e)
+    if saved.get("caps") is not None:
+        return saved
+    empty = {"ts": time.time() - max_age + 3600, "caps": {}, "qty": {}, "weapons": {}, "rivens": {}}     # try again in an hour, not every read
+    _write_json(DE_ITEMS_FILE, empty)
+    return empty
+
+
+def mastery_xp(path, cap=30):
+    """Affinity to max an item: frames, companions, archwings, necramechs 1000 x rank^2; weapons 500 x rank^2."""
+    frame = any(s in path for s in ("/Powersuits/", "/SentinelPowersuits/", "/Kubrow", "/Pets/", "/Moa"))
+    return (1000 if frame else 500) * cap * cap
+
+
+def all_set_parts(catalogue):
+    """{set slug: [part items]} for every set, prime or not: a part ('Aeolak Barrel Blueprint') goes to the set
+    whose name it starts with - the longest, so 'Glaive Prime Blade' is Glaive Prime's, not Glaive's."""
+    sets = sorted(((name_of(i)[:-len(" Set")] + " ", i["slug"]) for i in catalogue if _is_set(i, False)
+                   and name_of(i).endswith(" Set")), key=lambda b: -len(b[0]))
+    out = {slug: [] for _, slug in sets}
+    for it in catalogue:
+        tags = set(it.get("tags") or [])
+        if _is_set(it, False) or tags & {"mod", "relic", "arcane_enhancement"} or not tags & {"component", "blueprint"}:
+            continue
+        nm = name_of(it)
+        hit = next((slug for base, slug in sets if nm.startswith(base)), None)
+        if hit:
+            out[hit].append(it)
+    return out
+
+
+def _tab_of(item):
+    tags = set(item.get("tags") or [])
+    if "mod" in tags:
+        return "Mods"
+    if "arcane_enhancement" in tags:
+        return "Arcanes"
+    if _is_set(item, False):
+        return "Sets"
+    return "Misc"
+
+
+def _equipped_mods(inv):
+    """Ids of the mod copies sitting in a build."""
+    equipped = set()
+    for coll in BUILT + ("Scoops", "DataKnives", "OperatorLoadOuts", "AdultOperatorLoadOuts"):
+        for g in inv.get(coll) or []:
+            for cfg in (g.get("Configs") or []) if isinstance(g, dict) else []:
+                for u in (cfg.get("Upgrades") or []) if isinstance(cfg, dict) else []:
+                    if isinstance(u, str) and _OID.match(u):
+                        equipped.add(u)
+    return equipped
+
+
+def _fingerprint(u):
+    """What the game keeps about one mod copy (rank, a riven's stats...) as a dict."""
+    try:
+        fp = json.loads(u.get("UpgradeFingerprint") or "{}")
+    except (ValueError, TypeError):
+        fp = {}
+    return fp if isinstance(fp, dict) else {}
+
+
+def inventory_items(inv, catalogue, info=None):
+    """
+    What you have that warframe.market trades, from a lastData.dat inventory:
+    {slug: {"slug", "name", "tab" (ITEM_TABS), "have", "ranks" {rank: copies}, "equipped" (mod copies in a
+    build), "built", "mastered" (True / False / None), "prime", "vaulted", "ducats", "max_rank", "item"}}.
+    Sets are added for every set you have a part of or have built, with "parts": [{"slug", "name", "need",
+    "have"}] and "complete" (full sets your parts make). Relics are left out (they have their own list).
+    """
+    info = info or {"caps": {}, "qty": {}}
+    by_ref = {i.get("gameRef"): i for i in catalogue if i.get("gameRef")}
+    by_slug = {i["slug"]: i for i in catalogue}
+    out = {}
+
+    def row(it):
+        r = out.get(it["slug"])
+        if r is None:
+            tags = set(it.get("tags") or [])
+            r = out[it["slug"]] = {"slug": it["slug"], "name": name_of(it), "tab": _tab_of(it), "have": 0,
+                                   "ranks": {}, "equipped": 0, "built": 0, "mastered": None,
+                                   "prime": "prime" in tags, "vaulted": it.get("vaulted"), "ducats": it.get("ducats"),
+                                   "max_rank": it.get("maxRank"), "item": it}
+        return r
+
+    equipped = _equipped_mods(inv)
+    for u in inv.get("Upgrades") or []:                 # ranked mods / arcanes: one entry per copy
+        it = by_ref.get(u.get("ItemType"))
+        fp = _fingerprint(u)
+        if not it or "relic" in (it.get("tags") or []) or fp.get("compat"):     # compat: a riven's weapon, so unveiled
+            continue
+        try:
+            lvl = int(fp.get("lvl") or 0)
+        except (ValueError, TypeError):
+            lvl = 0
+        r = row(it)
+        r["have"] += 1
+        r["ranks"][lvl] = r["ranks"].get(lvl, 0) + 1
+        if (u.get("ItemId") or {}).get("$oid") in equipped:
+            r["equipped"] += 1
+    for coll in ("RawUpgrades", "MiscItems", "Recipes", "FusionTreasures"):   # unranked stacks
+        for m in inv.get(coll) or []:
+            it = by_ref.get(m.get("ItemType")) or by_slug.get(VEILED_RIVENS.get(m.get("ItemType")))
+            n = int(m.get("ItemCount") or 0)
+            if not it or n <= 0 or "relic" in (it.get("tags") or []):
+                continue
+            r = row(it)
+            r["have"] += n
+            r["ranks"][0] = r["ranks"].get(0, 0) + n
+    xp = {x.get("ItemType"): x.get("XP") or 0 for x in inv.get("XPInfo") or []}
+    for coll in BUILT:                                  # built gear: counts toward its set
+        for g in inv.get(coll) or []:
+            it = by_ref.get(g.get("ItemType")) if isinstance(g, dict) else None
+            if it:
+                row(it)["built"] += 1
+    for slug, parts in all_set_parts(catalogue).items():
+        st = by_slug[slug]
+        r = out.get(slug)
+        have = {p["slug"]: (out.get(p["slug"]) or {}).get("have", 0) for p in parts}
+        if r is None and not any(have.values()) and st.get("gameRef") not in xp:     # (levelled once: mastery)
+            continue
+        r = r or row(st)
+        need_of = (info.get("qty") or {}).get(st.get("gameRef"), {})
+        r["parts"] = [{"slug": p["slug"], "name": name_of(p), "need": need_of.get(p.get("gameRef"), 1),
+                       "have": have[p["slug"]]} for p in sorted(parts, key=name_of)]
+        r["complete"] = min((p["have"] // p["need"] for p in r["parts"]), default=0)
+        r["have"] = r["complete"] + r["built"]                     # sets you could trade or have built
+        r["owned"] = bool(r["built"] or any(have.values()))
+    for r in out.values():
+        ref = r["item"].get("gameRef")
+        if r["tab"] == "Sets" and ref in xp:
+            r["mastered"] = xp[ref] >= mastery_xp(ref, (info.get("caps") or {}).get(ref, 30))
+        elif r["tab"] == "Sets":
+            r["mastered"] = False
+    return out
+
+
+def inv_vaulted(catalogue, relic_data):
+    """{slug: True / False / RESURGENCE} for prime parts and sets, worked out from their relics the way Prime
+    Parts does (warframe.market's own flag only when no relic is known)."""
+    index = build_relic_index(relic_data, catalogue)
+    out = {}
+    for it in catalogue:
+        if is_prime_part(it, False):
+            out[it["slug"]] = part_vaulted(index.get(norm(name_of(it)), []), it)
+    for slug, parts in set_parts(catalogue).items():
+        known = [out.get(p["slug"]) for p in parts if out.get(p["slug"]) is not None]
+        if known:
+            out[slug] = False if False in known else (RESURGENCE if RESURGENCE in known else True)
+    return out
+
+
+def save_my_items(items, ts, rivens=()):
+    keep = ("have", "ranks", "equipped", "built", "mastered", "complete", "parts", "owned")
+    _write_json(MY_ITEMS_FILE, {"ts": ts, "rivens": list(rivens),
+                                "items": {slug: {k: r[k] for k in keep if k in r} for slug, r in items.items()}})
+
+
+def load_my_items(catalogue):
+    """The saved Inventory list joined back to the item list -> ({slug: row as inventory_items gives}, when)."""
+    saved = _read_json(MY_ITEMS_FILE, {})
+    by_slug = {i["slug"]: i for i in catalogue}
+    out = {}
+    for slug, r in (saved.get("items") or {}).items():
+        it = by_slug.get(slug)
+        if not it:
+            continue
+        tags = set(it.get("tags") or [])
+        row = {"slug": slug, "name": name_of(it), "tab": _tab_of(it), "have": 0, "ranks": {}, "equipped": 0,
+               "built": 0, "mastered": None, "prime": "prime" in tags, "vaulted": it.get("vaulted"),
+               "ducats": it.get("ducats"), "max_rank": it.get("maxRank"), "item": it}
+        row.update(r)
+        row["ranks"] = {int(k): n for k, n in (r.get("ranks") or {}).items()}     # JSON keys are strings
+        out[slug] = row
+    return out, saved.get("ts")
+
+
+def item_price(entry, rank=None):
+    """A saved Steady price: unranked, or the maxed one (rank='max'); None if not known."""
+    if not entry:
+        return None
+    if rank == "max":
+        return (entry.get("max") or {}).get("steady")
+    return entry.get("steady")
+
+
+def _sellable(copies, price, weekly):
+    """Plat for `copies` at `price`, counting at most what sold in the last week (the rest won't move soon)."""
+    if price is None:
+        return None
+    return round(min(copies, weekly or 0) * price, 1)
+
+
+def item_values(r, cache, listed=()):
+    """
+    The numbers a row shows, from saved prices: R0 / max price, worth of your copies and of the spares (both
+    count at most a week's sales: 300 Serrations at 2p aren't 600p), set vs parts, plat per ducat, listed.
+    """
+    e = cache.get(r["slug"]) or {}
+    price, top = item_price(e), item_price(e, "max")
+    week, top_week = e.get("n_steady"), (e.get("max") or {}).get("n_steady")
+    if r["tab"] == "Sets":
+        keep = 0 if r["built"] or r["mastered"] else 1
+        spare = max(0, r.get("complete", 0) - keep)
+        parts_total = missing = 0.0
+        unknown = False
+        for p in r.get("parts") or []:
+            pp = item_price(cache.get(p["slug"]))
+            if pp is None:
+                unknown = True
+                continue
+            parts_total += pp * p["need"]
+            missing += pp * max(0, p["need"] - p["have"])
+        v = {"price": price, "max": None, "spare": spare, "worth": _sellable(r.get("complete", 0), price, week),
+             "spare_worth": _sellable(spare, price, week),
+             "parts_total": None if unknown else round(parts_total, 1),
+             "missing": None if unknown or not r.get("parts") else round(missing, 1)}
+        if price is not None and not unknown and parts_total:
+            v["sell_as"] = "set" if price >= parts_total else "parts"
+    else:
+        maxed = r.get("max_rank")
+        n_top = sum(n for rk, n in r["ranks"].items() if maxed and rk >= maxed)
+        n_low = r["have"] - n_top
+        keep = max(1, r["equipped"]) if r["tab"] in ("Mods", "Arcanes") else 1
+        spare = max(0, r["have"] - keep)
+        keep_top = min(keep, n_top)                     # keep the maxed ones first
+        spare_top, spare_low = n_top - keep_top, n_low - (keep - keep_top)
+        both = lambda a, b: None if a is None and b is None else round((a or 0) + (b or 0), 1)
+        v = {"price": price, "max": top, "spare": spare, "spare_top": spare_top,
+             "worth": both(_sellable(n_low, price, week), _sellable(n_top, top, top_week) if n_top else None),
+             "spare_worth": both(_sellable(max(0, spare_low), price, week),
+                                 _sellable(spare_top, top, top_week) if spare_top else None)}
+    v["ppd"] = round(price / r["ducats"], 2) if price and r.get("ducats") else None
+    v["listed"] = r["slug"] in set(listed)
+    v["sold"] = week
+    v["variants"] = e.get("variants")
+    v["best"] = max((x for x in (price, v.get("max")) if x is not None), default=None)
+    return v
+
+
+def _needs_split(item):
+    return bool(item.get("maxRank") or item.get("subtypes") or item.get("maxAmberStars"))
+
+
+def items_to_price(rows, cache, catalogue, now=None):
+    """Catalogue items among `rows` (and their set parts) whose saved price is missing or a day old - or, for
+    something with ranks / sizes / stars, saved before those were priced apart."""
+    now = now or time.time()
+    by_slug = {i["slug"]: i for i in catalogue}
+    out, seen = [], set()
+    for r in rows:
+        for slug in [r["slug"]] + [p["slug"] for p in r.get("parts") or []]:
+            it, e = by_slug.get(slug), cache.get(slug)
+            if not it or slug in seen:
+                continue
+            if not e or entry_ts(e, "steady") is None or not steady_fresh(e, now) or (_needs_split(it) and not e.get("split")):
+                seen.add(slug)
+                out.append(it)
+    return out
+
+
+def rank_text(ranks, max_rank=None):
+    """{0: 2, 10: 1} -> '2× R0, 1× R10' ('R10' alone for one maxed copy); '' for things without ranks."""
+    if not max_rank:
+        return ""
+    return ", ".join(f"{n}× R{rk}" if n > 1 else f"R{rk}" for rk, n in sorted(ranks.items()))
+
+
+def wts_line(r, v):
+    """'[Primed Continuity] R10 46p' / '[Ash Prime] 85p' / '[Ayatan Anasa Sculpture]' - for WTS messages:
+    the spare copies' rank and price."""
+    link = chat_link(r["item"], "Prime sets" if r["tab"] == "Sets" else "")
+    maxed = bool(v.get("spare_top")) and v.get("max") is not None              # a maxed copy you don't use
+    price = v["max"] if maxed else v.get("price")
+    return link + (f" R{r['max_rank']}" if maxed else "") + (f" {int(round(price))}p" if price else "")
 
 
 # ---------- your rivens for sale (warframe.market auctions) ----------
@@ -2703,7 +5391,7 @@ def parse_rivens(reply, weapon_names):
         name = riven_name(weapon, it.get("name"))
         price = a.get("buyout_price") if a.get("buyout_price") is not None else a.get("starting_price")
         out.append({"name": name, "link": f"[{name}]", "price": price, "weapon": weapon,
-                    "type": info.get("type") or ""})
+                    "type": info.get("type") or "", "mr": it.get("mastery_level")})
     return sort_rivens(out)
 
 
@@ -2719,7 +5407,7 @@ def fetch_my_rivens(user, platform):
                       {"Platform": platform, "Language": "en"})
     if reply is None:
         raise RuntimeError(f"Couldn't read rivens for '{user}' from warframe.market - check the name in "
-                           "⚙ Settings (it's your warframe.market name, e.g. as in your profile link)")
+                           "Settings (it's your warframe.market name, e.g. as in your profile link)")
     weapons = get("/riven/weapons", platform) or {}
     # riven weapons: slug -> display name and riven type ('rifle', 'melee', 'kitgun'...)
     names = {w["slug"]: {"name": name_of(w), "type": (w.get("rivenType") or "").replace("_", " ").title()}
@@ -2761,7 +5449,7 @@ def wfm_user_slug(user, platform):
         if owner_id:
             slug = ((get(f"/userId/{owner_id}", platform) or {}).get("data") or {}).get("slug")
     if not slug:
-        raise RuntimeError(f"Couldn't find '{text}' on warframe.market - in ⚙ Settings, paste your warframe.market "
+        raise RuntimeError(f"Couldn't find '{text}' on warframe.market - in Settings, paste your warframe.market "
                            "profile link instead of the name")
     save_settings(wfm_slugs={**known, text: slug})
     return slug
@@ -2833,6 +5521,439 @@ def load_my_listings():
 
 def load_my_rivens():
     return _read_json(RIVENS_FILE, {})
+
+
+# ---------- your unveiled rivens (from lastData.dat) ----------
+# The file has each riven's weapon, rank, rerolls and stats. A stat is a tag and a roll from 0 to 2^30 - 1; the
+# number the game shows is its base x 90 (at R8) x the weapon's disposition x a factor for how many stats
+# there are x 0.9 to 1.1 for the roll. Checked against 100 listings each of 74 weapons on warframe.market
+# (2026-12-22). Bases come from DE's export when it's there, since DE changes them (slash was 0.0133). Names go by the highest rolls first, which is how warframe.market has them.
+
+_RIVEN_MODS = "/Lotus/Upgrades/Mods/Randomized/"
+VEILED_RIVENS = {f"{_RIVEN_MODS}Raw{k}RandomMod": f"{t}_riven_mod_veiled" for k, t in (
+    ("Rifle", "rifle"), ("Shotgun", "shotgun"), ("Pistol", "pistol"), ("Melee", "melee"), ("Archgun", "archgun"),
+    ("ModularPistol", "kitgun"), ("ModularMelee", "zaw"))}
+_UNVEILED_TYPES = {f"{_RIVEN_MODS}{k}RandomModRare": t for k, t in (
+    ("LotusRifle", "Rifle"), ("LotusShotgun", "Shotgun"), ("LotusPistol", "Pistol"), ("PlayerMeleeWeapon", "Melee"),
+    ("LotusArchgun", "Archgun"), ("LotusModularPistol", "Kitgun"), ("LotusModularMelee", "Zaw"))}
+RIVEN_MAX_RANK = 8
+_RIVEN_ROLL = 0x3FFFFFFF
+_RIVEN_FACTOR = {(2, 0): (0.99, 0), (2, 1): (1.2375, -0.495), (3, 0): (0.75, 0), (3, 1): (0.9375, -0.75)}
+# how far a roll is from the middle, in % of the stat (-10 to +10): F to S in even steps, as riven graders do it
+_RIVEN_GRADES = ((9.5, "S"), (7.5, "A+"), (5.5, "A"), (3.5, "A-"), (1.5, "B+"), (-1.5, "B"), (-3.5, "B-"), (-5.5, "C+"),
+                 (-7.5, "C"), (-9.5, "C-"))
+# weapons a riven can be for that DE's export leaves out
+_RIVEN_WEAPONS = {"/Lotus/Weapons/Tenno/Bayonet/TnBayonetMeleeWeapon": ("Vinquibus (Melee)", 1.2)}
+_POLARITY = {"AP_ATTACK": "Madurai", "AP_DEFENSE": "Vazarin", "AP_TACTIC": "Naramon"}
+# tag: (name at the front, name at the end, stat, base). base: one number, or per riven type (Kitgun counts as
+# Pistol, Zaw as Melee). '%' in front of a stat: percent; 'x': a damage multiplier; else a plain number.
+_RIVEN_STATS = {
+    "WeaponDamageAmountMod": ("visi", "ata", "% Damage", {"Rifle": 0.018333, "Shotgun": 0.0183, "Pistol": 0.0244, "Archgun": 0.0111}),
+    "WeaponMeleeDamageMod": ("visi", "ata", "% Damage", 0.0183),
+    "WeaponFireIterationsMod": ("sati", "can", "% Multishot", {"Rifle": 0.01, "Shotgun": 0.0133, "Pistol": 0.0133, "Archgun": 0.0067}),
+    "WeaponCritChanceMod": ("crita", "cron", "% Crit Chance", {"Rifle": 0.016666, "Shotgun": 0.01, "Pistol": 0.016666, "Melee": 0.02, "Archgun": 0.0111}),
+    "WeaponCritDamageMod": ("acri", "tis", "% Crit Damage", {"Rifle": 0.013333, "Shotgun": 0.01, "Pistol": 0.01, "Melee": 0.01, "Archgun": 0.0089}),
+    "WeaponStunChanceMod": ("hexa", "dex", "% Status Chance", {"Rifle": 0.01, "Shotgun": 0.01, "Pistol": 0.01, "Melee": 0.01, "Archgun": 0.0067}),
+    "WeaponProcTimeMod": ("deci", "des", "% Status Duration", 0.01111),
+    "WeaponStatusDamage": ("plaga", "mna", "% Status Damage", 0.01),
+    "WeaponFireRateMod": ("croni", "dra", "% Fire Rate", {"Rifle": 0.00667, "Shotgun": 0.01, "Pistol": 0.0083, "Melee": 0.0061, "Archgun": 0.00667}),
+    "WeaponReloadSpeedMod": ("feva", "tak", "% Reload Speed", {"Rifle": 0.005555, "Shotgun": 0.005555, "Pistol": 0.005555, "Archgun": 0.0111}),
+    "WeaponClipMaxMod": ("arma", "tin", "% Magazine", {"Rifle": 0.005555, "Shotgun": 0.005555, "Pistol": 0.005555, "Archgun": 0.0067}),
+    "WeaponAmmoMaxMod": ("ampi", "bin", "% Ammo Max", {"Rifle": 0.00555, "Shotgun": 0.01, "Pistol": 0.01, "Archgun": 0.0111}),
+    "WeaponProjectileSpeedMod": ("conci", "nak", "% Projectile Speed", 0.01),
+    "WeaponPunctureDepthMod": ("lexi", "nok", " Punch Through", 0.03),
+    "WeaponRecoilReductionMod": ("zeti", "mag", "% Recoil", -0.01),
+    "WeaponZoomFovMod": ("hera", "lis", "% Zoom", {"Rifle": 0.006666, "Shotgun": 0.004666, "Pistol": 0.0089, "Archgun": 0.006666}),
+    "WeaponWeakpointDamage": ("eni", "vo", "% Weak Point Damage", 0.025),
+    "WeaponWeakpointCriticalChance": ("exiti", "eus", "% Weak Point Crit Chance", 0.0275),
+    "WeaponAmmoEfficiency": ("parci", "pia", "% Ammo Efficiency", 0.005),
+    "WeaponMagazineReloadHolstered": ("parci", "pia", "% Holstered Reload/s", 0.01),
+    "WeaponImpactDamageMod": ("magna", "ton", "% Impact", 0.02),
+    "WeaponArmorPiercingDamageMod": ("insi", "cak", "% Puncture", 0.02),
+    "WeaponSlashDamageMod": ("sci", "sus", "% Slash", 0.02),
+    **{f"Weapon{tag}DamageMod": (pre, suf, f"% {stat}", {"Rifle": 0.01, "Shotgun": 0.01, "Pistol": 0.01, "Melee": 0.01, "Archgun": arch})
+       for tag, pre, suf, stat, arch in (
+           ("Fire", "igni", "pha", "Heat", 0.0133), ("Freeze", "geli", "do", "Cold", 0.0133),
+           ("Electricity", "vexi", "tio", "Electricity", 0.0133), ("Toxin", "toxi", "tox", "Toxin", 0.0133),
+           ("Gas", "cali", "fel", "Gas", 0.01), ("Corrosive", "cori", "or", "Corrosive", 0.01),
+           ("Viral", "cari", "sco", "Viral", 0.01), ("Radiation", "radi", "lo", "Radiation", 0.01),
+           ("Blast", "fraga", "tus", "Blast", 0.01), ("Magnetic", "magni", "bra", "Magnetic", 0.01))},
+    **{f"Weapon{melee}FactionDamage{who}": (pre, suf, f"x {who}", 0.005)
+       for melee in ("", "Melee") for who, pre, suf in (
+           ("Corpus", "manti", "tron"), ("Grineer", "argi", "con"), ("Infested", "pura", "ada"),
+           ("Orokin", "effi", "tas"), ("Techrot", "muti", "gia"), ("Scaldra", "exsi", "llo"))},
+    "WeaponMeleeRangeIncMod": ("locti", "tor", " Range", 0.02158),
+    "ComboDurationMod": ("tempi", "nem", "s Combo Duration", 0.09),
+    "SlideAttackCritChanceMod": ("pleci", "nent", "% Slide Crit Chance", 0.013334),
+    "WeaponMeleeFinisherDamageMod": ("exi", "cta", "% Finisher Damage", 0.0133),
+    "WeaponMeleeComboEfficiencyMod": ("forti", "us", "% Heavy Attack Efficiency", 0.00816),
+    "WeaponMeleeComboInitialBonusMod": ("para", "um", " Initial Combo", 0.27224),
+    "WeaponMeleeComboPointsOnHitMod": ("", "", "% Chance to Gain Combo", 0.01165),
+    "WeaponMeleeComboBonusOnHitMod": ("laci", "nus", "% Extra Combo Chance", 0.00653),
+    "WeaponMeleeHeavyAttackDamageMod": ("laci", "nus", "% Heavy Attack Damage", 0.0133),
+    "WeaponMeleeHeavyAttackChargeMod": ("laci", "nus", "% Heavy Wind Up Speed", 0.0133),
+    "WeaponMeleeParryAngleMod": ("laci", "nus", " Parry Angle", 0.009),
+    "WeaponMeleeSlamDamageMod": ("laci", "nus", "% Slam Damage", 0.0133),
+}
+
+
+def _riven_suffix(buffs):
+    """The stat part of a riven's name: 'crita-acrican' (3 positives) / 'satitis' (2), highest roll first."""
+    parts = [_RIVEN_STATS[b["Tag"]][:2] for b in sorted(buffs, key=lambda b: -b["Value"]) if b.get("Tag") in _RIVEN_STATS]
+    if len(parts) != len(buffs) or not 2 <= len(parts) <= 3:
+        return ""
+    if len(parts) == 2:
+        return parts[0][0] + parts[1][1]
+    return f"{parts[0][0]}-{parts[1][0]}{parts[2][1]}"
+
+
+def riven_grade(roll, negative=False):
+    """'S' for the best a stat can roll, 'F' for the worst. A negative is better the smaller it is."""
+    off = 20 * (roll or 0) / _RIVEN_ROLL - 10
+    off = -off if negative else off
+    return next((g for least, g in _RIVEN_GRADES if off >= least), "F")
+
+
+def _riven_stat(stat, factor, kind, disposition, bases=None):
+    """{"stat": 'Crit Chance', "text": '+151.2% Crit Chance', "grade": 'A-'} at max rank ('x1.42 Grineer' for a faction) - the text
+    is just the name if the disposition isn't known."""
+    known, grade = _RIVEN_STATS.get(stat.get("Tag")), riven_grade(stat.get("Value"), factor < 0)
+    if not known:                                         # a stat newer than this list
+        name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", re.sub(r"^Weapon|Mod$", "", stat.get("Tag") or "?"))
+        return {"stat": name, "text": name, "grade": grade}
+    label, base = known[2:]
+    base = base if not isinstance(base, dict) else base.get({"Kitgun": "Pistol", "Zaw": "Melee"}.get(kind, kind))
+    if base and (bases or {}).get(stat["Tag"]):
+        base = math.copysign(bases[stat["Tag"]], base)
+    unit, _, name = label.partition(" ")
+    if name == "Fire Rate" and kind in ("Melee", "Zaw"):
+        name = "Attack Speed"
+    if not disposition or base is None:
+        return {"stat": name, "text": name, "grade": grade}
+    roll = 0.9 + 0.2 * (stat.get("Value") or 0) / _RIVEN_ROLL
+    x = base * 10 * (RIVEN_MAX_RANK + 1) * disposition * factor * roll
+    number = f"x{1 + x:.2f}" if unit == "x" else f"{x * 100 if unit == '%' else x:+.1f}{unit}"
+    return {"stat": name, "text": f"{number} {name}", "grade": grade}
+
+
+def _riven_weapon(path, weapons):
+    """(name, disposition or None) of the weapon a riven is for. Some paths are a shared base (Hek: QuadShotgunBase)."""
+    hit = weapons.get(path) or _RIVEN_WEAPONS.get(path) or weapons.get(re.sub(r"Base$", "", path))
+    return hit or (re.sub(r"(?<=[a-z])(?=[A-Z])", " ", path.rsplit("/", 1)[-1]), None)
+
+
+def inventory_rivens(inv, info=None):
+    """
+    Your unveiled rivens from a lastData.dat inventory: [{"id", "weapon", "name" ('Sobek Crita-acrican'), "link",
+    "path" (the weapon's), "type", "rank", "rolls", "mr", "polarity", "equipped" (in a build), "pos" / "neg" (its
+    stats at R8, as _riven_stat gives them)}].
+    """
+    weapons, equipped, out = (info or {}).get("weapons") or {}, _equipped_mods(inv), []
+    for u in inv.get("Upgrades") or []:
+        kind, fp = _UNVEILED_TYPES.get(u.get("ItemType")), _fingerprint(u)
+        if not kind or not fp.get("compat"):
+            continue
+        bases = ((info or {}).get("rivens") or {}).get(kind)
+        weapon, disposition = _riven_weapon(fp["compat"], weapons)
+        buffs, curses = fp.get("buffs") or [], fp.get("curses") or []
+        good, bad = _RIVEN_FACTOR.get((len(buffs), len(curses)), (0, 0))
+        disposition = disposition if good else None       # (a mix the game doesn't make: no numbers)
+        name = riven_name(weapon, _riven_suffix(buffs))
+        oid = (u.get("ItemId") or {}).get("$oid")
+        out.append({"id": oid, "weapon": weapon, "path": fp["compat"], "name": name, "link": f"[{name}]", "type": kind,
+                    "rank": fp.get("lvl") or 0, "rolls": fp.get("rerolls") or 0, "mr": fp.get("lvlReq"),
+                    "polarity": _POLARITY.get(fp.get("pol"), ""), "equipped": oid in equipped,
+                    "pos": [_riven_stat(b, good, kind, disposition, bases) for b in buffs],
+                    "neg": [_riven_stat(c, bad or -1, kind, disposition, bases) for c in curses]})
+    return out
+
+
+def rivens_you_have():
+    """Your unveiled rivens with what you list them at ("price", None if you don't) and the weapon's trash price
+    ("low", from fetch_riven_lows), dearest first. Without AlecaFrame's file only the ones you list are known:
+    rows as parse_rivens gives them."""
+    listed, lows = load_my_rivens().get("rivens") or [], load_riven_lows()
+    mine = [dict(r, price=None, low=lows.get(r["weapon"])) for r in _read_json(MY_ITEMS_FILE, {}).get("rivens") or []]
+    if not mine:
+        return listed
+    by_name = {}
+    for r in mine:
+        by_name.setdefault(r["name"].lower(), []).append(r)
+    for x in listed:                                      # two of the same name: the mastery needed tells them apart
+        same = [r for r in by_name.get(x["name"].lower(), []) if not r.get("listed")]
+        if same:
+            r = next((r for r in same if x.get("mr") is not None and r["mr"] == x["mr"]), same[0])
+            r["listed"], r["price"] = True, x["price"]
+    return sort_rivens(mine)
+
+
+def riven_weapons():
+    """Every weapon's name, from the game's own item list (saved by the riven page's sync; none before that)."""
+    return sorted({w[0] for w in (_read_json(DE_ITEMS_FILE, {}).get("weapons") or {}).values() if w and w[0]})
+
+
+def riven_stats(stats):
+    """'+98.1% Crit Chance (A), +128.2% Multishot (C-)'"""
+    return ", ".join(f"{x['text']} ({x['grade']})" for x in stats)
+
+
+def riven_shape(r):
+    """'3p1n': three positives, one negative. '2p': two and no negative."""
+    return f"{len(r['pos'])}p" + (f"{len(r['neg'])}n" if r["neg"] else "")
+
+
+RIVEN_SHAPES = ["2p", "2p1n", "3p", "3p1n"]
+
+
+# A weapon's trash price: the least anyone asks for a riven of it on warframe.market, whatever the stats.
+
+RIVEN_LOWS_FILE = os.path.join(HERE, "reliquary_riven_prices.json")
+RIVEN_LOWS_AGE = 2 * 3600
+RIVEN_LOWS_DELAY = 1.0   # auction searches have a tighter limit than the rest: 3 a second got blocked after 20
+
+
+def load_riven_lows():
+    """{weapon: {"low": plat or None, "offline": True if nobody selling at it is on, "ts"}}, as last checked."""
+    return _read_json(RIVEN_LOWS_FILE, {}).get("weapons") or {}
+
+
+def riven_low(reply, me=""):
+    """(lowest buyout of anyone but `me`, only offline sellers?) in a riven auction search. Someone online counts first: an old
+    listing of a player who's gone isn't a price you can get. (None, False) if nobody sells one."""
+    on, off = [], []
+    for a in ((reply or {}).get("payload") or {}).get("auctions") or []:
+        price = a.get("buyout_price")
+        owner = a.get("owner") or {}
+        if price and not a.get("closed") and a.get("visible", True) and \
+                (owner.get("ingame_name") or "").lower() != (me.strip().lower() or None):
+            (off if owner.get("status") in (None, "offline") else on).append(price)
+    return (min(on), False) if on else (min(off), True) if off else (None, False)
+
+
+def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None, status=None):
+    """Look up the trash price of every weapon in `rivens` (one request each; under RIVEN_LOWS_AGE old: kept).
+    me: your warframe.market name, so your own listings don't count. When warframe.market says to slow down it
+    waits as long as asked (status(text) says so), twice at most, then carries on where it was.
+    Keeps what it has, returns how many were looked up. Raises Stopped / RuntimeError."""
+    now = now or time.time()
+    saved = _read_json(RIVEN_LOWS_FILE, {})
+    lows = dict(saved.get("weapons") or {}) if saved.get("platform") == platform else {}
+    todo = {r["weapon"]: r.get("path") for r in rivens
+            if now - (lows.get(r["weapon"]) or {}).get("ts", 0) > RIVEN_LOWS_AGE}
+    if not todo:
+        return 0
+    market = (get("/riven/weapons", platform) or {}).get("data") or []
+    by_ref = {w.get("gameRef"): w["slug"] for w in market if w.get("slug")}
+    by_name = {name_of(w).lower(): w["slug"] for w in market if w.get("slug")}
+    done = waits = 0
+    short = lambda why: RuntimeError(f"{why}. {done} of {len(todo)} weapons are done and saved - press Check prices "
+                                     "again in a few minutes for the rest")
+
+    def pause(seconds):
+        nonlocal waits
+        waits += 1
+        if waits > 2:
+            raise short("warframe.market is limiting us")
+        if status:
+            status(f"warframe.market asked for a break: carrying on in {seconds:.0f} s ({done} of {len(todo)} weapons done)")
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            if stop is not None and stop.is_set():
+                raise Stopped()
+            time.sleep(min(0.5, max(0, until - time.monotonic())))
+    try:
+        for weapon, path in todo.items():
+            if stop is not None and stop.is_set():
+                raise Stopped()
+            slug = by_ref.get(path) or by_name.get(weapon.lower()) or re.sub(r"[^a-z0-9]+", "_", weapon.lower()).strip("_")
+            t0 = time.monotonic()
+            reply = get_v1(f"/auctions/search?type=riven&sort_by=price_asc&weapon_url_name={urllib.parse.quote(slug)}", platform,
+                           on_limit=pause)
+            if reply is None:
+                raise short("warframe.market didn't answer")
+            low, offline = riven_low(reply, me)
+            lows[weapon] = {"low": low, "offline": offline, "ts": now}
+            done += 1
+            if progress:
+                progress(done, len(todo))
+            time.sleep(max(0, RIVEN_LOWS_DELAY - (time.monotonic() - t0)))
+    finally:
+        _write_json(RIVEN_LOWS_FILE, {"platform": platform, "weapons": lows})
+    return done
+
+
+def riven_market_url(weapon):
+    """warframe.market's rivens for a weapon, cheapest first."""
+    slug = re.sub(r"[^a-z0-9]+", "_", weapon.lower().replace("&", "and")).strip("_")
+    return f"https://warframe.market/auctions/search?type=riven&weapon_url_name={slug}&sort_by=price_asc"
+
+
+def riven_text(r):
+    """'Crita-acrican 1000p: +98.1% Crit Chance, ..., -40.2% Zoom' - one riven of a weapon already named."""
+    name = r["name"][len(r["weapon"]):].strip() if r["name"].startswith(r["weapon"]) else r["name"]
+    stats = riven_stats((r.get("pos") or []) + (r.get("neg") or []))
+    return (name + (f" {r['price']}p" if r.get("price") else "") + (" (in use)" if r.get("equipped") else "")
+            + (f": {stats}" if stats else ""))
+
+
+# ---------- a picture of rivens, for selling them ----------
+# riven_picture works out where everything goes and Windows draws it (PowerShell with System.Drawing, like the
+# screen reader), so it's the same picture for any window size or theme.
+
+RIVEN_PICTURE_MAX = 30
+_GRADE_COLORS = {"S": "#2dd4bf", "A": "#4ade80", "B": "#facc15", "C": "#fb923c", "F": "#f87171"}
+_PIC = {"back": "#12151c", "card": "#1e232e", "line": "#39414f", "text": "#f5f7fa", "dim": "#a9b3c2",
+        "price": "#ffd75e", "bad": "#ff9d9d", "on_grade": "#10131a"}
+_PIC_CARD, _PIC_GAP, _PIC_EDGE, _PIC_ROW = 400, 16, 24, 34
+
+
+def riven_picture(rivens, title="", prices=True):
+    """
+    The drawing: one instruction per line, tab separated. 'size W H colour', 'box X Y W H corner colour',
+    'text X Y W H size style colour words' (style: l / r / c for the side, b for bold; text shrinks to fit W).
+    One card per riven, up to 3 across: weapon, price, each stat behind its grade, the negative under a line.
+    """
+    clean = lambda s: re.sub(r"\s+", " ", str(s)).strip()
+    across = max(1, min(3, len(rivens)))
+    out, width = [], 2 * _PIC_EDGE + across * _PIC_CARD + (across - 1) * _PIC_GAP
+    box = lambda x, y, w, h, corner, color: out.append(f"box\t{x}\t{y}\t{w}\t{h}\t{corner}\t{color}")
+    text = lambda x, y, w, h, size, style, color, s: out.append(
+        f"text\t{x}\t{y}\t{w}\t{h}\t{size}\t{style}\t{color}\t{clean(s)}") if clean(s) else None
+    y = _PIC_EDGE
+    if clean(title):
+        text(_PIC_EDGE, y, width - 2 * _PIC_EDGE, 34, 24, "lb", _PIC["text"], title)
+        y += 34 + _PIC_GAP
+    for i in range(0, len(rivens), across):
+        row = rivens[i:i + across]
+        height = max(118 + _PIC_ROW * (len(r["pos"]) + len(r["neg"])) + (9 if r["neg"] else 0) for r in row)
+        for n, r in enumerate(row):
+            x, top = _PIC_EDGE + n * (_PIC_CARD + _PIC_GAP), y
+            left, inner = x + 18, _PIC_CARD - 36
+            box(x, top, _PIC_CARD, height, 12, _PIC["card"])
+            price = f"{r['price']}p" if prices and r.get("price") else ""
+            text(left, top + 12, inner - (110 if price else 0), 32, 23, "lb", _PIC["text"], r["weapon"])
+            text(left + inner - 105, top + 12, 105, 32, 23, "rb", _PIC["price"], price)
+            text(left, top + 44, inner, 22, 15, "l", _PIC["dim"], r["name"][len(r["weapon"]):].strip() or r["type"])
+            at = top + 74
+            for k, s in enumerate(r["pos"] + r["neg"]):
+                bad = k >= len(r["pos"])
+                if k == len(r["pos"]):
+                    box(left, at + 3, inner, 2, 0, _PIC["line"])
+                    at += 9
+                value, _, stat = s["text"].partition(" ") if s["text"] != s["stat"] else ("", "", s["stat"])
+                box(left, at + 4, 42, 26, 6, _GRADE_COLORS[s["grade"][0]])
+                text(left, at + 4, 42, 26, 17, "cb", _PIC["on_grade"], s["grade"].replace("-", "\u2212"))
+                text(left + 50, at, 92, _PIC_ROW, 18, "rb", _PIC["bad" if bad else "text"], value)
+                text(left + 152, at, inner - 152, _PIC_ROW, 18, "l", _PIC["bad" if bad else "text"], stat)
+                at += _PIC_ROW
+            rolls = f"{r['rolls']:,} reroll{'' if r['rolls'] == 1 else 's'}" if r["rolls"] else "Unrolled"
+            foot = [rolls, f"MR {r['mr']}" if r["mr"] else "", f"Rank {r['rank']}", r["polarity"]]
+            text(left, top + height - 34, inner, 22, 15, "l", _PIC["dim"], "  \u00b7  ".join(f for f in foot if f))
+        y += height + _PIC_GAP
+    text(_PIC_EDGE, y - 4, width - 2 * _PIC_EDGE, 20, 13, "l", _PIC["dim"],
+         "Stats at rank 8. Letter = how well that stat rolled, S best to F worst.")
+    return "\n".join([f"size\t{width}\t{y + 16 + _PIC_EDGE - 8}\t{_PIC['back']}"] + out)
+
+
+PICTURE_CS = r'''
+using System; using System.Drawing; using System.Drawing.Drawing2D; using System.Drawing.Imaging; using System.Drawing.Text;
+public static class RqPicture {
+    static float F(string s) { return float.Parse(s, System.Globalization.CultureInfo.InvariantCulture); }
+    static Color C(string s) { return ColorTranslator.FromHtml(s); }
+    static void Box(Graphics g, float x, float y, float w, float h, float r, Color c) {
+        using (var b = new SolidBrush(c)) {
+            if (r <= 0) { g.FillRectangle(b, x, y, w, h); return; }
+            using (var p = new GraphicsPath()) {
+                float d = 2 * r;
+                p.AddArc(x, y, d, d, 180, 90); p.AddArc(x + w - d, y, d, d, 270, 90);
+                p.AddArc(x + w - d, y + h - d, d, d, 0, 90); p.AddArc(x, y + h - d, d, d, 90, 90);
+                p.CloseFigure(); g.FillPath(b, p);
+            }
+        }
+    }
+    static void Text(Graphics g, float x, float y, float w, float h, float size, string style, Color c, string s) {
+        using (var f = (StringFormat)StringFormat.GenericTypographic.Clone()) {
+            f.FormatFlags |= StringFormatFlags.NoWrap; f.Trimming = StringTrimming.EllipsisCharacter;
+            f.LineAlignment = StringAlignment.Center;
+            f.Alignment = style[0] == 'r' ? StringAlignment.Far : style[0] == 'c' ? StringAlignment.Center : StringAlignment.Near;
+            FontStyle fs = style.Contains("b") ? FontStyle.Bold : FontStyle.Regular;
+            for (float z = size; ; z -= 1) {
+                using (var font = new Font("Segoe UI", z, fs, GraphicsUnit.Pixel)) {
+                    if (z > size * 0.65f && g.MeasureString(s, font, 9999, f).Width > w) continue;
+                    using (var b = new SolidBrush(c)) g.DrawString(s, font, b, new RectangleF(x, y, w, h), f);
+                    return;
+                }
+            }
+        }
+    }
+    public static void Draw(string spec, string path, float scale) {
+        string[] lines = spec.Split('\n'); string[] a = lines[0].Split('\t');
+        using (var bmp = new Bitmap((int)(F(a[1]) * scale), (int)(F(a[2]) * scale), PixelFormat.Format24bppRgb)) {
+            using (var g = Graphics.FromImage(bmp)) {
+                g.Clear(C(a[3])); g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAlias; g.ScaleTransform(scale, scale);
+                for (int i = 1; i < lines.Length; i++) {
+                    string[] p = lines[i].Split('\t');
+                    if (p[0] == "box") Box(g, F(p[1]), F(p[2]), F(p[3]), F(p[4]), F(p[5]), C(p[6]));
+                    if (p[0] == "text") Text(g, F(p[1]), F(p[2]), F(p[3]), F(p[4]), F(p[5]), p[6], C(p[7]), p[8]);
+                }
+            }
+            bmp.Save(path, ImageFormat.Png);
+        }
+    }
+}
+'''
+
+
+def _powershell(script, *stdin, timeout=60):
+    """Run a PowerShell script hidden; stdin: texts it reads with (Next). Raises RuntimeError with what went wrong."""
+    import base64
+    import subprocess
+    b64 = lambda b: base64.b64encode(b).decode()
+    head = ("$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\n"
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8\n"
+            "function Next { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine())) }\n")
+    script = f"{head}try {{\n{script}\n'ok'\n}} catch {{ 'error: ' + $_.Exception.Message }}\n"
+    try:
+        done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand",
+                               b64(script.encode("utf-16-le"))],
+                              input="".join(b64(s.encode("utf-8")) + "\n" for s in stdin), capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RuntimeError(f"PowerShell didn't run ({e})") from None
+    said = done.stdout.strip().splitlines()
+    if not said or said[-1] != "ok":
+        raise RuntimeError((said[-1] if said else done.stderr.strip()[:200] or "no answer").replace("error: ", "", 1))
+
+
+def save_riven_picture(rivens, path, title="", prices=True, preview=None):
+    """Draw those rivens (RIVEN_PICTURE_MAX at most) to a PNG at `path`, and a smaller one at `preview`.
+    Raises RuntimeError."""
+    _powershell("Add-Type -AssemblyName System.Drawing\n"
+                "Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition (Next)\n"
+                "$spec = Next\n[RqPicture]::Draw($spec, (Next), 1.5)\n"
+                + ("[RqPicture]::Draw($spec, (Next), 0.6)" if preview else ""),
+                PICTURE_CS, riven_picture(rivens[:RIVEN_PICTURE_MAX], title, prices), os.path.abspath(path),
+                *([os.path.abspath(preview)] if preview else []))
+
+
+def copy_picture(path):
+    """Put a picture file on the clipboard, to paste in Discord. Raises RuntimeError."""
+    _powershell("Add-Type -AssemblyName System.Drawing, System.Windows.Forms\n"
+                "$i = [Drawing.Image]::FromFile((Next))\n"
+                "[Windows.Forms.Clipboard]::SetDataObject($i, $true, 5, 100)\n$i.Dispose()", os.path.abspath(path))
+
+
+def rivens_as_text(rivens, prices=True):
+    """The same as text, for a Discord post or a forum: a line per riven, a line per stat."""
+    blocks = []
+    for r in rivens:
+        price = f" - {r['price']}p" if prices and r.get("price") else ""
+        extra = ", ".join(x for x in (f"{r['rolls']} rerolls" if r["rolls"] else "unrolled",
+                                      f"MR {r['mr']}" if r["mr"] else "", f"rank {r['rank']}") if x)
+        blocks.append("\n".join([f"{r['name']}{price} ({extra})"] + [f"  {s['text']} ({s['grade']})" for s in r["pos"] + r["neg"]]))
+    return "\n\n".join(blocks)
 
 
 # Relics in game paths carry their refinement as a suffix: .../T3VoidProjectionWukongPrimeCBronze
@@ -3295,12 +6416,18 @@ def parse_runs(text, primes=None):
             name = (recruit.group(1) or "").strip()
             host = f"{name} (LF)".strip() if recruit.group(2).upper().startswith("LF") else name
         else:
-            host = re.sub(r":[^:\s]+:", "", host.group(1)).strip(" -:|>*") if host else ""   # :Gem: emoji
+            host = re.sub(r"^\s*\d+[.)]\s+", "", re.sub(r":[^:\s]+:", "", host.group(1))   # :Gem: emoji, '6. '
+                          ).strip(" -:|>*") if host else ""
         line_info = _run_info(body)                           # the whole line: the default for each part
         if recruit and line_info["slots"] is None:
             line_info["slots"] = "1/4"                        # no squad size given: just them (LF too)
-        for part in re.split(r"\s+/\s+(?![0-4]\b)|\s*\|\s*", body):   # 'Lith S17 4b4r / Neo S19 2b2f'
-            info = {k: v if v is not None else line_info[k] for k, v in _run_info(part).items()}
+        pieces = re.split(r"\s*\|\s*", body)
+        has_relic = [bool(_RUN_RELIC.search(p) or _RUN_TRACES.search(p)) for p in pieces]
+        parts = [(part, any(has_relic) and not rel)            # '... 1/4 | Vauban Chassis': a note, not a run
+                 for piece, rel in zip(pieces, has_relic)
+                 for part in re.split(r"\s+/\s+(?![0-4]\b)", piece)]   # 'Lith S17 4b4r / Neo S19 2b2f'
+        for part, note in parts:
+            info ={k: v if v is not None else line_info[k] for k, v in _run_info(part).items()}
             base = {"line": line, "host": host, **info, "full": info["slots"] == "4/4", "traces": None}
             traces = _RUN_TRACES.search(part)                 # 'Mira hosts: @Traces Lith 4b4 Intact 1/4'
             if traces:
@@ -3310,7 +6437,7 @@ def parse_runs(text, primes=None):
             for chunk in part.split(","):                     # 'Nidus/Saryn Lith S17': labels, not runs
                 found = [f"{m.group(1).capitalize()} {m.group(2).upper()}" for m in _RUN_RELIC.finditer(chunk)]
                 relics += found
-                if primes and not found:
+                if primes and not found and not note:
                     words = re.findall(r"[a-z]+", _RUN_METHOD.sub(" ", chunk), re.I)
                     named += match_primes(" , ".join(w for w in words
                                                      if w.lower() not in _NOT_PRIMES and len(w) >= 3), primes)[0]
@@ -3413,7 +6540,7 @@ def relics_with_part(part, contents, exclude=None, owned=None, vaulted=None):
 
 def plan_run(run, have):
     """
-    What you can bring to a run. have = {refinement: count} of that relic (My Relics).
+    What you can bring to a run. have = {refinement: count} of that relic you have.
     -> {"status": ready|refine|short|higher|none, "text": "...", "at": count at the run's refinement,
         "refine": how many to refine, "traces": void traces that takes}
     You need one relic per cycle: not enough for every cycle (even refining) = short, you wouldn't run it. A refinement can only go up, so lower
@@ -3480,6 +6607,41 @@ def relic_item_matches(query, contents):
     return out
 
 
+_FILTER_PRICE = re.compile(r"(?<!\S)(?:>=?\s*(\d+)\s*p?|(\d+)\s*p?\+)(?!\S)", re.I)
+_FILTER_VAULT = {"vaulted": "vaulted", "unvaulted": "unvaulted", "farmable": "unvaulted",
+                 "resurgence": "resurgence", "varzia": "resurgence"}
+
+
+def filter_shortcuts(text):
+    """
+    Pull the shortcut words out of a Relics, Mine search; the rest is searched as usual.
+      'lith >30 rad' -> ('lith', {'min': 30, 'ref': 'Radiant'})
+    >30 / >=30 / 30+ / 30p+   best part worth 30p or more
+    int / exc / flaw / rad    have at least one at that refinement
+    vaulted / unvaulted (farmable) / resurgence (varzia)
+    """
+    found = {}
+    prices = _FILTER_PRICE.findall(text)
+    if prices:                                   # the last one counts
+        found["min"] = int(prices[-1][0] or prices[-1][1])
+    rest = []
+    for word in _FILTER_PRICE.sub(" ", text).split():
+        w = word.lower()
+        if w in _REF_WORDS:
+            found["ref"] = _REF_WORDS[w]
+        elif w in _FILTER_VAULT:
+            found["vaulted"] = _FILTER_VAULT[w]
+        else:
+            rest.append(word)
+    return " ".join(rest), found
+
+
+def vaulted_matches(vaulted, want):
+    """A relic's 'vaulted' value against a filter word's: vaulted counts Resurgence relics too."""
+    return {"vaulted": vaulted in (True, RESURGENCE), "unvaulted": vaulted is False,
+            "resurgence": vaulted == RESURGENCE}[want]
+
+
 def find_relics(query, contents):
     """
     Relics matching a search, in Lith -> Axi order.
@@ -3516,7 +6678,7 @@ def find_relics(query, contents):
 def lookup_relics(names, contents, catalogue, platform, by, reuse_min, owned=None,
                   on_update=None, stop=None):
     """
-    Relic Lookup: report on `names` right away from saved prices, then refresh any price older than
+    Relics, All: report on `names` right away from saved prices, then refresh any price older than
     `reuse_min` minutes live, calling on_update(rows, done, total) after each one arrives.
     Every part is refreshed if stale - cheap ones too, since they make up most of the average per crack.
     Returns the final rows. Raises Stopped if `stop` is set (rows shown so far stay valid).
@@ -3598,7 +6760,8 @@ def check_for_update(timeout=8):
             return {"version": tag.lstrip("v"),
                     "url": data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases/latest",
                     "notes": (data.get("body") or "").strip(),
-                    "exe_url": exe.get("browser_download_url"), "exe_size": exe.get("size")}
+                    "exe_url": exe.get("browser_download_url"), "exe_size": exe.get("size"),
+                    "exe_sha256": (exe.get("digest") or "").removeprefix("sha256:").lower() or None}
     except Exception as e:  # noqa: BLE001 - an update check must never break the app
         logger.info("Update check failed: %s", e)
     return None
@@ -3612,12 +6775,13 @@ def can_self_update():
 def download_update(info, folder=None, progress=None, stop=None):
     """
     Download the new Reliquary.exe next to this one as Reliquary.new.exe and return its path.
-    progress(done_bytes, total_bytes). Checks the size GitHub gave and that it's a Windows program.
+    progress(done_bytes, total_bytes). Checks the size and SHA-256 GitHub gave and that it's a Windows program.
     """
+    import hashlib
     folder = folder or os.path.dirname(sys.executable)
     final, part = os.path.join(folder, "Reliquary.new.exe"), os.path.join(folder, "Reliquary.new.exe.part")
     req = urllib.request.Request(info["exe_url"], headers={"User-Agent": UA})
-    done, total = 0, info.get("exe_size") or 0
+    done, total, sha = 0, info.get("exe_size") or 0, hashlib.sha256()
     with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as f:   # follows GitHub's redirect
         total = total or int(r.headers.get("Content-Length") or 0)
         while True:
@@ -3627,6 +6791,7 @@ def download_update(info, folder=None, progress=None, stop=None):
             if not chunk:
                 break
             f.write(chunk)
+            sha.update(chunk)
             done += len(chunk)
             if progress:
                 progress(done, total)
@@ -3635,6 +6800,10 @@ def download_update(info, folder=None, progress=None, stop=None):
     if (total and done != total) or head != b"MZ":
         os.remove(part)
         raise ValueError(f"the download looks incomplete ({done:,} of {total:,} bytes) - try again")
+    want = info.get("exe_sha256")
+    if want and sha.hexdigest() != want:
+        os.remove(part)
+        raise ValueError("the download doesn't match the release's checksum - try again")
     os.replace(part, final)
     return final
 
@@ -3661,7 +6830,10 @@ def install_update(new_exe, exe=None, launch=True):
     exe = exe or sys.executable
     old = os.path.splitext(exe)[0] + ".old.exe"
     if os.path.exists(old):
-        os.remove(old)
+        try:
+            os.remove(old)
+        except OSError:  # last update's old exe still running / locked: park this one beside it
+            old = os.path.splitext(exe)[0] + f".old{int(time.time())}.exe"
     os.rename(exe, old)
     try:
         os.rename(new_exe, exe)
@@ -3677,9 +6849,11 @@ def install_update(new_exe, exe=None, launch=True):
 
 def cleanup_old_update(exe=None):
     """At startup: delete what the last update left behind (the old exe, an unfinished download)."""
+    import glob
     exe = exe or sys.executable
     base = os.path.splitext(exe)[0]
-    for leftover in (base + ".old.exe", os.path.join(os.path.dirname(exe), "Reliquary.new.exe.part")):
+    for leftover in (*glob.glob(glob.escape(base) + ".old*.exe"),
+                     os.path.join(os.path.dirname(exe), "Reliquary.new.exe.part")):
         try:
             os.remove(leftover)
         except OSError:
@@ -3706,7 +6880,8 @@ def main():
                          "FILE = text list of relics (default: the list saved by the GUI)")
     ap.add_argument("--all", action="store_true", help="with --mine: also show relics below the threshold")
     ap.add_argument("--alecaframe", nargs="?", const="", metavar="TOKEN",
-                    help="with --mine: pull your relics from AlecaFrame (token is remembered after first use)")
+                    help="with --mine: pull your relics from AlecaFrame. Token: TOKEN, else RELIQUARY_ALECA_TOKEN "
+                         "(keeps it out of shell history), else the saved one; remembered after use")
     args = ap.parse_args()
     if args.alecaframe is not None and args.mine is None:
         args.mine = ""
@@ -3754,9 +6929,10 @@ def main():
 
 def run_mine(args, catalogue, contents, progress, log):
     if args.alecaframe is not None:
-        token = args.alecaframe or load_settings().get("aleca_token", "")
+        token = (args.alecaframe or os.environ.get("RELIQUARY_ALECA_TOKEN", "").strip()
+                 or load_settings().get("aleca_token", ""))
         if not token:
-            sys.exit("No AlecaFrame token - pass one: --alecaframe YOUR_PUBLIC_TOKEN")
+            sys.exit("No AlecaFrame token - set RELIQUARY_ALECA_TOKEN, or paste it in the app's Settings")
         save_settings(aleca_token=token)
         totals, detail = fetch_aleca_relics(token, log)
         text = owned_to_text(totals, detail)

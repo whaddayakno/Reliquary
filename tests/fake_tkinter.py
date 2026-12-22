@@ -32,7 +32,10 @@ class _W:
     def winfo_rootx(self):
         return 0
 
-    winfo_rooty = winfo_height = winfo_rootx
+    winfo_rooty = winfo_width = winfo_height = winfo_rootx
+
+    def winfo_toplevel(self):
+        return self
 
     def winfo_children(self):
         return []
@@ -44,7 +47,8 @@ class Tk(_W):
 
 
 class Toplevel(_W):
-    pass
+    def destroy(self):  # real method so subclasses can call super().destroy()
+        pass
 
 
 class Label(_W):
@@ -136,6 +140,12 @@ class Canvas(_W):
     def create_polygon(self, *c, **k):
         return self._add("polygon", c, k)
 
+    def create_image(self, *c, **k):
+        return self._add("image", c, k)
+
+    def itemconfigure(self, i, **k):
+        self.items[i][2].update(k)
+
     def tag_lower(self, *a):
         pass
 
@@ -160,6 +170,14 @@ class Canvas(_W):
 
 class PhotoImage:
     def __init__(self, *a, **k):
+        self.opts = k
+
+    def subsample(self, *a):
+        return self
+
+    zoom = subsample
+
+    def put(self, *a, **k):
         pass
 
 
@@ -182,6 +200,12 @@ class Style:
         STYLES.setdefault(name, {}).update(k)
 
     def map(self, name, **k):
+        pass
+
+    def layout(self, name, spec=None):
+        STYLES.setdefault("layouts", {})[name] = spec
+
+    def element_create(self, name, *a, **k):
         pass
 
 
@@ -207,7 +231,7 @@ class Treeview(_W):
         super().__init__()
         self.cols, self.rows, self.order, self.sel, self.tags = k["columns"], {}, [], (), {}
         self.row_tags, self.parent, self.opened = {}, {}, {}
-        self.headings, self.columns = {}, {}
+        self.headings, self.columns, self.images = {}, {}, {}
 
     def tag_configure(self, tag, **k):
         self.tags[tag] = k
@@ -218,15 +242,19 @@ class Treeview(_W):
     def column(self, cid, **k):
         self.columns[cid] = k
 
-    def insert(self, parent, index, iid=None, tags=(), values=(), open=False):
+    def insert(self, parent, index, iid=None, tags=(), values=(), open=False, image=None, text=""):
         iid = iid or f"I{len(self.order)}"
         assert iid not in self.rows, f"duplicate row id {iid}"
         assert len(values) == len(self.cols), f"{len(values)} values for {len(self.cols)} columns"
         assert parent == "" or parent in self.rows, f"no parent row {parent}"
         self.rows[iid] = dict(zip(self.cols, values))
         self.row_tags[iid] = tuple(tags)
+        sibs = [i for i in self.order if self.parent[i] == parent] if index != "end" else []
         self.parent[iid], self.opened[iid] = parent, open
-        self.order.append(iid)
+        self.order.insert(self.order.index(sibs[index]) if index != "end" and index < len(sibs) else len(self.order), iid)
+        if image is not None:
+            self.images[iid] = image
+        return iid
 
     def delete(self, *ids):
         for i in ids:
@@ -265,8 +293,15 @@ class Treeview(_W):
             self.opened[iid] = bool(k["open"])
         if "tags" in k:
             self.row_tags[iid] = tuple(k["tags"])
+        if "image" in k:
+            self.images[iid] = k["image"]
+        if "values" in k:
+            assert len(k["values"]) == len(self.cols)
+            self.rows[iid] = dict(zip(self.cols, k["values"]))
         if option == "tags":
             return self.row_tags.get(iid, ())
+        if option == "image":
+            return self.images.get(iid, "")
         return self.opened.get(iid, False) if option == "open" else {"open": self.opened.get(iid, False)}
 
     def see(self, iid):

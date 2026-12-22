@@ -120,11 +120,19 @@ def data_dir(tmp_path, monkeypatch):
                         ("AUTOPOST_FILE", "reliquary_autopost.ahk"),
                         ("AUTOPOST_OWNER_FILE", "reliquary_autopost_owner.txt"),
                         ("AUTOPOST_LAST_FILE", "reliquary_autopost_last.txt"),
+                        ("WHISPER_FILE", "reliquary_whispers.txt"), ("WHISPER_SENT_FILE", "reliquary_whispers_sent.txt"),
                         ("RESURGENCE_FILE", "reliquary_resurgence.json"),
+                        ("RELIC_DROPS_FILE", "reliquary_relic_drops.json"),
                         ("MY_PARTS_FILE", "reliquary_my_parts.json"), ("DE_RELICS_FILE", "reliquary_de_relics.json"),
+                        ("MY_ITEMS_FILE", "reliquary_my_items.json"), ("RIVEN_LOWS_FILE", "reliquary_riven_prices.json"), ("DE_ITEMS_FILE", "reliquary_de_items.json"),
+                        ("PRICE_HISTORY_DB", "reliquary_price_history.db"), ("IMAGE_DIR", "reliquary_images"),
+                        ("_OLD_HISTORY_JSON", "reliquary_price_history.json"),
+                        ("HISTORY_ARCHIVE_DIR", "reliquary_history_archive"),
                         ("ALECA_DAT_FILE", "AlecaFrame/lastData.dat")]:   # never the real AlecaFrame file
         monkeypatch.setattr(core, const, str(tmp_path / name))
     monkeypatch.setattr(core, "_resurgence", {"refs": [], "until": None})
+    monkeypatch.setattr(core, "_relic_drops", {"names": None, "tried": 0})
+    monkeypatch.setattr(core, "_art", {"index": None})
     monkeypatch.setattr(core, "DELAY", 0)
     monkeypatch.setattr(core, "GITHUB_REPO", "")                # never ask the real GitHub for releases
     monkeypatch.setattr(core.time, "sleep", lambda s: None)
@@ -166,6 +174,7 @@ class FakeWeb:
         self.steady = dict(PRICES)  # slug -> 7-day average of sales
         self.steady_then = {"akstiletto_prime_barrel": 35, "orphan_prime_stock": 75}   # Trend: +20%, -20%
         self.sellers = {"axi_a1_relic": (4, 1), "lith_g1_relic": (25, 9)}  # slug -> (sell orders, online)
+        self.trades = {"axi_a1_relic": 300, "lith_g1_relic": 40}            # relic slug -> sales in 90 days
         self.aleca = aleca_body([aleca_record(3, 0, "A1", 4), aleca_record(0, 3, "G1", 2)])
         self.stats = STATS_REPLY
         self.varzia = []     # Prime Resurgence: game paths of the relics Varzia sells (none by default)
@@ -184,6 +193,9 @@ class FakeWeb:
             return {"data": CATALOGUE}
         if "/v1/items/" in url and url.endswith("/statistics"):   # price history: steady price = base price
             slug = url.split("/")[-2]
+            if slug in self.trades:
+                return {"payload": {"statistics_closed": {"90days": [{"datetime": "2026-12-01T00:00:00.000+00:00",
+                                                                       "volume": self.trades[slug], "median": 5}]}}}
             if slug not in self.steady:
                 return {"payload": {"statistics_closed": {"90days": []}}}
             day = lambda n: time.strftime("%Y-%m-%dT00:00:00.000+00:00", time.gmtime(time.time() - n * 86400))
@@ -234,7 +246,9 @@ class FakeWeb:
 def web(monkeypatch, tmp_path):
     w = FakeWeb()
     monkeypatch.setattr(core, "RESURGENCE_FILE", str(tmp_path / "reliquary_resurgence.json"))   # never the real one
+    monkeypatch.setattr(core, "RELIC_DROPS_FILE", str(tmp_path / "reliquary_relic_drops.json"))
     monkeypatch.setattr(core, "_resurgence", {"refs": [], "until": None})
+    monkeypatch.setattr(core, "_relic_drops", {"names": None, "tried": 0})
     monkeypatch.setattr(core, "http_json", w.http_json)
     monkeypatch.setattr(core, "http_bytes", w.http_bytes)
     return w

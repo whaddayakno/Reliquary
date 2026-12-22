@@ -2,6 +2,95 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.42 (2026-12-22)
+- **New layout:** every page is in a list on the left instead of a row of tabs. Items: Relics, Prime Parts, Sets,
+  Mods, Arcanes, Rivens, Misc. In game: Trade Chat, Trade Watch, Relic Runs. History: Trades, Stats. All pages
+  work the same way now: the name, what it's for, a row of filters, the list, and Check prices at the top right.
+  My tools, Settings and Help are at the bottom left.
+- **Relics** is My Relics and Relic Lookup in one: Mine is what you have, All is every relic there is. What you
+  searched for stays when you switch. Prime Parts, Sets, Mods, Arcanes and Misc have the same Mine / All switch.
+- **Lists show saved prices straight away.** Prime Parts and Relics (All) used to be empty until you searched.
+  Check prices gets today's, on every page: it replaces Find parts, Check my relics, Look up and the rest.
+  Worth at least is one number for the whole app, and lists follow it as you change it.
+- **Sync AlecaFrame** (bottom left) gets your relics, items, trades and stats in one go, and works without a token
+  if the saved inventory is on.
+- **Fits small windows:** filters go on to a second line, the least needed columns drop out, scrollbars only show
+  when there's something to scroll. Reliquary opens at the size and on the page you left it. Ctrl+Tab goes to
+  the next page.
+- **Export CSV works on every page.** Settings is shorter and grouped by what it's about, with the details behind ⓘ.
+  Trade Watch and Trade Chat only show the options that apply to what you picked.
+- **Prime Parts card:** click a part to see its picture, price, sold/wk, ducats and vaulted at the top of the
+  right pane, with a price graph under it (7-day avg, median and sales per day). Hover the graph for a day's
+  numbers. 30d / 90d, and 1y / All once Reliquary has saved that much.
+- **Price history:** warframe.market only keeps 90 days. Every price check now saves those days to
+  `reliquary_price_history.db` and keeps them. A part with nothing saved gets its 90 days when you click it.
+  `tools/backfill_history.py` fills in everything before that from relics.run's archive of warframe.market
+  (PC, every day back to Sep 2021): one day a week first, then every day, newest years first. Each day's file
+  is kept gzipped in `reliquary_history_archive/` (~350 KB a day). Graph ranges: 30d, 90d, 1y, 2y, All;
+  long ranges show one point per few days.
+- **Pictures:** part lists show the part's type (chassis, neuroptics, systems, barrel...) in front of the name,
+  main blueprints the item itself, relic lists the relic's era. Pictures come from warframe.market once and are
+  kept in `reliquary_images`.
+- **Relics, Worth at least** now applies while you search too ('lith' with 30p+ shows only Lith relics with a
+  30p+ part). Untick it to see every match.
+- **Sorting sticks:** lists keep the column you sorted by when they redraw (typing in Search, prices coming in).
+- **Relics search shortcuts:** `>30` (best part 30p+), `int` / `exc` / `flaw` / `rad`, `vaulted` /
+  `unvaulted` / `resurgence`. Mix with a search: `lith >30 rad`.
+- **Cleaner look:** one typeface (Segoe UI) everywhere, plain-word buttons instead of emoji. Numbers line up on
+  the right. Empty tables say what to do. Shorter tips.
+- **Relics:** Share, Compare and loading a list from a file are under More. Host in VRC is on the right-click
+  menu, and on Relic Runs for a traces farm. Green only shows when cheaper relics are listed too - with the tick
+  box on, they'd all be green.
+- **Updates** check the download against the release's SHA-256, and still work if last update's old exe
+  is locked. A locked or garbled settings file no longer stops the app.
+- **Vaulted** now comes from DE's drop tables: a relic is vaulted if nothing drops it. warframe.market
+  missed new relics it doesn't list yet (Meso V21, so Vitrica Prime Handle showed vaulted) and still had
+  Axi A2, Axi A5, Axi V8 and Neo O1 as unvaulted. Requiem and Vanguard relics keep the market's flag.
+- **Trade Chat, Popular:** relic lists keep, for each part, the relic with the most trades in 90 days
+  and the one with the most sellers. Relics under 8 sellers are left out (you can change it). New Trades
+  90d column. 30p+ vaulted: 107 relics, 14 messages -> 33 relics, 5 messages.
+- **Sets, Mods, Arcanes, Misc:** everything tradable you have, from AlecaFrame's saved inventory (prime parts are
+  under Prime Parts, Mine). Filter by listed on warframe.market, prime, mastered, more than x copies, vaulted, min
+  plat, complete sets, spares. Mods and arcanes show R0 and max rank prices apart. Sets show full sets your
+  parts make, set vs parts, plat for the missing parts and p/ducat. Spare worth counts at most a wk of
+  sales. Right-click sends WTS messages with prices to Trade Chat, for the whole list or what you selected.
+- **Rivens:** your unveiled rivens with their stats (at R8) and an F to S grade for each roll, 2p / 2p1n / 3p /
+  3p1n, rerolls, rank, MR, polarity, what you list them at and the weapon's trash price (the least anyone online
+  asks on warframe.market). Filter by up to three stats at once, by negative and by 3p1n etc. Unveiled rivens were
+  counted as veiled ones before; veiled counts are right now.
+- **Rivens, no prices:** right-click can send rivens to Trade Chat with your prices or with the names only.
+- **Rivens, Picture:** turns the rivens you select (or the filtered list) into one picture with stats, grades,
+  rerolls and your prices, to paste in Discord or save. Copy as text does the same in words.
+- **Trade Watch, Buyers (WTB):** watches trade chat for people buying something you have (items, sets
+  your parts make, relics by name or by prime, veiled rivens, your unveiled rivens that aren't in a build). One
+  line per buyer with their offer, what it's worth and how many you have, updated about once a second, with a
+  beep for each new one. The newest is at the bottom, the other lines keep their place and clear by themselves after they leave chat. Filter by kind, by words,
+  or right-click to hide an item or buyer. Double-click to copy a whisper, or tick
+  'F9 whispers buyers': each press of auto-post's send key in game whispers the next buyer. Your own message, with or
+  without the price, some % on top, rounded to 5 or 10 if you like. '[Hydroid Prime] mods' finds the augment mods you have
+  for that frame. Someone who wants an R5 arcane is matched with 21 of yours at R0 ('1 (rank up)'), and mods and arcanes
+  you have one of can be hidden. Names with a space get the quotes the game needs (/w 'Some Player'). Uses the same area as Chat.
+- **Reads chat by the game's own letters** in Buyers mode, with the game at 1920x1080: names come out exactly, in a
+  fraction of a second. Other sizes still go through Windows' text recognition.
+- **Trade Watch, chat:** point it at the chat box instead of a trade. No 6 cap; keeps every relic seen
+  since you started (or hit Clear), best price first, after it scrolls away. Own area, remembered apart
+  from the trade window's. List only, no labels.
+- **Trade Watch reads better:** looks at the brightest colour, not gray (blue names on navy faded out).
+  On a 22-relic inventory grid: 15 right and 7 wrong before, 22 right now. 'Relics in a trade' has no 6
+  cap, so it prices the grid you pick from too. A code cut short (N2 for N26) loses to the whole one.
+  Chat skips prose ('the expensive one f...' isn't Neo F2).
+  Enlarges to the size of the names on your screen (4x3 overshot at 1920 wide, and a big area failed
+  outright). Names split by the reader ('Axi' ... 'B13 Relic') are put back together, a short code with a
+  longer twin (D1 / D11) gets a closer look, and Chat takes close looks too, so it reads grids as well.
+- **Trade Watch, Always on top:** untick it to let other windows cover the Trade Watch window.
+- **Trade Watch, Show in screenshots:** the labels are kept out of screen grabs so it doesn't read its
+  own text. Tick this to let them (and the window) show up in screenshots. Reading goes on: it skips the spots
+  where its labels are.
+- **Trade Watch list:** sortable (click a heading; kept as prices come in), and click a relic to see
+  everything in it with prices, like on Relics. Double-click a part to open it on warframe.market.
+- **Trade Watch:** 'Neo 12' isn't taken as Neo I2 any more - Windows reads both I and L as 1. One clean read
+  of the L settles it; until then it shows 'Neo I2/L2 ?' and takes a closer look; no clean L in 3 looks = I2.
+
 ## 2.41 (2026-12-14)
 - **Trade watch:** prices the relics the other player puts in a trade, read off your screen with Windows'
   own text recognition, up to 6 at a time, before you accept. A label shows right under each relic's name:
@@ -75,7 +164,7 @@ The important changes to Reliquary, newest first. Small fixes and polish aren't 
   worth", with the minimum set to match and anything you weren't looking at left out.
 
 ## 2.31 (2026-12-07)
-- **Auto-post keys can be changed** in ⚙ Settings - e.g. Ctrl+F9 instead of F9 if it clashes with your other
+- **Auto-post keys can be changed** in Settings - e.g. Ctrl+F9 instead of F9 if it clashes with your other
   AutoHotkey scripts.
 
 ## 2.30 (2026-12-07)

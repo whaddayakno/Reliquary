@@ -9,83 +9,106 @@ GETTING STARTED
      (The app isn't signed, so Windows and some antivirus tools are wary of it.)
      It saves its settings and prices in that folder, so keep it there.
 
-  2. Find parts worth selling: on Prime Parts, type a minimum price (e.g. 40) and press
-     Find parts. The first search takes a few minutes; after that it's quick.
+  2. If you use AlecaFrame, connect it: Settings (bottom left) -> tick "Read AlecaFrame's saved
+     inventory on this PC". That's your relics, parts, mods, arcanes and rivens.
+     For your trades and stats too: in AlecaFrame, Stats tab -> Create Public Link -> tick "relics" ->
+     Generate token, and paste it under "Public token". Save, then press "Sync AlecaFrame" (bottom left).
+     (No AlecaFrame? Relics > More > "Load a relic list from a file..." - one per line, e.g. "Axi A1 x3".)
 
-  3. See what your relics are worth (if you use AlecaFrame):
-     In AlecaFrame: Stats tab -> Create Public Link -> tick "relics" -> Generate token.
-     In Reliquary: Settings (top right) -> paste it under "Public token" -> Save.
-     Then on My Relics press "Get from AlecaFrame".
-     (No AlecaFrame? "Open file..." on My Relics loads a list like "Axi A1 x3", one per line.)
+  3. See what your relics are worth: the Relics page, with "Mine" picked. Press "Check prices" (top right)
+     for today's prices.
 
-  4. Thinking of buying a relic? On Relic Lookup, type its code (e.g. A1) to see what's in it
+  4. Thinking of buying a relic? On Relics, pick "All" and type its code (e.g. A1) to see what's in it
      and what one crack is worth.
 
-  5. New versions: Reliquary tells you when one is out and shows what's new - "Update now" downloads
+  5. Find parts worth selling: on Prime Parts, set "Worth at least" (e.g. 40) and press "Check prices".
+     The first time takes a few minutes; after that it's quick.
+
+  6. New versions: Reliquary tells you when one is out and shows what's new - "Update now" downloads
      it and restarts on the new version.
 
-  That's the basics. "Quick start" (top right) shows what every tab does, and the small
+  That's the basics. Help (bottom left) shows where to find what, and the small
   i icons explain the details. Everything else is below.
 
-THE TABS
-  Prime Parts   Every prime part worth at least your minimum, and which relics drop it.
-  My Relics     Every relic you own: its best part and what one crack is worth. History… shows
+THE PAGES (the list on the left)
+  ITEMS
+  Relics        Mine: every relic you have, its best part and what one crack is worth. History... shows
                 what changed each update (bought, cracked, refined, traded). Share your list with a
                 friend and compare, to see which relics you can run together.
-  Relic Lookup  Type any relic (or a part / frame name) to see what's in it and what it's worth -
-                handy before buying relics.
-  Stats         Your plat, ducats, endo, credits, aya and vitus essence over time.
-  Trades        Every trade AlecaFrame recorded, with relic buys rated Bad / OK / Good / Great.
+                All: any relic, by code or by a part / frame name, before you buy it.
+  Prime Parts   All: every prime part worth at least your minimum, and which relics drop it. Click a
+                part for its price graph. warframe.market keeps 90 days; Reliquary saves every
+                day it checks, so the graph goes back further the longer you use it.
+                Mine: the parts you have, and what your spares are worth.
+  Sets, Mods, Arcanes, Misc
+                What you have (or All there is), with prices. Right-click for WTS messages.
+  Rivens        Your unveiled rivens: every stat graded F to S, rerolls, and what the weapon's
+                cheapest rivens go for.
+  IN GAME
   Trade Chat    Builds trade chat messages (relics, sets, parts, your rivens and listings) to
                 copy into the game - or let the auto-poster send them.
+  Trade Watch   Reads your screen while you play: prices the relics someone puts in a trade, or finds
+                people in chat who want something you have.
   Relic Runs    Paste hosts' messages from recruiting chat to see which runs you can join with
                 the relics you have.
-  Stats, Trades and My Relics' History need AlecaFrame (step 3 above).
+  HISTORY
+  Trades        Every trade AlecaFrame recorded, with relic buys rated Bad / OK / Good / Great.
+  Stats         Your plat, ducats, endo, credits, aya and vitus essence over time.
+  Trades, Stats and Relics' History need your AlecaFrame token. Sets, Mods, Arcanes, Rivens and Misc
+  need AlecaFrame's saved inventory (step 2 above).
 
 =========================================================================================
 IN DETAIL
 =========================================================================================
 
 GETTING AROUND
-  - The blue button at the top runs the current tab (its name changes with the tab).
-    In boxes like the minimum price, Enter does the same.
-  - The line under the toolbar says what to do on each tab (× hides it; Settings brings it back).
+  - Every page works the same way. Mine = what you have, All = everything there is. Under the name is
+    what the page is for (× hides that line; Settings brings it back), then the filters, then the list.
+  - Lists show the prices saved so far straight away. "Check prices" (top right) gets today's for the
+    page you're on. In boxes like the minimum price, Enter does the same.
+  - "Worth at least" is one number for the whole app: Relics and Prime Parts both follow it.
+  - Click a column title to sort. Drag its edge to make it wider. In a narrow window the least needed
+    columns are left out; make the window wider and they come back.
+  - Ctrl+Tab goes to the next page. Reliquary opens on the page you left it on, at the size you left it.
   - Right-click any list of parts or relics to copy one, copy everything shown (as names or as chat
-    links like [Ash Prime Systems]), or send everything shown to Trade Chat. Parts go to its "Prime
+    links like [Ash Prime Systems]), or send everything shown (or the ones you selected, with Ctrl or Shift
+    + click) to Trade Chat. Parts go to its "Prime
     parts" list and relics to "Relics with a part worth", with the minimum set to match and anything you
     weren't looking at left out - e.g. filter Prime Parts to 30p+ and send it. Lists without prices go to
     Custom messages.
-  - Hosting in Vaulted Relic Community (VRC)? Right-click relics in My Relics, Relic Lookup or
-    Compare > "Host in VRC…", pick the method, refinement and squad size, and Copy - then paste it in
+  - Hosting in Vaulted Relic Community (VRC)? Right-click relics on Relics or in
+    Compare > "Host in VRC...", pick the method, refinement and squad size, and Copy - then paste it in
     VRC's #recruitment ("@relicbot Neo S15", one host per line). Several relics selected (Ctrl+click) =
     one host each, in one message.
-    For a traces farm, pick "Traces farm" and the era ("@relicbot Traces Axi") - or use the Host in VRC…
-    button on My Relics with nothing selected.
+    For a traces farm ("@relicbot Traces Axi"), use Relic Runs > "Host a run..." and pick the era.
   - The small i icons explain things in detail: hover over them, or click to keep the text open.
-  - "Quick start" (top right) shows an overview of every tab - it also opens the first time.
-  - My Relics > "Share my relics…" saves your list to send a friend; "Compare with a friend…" opens
+  - Help (bottom left) shows where to find what - it also opens the first time.
+  - Relics > More > "Share my relics..." saves your list to send a friend; "Compare with a friend..." opens
     theirs and shows the relics you both have (with refinements and values), to plan runs together.
   - "My tools" (optional) starts your own programs and scripts (AutoHotkey scripts, tools...) and opens
     websites: "Add a program or script" or "Add a website" once, then pick it from the menu - or
-    "Start all" at the bottom. "Organize…"
-    sets the order, renames them, and can give any of them its own button in the top bar.
+    "Start all" at the bottom. "Organize..." sets the order, renames them, and can pin any of them to the
+    list on the left.
 
-PRIME PARTS tab
-  1. Type a minimum price (e.g. 40) and press Enter or "Find parts".
-  2. The first search checks every prime part and takes a few minutes.
-     Later searches remember prices and are much faster: prices are warframe.market's daily figures,
+PRIME PARTS
+  All = every prime part:
+  1. Set "Worth at least" (e.g. 40). The list follows it straight away, from saved prices.
+  2. "Check prices" gets today's. The first time it checks every prime part and takes a few minutes.
+     Later checks remember prices and are much faster: prices are warframe.market's daily figures,
      so each is checked once a day, after they update.
   3. "× min" compares each price with your minimum (2.0× = twice it); parts worth 2× or more are bold.
-     Click a part to see which relics drop it. Double-click to open it on warframe.market.
+     Click a part to see its price history and which relics drop it. Double-click to open it on
+     warframe.market. Search finds parts under your minimum too (grey).
   Columns: Price (Steady), Trend (that price now vs two weeks ago), Outlook (below), Sold / week
-  (completed sales on warframe.market - how popular it is), Relics owned (your relics that can drop
-  it), Ducats, Vaulted, Checked.
+  (completed sales on warframe.market - how popular it is), Have (how many you have), Relics (your
+  relics that can drop it), Ducats, Vaulted, Checked.
   * after a price = fewer than 3 sales in the last week, treat with caution.
   A price that suddenly drops (or jumps) to a new level and stays there - like after an update makes
   primes easier to get - is noticed: the price shown is the one since then, not a week's average
   that still remembers the old price.
+  Mine = the parts you have. Spare = copies past the one you keep; p/ducat = plat per ducat.
 
-OUTLOOK and PRIME RESURGENCE (Prime Parts, My Relics, Relic Lookup)
+OUTLOOK and PRIME RESURGENCE (Prime Parts, Relics)
   Outlook = where the price is probably going. For a relic it's the most valuable part's.
   Hover over it for details.
     Resurgence -> Jan 7   In Prime Resurgence until then. Usually low while Varzia has it,
@@ -101,63 +124,121 @@ OUTLOOK and PRIME RESURGENCE (Prime Parts, My Relics, Relic Lookup)
   Day to day moves can't be predicted. Tested on 3 months of warframe.market history and nothing
   beat "it stays about where it is", so Outlook only shows what held up.
   Needs the Steady price (the default).
-  Relics Varzia sells right now show "Resurgence to <date>" in the Vaulted column.
+  What Varzia sells right now shows "Resurgence" in the Vaulted column. Until when is in Outlook.
+  Vaulted = no mission, bounty or enemy drops the relic in DE's drop tables (checked once a
+  day). Requiem and Vanguard relics, or if the drop tables can't be loaded: warframe.market's flag.
 
-MY RELICS tab
-  Set up AlecaFrame once in Settings, then press "Get from AlecaFrame" to load every relic you own.
+RELICS, Mine
+  Every relic you have, as of the last "Sync AlecaFrame" (AlecaFrame itself updates at loading screens).
   Each relic shows how many you have (and how many at each refinement: Int / Exc / Flaw / Rad),
   its most valuable part and what one crack
   is worth on average ("Avg/crack"; compare with "Avg Rad" to see if refining pays off).
-  Green rows have a part worth your minimum. "Check my relics" refreshes the prices.
-  Filter by relic (A1), tier (Axi) or part name (chroma), and by refinement (e.g. only Radiant).
+  Search by relic (A1), era (Axi) or part name (chroma), and filter by refinement (e.g. only Radiant).
+  "Worth at least" shows only relics with a part worth that much. Untick it to see them all, with the
+  ones worth it in green.
+  Shortcuts in Search: >30 (best part 30p+, instead of the tick box), int / exc / flaw / rad,
+  vaulted / unvaulted / resurgence. E.g. "lith >30 rad".
   Relics you trade count straight away (AlecaFrame's relic list only updates at loading screens).
   Tick "Show what's inside" to see every part of the relic you click (it follows as you click others).
-  No AlecaFrame? "Open file..." loads a text list instead (one relic per line, e.g. "Axi A1 x3").
+  No AlecaFrame? More > "Load a relic list from a file..." (one relic per line, e.g. "Axi A1 x3").
 
-TRADE WATCH (top bar: "Trade watch")
+RELICS, All
+  Thinking of buying a relic? Type its code (e.g. C6) - it searches as you type.
+  You'll see every relic with that code (Lith C6, Meso C6, ...), its most valuable part,
+  and what one crack is worth on average. Type a full name (Axi C6) for just one,
+  or several at once (C6, A1, V9). Search a part or frame name (chroma) to list every relic
+  that has it. Click a relic to see every part, chance and price.
+  Saved prices show instantly, then any older than 2 hours update live as they come in.
+  "Check prices" gets every part live.
+  "Pay up to" = the most to pay per relic (and for 6) that's still a Good deal (see Trades below).
+
+SETS, MODS, ARCANES, MISC
+  Everything tradable you have, from AlecaFrame's saved inventory (turn it on in Settings). All lists
+  what you don't have too. Filter by what you've listed on warframe.market, prime, mastered, vaulted,
+  more than x copies, spares only or full sets only - each list has the ones that make sense for it.
+  Mods and arcanes: R0 and max rank prices apart. Sets: full sets your parts make, the set's price vs its
+  parts', what the missing parts cost. Click the arrow in front of a set to see its parts.
+  Spare = copies past the ones you keep: 1, or how many sit in builds. Worth and Spare worth count at most
+  a week of sales: 300 Serrations at 3p that sell 1 a week are worth 3p.
+  Right-click > "Send ... to Trade Chat" makes WTS messages with prices for your spares.
+
+RIVENS
+  Your unveiled rivens with their stats at max rank (R8), each graded F to S for how good the roll is.
+  "Has" finds rivens with one, two or three stats at once; filter by the negative and by 2p, 2p1n, 3p or
+  3p1n too. Rerolls sorts like any other column.
+  Trash p = the least anyone online asks for a riven for that weapon on warframe.market.
+  Listed p = what you ask for yours there (put your warframe.market name in Settings).
+  Double-click a riven to open that weapon's rivens on warframe.market.
+  Right-click > "Send ... to Trade Chat" makes WTS messages with the prices you list them at, or pick
+  "no prices" for the names only.
+  "Picture..." makes one picture of the rivens you select (or the list as you filtered it, 30 at most) with
+  stats, grades, rerolls and your prices, to copy into Discord or save. "Copy as text" writes them out instead.
+
+TRADE WATCH
   Prices the relics the other player puts in a trade, before you accept: up to 6 at a time, as they
   add them. It reads relic names off your screen with Windows' own text recognition (nothing to
   install) - only the area you pick, about once a second, and only while it's on. It never clicks or
   types anything in the game, and never starts by itself.
   1. In Warframe, open a trade (Borderless Fullscreen or Windowed, so Reliquary can stay on top).
-  2. Press "Trade watch". The first time, drag a box around the other player's side of the trade
+  2. Press "Trade Watch". The first time, drag a box around the other player's side of the trade
      window, where the relic names show. It's remembered; "Pick area…" changes it.
   3. Each relic gets a label right under its name in the trade window: best part and price, avg
      per crack (at the refinement shown, if it's readable), pay up to, and the outlook if there's
      one worth knowing. Green = worth your minimum. The labels ignore the mouse, so you click
      through them. A small window has Stop, Pick area… and "List here too" for the same as a list.
   "Read:" at the bottom shows the text it saw - if a relic is missing, check its name is inside the
-  area. Press Stop (or "Trade watch" again) to turn it off.
+  area. Press Stop (or "Trade Watch" again) to turn it off. Untick "Always on top" to let other windows
+  cover it; "Trade Watch" then brings it back to the front.
+  Relics in chat: pick it next to "Look for" to price every relic named in the chat box instead.
+  Buyers in chat (WTB): pick it next to "Look for" to watch trade chat for people buying something you have.
+  Search trade chat for "wtb" in game, leave it open, and drag the box around the messages. It looks about
+  once a second. One line per buyer: what they want that you have, the price they offer, what it's worth and
+  how many you have. Click the arrow in front for each thing by itself; what you don't have is one gray line.
+  Green = worth a look: they offer at least what it's worth, or name no price and it's worth your minimum
+  ("Worth at least" on the Relics page). The line above the list says so too. Click a buyer
+  to see their message. It follows how people write: "khora neuro and bp" (a warframe means its Prime, the only one that
+  trades; a weapon doesn't), "R5", "any riv", "relic Limbo
+  chassis" (click it to see which of your relics fit), "[Hydroid Prime] mods" (his augment mods you have). Have = what you could sell: mods, arcanes and rivens
+  in a build don't count (a riven you list on warframe.market does): "1 spare" = one, and another in a build.
+  "1 (rank up)" = none at the rank they want yet, but you can make one: 21 arcanes at R0 make an R5. Click the
+  line to see what it takes, and rank it up before you trade.
+  It knows what you have from AlecaFrame's saved inventory (turn it on in Settings) and your relic list.
+  The newest message is at the bottom, and a buyer who posts again moves there. Other lines keep their place.
+  After a message has left chat, things you have stay 2 more minutes, things you don't have 20 seconds, a buyer
+  you clicked or whispered 10 minutes. When the list is full, whoever left chat longest ago goes first.
+  Filters: "Hide what I don't have" (untick it to see everyone who's buying, in gray), "Hide mods/arcanes I have 1 of"
+  (so you don't sell your only one, or your only maxed arcane; copies in a build count as yours too), a tick for each kind
+  (Rivens, Relics, Sets, ...), Only and Hide for words from an item's name or a buyer's name. Right-click a
+  line to hide that item, kind or buyer.
+  To answer: double-click a buyer to copy a whisper and paste it in game. Or tick "F9 whispers buyers":
+  each press of F9 (your Auto-post send key) in game sends one whisper, to the buyer you clicked, then
+  the green ones, newest first - you set the pace, nothing goes out without a press. A check mark shows who had
+  theirs. Automatic posting (F10) is off meanwhile; untick it and F9 sends your Trade Chat messages again.
+  Whisper = your message, {items} is where the items go. Price off leaves the prices out. +20 % asks a fifth
+  more than Worth, and Nearest 5 or Nearest 10 rounds that. A price the buyer named stays as it is.
+  A name with a space gets the quotes the game needs: /w 'Some Player' Hi! ...
+  Names are read exactly with the game at 1920x1080. At another size Buyers uses Windows' text recognition:
+  slower, and now and then a name is a letter off.
 
-RELIC LOOKUP tab
-  Thinking of buying a relic? Type its code (e.g. C6) - it searches as you type (or press Enter /
-  "Look up" next to the box).
-  You'll see every relic with that code (Lith C6, Meso C6, ...), its most valuable part,
-  and what one crack is worth on average. Type a full name (Axi C6) for just one,
-  or several at once (C6, A1, V9). Search a part or frame name (chroma) to list every relic
-  that has it. Click a relic to see every part, chance and price.
-  Saved prices show instantly, then any older than 2 hours update live as they come in.
-  "Refresh prices" (right side) re-checks every part live.
-
-HISTORY  (My Relics > History…)
-  Every time your relic list updates (Get from AlecaFrame or Open file), each relic that changed
+HISTORY  (Relics > History...)
+  Every time your relic list updates (Sync AlecaFrame or a relic list file), each relic that changed
   gets a row: bought 30 Axi A1 -> +30, used in a run -> -1. With AlecaFrame you also see
   refining (Intact -1, Radiant +1). Rows from the same update share a background shade.
   Best part = price of the most valuable part in that relic. Click a row to see every part.
-  Type in Filter (e.g. A1) to see one relic's history.
-  Tip: visit your orbiter before refreshing - AlecaFrame only updates at loading screens.
+  Search (e.g. A1) to see one relic's history.
+  Tip: visit your orbiter before you sync - AlecaFrame only updates at loading screens.
   What happened: changes matching a trade AlecaFrame recorded are "Traded"; other gains are
   "Reward" (mission rewards, relic packs...), other losses "Cracked", and swaps between
   refinements "Refined". Needs your AlecaFrame token so trades are known.
 
-STATS tab
+STATS
   Your Platinum, Ducats, Endo, Credits, Aya and Vitus Essence over time (plus relics opened and
-  trades). Pick one and a period (7 / 30 / 90 days or all time). Gained = every increase added up,
+  trades). Pick one and a period (24 hours, 7 / 30 / 90 days or all time). Gained = every increase added up,
   Used = every decrease, Net = start to end. Hover over the graph for exact values.
   AlecaFrame keeps about one point a day, so Reliquary also saves a snapshot every time it syncs:
-  with every "Get from AlecaFrame" and automatically every 15 minutes while it's open (Settings).
+  with every "Sync AlecaFrame" and automatically every 15 minutes while it's open (Settings).
 
-TRADES tab
+TRADES
   Every trade AlecaFrame recorded. "Relic trades" (the default) shows only relic buys - trades
   where you got relics and nothing else (what you gave - plat, plus any extras like an Ayatan - doesn't
   matter); a trade where you also got parts, mods or plat is under "All trades", with everything else.
@@ -174,24 +255,28 @@ TRADES tab
   Several trades with the same person (each within 30 minutes of the last) show as one row:
   relics added up (e.g. Axi C11 x12), Best part = the relics' best parts averaged, one Deal grade
   for the lot; the arrow opens the single trades.
-  Relic Lookup's "Pay up to" column uses the same rule: the most to pay per relic (and for 6)
+  "Pay up to" on Relics, All uses the same rule: the most to pay per relic (and for 6)
   that's still a Good deal.
-  Click a trade to see what's inside its relics. '?' = no price yet: press "Check prices for
-  these trades". Values use today's prices.
+  Click a trade to see what's inside its relics. '?' = no price yet: press "Check prices", it prices
+  the trades listed. Values use today's prices.
 
-TRADE CHAT tab
+TRADE CHAT
   Builds lists to paste into trade chat. Pick a list - relics with a part worth X+, Prime sets or
   Prime parts worth X+ - then narrow it by type (Warframes / Weapons / Companions & other) and
-  vaulted or not. E.g. every vaulted Warframe set: Prime sets, at least 0, Warframes, Vaulted only.
+  vaulted or not. E.g. every vaulted Warframe set: Prime sets, at least 0, Warframes, Vaulted.
   "Check prices" updates prices for that list. The list is split into messages that fit chat
   (Max length 180, where the game counts every [link] as 6 extra characters - the Length column
   shows that count), each starting with "WTB" (or what you type). Double-click a
   message or press "Copy next", then paste in game with Ctrl+V. "Add prices" puts your
   Pay up to price after relics and the market price after sets / parts. Select items and press
-  "Leave out selected" to drop them.
+  "Leave out" (or Delete) to drop them; "Put all back" undoes it.
   Sellers = how many people sell the item on warframe.market (counted with the prices, kept for a
   day). "Most sellers first" (the default) puts common relics in the first messages and rare ones
   at the end; switch to "Highest price first" to order by price.
+  "Popular" (relics): for each part worth your min, the relic with the most trades in 90
+  days and the one with the most sellers (often the same). Relics under the min sellers (8 by
+  default) are left out. Trades 90d = sales on warframe.market in the last 90 days, counted
+  with the prices for relic lists and kept for a day.
   "My rivens for sale" lists the rivens you sell on warframe.market (put your warframe.market name
   in Settings): WTS [Sobek Cronican] 500p [Lanka Satiata] 200p. "Load my rivens" (the top
   button) reloads them.
@@ -204,8 +289,8 @@ TRADE CHAT tab
   arcanes, and only Warframes / Weapons / Companions. "Load my listings" (top button) reloads them.
   Order them by price, name or weapon type; untick "Add prices" for names only. Options that
   don't apply to rivens (minimum, type, vaulted) are hidden while you list rivens.
-  "Max links" caps how many links go in one message (0 = no limit).
-  "Between" is what goes between items (e.g. | for "[A] 500p | [B] 200p"); empty = a space.
+  Under "More options": "Max links" caps how many links go in one message (0 = no limit), and
+  "Between items" is what goes between them (e.g. | for "[A] 500p | [B] 200p"); empty = a space.
   "Custom messages" gives you a text box for your own messages: one per line, sent exactly as
   typed (Copy and Auto-post work the same). Lines too long for trade chat are flagged.
   Auto-post (needs AutoHotkey v2, free): types the messages into Warframe's chat for you.
@@ -219,13 +304,13 @@ TRADE CHAT tab
   forbid automation that plays for you: F10 is at your own risk, and only while you watch.
   Closing Reliquary closes the auto-post script too (only that script, not your other ones).
 
-RELIC RUNS tab
+RELIC RUNS
   Paste hosts' messages from Discord LFG channels, or type what you see in the game's recruiting
-  chat - one per line. Each becomes a run, checked against My Relics:
+  chat - one per line. Each becomes a run, checked against your relics:
   Ready (enough at that refinement for every cycle), refine first (with the void traces it takes),
   not enough, or don't own - plus the relic's most valuable part, its price and the average per
-  crack at that refinement. Full runs (4/4) are hidden unless you untick the box. Tick "Show relic
-  details" and click a run to see everything in its relic and other relics with its most valuable part.
+  crack at that refinement. Full runs (4/4) are hidden unless you untick the box. Tick "Show
+  what's inside" and click a run to see everything in its relic and other relics with its most valuable part.
 
   WHAT YOU CAN PASTE (extra words and Discord emojis are ignored):
     Mira hosts: Axi N14 4b4 Flawless (20+ Cycles) 2/4      the usual Discord LFG message
@@ -251,7 +336,7 @@ RELIC RUNS tab
 
   A line with no relic, method or "hosts" is read as a list of Primes for ducat runs, e.g.
     Vaub, Limbo, Nek, Chroma, Boar & Vectis                (short names work)
-  It shows every relic with their parts - 65+ / 100 ducat parts only (Prime lists box) - with the
+  It shows every relic with their parts - 65+ / 100 ducat parts only ("Parts worth") - with the
   ducats, drop chance and how many of each relic you own (those first).
 
 PRICES
@@ -260,8 +345,9 @@ PRICES
   spikes, but lags a real change by a day or two.
 
 Hover over the little (i) icons in the app for more help.
-Settings (top right): platform, AlecaFrame token, speed options, light / dark theme.
-Export CSV (bottom right) saves the list on the current tab.
+Settings (bottom left): AlecaFrame, your warframe.market name and platform, light / dark theme, which
+prices are checked, auto-post keys.
+Export CSV (bottom right) saves what the page you're on lists.
 Click the version number (bottom right) to see what changed in each version.
 
 PRIVACY

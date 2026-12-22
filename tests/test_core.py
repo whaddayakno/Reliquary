@@ -1,4 +1,7 @@
+import hashlib
+import io
 import json
+import os
 import sys
 import threading
 import time
@@ -259,10 +262,11 @@ def test_update_check(monkeypatch):
         assert (found["version"], found["url"]) == (tag[1:], "u") if newer else found is None
     release = {"tag_name": "v1.4.0", "html_url": "u", "body": "- **New:** things",
                "assets": [{"name": "Reliquary-v1.4.0.zip", "browser_download_url": "z", "size": 9},
-                          {"name": "Reliquary.exe", "browser_download_url": "x", "size": 12}]}
+                          {"name": "Reliquary.exe", "browser_download_url": "x", "size": 12,
+                           "digest": "sha256:ABC123"}]}
     monkeypatch.setattr(core, "http_json", lambda *a, **k: release)
     assert core.check_for_update() == {"version": "1.4.0", "url": "u", "notes": "- **New:** things",
-                                       "exe_url": "x", "exe_size": 12}
+                                       "exe_url": "x", "exe_size": 12, "exe_sha256": "abc123"}
 
     def boom(*a, **k):
         raise OSError("offline")
@@ -696,14 +700,14 @@ def test_chat_relic_lists():
     assert [r["name"] for r in rows(mn=45)] == ["Axi A1 Relic"]
     # only Weapon parts count: Axi A1's best is now the 42p barrel
     assert [(r["name"], r["price"]) for r in rows("Weapons")] == [("Axi A1 Relic", 42), ("Lith G1 Relic", 42)]
-    assert [r["name"] for r in rows(v="Not vaulted only")] == ["Lith G1 Relic"]
+    assert [r["name"] for r in rows(v="Not vaulted")] == ["Lith G1 Relic"]
 
 
 def test_chat_sets_and_parts():
     cat, index, contents, cache = _chat_setup()
     assert [p["slug"] for p in core.set_parts(cat)["ash_prime_set"]] == ["ash_prime_systems_blueprint"]
     # every vaulted Warframe set, price or not
-    sets = core.chat_rows(core.chat_candidates("Prime sets", cat, index, contents, "Warframes", "Vaulted only"),
+    sets = core.chat_rows(core.chat_candidates("Prime sets", cat, index, contents, "Warframes", "Vaulted"),
                           cache, "sell", 0)
     assert [(r["link"], r["vaulted"], r["price"]) for r in sets] == [("[Ash Prime]", True, None)]
     assert core.chat_rows(core.chat_candidates("Prime sets", cat, index, contents), cache, "sell", 10) == []
@@ -955,7 +959,7 @@ def test_steady_prices_are_reused_until_the_daily_update():
     assert decide({**e, "ts_steady": day + 3 * 3600}) == "reuse"              # fetched after today's update
     assert decide({**e, "ts_steady": day - 2 * 3600}) == "fetch"              # before it: there's a new day
     assert decide({**e, "ts_steady": day - 2 * 3600, "steady_day": day - 86400}) == "reuse"  # already has yesterday
-    assert decide({**e, "ts_steady": day + 3 * 3600}, reuse=0) == "fetch"     # ↻ Refresh: always live
+    assert decide({**e, "ts_steady": day + 3 * 3600}, reuse=0) == "fetch"     # Refresh: always live
     early = day + 3600                                        # 01:00 UTC: today's update isn't out yet
     assert decide({**e, "ts_steady": day - 20 * 3600}, at=early) == "reuse"   # fetched after yesterday's 02:00
     assert decide({**e, "ts_steady": day - 30 * 3600}, at=early) == "fetch"
@@ -999,9 +1003,85 @@ def test_chat_rows_name_order_counts_numbers():
     assert [r["name"] for r in rows] == ["Axi A2 Relic", "Axi A10 Relic", "Lith G1 Relic"]
 
 
+DROP_PAGE = ("<h3 id=\"missionRewards\">Missions:</h3><table><tr><th colspan=\"2\">Hydron</th></tr>"
+             "<tr><td>Meso V21 Relic</td><td>Rare (7.69%)</td></tr><tr><td>Lith G1 Relic</td><td>Rare (7.69%)</td>"
+             "</tr><tr><td>Requiem Eterna Relic</td><td>Common</td></tr></table><h3 id=\"relicRewards\">Relics:</h3>"
+             "<table><tr><th colspan=\"2\">Meso V20 Relic (Intact)</th></tr><tr><td>Vitrica Prime Handle</td>"
+             "<td>Rare (2.00%)</td></tr></table>")
+
+
+def test_vaulted_comes_from_de_drop_tables(monkeypatch, tmp_path):
+    assert core.parse_relic_drops(DROP_PAGE) == {"meso v21", "lith g1", "requiem eterna"}   # not V20's contents
+    monkeypatch.setattr(core, "RELIC_DROPS_FILE", str(tmp_path / "drops.json"))
+    monkeypatch.setattr(core, "_relic_drops", {"names": None, "tried": 0})
+    monkeypatch.setattr(core, "RELIC_DROPS_MIN", 2)
+    rel = lambda n, vaulted, ref=None: {"slug": n.lower().replace(" ", "_") + "_relic", "tags": ["relic"],
+                                        "i18n": {"en": {"name": n + " Relic"}}, "vaulted": vaulted, "gameRef": ref}
+    cat = [rel("Meso V20", True), rel("Lith G1", True), rel("Axi A2", False), rel("Requiem I", False),
+           rel("Vanguard C1", False), rel("Neo X1", True, "/Proj/X")]
+    # no drop tables yet: the market's flags
+    assert core.relic_vaulted_map(cat) == {"meso v20": True, "lith g1": True, "axi a2": False, "requiem i": False,
+                                           "vanguard c1": False, "neo x1": True}
+    calls = []
+    monkeypatch.setattr(core, "http_bytes", lambda url, timeout=30: calls.append(url) or DROP_PAGE.encode())
+    monkeypatch.setattr(core, "_resurgence", {"refs": ["/Proj/X"], "until": time.time() + 99})
+    assert core.load_relic_drops() == {"meso v21", "lith g1", "requiem eterna"}
+    assert calls == [core.DROPTABLES_URL]
+    # DE's word for Lith-Axi (Meso V21 isn't on the market yet), the market's for Requiem / Vanguard, Varzia's
+    assert core.relic_vaulted_map(cat) == {"meso v20": True, "lith g1": False, "axi a2": True, "requiem i": False,
+                                           "vanguard c1": False, "neo x1": core.RESURGENCE, "meso v21": False}
+    # a part in a vaulted relic and one the market doesn't list yet: not vaulted
+    index = core.build_relic_index([{"tier": "Meso", "relicName": n, "state": "Intact",
+                                     "rewards": [{"itemName": "Vitrica Prime Handle", "chance": 2}]}
+                                    for n in ("V20", "V21")], cat)
+    assert core.part_vaulted(index["vitrica prime handle"]) is False
+    # saved for a day; a failed download keeps the saved copy and isn't retried for an hour
+    assert core.load_relic_drops() and len(calls) == 1
+    monkeypatch.setattr(core, "http_bytes", lambda url, timeout=30: calls.append(url) or b"<html>new layout</html>")
+    later = time.time() + core.DAY + 1
+    assert core.load_relic_drops(now=later) == {"meso v21", "lith g1", "requiem eterna"} and len(calls) == 2
+    assert core.load_relic_drops(now=later + 60) and len(calls) == 2
+
+
+def test_chat_rows_popular_only_keeps_the_most_traded_and_most_sold_relic_per_part():
+    part = lambda slug: {"slug": slug, "name": slug}
+    cand = lambda n, *parts: {"name": n, "item": None, "slug": n, "parts": [part(p) for p in parts], "type": "",
+                              "link": f"[{n}]", "vaulted": None}
+    e = lambda p: {"steady": p, "ts": time.time()}
+    cache = {"a": e(50), "b": e(40), "c": e(35), "cheap": e(5)}
+    cands = [cand("R1", "a"), cand("R2", "a", "b"), cand("R3", "b"), cand("R4", "a"), cand("R5", "cheap"),
+             cand("R6", "c")]
+    pc = lambda sellers, trades=None: {"sellers": sellers, "trades": trades}
+    rows = lambda pop, cs=cands, mn=8, **kw: [r["name"] for r in core.chat_rows(
+        cs, cache, "steady", 30, pop, "Name (A-Z)", min_sellers=mn, **kw)]
+    pop = {"R1": pc(30, 100), "R2": pc(10, 500), "R3": pc(12, 20), "R4": pc(20, 50), "R6": pc(3, 900)}
+    assert rows(pop) == ["R1", "R2", "R3", "R4", "R6"]
+    # a: most trades R2, most sellers R1. b: most trades R2, most sellers R3. c: R6 has 3 sellers -> dropped
+    assert rows(pop, popular_only=True) == ["R1", "R2", "R3"]
+    assert rows(pop, mn=0, popular_only=True) == ["R1", "R2", "R3", "R6"]
+    # the same relic tops both: one link
+    assert rows({**pop, "R1": pc(30, 900), "R3": pc(9, 20)}, popular_only=True) == ["R1", "R2"]
+    # a tie goes to a relic already kept, then one with more such parts
+    tie = {n: pc(30, 100) for n in ("R1", "R2", "R3", "R4")}
+    assert rows(tie, popular_only=True) == ["R2", "R6"]                # R6: c has no counts yet
+    # no counts yet: nothing is dropped; only some counted: an uncounted relic doesn't make the cut
+    assert rows({}, popular_only=True) == ["R1", "R2", "R3", "R4", "R6"]
+    assert rows({"R4": pc(9, 1)}, popular_only=True) == ["R2", "R3", "R4", "R6"]
+
+
+def test_count_trades_and_popularity_staleness():
+    assert core.count_trades({"payload": {"statistics_closed": {"90days": [{"volume": 4}, {"volume": None},
+                                                                           {"volume": 6}]}}}) == 10
+    assert core.count_trades(None) == 0
+    now = time.time()
+    fresh = {"ts": now, "sellers": 5}
+    assert not core.popularity_stale(fresh, now) and core.popularity_stale(fresh, now, trades=True)
+    assert not core.popularity_stale({**fresh, "ts_trades": now, "trades": 3}, now, trades=True)
+
+
 def test_autopost_background_mode():
     text = core.AUTOPOST_AHK
-    assert "BACKGROUND   := true" in text and "script version 8" in text
+    assert "BACKGROUND   := true" in text and "script version 9" in text
     # brings Warframe forward to send, then puts your window back; still waits for you to stop typing
     i_idle, i_bring, i_send, i_back = (text.index(x) for x in (
         "A_TimeIdlePhysical < 2000", "WinActivate GAME", "    SendNext()\n    if (back", "WinActivate back"))
@@ -1122,6 +1202,16 @@ def test_scan_preview_shows_saved_prices_first(data_dir, web):
     assert seen == []                                          # nothing to check live: no preview needed
 
 
+def test_scan_saved_prices_only(data_dir, web):
+    scan = lambda **k: core.scan(40, by="sell", catalogue=CATALOGUE, log=lambda m: None, reuse_min=0, **k)
+    assert scan(saved=True) == [] and not web.order_calls()    # nothing saved yet, and nothing asked
+    first = scan()
+    web.calls.clear()
+    below = []
+    assert [r["slug"] for r in scan(saved=True, below=below)] == [r["slug"] for r in first]   # old ones count too
+    assert below and not web.order_calls()
+
+
 def test_share_relics_round_trip_and_compare():
     text = core.share_relics_text({"Axi A1": 5, "Lith G1": 2, "Meso B3": 0}, {"Axi A1": {"Intact": 3, "Radiant": 2}}, "Alex")
     assert core.parse_shared_relics(text) == ("Alex", {"Lith G1": 2, "Axi A1": 5}, {"Axi A1": {"Intact": 3, "Radiant": 2}})
@@ -1212,6 +1302,41 @@ def test_download_and_install_update(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         core.download_update({"exe_url": "https://example.invalid/Reliquary.exe", "exe_size": None}, folder=str(tmp_path))
     assert sorted(f.name for f in tmp_path.iterdir()) == ["Reliquary.exe"]
+    # right size, wrong bytes: the release's SHA-256 catches it
+    monkeypatch.setattr(core.urllib.request, "urlopen", lambda req, timeout=0: _FakeDownload(new))
+    good = hashlib.sha256(new).hexdigest()
+    with pytest.raises(ValueError, match="checksum"):
+        core.download_update({"exe_url": "https://example.invalid/Reliquary.exe", "exe_size": len(new), "exe_sha256": "0" * 64}, folder=str(tmp_path))
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["Reliquary.exe"]
+    assert core.download_update({"exe_url": "https://example.invalid/Reliquary.exe", "exe_size": len(new), "exe_sha256": good}, folder=str(tmp_path))
+
+
+def test_install_update_when_last_old_exe_is_locked(tmp_path, monkeypatch):
+    exe, old, new = tmp_path / "Reliquary.exe", tmp_path / "Reliquary.old.exe", tmp_path / "Reliquary.new.exe"
+    exe.write_bytes(b"MZ current")
+    old.write_bytes(b"MZ older, still running")
+    new.write_bytes(b"MZ newest")
+    real_remove = os.remove
+
+    def locked(path):
+        if os.path.basename(path) == "Reliquary.old.exe":
+            raise PermissionError("in use")
+        real_remove(path)
+    monkeypatch.setattr(core.os, "remove", locked)
+    core.install_update(str(new), exe=str(exe), launch=False)            # doesn't fail
+    assert exe.read_bytes() == b"MZ newest"
+    parked = [f.name for f in tmp_path.iterdir() if f.name.startswith("Reliquary.old") and f.name != "Reliquary.old.exe"]
+    assert len(parked) == 1
+    monkeypatch.setattr(core.os, "remove", real_remove)
+    core.cleanup_old_update(str(exe))                                     # next start: both cleaned up
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["Reliquary.exe"]
+
+
+def test_read_json_falls_back_on_unreadable_files(tmp_path):
+    bad = tmp_path / "bad.json"
+    bad.write_bytes(b"\xff\xfe not utf-8")
+    assert core._read_json(str(bad), {"d": 1}) == {"d": 1}
+    assert core._read_json(str(tmp_path), {"d": 2}) == {"d": 2}          # a folder: OSError
 
 
 def test_update_starts_the_new_exe_with_a_clean_environment(monkeypatch):
@@ -1222,6 +1347,17 @@ def test_update_starts_the_new_exe_with_a_clean_environment(monkeypatch):
     env = core.fresh_process_env()
     assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1" and env["PATH"] == "keep-me"
     assert not any(k.startswith(("_PYI", "_MEI")) for k in env) and "TCL_LIBRARY" not in env
+
+
+def test_parse_runs_part_note_after_pipe_is_not_a_run():
+    runs = core.parse_runs(
+        "2. :RelicGod:Dex_Metta hosts: @Meso N2 @Meso V8 4b4 Radiant (4+ Cycles) 1/4 | Vauban Neuro\n"
+        "17. :RelicGod:Dex_Metta hosts: @Meso O3 2b2 Flawless (4+ Cycles) 3/4 | | Volt Loki \n"
+        "Neo H5, Hydroid 4b4r", ["Vauban", "Volt", "Loki", "Hydroid"])
+    assert [(r["host"], r["relic"], r["prime"], r["method"], r["slots"]) for r in runs] == [
+        ("Dex_Metta", "Meso N2", None, "4b4", "1/4"), ("Dex_Metta", "Meso V8", None, "4b4", "1/4"),
+        ("Dex_Metta", "Meso O3", None, "2b2", "3/4"),            # the bot already picked relics for the part
+        ("", "Neo H5", None, "4b4", None), ("", None, "Hydroid", "4b4", None)]   # no '|': still a Prime run
 
 
 def test_parse_runs_traces_farms():
@@ -1388,10 +1524,9 @@ def test_screen_reader_reports_a_missing_helper(monkeypatch):
     import subprocess
 
     class Proc:
-        stdin = None
-
         def __init__(self, *a, **k):
             import io
+            self.stdin = io.StringIO()
             self.stdout = io.StringIO('{"error": "no OCR language installed"}\n')
 
         def poll(self):
@@ -1464,8 +1599,9 @@ def test_read_trade_combines_passes_and_remembers_slots():
         calls = []
 
         def read(self, *area, passes=None):
-            Reader.calls.append(passes)
-            return main if passes is None else []          # close re-reads find nothing here
+            close = area[3] < 60                            # a close read: one name's height
+            Reader.calls.append("close" if close else "main")
+            return [] if close else main                    # close re-reads find nothing here
 
     memory = []
     lines, found = core.read_trade(Reader(), (0, 0, 1400, 300), known, memory)
@@ -1475,11 +1611,11 @@ def test_read_trade_combines_passes_and_remembers_slots():
     main[:] = [line(0, ("Neo", 940, 420, 30, 14), ("Relic", 974, 420, 40, 14))]
     Reader.calls.clear()
     _, found = core.read_trade(Reader(), (0, 0, 1400, 300), known, memory)
-    assert [f["relic"] for f in found] == ["Neo K7"] and Reader.calls == [None]
+    assert [f["relic"] for f in found] == ["Neo K7"] and Reader.calls == ["main"]
     # a slot never read: a close read of just that name
     memory.clear()
     _, found = core.read_trade(Reader(), (0, 0, 1400, 300), known, memory)
-    assert found[0]["relic"] is None and Reader.calls[-1] == core.SLOT_PASSES
+    assert found[0]["relic"] is None and Reader.calls[-1] == "close"
     # slots gone for a few reads are forgotten
     main[:] = []
     for _ in range(core.SLOT_FORGET):
@@ -1495,7 +1631,7 @@ def test_read_trade_slows_close_reads_of_a_slot_it_cant_read():
         close_reads = 0
 
         def read(self, *area, passes=None):
-            if passes is None:
+            if area[3] >= 60:
                 return main
             Reader.close_reads += 1
             return []
@@ -1586,6 +1722,24 @@ def test_screen_reader_tries_again_after_a_failed_start(monkeypatch):
     with pytest.raises(core.OcrError, match="no OCR language"):
         r.read(0, 0, 10, 10)
     assert r.read(0, 0, 10, 10) == []           # not stuck on "stopped": the next look starts it again
+
+
+def test_screen_reader_skips_our_own_labels(monkeypatch):
+    import io
+    import subprocess
+
+    class Proc:
+        def __init__(self, *a, **k):
+            self.stdout, self.stdin = io.StringIO('{"ready": true}\n' + '{"lines": []}\n' * 3), io.StringIO()
+
+        def poll(self):
+            return None
+    monkeypatch.setattr(subprocess, "Popen", Proc)
+    r = core.ScreenReader()
+    r.read(100, 200, 300, 50, passes="3x3g")
+    r.skip = [(90, 210, 50, 20), (150, 240, 60, 40), (400, 200, 10, 10)]      # the last one is next to it
+    r.read(100, 200, 300, 50, passes="3x3g")
+    assert r.proc.stdin.getvalue().splitlines()[1:] == ["100 200 300 50 3x3g", "100 200 300 50 3x3g -10,10,50,20;50,40,60,40"]
 
 
 def test_screen_reader_stopped_while_starting_ends_that_helper(monkeypatch):
@@ -1711,3 +1865,1096 @@ def test_de_relic_names_from_the_public_export(data_dir, web):
         raise OSError("offline")
     core.http_bytes = offline
     assert core.de_relic_names(max_age=0) == names                                # stale copy beats nothing
+
+
+# ---------- Inventory tab ----------
+
+def _cat(slug, name, ref, tags, **k):
+    return {"id": slug, "slug": slug, "gameRef": ref, "tags": tags, "i18n": {"en": {"name": name}}, **k}
+
+
+INV_CATALOGUE = [
+    _cat("serration", "Serration", "/Mods/Serration", ["mod", "rifle"], maxRank=10),
+    _cat("arcane_energize", "Arcane Energize", "/Arc/Energize", ["arcane_enhancement"], maxRank=5),
+    _cat("kronen_prime_set", "Kronen Prime Set", "/W/KronenPrime", ["set", "prime", "weapon"], ducats=200),
+    _cat("kronen_prime_blade", "Kronen Prime Blade", "/R/KronenPrimeBlade", ["component", "prime", "weapon"], ducats=45),
+    _cat("kronen_prime_handle", "Kronen Prime Handle", "/R/KronenPrimeHandle", ["component", "prime", "weapon"], ducats=45),
+    _cat("aeolak_set", "Aeolak Set", "/W/Aeolak", ["set", "weapon"]),
+    _cat("aeolak_barrel_blueprint", "Aeolak Barrel Blueprint", "/R/AeolakBarrel", ["blueprint", "weapon"]),
+    _cat("aeolak_stock_blueprint", "Aeolak Stock Blueprint", "/R/AeolakStock", ["blueprint", "weapon"]),
+    _cat("ash_prime_set", "Ash Prime Set", "/P/AshPrime", ["set", "prime", "warframe"]),
+    _cat("ayatan_anasa_sculpture", "Ayatan Anasa Sculpture", "/F/Anasa", ["ayatan_sculpture"], maxAmberStars=2),
+]
+INV_DAT = {
+    "Upgrades": [{"ItemType": "/Mods/Serration", "UpgradeFingerprint": '{"lvl":10}', "ItemId": {"$oid": "a" * 24}},
+                 {"ItemType": "/Arc/Energize", "UpgradeFingerprint": '{"lvl":5}', "ItemId": {"$oid": "b" * 24}}],
+    "RawUpgrades": [{"ItemType": "/Mods/Serration", "ItemCount": 300}, {"ItemType": "/Arc/Energize", "ItemCount": 5}],
+    "Recipes": [{"ItemType": "/R/KronenPrimeBlade", "ItemCount": 4}, {"ItemType": "/R/KronenPrimeHandle", "ItemCount": 5},
+                {"ItemType": "/R/AeolakBarrel", "ItemCount": 2}],
+    "FusionTreasures": [{"ItemType": "/F/Anasa", "ItemCount": 2}],
+    "Melee": [{"ItemType": "/W/KronenPrime", "XP": 1, "Configs": [{"Upgrades": ["a" * 24]}]}],
+    "LongGuns": [{"ItemType": "/W/Aeolak"}],
+    "XPInfo": [{"ItemType": "/W/KronenPrime", "XP": 450000}, {"ItemType": "/W/Aeolak", "XP": 10},
+               {"ItemType": "/P/AshPrime", "XP": 900000}],                  # Ash Prime: mastered, then sold
+}
+INV_INFO = {"caps": {}, "qty": {"/W/KronenPrime": {"/R/KronenPrimeBlade": 2, "/R/KronenPrimeHandle": 2}}}
+
+
+def test_inventory_items_mods_sets_and_misc():
+    items = core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO)
+    s = items["serration"]
+    assert s["tab"] == "Mods" and s["have"] == 301 and s["ranks"] == {10: 1, 0: 300} and s["equipped"] == 1
+    k = items["kronen_prime_set"]
+    assert k["tab"] == "Sets" and k["built"] == 1 and k["mastered"] is True          # 500 x 30^2 = 450000
+    assert [(p["name"], p["need"], p["have"]) for p in k["parts"]] == [
+        ("Kronen Prime Blade", 2, 4), ("Kronen Prime Handle", 2, 5)]
+    assert k["complete"] == 2 and k["have"] == 3                                    # 2 from parts + 1 built
+    a = items["aeolak_set"]                                                          # not prime: still a set
+    assert a["tab"] == "Sets" and a["prime"] is False and a["mastered"] is False
+    assert a["complete"] == 0 and a["owned"] and a["have"] == 1                     # 1 of 2 parts + 1 built
+    ash = items["ash_prime_set"]
+    assert ash["mastered"] is True and not ash["owned"] and ash["have"] == 0        # still says mastered
+    assert items["ayatan_anasa_sculpture"]["tab"] == "Misc" and items["aeolak_barrel_blueprint"]["tab"] == "Misc"
+
+
+def test_mod_history_is_priced_per_rank():
+    days = [dict(_day(d, 50, 3, 3.0), mod_rank=0) for d in (3, 2, 1)] + \
+           [dict(_day(d, 20, 30, 30.0), mod_rank=10) for d in (3, 2, 1)]
+    got = core.summarize_ranked({"statistics_closed": {"90days": days}}, max_rank=10)
+    assert got["steady"] == 3 and got["max"]["steady"] == 30 and got["split"]
+    only_max = core.summarize_ranked({"statistics_closed": {"90days": days[3:]}}, max_rank=10)
+    assert only_max["steady"] is None and only_max["max"]["steady"] == 30          # maxed sales aren't the R0 price
+    quiet = core.summarize_ranked({"statistics_closed": {"90days": []}}, max_rank=10)
+    assert quiet["split"] and quiet["steady"] is None                               # no sales: still marked done
+    stars = [dict(_day(1, 9, 50, 50.0), amber_stars=2, cyan_stars=2), dict(_day(1, 90, 8, 8.0), amber_stars=0, cyan_stars=0)]
+    got = core.summarize_ranked({"statistics_closed": {"90days": stars}})
+    assert got["steady"] == 8 and got["variants"] == 2                              # the cheapest variant
+
+
+def test_items_to_price_refetches_old_mixed_prices_once():
+    items = core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO)
+    now = time.time()
+    fresh = {"ts_steady": now, "steady": 5, "steady_day": now}
+    cache = {slug: dict(fresh) for slug in items}
+    cache.update({p: dict(fresh) for p in ("kronen_prime_blade", "kronen_prime_handle", "aeolak_barrel_blueprint",
+                                           "aeolak_stock_blueprint")})
+    todo = {it["slug"] for it in core.items_to_price(list(items.values()), cache, INV_CATALOGUE, now)}
+    assert todo == {"serration", "arcane_energize", "ayatan_anasa_sculpture"}      # saved before the split
+    for slug in todo:
+        cache[slug]["split"] = True
+    assert core.items_to_price(list(items.values()), cache, INV_CATALOGUE, now) == []
+
+
+def test_item_values_count_at_most_a_week_of_sales():
+    items = core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO)
+    cache = {"serration": {"steady": 3, "n_steady": 1, "max": {"steady": 30, "n_steady": 60}},
+             "kronen_prime_set": {"steady": 50, "n_steady": 10},
+             "kronen_prime_blade": {"steady": 10}, "kronen_prime_handle": {"steady": 20}}
+    v = core.item_values(items["serration"], cache)
+    assert v["spare"] == 300 and v["worth"] == 33 and v["spare_worth"] == 3       # the R10 in use is kept
+    k = core.item_values(items["kronen_prime_set"], cache, listed={"kronen_prime_set"})
+    assert k["parts_total"] == 60 and k["sell_as"] == "parts" and k["missing"] == 0
+    assert k["spare"] == 2 and k["spare_worth"] == 100 and k["listed"] and k["ppd"] == 0.25
+    assert core.wts_line(items["serration"], v) == "[Serration] 3p"               # the R10 is in use: R0 spares
+    two = dict(items["serration"], equipped=0, ranks={10: 2}, have=2)
+    assert core.wts_line(two, core.item_values(two, cache)) == "[Serration] R10 30p"
+    assert core.rank_text({0: 300, 10: 1}, 10) == "300× R0, R10"
+
+
+def test_my_items_saved_and_read_back(data_dir):
+    items = core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO)
+    core.save_my_items(items, 123.0)
+    back, ts = core.load_my_items(INV_CATALOGUE)
+    assert ts == 123.0 and back["serration"]["ranks"] == {10: 1, 0: 300}
+    assert back["kronen_prime_set"]["parts"] == items["kronen_prime_set"]["parts"]
+
+
+MODS = "/Lotus/Upgrades/Mods/Randomized/"
+TOP = 0x3FFFFFFF                 # the best roll a stat can have
+
+
+def _riven_mod(kind, compat, buffs, curses=(), oid="c", **k):
+    fp = {"compat": compat, "lvlReq": 14, "pol": "AP_DEFENSE", "buffs": [{"Tag": t, "Value": v} for t, v in buffs],
+          "curses": [{"Tag": t, "Value": v} for t, v in curses], **k}
+    return {"ItemType": f"{MODS}{kind}RandomModRare", "UpgradeFingerprint": json.dumps(fp), "ItemId": {"$oid": oid * 24}}
+
+
+RIVEN_INFO = {"caps": {}, "qty": {}, "weapons": {"/W/Sobek": ["Sobek", 1.0], "/W/QuadShotgun": ["Hek", 1.2],
+                                                 "/W/CodaBass": ["Coda Bassocyst", 0.5], "/W/Gram": ["Gram", 1.0]}}
+RIVEN_DAT = {
+    "Upgrades": [
+        _riven_mod("LotusShotgun", "/W/Sobek", [("WeaponCritDamageMod", TOP // 2), ("WeaponFireIterationsMod", 5),
+                                                ("WeaponCritChanceMod", TOP)], [("WeaponZoomFovMod", 0)],
+                   oid="c", lvl=8, rerolls=51),
+        _riven_mod("LotusShotgun", "/W/QuadShotgunBase", [("WeaponFireRateMod", 9), ("WeaponFactionDamageGrineer", TOP)], oid="d"),
+        _riven_mod("PlayerMeleeWeapon", "/W/Gram", [("WeaponFireRateMod", 2), ("BrandNewStatMod", 1)], oid="e"),
+        # a veiled one whose challenge is showing: no weapon yet
+        {"ItemType": f"{MODS}LotusShotgunRandomModRare", "UpgradeFingerprint": '{"challenge":{}}', "ItemId": {"$oid": "f" * 24}}],
+    "RawUpgrades": [{"ItemType": f"{MODS}RawShotgunRandomMod", "ItemCount": 4}],
+    "LongGuns": [{"ItemType": "/W/Sobek", "Configs": [{"Upgrades": ["d" * 24]}]}],
+}
+
+
+def test_unveiled_rivens_are_not_counted_as_veiled():
+    cat = [_cat("shotgun_riven_mod_veiled", "Shotgun Riven Mod (Veiled)", f"{MODS}LotusShotgunRandomModRare", ["mod"], maxRank=8)]
+    items = core.inventory_items(RIVEN_DAT, cat, RIVEN_INFO)
+    assert items["shotgun_riven_mod_veiled"]["have"] == 5                           # 4 + the one with a challenge
+
+
+def test_inventory_rivens():
+    sobek, hek, gram = core.inventory_rivens(RIVEN_DAT, RIVEN_INFO)
+    assert sobek["name"] == "Sobek Crita-acrican" and sobek["type"] == "Shotgun"   # highest roll first
+    assert (sobek["rank"], sobek["rolls"], sobek["mr"], sobek["polarity"], sobek["equipped"]) == (8, 51, 14, "Vazarin", False)
+    # base x 90 x disposition x 0.9375 (3p1n) x 0.9-1.1 for the roll; the negative x -0.75
+    assert [x["text"] for x in sobek["pos"]] == ["+84.4% Crit Damage", "+101.0% Multishot", "+92.8% Crit Chance"]
+    assert [x["text"] for x in sobek["neg"]] == ["-28.3% Zoom"] and core.riven_shape(sobek) == "3p1n"
+    assert hek["weapon"] == "Hek" and hek["equipped"] and core.riven_shape(hek) == "2p" and hek["rank"] == hek["rolls"] == 0
+    assert [x["text"] for x in hek["pos"]] == ["+96.2% Fire Rate", "x1.59 Grineer"]
+    assert [x["stat"] for x in gram["pos"]] == ["Attack Speed", "Brand New Stat"] and gram["name"] == "Gram"
+    assert [x["grade"] for x in sobek["pos"]] == ["B", "F", "S"] and sobek["neg"][0]["grade"] == "S"   # smallest negative
+    assert core.riven_stats(sobek["neg"]) == "-28.3% Zoom (S)"
+    live = core.inventory_rivens(RIVEN_DAT, {**RIVEN_INFO, "rivens": {"Shotgun": {"WeaponFireIterationsMod": 0.0266}}})
+    assert live[0]["pos"][1]["text"] == "+202.0% Multishot"                         # DE's own number wins over ours
+    lost = core.inventory_rivens(RIVEN_DAT, {})                                     # DE's export not reachable
+    assert lost[0]["weapon"] == "Sobek" and lost[0]["pos"][0]["text"] == "Crit Damage"
+
+
+def test_rivens_you_have_joins_listings_and_trash_prices(data_dir):
+    core._write_json(core.RIVENS_FILE, {"rivens": [
+        {"name": "Sobek Crita-acrican", "link": "[Sobek Crita-acrican]", "price": 1000, "weapon": "Sobek", "type": "Shotgun", "mr": 14},
+        {"name": "Lex Gone", "link": "[Lex Gone]", "price": 5, "weapon": "Lex", "type": "Pistol"}]})
+    assert [r["name"] for r in core.rivens_you_have()] == ["Sobek Crita-acrican", "Lex Gone"]   # no file: what you list
+    first = core.inventory_rivens(RIVEN_DAT, RIVEN_INFO)
+    twin = dict(first[0], mr=9, id="x")                                             # same name, other mastery
+    core.save_my_items({}, 1.0, [twin] + first)
+    core._write_json(core.RIVEN_LOWS_FILE, {"platform": "pc", "weapons": {"Sobek": {"low": 7, "offline": False, "ts": 1}}})
+    mine = core.rivens_you_have()
+    assert [(r["name"], r["mr"], r["price"]) for r in mine][0] == ("Sobek Crita-acrican", 14, 1000)
+    assert [r["price"] for r in mine].count(None) == 3 and "Lex Gone" not in [r["name"] for r in mine]     # sold
+    assert mine[0]["low"]["low"] == 7
+    assert core.riven_text(mine[0]).startswith("Crita-acrican 1000p: +84.4% Crit Damage")
+
+
+def _auction(price, status="ingame", **k):
+    return {"buyout_price": price, "closed": False, "visible": True, "owner": {"status": status, "ingame_name": "x"}, **k}
+
+
+def test_riven_trash_price(data_dir, monkeypatch):
+    reply = lambda *a: {"payload": {"auctions": list(a)}}
+    assert core.riven_low(reply(_auction(1, "offline"), _auction(None), _auction(9), _auction(12))) == (9, False)
+    assert core.riven_low(reply(_auction(5, "offline"), _auction(3, closed=True))) == (5, True)
+    assert core.riven_low(reply(_auction(2, owner={"status": "ingame", "ingame_name": "Me"}), _auction(9)), "me") == (9, False)
+    assert core.riven_low(reply()) == (None, False)
+    asked = []
+    monkeypatch.setattr(core, "RIVEN_LOWS_DELAY", 0)
+    monkeypatch.setattr(core, "get", lambda path, platform: {"data": [{"slug": "hek_market", "gameRef": "/W/QuadShotgunBase"}]})
+    monkeypatch.setattr(core, "get_v1", lambda path, platform, **k: asked.append(path.split("=")[-1]) or reply(_auction(11)))
+    mine = core.inventory_rivens(RIVEN_DAT, RIVEN_INFO)
+    assert core.fetch_riven_lows(mine, "pc") == 3 and asked == ["sobek", "hek_market", "gram"]
+    assert core.load_riven_lows()["Sobek"]["low"] == 11
+    assert core.fetch_riven_lows(mine, "pc") == 0 and len(asked) == 3              # fresh: not asked again
+    assert core.riven_market_url("Cobra & Crane").split("weapon_url_name=")[1].startswith("cobra_and_crane&")
+
+
+def test_buyers_see_unlisted_rivens():
+    mine = [dict(r, price=None, low=None) for r in core.inventory_rivens(RIVEN_DAT, RIVEN_INFO)]
+    mine.append(dict(mine[0], weapon="Coda Bassocyst", name="Coda Bassocyst Satitis"))
+    book = core.BuyerBook([], {})
+    book.own({}, {}, mine)
+    got = core.buyer_wants("WTB [Sobek] riven 200p", book)
+    assert [(w["name"], w["offer"], w["have"]) for w in got] == [("Sobek riven", 200, 1)]
+    assert "+101.0% Multishot" in got[0]["detail"]
+    assert core.buyer_wants("WTB [Coda Bassocyst] riven", book)[0]["name"] == "Coda Bassocyst riven"   # its own riven
+
+
+def test_only_the_inventory_prices_variants_apart(data_dir, monkeypatch):
+    # a relic's history mixes refinements the same way: other tabs keep pricing it all together
+    rows = [dict(_day(1, 9, 50, 50.0), subtype="radiant"), dict(_day(1, 90, 8, 8.0), subtype="intact")]
+    monkeypatch.setattr(core, "get_v1", lambda path, platform: {"payload": {"statistics_closed": {"90days": rows}}})
+    cache = {}
+    core.fetch_prices([{"slug": "axi_a1_relic"}], "pc", cache, by="steady")
+    assert "split" not in cache["axi_a1_relic"] and "variants" not in cache["axi_a1_relic"]
+    core.fetch_prices([{"slug": "axi_a1_relic"}], "pc", cache, by="steady", split=True)
+    assert cache["axi_a1_relic"]["steady"] == 8 and cache["axi_a1_relic"]["split"]
+    core.fetch_prices([{"slug": "axi_a1_relic"}], "pc", cache, by="steady")
+    assert "split" not in cache["axi_a1_relic"]                                    # not kept from before
+
+
+def test_de_item_info_failure_is_remembered(data_dir, monkeypatch):
+    calls = []
+    monkeypatch.setattr(core, "http_bytes", lambda *a, **k: calls.append(1) or (_ for _ in ()).throw(OSError("down")))
+    assert core.de_item_info() == {"ts": pytest.approx(time.time() - core.DAY + 3600, abs=5), "caps": {}, "qty": {},
+                                   "weapons": {}, "rivens": {}}
+    core.de_item_info()
+    assert len(calls) == 1                                                         # not again for an hour
+
+
+def test_read_trade_chat_has_no_cap_and_drops_half_read_names():
+    known = [f"Axi A{n}" for n in range(1, 13)] + ["Neo K7"]
+    words = []
+    for n in range(1, 13):                                   # 12 relics over 3 chat lines
+        x, y = 100 + (n % 4) * 120, 400 + (n // 4) * 20
+        words += [("[Axi", x, y, 30, 14), (f"A{n}", x + 34, y, 18, 14), ("Relic]", x + 56, y, 40, 14)]
+    words += [("Neo", 100, 500, 30, 14), ("Relic", 134, 500, 40, 14)]    # code not read
+    lines = [{"text": " ".join(w[0] for w in words), "pass": 0, "words": words}]
+
+    class Reader:
+        calls = []
+
+        def read(self, *area, passes=None):
+            Reader.calls.append("close" if area[3] < 60 else "main")
+            return [] if area[3] < 60 else lines
+
+    memory = []
+    _, found = core.read_trade(Reader(), (0, 0, 800, 300), known, memory, chat=True)
+    assert sorted(f["relic"] for f in found) == sorted(f"Axi A{n}" for n in range(1, 13))
+    # 'Neo Relic' gets a close look (nothing there: left out), so do A1 / A2 (A10-A12 exist: a lost digit?)
+    assert Reader.calls[0] == "main" and 1 <= Reader.calls.count("close") <= core.CLOSE_PER_LOOK
+    assert len(core.trade_relics_on_screen(lines, known, None)) == 13     # Neo ? still found without a cap
+
+
+def test_read_trade_one_for_i_or_l_is_a_guess_not_a_read():
+    # Windows' reader never reads Warframe's I as I - always '1' - and reads L as '1' about 2 times in 3
+    known = ["Neo I2", "Neo L2", "Meso K3", "Axi I3"]
+    line = lambda n, code, x=100: {"text": f"Neo {code} Relic", "pass": n,
+                                   "words": [("Neo", x, 400, 30, 14), (code, x + 34, 400, 18, 14),
+                                             ("Relic", x + 56, 400, 40, 14)]}
+
+    class Reader:
+        close = []                                       # what a close read of one name gives
+        calls = []
+
+        def read(self, *area, passes=None):
+            close = area[3] < 60
+            Reader.calls.append("close" if close else "main")
+            return Reader.close if close else main
+
+    # one clean 'L2' among '12' guesses: L2
+    main = [line(0, "12"), line(1, "12"), line(2, "L2"), line(3, "12")]
+    memory = []
+    _, found = core.read_trade(Reader(), (0, 0, 800, 300), known, memory)
+    assert found[0]["relic"] == "Neo L2" and not found[0]["maybe"]
+    # next look only '12': the slot keeps the L2 it read cleanly, without a close read
+    main[:] = [line(0, "12"), line(1, "l2")]
+    Reader.calls.clear()
+    _, found = core.read_trade(Reader(), (0, 0, 800, 300), known, memory)
+    assert found[0]["relic"] == "Neo L2" and Reader.calls == ["main"]
+    # never read cleanly: a close read; nothing clean there either - left open, not priced as I2
+    memory.clear()
+    _, found = core.read_trade(Reader(), (0, 0, 800, 300), known, memory)
+    assert found[0]["relic"] is None and found[0]["maybe"] == ["Neo I2", "Neo L2"]
+    assert Reader.calls[-1] == "close"
+    # still no clean L after a few looks: it's an I (Windows never reads an I as I)
+    for _ in range(core.IL_SETTLE - 1):
+        _, found = core.read_trade(Reader(), (0, 0, 800, 300), known, memory)
+    assert found[0]["relic"] == "Neo I2"
+    _, found = core.read_trade(Reader(), (0, 0, 800, 300), known, memory)
+    assert found[0]["relic"] == "Neo I2"                               # and stays it
+    main[:] = [line(0, "L2")]                                          # the other player swapped in an L2
+    _, found = core.read_trade(Reader(), (0, 0, 800, 300), known, memory)
+    assert found[0]["relic"] == "Neo L2"
+    main[:] = [line(0, "12"), line(1, "l2")]
+    # ...unless the close read is clean
+    Reader.close = [line(0, "L2")]
+    memory.clear()
+    _, found = core.read_trade(Reader(), (0, 0, 800, 300), known, memory)
+    assert found[0]["relic"] == "Neo L2"
+    # no L sibling: no doubt ('Axi 13' is I3)
+    main[:] = [{"text": "Axi 13 Relic", "pass": 0, "words": [("Axi", 100, 400, 30, 14), ("13", 134, 400, 18, 14),
+                                                             ("Relic", 156, 400, 40, 14)]}]
+    _, found = core.read_trade(Reader(), (0, 0, 800, 300), ["Axi I3"], [])
+    assert found[0]["relic"] == "Axi I3"
+    # chat: clean reads only - a guess added there would stay
+    main[:] = [line(0, "12"), {**line(0, "L2", x=400)}]
+    Reader.close = []
+    _, found = core.read_trade(Reader(), (0, 0, 800, 300), known, [], chat=True)
+    assert [f["relic"] for f in found] == ["Neo L2"]
+    Reader.close = [line(0, "L2")]                                     # ...or the close look reads it cleanly
+    _, found = core.read_trade(Reader(), (0, 0, 800, 300), known, [], chat=True)
+    assert [f["relic"] for f in found] == ["Neo L2", "Neo L2"]
+
+
+def test_chat_lines_from_real_trade_chat():
+    # read off real in-game chat (2026-12-14), first pass: '[Meso SS Relicl' etc. are OCR's, not typos
+    known = ["Meso S5", "Lith P1", "Neo Z8", "Neo L1", "Neo I1", "Meso I1", "Meso L1", "Lith V2", "Neo K8",
+             "Axi G1", "Axi L6", "Meso S12", "Axi C6", "Axi A17", "Axi T4", "Axi A11", "Meso V20", "Lith Z2",
+             "Neo F2", "Lith O3", "Lith A5", "Neo E1"]
+    lines = ['[20:29) tennos: [Meso SS Relicl (Lith Pl Relic] [Neo Z8 Relicl [Neo LI Relic] (Meso II Relic] '
+             '(Lith V2 Relic] [Neo K8 Relic] [Axi GI Relic]',
+             '(20:30) tennos: (Axi L6 Relic] [Meso S12 Relicl (Axi C6 Relic] (Axi A1 7 Relicl [Axi T4 Relic] '
+             '[Axi All Relic] [Meso V20 Relic]',
+             '[20:32) tenno." : zephyr systems is th xp ns', '[201331 tenno." : meso or lith z2',
+             '[20:32) tennos: zephyr systems s the expensive one f', 'e from hats']
+    got = [r for r, _ in core.trade_relics_from_text(lines, known, limit=None, strict=True)]
+    assert got == ["Meso S5", "Lith P1", "Neo Z8", "Neo L1", "Meso I1", "Lith V2", "Neo K8", "Axi G1",
+                   "Axi L6", "Meso S12", "Axi C6", "Axi A17", "Axi T4", "Axi A11", "Meso V20", "Lith Z2"]
+
+
+def test_screen_order_joins_an_era_word_read_as_its_own_line():
+    # Windows' reader gave a grid back as 'Axi', 'Lith', 'B13 Relic', 'N27 Relic' - out of place
+    w = lambda t, x, y: (t, x, y, len(t) * 8, 16)
+    lines = [{"text": "Axi", "pass": 0, "words": [w("Axi", 100, 140)]},
+             {"text": "Lith", "pass": 0, "words": [w("Lith", 90, 320)]},
+             {"text": "B13 Relic", "pass": 0, "words": [w("B13", 135, 141), w("Relic", 165, 141)]},
+             {"text": "N27 Relic", "pass": 0, "words": [w("N27", 128, 321), w("Relic", 158, 321)]},
+             {"text": "Meso xn 9 Relic", "pass": 0, "words": [w("Meso", 300, 140), w("xn", 340, 140), w("9", 360, 140),
+                                                              w("Relic", 372, 140)]}]
+    found = core.trade_relics_on_screen(lines, ["Axi B13", "Lith N27", "Meso V19"], None)
+    assert [(f["tier"], f["relic"]) for f in found] == [("Axi", "Axi B13"), ("Meso", None), ("Lith", "Lith N27")]
+
+
+def test_passes_follow_the_size_of_the_names():
+    assert core._scaled("4x3x,4x3m", 0.5) == "2x1.5x,2x1.5m"
+    assert core._scaled("6x4x", 17 / 25) == "4.08x2.72x"
+    seen = []
+
+    class Reader:
+        def read(self, *area, passes=None):
+            seen.append(passes)
+            return [{"text": "Axi A1 Relic", "pass": 0, "words": [("Axi", 0, 0, 40, 34), ("A1", 45, 0, 30, 34),
+                                                                  ("Relic", 80, 0, 60, 34)]}]
+    r = Reader()
+    core.read_trade(r, (0, 0, 800, 300), ["Axi A1"], [])
+    core.read_trade(r, (0, 0, 800, 300), ["Axi A1"], [])
+    assert seen == [core.OCR_PASSES, "2x1.5x,2x1.5m"] and r.text_h == 34    # names twice as tall: half the size
+
+
+def test_chat_doesnt_take_a_digit_for_a_lost_letter():
+    # 'Meso 23 Relic' was Meso S23 with the S lost, not Meso Z3; '08' is O8 either way
+    known = ["Meso Z3", "Meso S23", "Lith O8"]
+    assert core.trade_relics_from_text(["Meso 23 Relic", "Lith 08 Relic"], known, strict=True) == [("Lith O8", None)]
+    assert core.trade_relics_from_text(["Meso 23 Relic"], known) == [("Meso Z3", None)]     # trade: votes settle it
+
+
+def test_filter_shortcuts():
+    assert core.filter_shortcuts("lith >30 rad") == ("lith", {"min": 30, "ref": "Radiant"})
+    for text in (">30", ">= 30", "30+", "30p+", "> 30p"):
+        assert core.filter_shortcuts(text) == ("", {"min": 30}), text
+    assert core.filter_shortcuts("axi chroma vaulted") == ("axi chroma", {"vaulted": "vaulted"})
+    assert core.filter_shortcuts("farmable flaw")[1] == {"vaulted": "unvaulted", "ref": "Flawless"}
+    assert core.filter_shortcuts("A1 C6") == ("A1 C6", {})              # relic codes aren't shortcuts
+    assert core.vaulted_matches(core.RESURGENCE, "vaulted") and not core.vaulted_matches(False, "vaulted")
+    assert core.vaulted_matches(False, "unvaulted") and not core.vaulted_matches(None, "unvaulted")
+
+
+# ---------- price history ----------
+
+def _stat_day(day, avg, med, vol, **extra):
+    return {"datetime": time.strftime("%Y-%m-%dT00:00:00.000+00:00", time.gmtime(day * core.DAY)),
+            "moving_avg": avg, "median": med, "volume": vol, **extra}
+
+
+def test_history_points_keeps_the_busiest_row_of_a_day():
+    payload = {"statistics_closed": {"90days": [
+        _stat_day(20000, 10, 11, 3, subtype="intact"), _stat_day(20000, 30, 31, 9, subtype="radiant"),
+        _stat_day(20001, None, 12, 2, min_price=10, max_price=14), {"datetime": "junk", "moving_avg": 5},
+        _stat_day(20001, 99, 99, 50, order_type="buy")]}}                  # buy orders, not sales
+    assert core.history_points(payload) == {20000: (30, 31, 9, None, None), 20001: (12, 12, 2, 10, 14)}
+
+
+def test_price_history_keeps_days_older_than_90(data_dir):
+    with open(core._OLD_HISTORY_JSON, "w") as f:                        # 2.42 test builds' JSON is moved over
+        json.dump({"pc": {"c": {"day0": 19000, "p": [5, None, 6], "m": [5, None, 6], "v": [1, None, 2]}}}, f)
+    core.record_price_history("pc", {"a": {20000: (10, 10, 1), 20002: (12, 11, 3)}})
+    core.record_price_history("pc", {"a": {20002: (13, 13, 4), 20100: (20, 19, 5)}, "b": {}})   # later check
+    got = core.price_history("pc", "a")
+    assert [(int(t // core.DAY), avg, vol) for t, avg, _, vol in got] == [
+        (20000, 10, 1), (20002, 13, 4), (20100, 20, 5)]                  # the gap day isn't a point
+    assert core.price_history("pc", "b") == [] and core.price_history("xbox", "a") == []
+    assert [int(t // core.DAY) for t, *_ in core.price_history("pc", "c")] == [19000, 19002]
+    assert not os.path.exists(core._OLD_HISTORY_JSON)
+
+
+def test_steady_price_check_saves_price_history(data_dir, web):
+    cache = {}
+    core.fetch_prices([{"slug": "akstiletto_prime_barrel"}], "pc", cache, by="steady")
+    assert [avg for _, avg, _, _ in core.price_history("pc", "akstiletto_prime_barrel")] == [35, 42]
+    assert cache["akstiletto_prime_barrel"]["steady"] == 42
+
+
+# ---------- pictures ----------
+
+ART_ITEMS = [
+    {"slug": "limbo_prime_chassis_blueprint", "tags": ["prime", "warframe", "blueprint"],
+     "i18n": {"en": {"name": "Limbo Prime Chassis Blueprint", "thumb": "items/limbo.png",
+                     "subIcon": "sub_icons/warframe/prime_chassis_128x128.png"}}},
+    {"slug": "axi_a1_relic", "tags": ["relic"], "i18n": {"en": {"name": "Axi A1 Relic", "thumb": "items/axi.png"}}},
+    {"slug": "axi_a2_relic", "tags": ["relic"], "i18n": {"en": {"name": "Axi A2 Relic", "thumb": "items/axi2.png"}}},
+    {"slug": "primed_flow", "tags": ["mod", "prime"], "i18n": {"en": {"name": "Primed Flow", "thumb": "m.png"}}},
+]
+
+
+def test_art_index_by_part_name_and_relic_era(data_dir):
+    core.save_art_index(ART_ITEMS)
+    core._art["index"] = None                                       # read back from the file
+    assert core.part_art("Limbo Prime Chassis") == ("items/limbo.png",
+                                                    "sub_icons/warframe/prime_chassis_128x128.png")
+    assert core.relic_art("Axi C11") == "items/axi.png"             # any Axi relic: they all look the same
+    assert core.part_art("Primed Flow") == ("", "") and core.relic_art("Lith G1") == ""
+
+
+def test_fetch_image_saves_once_and_skips_junk(data_dir, monkeypatch):
+    got = []
+
+    def fake(url, timeout=30):
+        got.append(url)
+        return b"\x89PNG fake" if url.endswith("good.png") else b"<html>"
+    monkeypatch.setattr(core, "http_bytes", fake)
+    path = core.fetch_image("items/good.png")
+    assert path and open(path, "rb").read() == b"\x89PNG fake"
+    assert core.fetch_image("items/good.png") == path and len(got) == 1   # second time from disk
+    assert core.fetch_image("items/bad.png") is None
+    assert core.fetch_image("../../evil") is None
+    assert got[0] == core.ASSET_URL + "items/good.png"
+
+
+def test_backfill_order_weekly_first_then_newest_years():
+    import datetime as dt
+    days = core.backfill_days(today=dt.date(2026, 12, 20))
+    assert days[0] == "2026-12-19" and days[1] == "2026-12-12"           # one a week, newest first...
+    weekly = days.index("2026-12-18")                                    # ...then the last year, every day
+    assert all((dt.date(2026, 12, 19) - dt.date.fromisoformat(d)).days % 7 == 0 for d in days[:weekly])
+    assert days[weekly:weekly + 2] == ["2026-12-18", "2026-12-17"]
+    assert days.index("2025-12-19") < days.index("2024-12-19") < days.index("2021-09-13")
+    assert len(days) == len(set(days)) and min(days) == "2021-09-12"
+
+
+def test_backfill_from_relics_run_archives_and_resumes(data_dir, monkeypatch):
+    day1 = {"Limbo Prime Chassis": [                                     # old name, without ' Blueprint'
+                _stat_day(19000, 60, 61, 5), _stat_day(19000, 1, 1, 99, order_type="sell")],
+            "Lith C11 Relic": [_stat_day(19000, 3, 3, 40, subtype="intact"),
+                               _stat_day(19000, 9, 9, 2, subtype="radiant")],
+            "Some Mod": [_stat_day(19000, 5, 5, 5)]}
+    calls = []
+
+    def fake(url, timeout=30):
+        calls.append(url)
+        if url.endswith("2022-01-01.json"):
+            return json.dumps(day1).encode()
+        if url.endswith("2022-01-02.json"):
+            raise urllib.error.HTTPError(url, 404, "nope", {}, None)
+        raise OSError("timed out")
+    monkeypatch.setattr(core, "http_bytes", fake)
+    cat = [{"slug": "limbo_prime_chassis_blueprint", "tags": ["prime", "blueprint"],
+            "i18n": {"en": {"name": "Limbo Prime Chassis Blueprint"}}},
+           {"slug": "lith_c11_relic", "tags": ["relic"], "i18n": {"en": {"name": "Lith C11 Relic"}}},
+           {"slug": "some_mod", "tags": ["mod"], "i18n": {"en": {"name": "Some Mod"}}}]
+    days = ["2022-01-01", "2022-01-02", "2022-01-03"]
+    got = core.backfill_history(cat, days, delay=0)
+    assert got == {"downloaded": 1, "from_archive": 0, "missing": 1, "failed": 1}
+    assert core.price_history("pc", "limbo_prime_chassis_blueprint") == [(19000 * core.DAY, 60, 61, 5)]
+    assert core.price_history("pc", "lith_c11_relic")[0][1] == 3          # the refinement with the most sales
+    assert core.price_history("pc", "some_mod") == []                    # only primes and relics
+    assert os.path.exists(core.archive_file("2022-01-01"))               # the whole file is kept
+    calls.clear()
+    got = core.backfill_history(cat, days, delay=0)                      # run again: read back, retry the rest
+    assert got["from_archive"] == 1 and len(calls) == 2
+
+
+def _book():
+    mk = lambda slug, name, *tags: {"slug": slug, "tags": list(tags), "i18n": {"en": {"name": name}}}
+    cat = [mk("kullervo_prime_set", "Kullervo Prime Set", "prime", "set"),
+           mk("kullervo_prime_blueprint", "Kullervo Prime Blueprint", "prime", "blueprint"),
+           mk("kullervo_prime_neuroptics_blueprint", "Kullervo Prime Neuroptics Blueprint", "prime", "blueprint"),
+           mk("akbolto_prime_set", "Akbolto Prime Set", "prime", "set"),
+           mk("boar_prime_set", "Boar Prime Set", "prime", "set"),
+           mk("arcane_energize", "Arcane Energize", "arcane_enhancement"),
+           mk("arcane_grace", "Arcane Grace", "arcane_enhancement"), mk("flow", "Flow", "mod"),
+           mk("primed_flow", "Primed Flow", "mod"),
+           mk("shotgun_riven_mod_veiled", "Shotgun Riven Mod (Veiled)", "mod")]
+    cat += [mk(s, n, "prime", *t) for s, n, *t in [
+        ("khora_prime_set", "Khora Prime Set", "set"), ("khora_prime_blueprint", "Khora Prime Blueprint", "blueprint"),
+        ("khora_prime_neuroptics_blueprint", "Khora Prime Neuroptics Blueprint", "blueprint"),
+        ("limbo_prime_chassis_blueprint", "Limbo Prime Chassis Blueprint", "blueprint"),
+        ("burston_prime_stock", "Burston Prime Stock", "component"),
+        ("burston_prime_receiver", "Burston Prime Receiver", "component"),
+        ("cobra_and_crane_prime_set", "Cobra & Crane Prime Set", "set")]]
+    cat += [mk("epitaph_set", "Epitaph Set", "set"), mk("bite", "Bite", "mod"),
+            mk("rifle_riven_mod_veiled", "Rifle Riven Mod (Veiled)", "mod"),
+            mk("kitgun_riven_mod_veiled", "Kitgun Riven Mod (Veiled)", "mod"),
+            mk("axi_a1_relic", "Axi A1 Relic", "relic")]
+    next(i for i in cat if i["slug"] == "axi_a1_relic")["vaulted"] = True
+    for slug, top in (("arcane_energize", 5), ("arcane_grace", 5), ("bite", 10), ("primed_flow", 10)):
+        next(i for i in cat if i["slug"] == slug)["maxRank"] = top
+    book = core.BuyerBook(cat, {"Axi A1": {"Intact": {"Limbo Prime Chassis Blueprint": 2, "Forma Blueprint": 25}},
+                                "Lith G1": {"Intact": {"Khora Prime Blueprint": 11}}, "Neo Z3": {}})
+    have = {"kullervo_prime_blueprint": 2, "kullervo_prime_neuroptics_blueprint": 1, "arcane_energize": 6,
+            "arcane_grace": 3, "flow": 900, "shotgun_riven_mod_veiled": 5, "rifle_riven_mod_veiled": 4,
+            "kitgun_riven_mod_veiled": 2, "bite": 3, "primed_flow": 1, "khora_prime_blueprint": 12,
+            "khora_prime_neuroptics_blueprint": 1, "limbo_prime_chassis_blueprint": 1, "burston_prime_stock": 4,
+            "burston_prime_receiver": 3}
+    ranks = {"arcane_energize": {0: 43, 5: 1}, "arcane_grace": {0: 3}, "bite": {0: 1, 10: 2}, "primed_flow": {10: 1}}
+    have.update({slug: sum(r.values()) for slug, r in ranks.items()})
+    used = {"arcane_energize": 1, "bite": 1, "primed_flow": 1}
+    items = {i["slug"]: {"name": core.name_of(i), "tab": core._tab_of(i), "have": have[i["slug"]],
+                         "ranks": ranks.get(i["slug"], {}), "equipped": used.get(i["slug"], 0),
+                         "max_rank": i.get("maxRank")} for i in cat if i["slug"] in have}
+    items["cobra_and_crane_prime_set"] = {"name": "Cobra & Crane Prime Set", "tab": "Sets", "have": 1, "complete": 1}
+    items["epitaph_set"] = {"name": "Epitaph Set", "tab": "Sets", "have": 1, "complete": 1}
+    items["akbolto_prime_set"] = {"name": "Akbolto Prime Set", "tab": "Sets", "have": 3, "complete": 2}
+    items["boar_prime_set"] = {"name": "Boar Prime Set", "tab": "Sets", "have": 1, "complete": 0}   # only a built one
+    book.own(items, {"Axi A1": 4, "Lith G1": 7, "Neo Z3": 0},
+             [{"weapon": "Akarius", "price": 2000}, {"weapon": "Dual Toxocyst", "price": 1500}])
+    return book
+
+
+@pytest.mark.parametrize("message, wants", [
+    ("wtb [Arcane Esprit Helmet] pm your offer", []),
+    ("WTB[Kullervo Prime Neuroptics] 30PL", [("Kullervo Prime Neuroptics Blueprint", 30)]),
+    ("WTB [Kullervo Prime Neuroptlcs] for 3Op", [("Kullervo Prime Neuroptics Blueprint", 30)]),   # misread letters
+    ("wtb kullervo prime neuro 25p, kullervo prime bp 10p", [("Kullervo Prime Neuroptics Blueprint", 25),
+                                                             ("Kullervo Prime Blueprint", 10)]),
+    ("WTB [Kullervo Prime] BP", [("Kullervo Prime Blueprint", None)]),
+    ("WTB [Akbolto Prime] [Boar Prime] PMO", [("Akbolto Prime Set", None)]),      # a built Boar can't be traded
+    ("WTB any riven [Magistar][Akarius]310 [Verglas]250 [Dual Toxocyst][Nukor]70 PMO",
+     [("Akarius riven", 310), ("Dual Toxocyst riven", 70)]),
+    ("WTB Lacerten hound riven PMO", []),
+    ("WTB Veiled rivens (shotgun, pistol, melee, rifle) full trade = 70p", [("Veiled rivens", None)]),
+    ("WTB any unveiled shotgun riven", []),
+    ("WTB any Lith/Meso relic x6 for 5/5/6/10", [("Any Lith/Meso relics", None)]),
+    ("WTB [Axi A1 Relic] 8p [Neo Z3 Relic]", [("Axi A1 Relic", 8)]),               # (no Neo Z3 left)
+    ("WTS [Arcane Energize] 50p WTB [Arcane Grace] x2 45p each", [("Arcane Grace", 45)]),
+    ("WTS [Arcane Energize] 50p", []),
+    ("WTB go with the flow of trade", []),                                         # 'flow' is just a word there
+    ("WTB [Flow]", [("Flow", None)]),
+    ("WTB [Primed Flow]", []),                              # not the plain one; your only copy is in a build
+    # how people wrote it in game, 2026-12-22
+    ("WTB khora neuro and bp 20 p", [("Khora Prime Neuroptics Blueprint", None), ("Khora Prime Blueprint", 20)]),
+    ("WTB [Khora Prime Neuroptics] and khora bp 20 p for all", [("Khora Prime Neuroptics Blueprint", None),
+                                                               ("Khora Prime Blueprint", 20)]),
+    ("wtb burston prime stock and receiver", [("Burston Prime Stock", None), ("Burston Prime Receiver", None)]),
+    ("wtb cobra and crane prime set", [("Cobra & Crane Prime Set", None)]),
+    ("wtb kullervo p neuro 10p", [("Kullervo Prime Neuroptics Blueprint", 10)]),
+    ("WTB Burston prime stock for like 500,000 creds", [("Burston Prime Stock", None)]),
+    ("WTB Riven[Magistar]300,[Akarius]280,[Verglas][Torid]200 WTB[Arcane Fury][Arcane Energize][Arcane Aegis]R5 50p",
+     [("Akarius riven", 280), ("Arcane Energize R5", 50)]),
+    ("WTB[Magistar]/[Akarius]riven mod200p.[Verglas]/[Okina]riven mod150p", [("Akarius riven", 200)]),
+    ("WTB any [Akarius] & [Magistar] Riven mod 250  (No matter how bad) ^^", [("Akarius riven", 250)]),
+    ("WTB AnyRivenOf [Magistar] 245 [Akarius] 225 [Verglas] 205", [("Akarius riven", 225)]),
+    ("wtb akairus riv", [("Akarius riven", None)]),
+    ("WTB trash [Torid] [Akarius Prime] [Nami Solo] pmo", [("Akarius riven", None)]),
+    ("WTB Spliced [Epitaph] status riv, pm", []),
+    ("wtb Rifle Riven 20p", [("Rifle Riven Mod (Veiled)", 20)]),
+    ("Wtb veiled Rivens (no zaw or kitgun) - pm type, amount, and price", [("Veiled rivens", None)]),
+    ("Wtb arcane energize singles", [("Arcane Energize R0", None)]),
+    ("WTB 10 r0 [Arcane Grace] 5p per Arcane 50 total", [("Arcane Grace R0", 5)]),
+    ("WTB R5[Arcane Grace] 100p", []),                                             # 3 copies don't make an R5
+    ("wtb r10 [Bite] 35p", [("Bite R10", 35)]),
+    ("WTB prime junk 1/1/2/3/6=15/25/45/65/100", [("Prime parts (any)", None)]),
+    ("Wtb relic Limbo chassis 6:40  all relic limbo 4pl ea", [("Relics with Limbo Prime Chassis, Limbo", None)]),
+    ("WTB[Khora][Wukong]relics 6:12  [Aya]x6=15", [("Relics with Khora", None)]),
+    ("WTB any relic vaulted Lith/Meso/Neo x6 for 10  axi 15", [("Any vaulted Lith/Meso/Neo/Axi relics", None)]),
+    ("WTB any relic Lith/Axi  not limbo", [("Any Lith/Axi relics", None)]),
+])
+def test_buyer_wants(message, wants):
+    assert [(w["name"], w["offer"]) for w in core.buyer_wants(message, _book())] == wants
+
+
+def _messages(rows):
+    return [(when, who, texts[0]) for when, who, texts in core.chat_buy_messages([core._chat_rows(rows)])]
+
+
+def test_chat_messages_with_misread_times_icons_and_wrapped_rows():
+    rows = ["half a message from above", "[22:51] Syruplite@\u2122 : WTB [A]", "[B] 30p",
+            "Type /? to view available chat commands.", "122:511 Abelmir EE: WTB x", "[04:1 2] Two%': wtb y",
+            "[041 2] ThreeO: wtb z", "NoClockG: WTB q", "[22:59] ~~~~"]
+    assert _messages(rows) == [
+        ("22:51", "Syruplite", "WTB [A] [B] 30p"), ("22:51", "Abelmir", "WTB x"), ("04:12", "Two", "wtb y"),
+        ("04:12", "Three", "wtb z"), ("", "NoClock", "WTB q")]
+
+
+@pytest.mark.parametrize("read, name", [
+    ("Falcon650", "Falcon65"), ("marbleO", "marble"), ("MasonTiG", "MasonTi"), ("kai.leeg\xe4", "kai.lee"),
+    ("zzkbolt345K\xe4", "zzkbolt345"), ("Cinnamon-Rollz@\u2022.", "Cinnamon-Rollz"), ("Captainl67 g", "Captain167"),
+    ("melonzal 230", "melonza123"), ("TUNASI819200", "TUNAS181920"), ("Rested\u2014on\u2014Zen110", "Rested_on_Zen11"),
+    ("walter tangoO", "walter tango"), ("Pomelicious450\u2022.", "Pomelicious45"), ("gazobatora", "gazobator")])
+def test_chat_name_drops_the_platform_icon(read, name):
+    assert core._chat_name(read) == name
+
+
+@pytest.mark.parametrize("read, wants", [       # as Windows' reader gave them, 2026-12-22
+    ("WTB ANY Rivens for: [AkariusJ250p e [Magistar]300p [Dual Toxocystll OOP", [("Akarius riven", 250),
+                                                                               ("Dual Toxocyst riven", 100)]),
+    ("WTB[Magistarl/[Akariuslriven mod200p", [("Akarius riven", 200)]),
+    ("WTB (Akarius) & [Magistarl Riven mod 1 65 e (No matter how bad)", [("Akarius riven", 165)]),
+    ("wtb rl O [Bite] 60p", [("Bite R10", 60)]),
+    ("WTB [Bite) rl 0/10 35p", [("Bite R10", 35)]),
+    ("Wtb [Arcane Grace] ro 1 Op ea", [("Arcane Grace R0", 10)]),
+    ("WTB[Arcane Velocityl[Arcane Energizel[Arcane Steadfast)R5 50p", [("Arcane Energize R5", 50)]),
+    ("wtb (Arcane Energize) r5 1 75p", [("Arcane Energize R5", 175)]),
+    ("WTB [Khora Prime Neuropticsl 1 oop", [("Khora Prime Neuroptics Blueprint", 100)]),
+    ("wtb [Flowl WTS (Boar Cari-critatis]", [("Flow", None)]),
+    ("WTB Riven [Torid] [Dual Toxocystj [Burstonl 200, 1AkariusJ tOcucorl i50", [("Dual Toxocyst riven", 200),
+                                                                               ("Akarius riven", 150)]),
+    ("WTB [Akariusl 4 [Dual Toxocyst) riven modl 50p; [Nukorl riven mod60p", [("Akarius riven", 150),
+                                                                             ("Dual Toxocyst riven", 150)]),
+])
+def test_buyer_wants_as_windows_reads_it(read, wants):
+    assert [(w["name"], w["offer"]) for w in core.buyer_wants(read, _book())] == wants
+
+
+def test_read_buyers_combines_passes_and_split_rows():
+    line = lambda n, text, x, y: {"text": text, "pass": n, "words": [(text.split()[0], x, y, 40, 16)]}
+
+    class Reader:
+        passes = []
+
+        def read(self, *area, passes):
+            self.passes.append(passes)
+            return [line(0, "[Arcane Grace] 45p", 300, 101), line(0, "[22:51] BuyerO: WTB", 0, 100),   # one row, two pieces
+                    line(0, "[22:51] LostG: WTB [Arcxxx Exxxize]", 0, 130),
+                    line(0, "nothing like a time wtb [Bite]", 0, 160),       # looks like Lost's next row in this pass
+                    line(1, "[22:51] BuyerO: WTB [Arcane Grace]", 0, 100),
+                    line(1, "[22:51] LostG: WTB [Arcane Energize]", 0, 130),
+                    line(1, "[22:52] ThirdO: wtb [Bite] 9Op", 0, 161)]
+    r = Reader()
+    _, found = core.read_buyers(r, (0, 0, 800, 300), _book())
+    assert [(f["who"], f["name"], f["offer"]) for f in found] == [
+        ("Buyer", "Arcane Grace", 45), ("Lost", "Arcane Energize", None), ("Third", "Bite", 90)]
+    core.read_buyers(r, (0, 0, 800, 300), _book())
+    assert r.passes[0] == core.CHAT_PASSES and r.passes[1] == core._scaled(core.CHAT_PASSES, core.TEXT_H / 16)
+
+
+def test_messages_by_the_games_letters():
+    """Rows as RqRead gives them: exact names, \x01 where a picture is (the platform's comes after the name)."""
+    rows = [(10, "the end of a message whose start is out of view", 300),
+            (30, "[13:06] a2.somebody\x01 : WTB [Arcane Grace] 35\x02", 280),
+            (50, "[13:06] -Some_One-\x01 : \x01 WTB rivens [Akarius] 150p, [Dual Toxocyst] 150p, [Torid]", 590),
+            (70, "[Verglas] 250p", 100),                                          # no room for it on the row above
+            (90, "[13:07] XxNobodyxX_\x01 : WTB [Flow]", 200),
+            (110, "No online player found with alias 'a2_somebody'", 400),
+            (130, "[1 3:07] Third Two: WTS [Bite] WTB [Flow] x2", 300)]
+    got = core.messages_in_chat(rows)
+    assert got[:3] == [
+        ("13:06", "a2.somebody", "WTB [Arcane Grace] 35p"),
+        ("13:06", "-Some_One-", "WTB rivens [Akarius] 150p, [Dual Toxocyst] 150p, [Torid] [Verglas] 250p"),
+        ("13:07", "XxNobodyxX_", "WTB [Flow]")]
+
+    class Reader:
+        looks = 0
+
+        def read_chat(self, *area):
+            self.looks += 1
+            return rows if self.looks == 1 else []
+
+        def read(self, *area, passes):
+            raise AssertionError("no need for Windows' reader")
+    r = Reader()
+    lines, found = core.read_buyers(r, (0, 0, 600, 200), _book())
+    assert lines[0] == "[13:06] a2.somebody: WTB [Arcane Grace] 35p"
+    mine = [(f["who"], f["name"], f["offer"]) for f in found if f["have"]]
+    assert ("-Some_One-", "Akarius riven", 150) in mine and ("XxNobodyxX_", "Flow", None) in mine
+    assert not any(who == "XxNobodyxX_" and "riven" in name for who, name, _ in mine)      # that's the one above's
+    assert core.read_buyers(r, (0, 0, 600, 200), _book()) == ([], [])      # another tab: nobody, and no slow second try
+
+
+def test_buyers_things_you_dont_have_and_rivens_in_a_build():
+    book = _book()
+    book.add_weapons(["Torid", "Kuva Bramma", "Braton Prime", "Akarius"])
+    names = lambda text: [(w["name"], bool(w["have"])) for w in core.buyer_wants(text, book, missing=True)]
+    assert names("WTB rivens [Akarius] [Torid] [Bramma]") == [("Akarius riven", True), ("Torid riven", False),
+                                                              ("Bramma riven", False)]
+    assert [w["name"] for w in core.buyer_wants("WTB rivens [Akarius] [Torid]", book)] == ["Akarius riven"]
+    mine = {"weapon": "Torid", "name": "Torid Visi-can", "price": None, "pos": [], "neg": []}
+    book.own({}, {}, [{**mine, "equipped": True}])                          # in a build: not for sale
+    assert names("WTB riven [Torid]") == [("Torid riven", False)]
+    book.own({}, {}, [{**mine, "equipped": True, "price": 90}])             # unless you list it
+    assert names("WTB riven [Torid]") == [("Torid riven", True)]
+
+
+def test_buyers_filters_and_one_line_of_wants():
+    want = lambda name, group, have=1, kind="item": {"name": name, "group": group, "have": have, "kind": kind}
+    torid, flow = want("Torid riven", "rivens", kind="riven"), want("Primed Flow R10", "mods")
+    ok = core.want_passes
+    assert core.filter_words(" Rivens, primed  flow;,") == ["rivens", "primed flow"]
+    assert ok(torid, "Bob") and not ok(torid, "Bob", off=["rivens"]) and ok(flow, "Bob", off=["rivens"])
+    assert ok(torid, "Bob", only=["riven"]) and not ok(flow, "Bob", only=["riven"])
+    assert not ok(flow, "Bob", hide=["primed flow"]) and ok(flow, "Bob", hide=["low"])     # words from their start
+    assert not ok(flow, "Bob", hide=["bob"]) and ok(flow, "Bobby", hide=["bob"])           # a buyer's whole name
+    sobek = want("Sobek riven", "rivens", kind="riven")
+    assert core.wants_text([torid, flow, sobek]) == "Torid, Sobek rivens, Primed Flow R10"
+    none = [want(f"{w} riven", "rivens", 0, "riven") for w in ("A", "B", "C", "D", "E", "F")]
+    assert core.wants_text([torid] + none) == "Torid riven  (+6 you don't have)"
+    assert core.wants_text(none) == "A, B, C, D rivens  (+2 more)"
+
+
+@pytest.mark.parametrize("message, wants", [                                   # from three more screenshots
+    ("wtb [Bite] [Flow] 55 p total", [("Bite", None, "55p for 2"), ("Flow", None, "55p for 2")]),
+    ("wtb [Bite], [Flow] and [Primed Flow] 90p for all", [("Bite", None, "90p for 3"), ("Flow", None, "90p for 3")]),   # (the Primed Flow is in a build)
+    ("wtb [Bite] [Flow] 10P each", [("Bite", 10, ""), ("Flow", 10, "")]),
+    ("WTB [Khora Prime] Neuro/Bp 20P", [("Khora Prime Neuroptics Blueprint", 20, ""), ("Khora Prime Blueprint", 20, "")]),
+    ("wtb[Rifle Riven Mod] 15P torid 150 WTB[Akarius] trash 110 wtb[Shotgun Riven Mod (Veiled) 6/20 Kitgun Riven Mod (Veiled)6/15p",
+     [("Rifle Riven Mod (Veiled)", 15, ""), ("Akarius riven", 110, ""), ("Shotgun Riven Mod (Veiled)", None, "6 for 20p"),
+      ("Kitgun Riven Mod (Veiled)", None, "6 for 15p")]),
+    ("WTB-Veiled Rivens [Rifle Riven Mod]x6=35p [Shotgun Riven Mod]x6=30p",          # those two, not every veiled one
+     [("Rifle Riven Mod (Veiled)", None, "6 for 35p"), ("Shotgun Riven Mod (Veiled)", None, "6 for 30p")]),
+    ("WTB RIVENS FOR [Magistar] 31O {Dual Toxocyst }{Akarius} 16O", [("Dual Toxocyst riven", 160, ""), ("Akarius riven", 160, "")]),
+    ("WTB prime WARFRAME junk (only warframe NOT WEAPONS) - 15/25 =2p each; 45 =3p each - 6 warframe parts per trade",
+     [("Prime warframe parts (any)", None, "")]),
+    ("WTS>>[Boar Pura-coritio]>>PMO>>WTB>[Bite]>PMO", [("Bite", None, "")]),
+])
+def test_buyer_wants_as_people_write_it(message, wants):
+    book = _book()
+    got = core.buyer_wants(message, book)
+    assert [(w["name"], w["offer"], w["deal"]) for w in got] == wants
+    if "WARFRAME" in message:
+        assert got[0]["have"] == 2 + 1 + 12 + 1 and got[0]["group"] == "parts"      # Kullervo's and Khora's, no stocks
+
+
+def test_a_warframe_means_its_prime_but_a_weapon_doesnt():
+    mk = lambda slug, name, *tags: {"slug": slug, "tags": list(tags), "i18n": {"en": {"name": name}}}
+    cat = [mk(f"{f}_prime_{p}", f"{f.title()} Prime {n}", "warframe", "prime", t) for f in ("titania", "ember", "ash")
+           for p, n, t in (("set", "Set", "set"), ("blueprint", "Blueprint", "blueprint"),
+                           ("systems_blueprint", "Systems Blueprint", "blueprint"))]
+    cat += [mk("cernos_prime_set", "Cernos Prime Set", "weapon", "prime", "set"),
+            mk("cernos_prime_blueprint", "Cernos Prime Blueprint", "weapon", "prime", "blueprint"),
+            mk("cernos_prime_grip", "Cernos Prime Grip", "weapon", "prime", "component"),
+            mk("spellbound_harvest", "Spellbound Harvest", "mod", "warframe", "augment", "titania")]
+    book = core.BuyerBook(cat, {})
+    book.own({i["slug"]: {"name": core.name_of(i), "tab": core._tab_of(i), "have": 2, "complete": 1, "ranks": {}}
+              for i in cat}, {}, [])
+    book.add_weapons(["Cernos"])
+    wants = lambda text: [w["name"].replace(" Prime", "*") for w in core.buyer_wants(text, book, missing=True)]
+    assert wants("wtb [Titania] bp 10p") == ["Titania* Blueprint"] and wants("WTB [Titania] systems") == ["Titania* Systems Blueprint"]
+    assert wants("wtb [Titania] 60p") == wants("WTB titania pmo") == wants("wtb [Titania Prime]") == ["Titania* Set"]
+    assert wants("wtb titania and ember") == wants("wtb titania+ember") == ["Titania* Set", "Ember* Set"]
+    assert wants("wtb [Ash]") == ["Ash* Set"] and wants("wtb ash") == []                 # (three letters: only as a link)
+    assert wants("wtb [Titania] skin") == wants("wtb [Titania] deluxe skin") == wants("wtb build tips for ember") == []
+    assert wants("wtb [Titania] augment") == wants("wtb titania 4th aug") == ["Spellbound Harvest"]
+    assert wants("WTB riven +ember -zoom") == []
+    assert wants("wtb [Cernos] bp") == [] and wants("wtb [Cernos] riven") == ["Cernos riven"]
+    assert wants("wtb [Cernos Prime] bp") == ["Cernos* Blueprint"] and wants("WTB CERNOS GRIP") == ["Cernos* Grip"]
+
+
+def test_buyers_wanting_an_r5_match_arcanes_you_can_rank_up():
+    book = _book()                                        # Energize: 43 at R0 and one R5 in a build, Grace: 3 at R0
+    assert book.copies("arcane_energize", 5) == (0, 2, {0: 43}) and book.copies("arcane_energize", "max")[:2] == (0, 2)
+    assert book.copies("arcane_energize", 0)[:2] == (43, 0)
+    assert book.rank_note("arcane_energize", 5) == "none at R5 yet, rank one up first (43\u00d7 R0 make 2)"
+    assert book.copies("arcane_grace", 5)[:2] == (0, 0) and book.copies("arcane_grace", 1)[:2] == (0, 1)
+    assert book.rank_note("arcane_grace", "max") == "none at R5 yet, and 3\u00d7 R0 is too few to make one"
+    assert book.rank_note("arcane_grace", 0) == book.rank_note("arcane_grace", None) == ""
+    row = {"name": "Arcane Grace", "tab": "Arcanes", "equipped": 0, "max_rank": 5}
+    for ranks, rank, want in (({4: 1, 0: 6}, 5, (0, 1)), ({4: 1, 0: 5}, 5, (0, 0)), ({4: 1, 0: 27}, 5, (0, 2)), ({0: 20}, 5, (0, 0)),
+                              ({5: 1, 0: 21}, 5, (1, 1)), ({3: 2, 0: 12}, 5, (0, 1)), ({3: 1}, 3, (1, 0)), ({5: 3}, 3, (0, 0))):
+        book.own({"arcane_grace": {**row, "ranks": ranks, "have": sum(ranks.values())}}, {}, [])
+        assert book.copies("arcane_grace", rank)[:2] == want, (ranks, rank)
+    assert book.copies("arcane_grace", None) == (3, 0, {})
+    for ranks, rank, only in (({0: 1}, None, True), ({0: 2}, None, False), ({0: 30}, 5, False), ({5: 1, 0: 12}, 5, True),
+                              ({5: 1, 0: 12}, 0, False), ({5: 1, 0: 12}, None, False), ({5: 1, 0: 21}, 5, False), ({5: 2}, 5, False),
+                              ({3: 1, 5: 1}, 3, False)):
+        book.own({"arcane_grace": {**row, "ranks": ranks, "have": sum(ranks.values())}}, {}, [])
+        assert book.only_copy("arcane_grace", rank) is only, (ranks, rank)
+    book.own({"bite": {"name": "Bite", "tab": "Mods", "equipped": 0, "max_rank": 10, "ranks": {0: 2, 3: 1}, "have": 3}}, {}, [])
+    assert book.copies("bite", "max")[:2] == (0, 3)       # a mod only takes Endo
+    assert book.rank_note("bite", "max") == "none at R10 yet, rank one up first (2\u00d7 R0, R3)"
+
+
+def test_a_weapons_name_cut_short_before_riven():
+    book = _book()
+    book.add_weapons(["Magistar", "Magnus", "Okina", "Akarius", "Dual Toxocyst", "Dual Ichor"])
+    wants = lambda text: [w["name"] for w in core.buyer_wants(text, book, missing=True)]
+    assert wants("wtb magi riven pmo") == ["Magistar riven"] and wants("wtb okin riv") == ["Okina riven"]
+    assert wants("wtb dual riven") == wants("wtb any good riven") == []
+
+
+def test_a_price_with_something_over_it_is_no_price():
+    text = lambda t: core.messages_in_chat([(10, f"[14:37] Someone\x01 : {t}", 600)])[0][2]
+    assert text("WTB [Bite] 25\x03p; [Flow] 60p") == "WTB [Bite] ? p; [Flow] 60p"
+    assert text("WTB [Bite] \x0350\x02 [Flow] 60\x02") == "WTB [Bite] ? p [Flow] 60p"
+    assert text("WTB \x01 50p [Bite] \x01") == "WTB 50p [Bite]"
+    assert [(w["name"], w["offer"]) for w in core.buyer_wants("WTB [Bite] ? p; [Flow] 60p", _book())] == [("Bite", None), ("Flow", 60)]
+
+
+def test_a_link_split_over_two_rows():
+    rows = [(10, "[14:37] Someone\x01 : WTS [Rage] >>PMO>>WTB>[Primed", 600), (30, "Flow]>PMO", 82),
+            (50, "[14:37] Pictora\x01 : WTB [Bite]", 1200), (70, "[14:37] Third-One\x01 : WTB prime junk - 6", 1140),
+            (90, "parts per trade", 175), (110, "\x01\x01", 1295)]                    # (something drawn beside chat)
+    assert [text for _, _, text in core.messages_in_chat(rows)] == [
+        "WTS [Rage] >>PMO>>WTB>[Primed Flow]>PMO", "WTB [Bite]", "WTB prime junk - 6 parts per trade"]
+
+
+def test_buyers_wanting_a_frames_augment_mods():
+    mk = lambda slug, name, *tags: {"slug": slug, "tags": list(tags), "i18n": {"en": {"name": name}}}
+    aug = lambda slug, name, frame: mk(slug, name, "mod", "warframe", "augment", frame, "rare")
+    cat = [mk("hydroid_prime_set", "Hydroid Prime Set", "warframe", "prime", "set"),
+           mk("hydroid_prime_systems_blueprint", "Hydroid Prime Systems Blueprint", "warframe", "prime", "blueprint"),
+           aug("tidal_impunity", "Tidal Impunity", "hydroid"), aug("viral_tempest", "Viral Tempest", "hydroid"),
+           aug("elemental_whip", "Elemental Whip", "loki"), aug("warriors_rest", "Warrior's Rest", "excalibur_umbra")]
+    book = core.BuyerBook(cat, {})
+    book.own({i["slug"]: {"name": core.name_of(i), "tab": core._tab_of(i), "have": 2, "complete": 1, "ranks": {}}
+              for i in cat if i["slug"] != "viral_tempest"}, {}, [])
+    book.add_weapons(["Zarr"])
+    wants = lambda text, **k: [(w["name"], w["offer"]) for w in core.buyer_wants(text, book, **k)]
+    assert wants("Wtb [Hydroid Prime] mods") == [("Tidal Impunity", None)]              # not the Prime set
+    assert wants("Wtb [Hydroid Prime] mods 10p", missing=True) == [("Tidal Impunity", 10), ("Viral Tempest", 10)]
+    assert wants("wtb augment mods for hydroid, loki prime") == [("Tidal Impunity", None), ("Elemental Whip", None)]
+    assert wants("wtb excalibur umbra augments") == [("Warrior's Rest", None)]
+    assert wants("WTB [Tidal Impunity] hydroid augment 8p", missing=True) == [("Tidal Impunity", 8)]
+    assert wants("WTB [Hydroid Prime] 60p") == [("Hydroid Prime Set", 60)]
+    assert wants("WTB hydroid prime systems, mods") == [("Hydroid Prime Systems Blueprint", None)]
+    assert wants("WTB [Zarr]", missing=True) == [("Zarr riven", None)] and wants("WTB [Zarr] Lich", missing=True) == []
+
+
+def test_names_under_the_mouse_or_a_menu_are_left_for_the_next_look():
+    """\x01\x01: something wider than a picture there, \x03: something much narrower."""
+    rows = [(10, "[14:04] Someone\x01 : WTB [Bite]", 590), (30, "[14:04] WhoE\x01\x01: WTB [Flow]", 200),
+            (50, "[14:04] Lu\x01 cky77\x01 : WTB [Flow]", 220), (70, "omebody\x01 : WTB [Flow]", 220),
+            (90, "[14:0\x01 Third-One\x01 : WTB [Flow]", 230), (110, "[14:04] Pict\x03     ora\x01 : WTB [Flow]", 230),
+            (130, "[14:04] Pictora\x01\x01  WTB [Bite]", 230)]             # (a picture first, run into the colon)
+    assert core.messages_in_chat(rows) == [("14:04", "Someone", "WTB [Bite]"), ("14:04", "Pictora", "WTB [Bite]")]
+
+
+def test_the_mouse_at_the_left_edge_doesnt_join_two_messages():
+    rows = [(10, "[14:28] Someone\x01 : WTB [Bite]", 590), (30, "3' .[14:28] Pictora\x01 : WTB [Flow]", 590),
+            (50, "' '\"  [14:28] Third-One\x01 : WTB [Rage]", 590), (70, "3' .[14:2\x01 Fourth\x01 : WTB [Flow]", 590),
+            (90, "          [14:29] Fifth\x01 : WTB [Flow]", 590)]               # an area that starts left of chat
+    assert core.messages_in_chat(rows) == [
+        ("14:28", "Someone", "WTB [Bite]"), ("14:28", "Pictora", "WTB [Flow]"), ("14:28", "Third-One", "WTB [Rage]"),
+        ("14:29", "Fifth", "WTB [Flow]")]
+
+
+def test_round_price():
+    assert [core.round_price(54, n) for n in (0, 5, 10)] == [54, 55, 50]
+    assert core.round_price(2, 5) == 5 and core.round_price(None, 5) is None and core.round_price(25, 10) == 30
+
+
+def test_whisper_in_your_own_words():
+    want = {"kind": "item", "key": "x", "name": "Akbolto Prime Set", "offer": None}
+    assert core.whisper_line("Bob", want, 41.6, prices=False) == "/w Bob Hi! WTS [Akbolto Prime]"
+    assert core.whisper_line("Bob", want, 41.6, text="got {items}, want it?") == "/w Bob got [Akbolto Prime] 42p, want it?"
+    assert core.whisper_line("Bob", want, 41.6, text="still buying?") == "/w Bob still buying? [Akbolto Prime] 42p"
+
+
+def test_whisper_line():
+    want = {"kind": "item", "key": "x", "name": "Akbolto Prime Set", "offer": None}
+    assert core.whisper_line("Bob", want, 41.6) == "/w Bob Hi! WTS [Akbolto Prime] 42p"
+    assert core.whisper_line("Bob", {**want, "kind": "relic", "key": "Axi A1", "name": "Axi A1 Relic", "offer": 8}) == \
+        "/w Bob Hi! WTS [Axi A1 Relic] 8p"
+    assert core.whisper_line("Bob", {**want, "kind": "riven", "name": "Akarius riven"}) == "/w Bob Hi! WTS Akarius riven"
+
+
+def test_whisper_quotes_a_name_with_a_space():
+    want = {"kind": "item", "key": "x", "name": "Harrow Prime Set", "offer": None}
+    assert core.whisper_line("Some Player12", want, 69, text="i have {items}") == \
+        "/w 'Some Player12' i have [Harrow Prime] 69p"
+    list_ = {"kind": "any", "key": "relics with", "name": "Relics with Limbo", "offer": None}
+    assert core.whisper_line("Some Player12", list_) == "/w 'Some Player12' Hi! Still buying relics with Limbo?"
+
+
+def test_whisper_line_for_several_things_and_deals():
+    item = lambda name, **k: ({"kind": "item", "key": name, "name": name, "offer": None, "rank": None, **k}, 12)
+    assert core.whisper_line("Bob", [item("Arcane Grace R5", rank=5, offer=50), item("Bite")]) == \
+        "/w Bob Hi! WTS [Arcane Grace] R5 50p, [Bite] 12p"
+    assert core.whisper_line("Bob", [item("Bite", deal="6 for 30p")]) == "/w Bob Hi! WTS [Bite] 6 for 30p"
+    assert core.whisper_line("Bob", [item("Bite", deal="55p for 2")]) == "/w Bob Hi! WTS [Bite] 28p"        # its share
+    assert core.deal_each("6 for 30p") == 5 and core.deal_each("55p for 2") == 27.5 and core.deal_each("") is None
+    many = core.whisper_line("Bob", [item(f"Some Long Mod Name {n}") for n in range(30)])
+    assert core.chat_length(many) <= core.CHAT_MAX_LEN and many.endswith("p")
+    list_ = ({"kind": "any", "key": "relics with", "name": "Relics with Limbo", "offer": None, "deal": "6 for 12p"}, None)
+    assert core.whisper_line("Bob", [list_]) == "/w Bob Hi! Still buying relics with Limbo?"
+    assert core.whisper_line("Bob", [list_, item("Bite")]) == "/w Bob Hi! WTS [Bite] 12p"
+
+
+def test_ocr_helper_fits_windows_command_line():
+    import base64
+    command, source = core._helper_parts()
+    script = base64.b64decode(command).decode("utf-16-le")
+    assert len(command) < 32_000 and "class RqPrep" not in script and "@'" not in script and "CopyFromScreen" in script
+    assert base64.b64decode(source).decode().rstrip().endswith("}") and "\n" not in source
+
+
+def test_whisper_file(data_dir):
+    core.save_whispers([(3, "/w Bob Hi!\nWTS\t[Bite]"), (1, "/w Ann Hi!")])
+    assert open(core.WHISPER_FILE, encoding="utf-8").read() == "3\t/w Bob Hi! WTS [Bite]\n1\t/w Ann Hi!\n"
+    assert core.read_whispers_sent() == set()
+    with open(core.WHISPER_SENT_FILE, "w", encoding="utf-8") as f:
+        f.write("3\n")
+    assert core.read_whispers_sent() == {3}
+    core.save_whispers(None)
+    assert not os.path.exists(core.WHISPER_FILE) and core.read_whispers_sent() == set()
+
+
+def test_buyer_wants_counts_what_you_could_sell_and_says_which_relics():
+    want = lambda m: core.buyer_wants(m, _book())[0]
+    assert want("wtb [Arcane Energize] r5")["have"] == 2                   # 43 R0 make two; the R5 is in a build
+    assert want("wtb [Arcane Energize]")["have"] == 43
+    assert want("wtb [Bite] r10")["have"] == 2                             # one spare R10, one R0 to rank up
+    got = want("Wtb veiled Rivens (no zaw or kitgun)")
+    assert (got["have"], got["detail"]) == (9, "rifle x4, shotgun x5")
+    got = want("WTB relic Limbo chassis 6:40")
+    assert (got["have"], got["deal"], got["detail"]) == (4, "6 for 40p", "Axi A1 x4")
+    assert want("WTB any vaulted relic")["detail"] == "Axi A1 x4"
+    assert want("WTB any relic not limbo")["detail"] == "Lith G1 x7"
+
+
+def test_rows_of_a_narrow_chat_are_joined_where_the_game_broke_them():
+    rows = ["B[Arcane Fury]R5 50p", "[04:42] One: WTB[Torid]riven mod60p.wt", "b[Arcane Grace] 20p",
+            "[04:43] Two: WTS [Flow] W", "TB [Bite]", "[04:43] Third1: wtb relics of [Khora][Limbo", "][Wukong]6:12",
+            "[04:43] Fourth: wtb it", "by now"]
+    got = _messages(rows)                                 # (the first row's message started above the box)
+    assert got == [
+        ("04:42", "One", "WTB[Torid]riven mod60p.wtb[Arcane Grace] 20p"), ("04:43", "Two", "WTS [Flow] WTB [Bite]"),
+        ("04:43", "Third1", "wtb relics of [Khora][Limbo][Wukong]6:12"), ("04:43", "Fourth", "wtb it by now")]
+    assert [w["name"] for w in core.buyer_wants(got[0][2], _book())] == ["Arcane Grace"]
+
+
+@pytest.mark.parametrize("message, deal", [
+    ("WTB [Axi A1 Relic] 6 for 30plat Buying [Aya] 6:10", "6 for 30p"), ("WTB [Bite] Full 6x:30p", "6 for 30p"),
+    ("wtb [Bite] x2 pmo", ""), ("WTB [Bite] 30p", "")])
+def test_a_price_for_several_isnt_the_price_for_one(message, deal):
+    want, = core.buyer_wants(message, _book())
+    assert want["deal"] == deal and want["offer"] == (30 if message.endswith("] 30p") else None)
+
+
+@pytest.mark.parametrize("message, wants", [
+    ("WTB R5 [Arcane Energize] 120p [Arcane Grace] 60p [Bite] r10 5p", [("Arcane Energize R5", 120), ("Bite R10", 5)]),
+    ("WTB [Khora Prime] PARTS plz", [("Khora Prime Blueprint", None), ("Khora Prime Neuroptics Blueprint", None)]),
+    ("wtb khora prime parts", [("Khora Prime Blueprint", None), ("Khora Prime Neuroptics Blueprint", None)]),
+    ("wtb [Kuva Akarius] riven", [("Akarius riven", None)]),
+    ("boar prime wtb 70p", []), ("akbolto prime wtb 70p", [("Akbolto Prime Set", 70)]),           # said before the WTB
+    ("wtb [Limbo Prime] chasis 10p", [("Limbo Prime Chassis Blueprint", 10)]),
+    ("wtb kull prime nuro bp for15p and burston recvr", [("Kullervo Prime Neuroptics Blueprint", 15),
+                                                         ("Burston Prime Receiver", None)]),
+    ("Wtb 2 Rifle veil Riven", [("Rifle Riven Mod (Veiled)", None)]),
+    ("WTB Any Axi 6:8P", [("Any Axi relics", None)]),
+    ("WTB Lith relics 5p per stack, Axi relics 10p per stack.", [("Any Lith/Axi relics", None)]),
+    ("WTB ANY rivens for .Torid\\Akarius\\[Burston]50p", [("Akarius riven", 50)]),
+])
+def test_buyer_wants_a_rank_for_all_parts_of_a_set_and_variants(message, wants):
+    assert [(w["name"], w["offer"]) for w in core.buyer_wants(message, _book())] == wants
+
+
+def test_names_read_without_the_platform_icon():
+    def line(n, text, named=None):                                         # 10 px a letter
+        words = [(m[0], m.start() * 10, 100, len(m[0]) * 10, 16) for m in core.re.finditer(r"\S+", text)]
+        return {"text": text, "pass": n, "named": named, "words": words}
+    passes = [[line(0, "[04:42] B ShellO T: WTB [Bite]")], [line(1, "[04:42] B ShellO T: WTB [Bite]")],
+              [line(2, "[04:42] B Shell T   WTB [Bite]", (75, 180, []))]]
+    got = core.chat_buy_messages([core._chat_rows(p) for p in passes])
+    assert [who for _, who, _ in got] == ["B Shell T"]                    # the one read without it wins
+    assert core._chat_rows(passes[2])[0][3] == ("04:42", "B Shell T", "WTB [Bite]")
+    bad_time = [line(0, "04/141 Mullin1   WTB [Bite]", (65, 150, []))]    # where the name is, is known without it
+    assert core.chat_buy_messages([core._chat_rows(bad_time)]) == [("", "Mullin1", ["WTB [Bite]"])]
+    for read, name in (("Basalt.-", "Basalt.-"), ("Brl ck", "Br1ck"), ("pl nl ta7", "p1n1ta7"), ("Mango", "Mango"),
+                       ("_Dove_Rock_", "_Dove_Rock_"), ("Pebble l", "Pebble l"), ("Itz Muffin 26 \u2022", "Itz Muffin26")):
+        assert core._shaped_name(read, []) == name
+    # the letters' widths settle 1 or l, 0 or O, _ or -, spaces, and a letter too many
+    for read, shape, name in (("Mullinl", ".olllo1", "Mullin1"), ("DueForO", "0oo.o10", "DueFor0"), ("KhtOmls", "0.10o1o", "Kht0m1s"),
+                              ("DOOCS l8", "0OOO0~10", "DOOCS 18"), ("Mali-Go", ".oll_Oo", "Mali_Go"), ("Ilona", "llooo", "Ilona"),
+                              ("B ShellingK", "0~0.ollloo~0", "B Shelling K"), ("LMullin1", ".olllo1", "Mullin1"),
+                              ("Mullinll", ".olllo1", "Mullin1"), ("Danny", "0ooo", "Danny")):         # nn touch: left alone
+        assert core._shaped_name(read, ["..", shape]) == name
+    assert core._ocr_line({"text": "a", "named": "52 143 .l1 .1"}, 1000, 0)["named"] == (1052, 1143, [".l1", ".1"])
+    assert core._ocr_line({"text": "a", "named": ""}, 1000, 0)["named"] is None
+    assert _messages(["[04:57] _Dove_Rock_\u2122: wtb x"]) == [("04:57", "_Dove_Rock_", "wtb x")]
+
+
+@pytest.mark.parametrize("message, wants", [
+    ("W TB [Bite] 11 op", [("Bite", 110)]), ("WTBANY [Bitel 5 Op", [("Bite", 50)]), ("wtb (Bitel 25p", [("Bite", 25)]),
+    ("wtb [Bite 1 5p", [("Bite", 15)]), ("wtb Khora prime neuro forl 5p", [("Khora Prime Neuroptics Blueprint", 15)]), ("V'/TB [Bite] 20p V'/TS [Primed Flow]", [("Bite", 20)]),
+    ("WTB [Axi A 1 Relicl 6:12p", [("Axi A1 Relic", None)]),
+])
+def test_buyer_wants_through_misread_letters(message, wants):
+    assert [(w["name"], w["offer"]) for w in core.buyer_wants(message, _book())] == wants
+
+
+def test_offers_the_passes_disagree_on():
+    assert core._likely([225, 225, 1225]) == 225 and core._likely([1225, 225]) == 225
+    assert core._likely([40, 140]) == 140 and core._likely([]) is None
+
+
+def test_the_pass_that_read_most_of_a_list_wins():
+    reads = [core.buyer_wants(t, _book()) for t in ("WTB [Limbo] relics", "WTB [Khora][Limbo] relics", "WTB [Limbo] relics 6:12")]
+    want, = core._merge_wants(reads)
+    assert (want["name"], want["have"], want["deal"]) == ("Relics with Khora, Limbo", 11, "6 for 12p")
+
+
+def test_a_misread_time_doesnt_join_two_messages():
+    rows = ["[04:16] V1ntager-_-O: WTB [A] 5p", "[04 6] XShyHopperXO: Wtb 8 [B]", "Moa. 8] Remi @\u2122: WTB [C] set",
+            "[04:18] Itz Muffin26\u00a9: Wtb [D]", "[04:19] Yoko 15750: wtb [E]", "[AX-52] 20p",
+            "[04:20] Captain] 67\u2122: WTB [F]", "5) E3ffG \u2022 wtb g", "04-181 marbleO: WTB h"]
+    assert _messages(rows) == [
+        ("04:16", "V1ntager-_-", "WTB [A] 5p"), ("", "XShyHopperX", "Wtb 8 [B]"), ("", "Remi", "WTB [C] set"),
+        ("04:18", "Itz Muffin26", "Wtb [D]"), ("04:19", "Yoko1575", "wtb [E] [AX-52] 20p"),
+        ("04:20", "Captain167", "WTB [F]"), ("", "E3ff", "wtb g"), ("", "marble", "WTB h")]
+    assert core._price_after("]1 50p") == 150
+
+
+# ---------- rivens as a picture ----------
+
+def _picture_rivens():
+    rivens = core.inventory_rivens(RIVEN_DAT, RIVEN_INFO)
+    for r in rivens:
+        r["price"] = 1000 if r["weapon"] == "Sobek" else None
+    return rivens
+
+
+def test_riven_picture_drawing():
+    rivens = [r for r in _picture_rivens() if "pos" in r]
+    lines = [x.split("\t") for x in core.riven_picture(rivens, "WTS\trivens\n/w me").split("\n")]
+    size, width, height, _back = lines[0]
+    assert size == "size" and int(width) == 2 * 24 + 3 * 400 + 2 * 16                  # 3 across
+    words = [x[8] for x in lines if x[0] == "text"]
+    assert "WTS rivens /w me" in words and "Sobek" in words and words.count("1000p") == 1
+    assert "Multishot" in words and any("51 rerolls" in w for w in words)
+    for x in lines[1:]:                                                            # nothing outside the picture
+        assert len(x) == {"box": 7, "text": 9}[x[0]]
+        assert int(x[1]) + int(x[3]) <= int(width) and int(x[2]) + int(x[4]) <= int(height)
+    grades = sum(len(r["pos"]) + len(r["neg"]) for r in rivens)
+    assert len([x for x in lines if x[0] == "box" and x[3] == "42"]) == grades         # a grade behind every stat
+    assert "1000p" not in core.riven_picture(rivens, prices=False)
+    assert core.riven_picture(rivens[:1]).startswith("size\t448\t")                    # one riven: one card wide
+
+
+def test_rivens_as_text():
+    text = core.rivens_as_text([r for r in _picture_rivens() if r["weapon"] == "Sobek"])
+    assert text.startswith("Sobek Crita-acrican - 1000p (51 rerolls, ")
+    assert "Multishot (" in text
+    assert "1000p" not in core.rivens_as_text(_picture_rivens(), prices=False)
+
+
+def test_powershell_says_what_went_wrong(monkeypatch):
+    import subprocess
+    asked = {}
+
+    def run(args, input, **k):
+        asked.update(args=args, stdin=input)
+        return subprocess.CompletedProcess(args, 0, stdout=asked["say"], stderr="")
+    monkeypatch.setattr(subprocess, "run", run)
+    asked["say"] = "ok\n"
+    core.save_riven_picture([r for r in _picture_rivens() if "pos" in r], "x.png", preview="y.png")
+    assert len(asked["stdin"].splitlines()) == 4 and len(" ".join(asked["args"])) < 32000   # C#, drawing, two files
+    asked["say"] = "error: no font\n"
+    with pytest.raises(RuntimeError, match="^no font$"):
+        core.copy_picture("x.png")
+
+
+def test_riven_prices_wait_when_asked_to_slow_down(data_dir, monkeypatch):
+    """d, Dec 22: 20 weapons in, warframe.market said 429 for 50 s and the whole check stopped."""
+    import urllib.error
+    monkeypatch.setattr(core, "get", lambda *a: {"data": []})
+    monkeypatch.setattr(core, "RIVEN_LOWS_DELAY", 0)
+    clock = [0.0]
+    monkeypatch.setattr(core.time, "monotonic", lambda: clock[0])
+    here = threading.get_ident()                       # a thread left over from another test doesn't move this clock
+    monkeypatch.setattr(core.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s) if threading.get_ident() == here else None)
+    blocked, asked, said = [2], [], []
+
+    def urlopen(req, timeout=None):
+        asked.append(req.full_url.rsplit("=", 1)[1])
+        if len(asked) > 1 and blocked[0]:
+            blocked[0] -= 1
+            raise urllib.error.HTTPError(req.full_url, 429, "slow down", {"Retry-After": "60"}, None)
+        return io.BytesIO(json.dumps({"payload": {"auctions": [_auction(9)]}}).encode())
+    monkeypatch.setattr(core.urllib.request, "urlopen", urlopen)
+    rivens = [{"weapon": w} for w in ("Hek", "Lex", "Boar")]
+    assert core.fetch_riven_lows(rivens, "pc", status=said.append) == 3                # carried on by itself
+    assert asked == ["hek", "lex", "lex", "lex", "boar"] and 120 <= clock[0] < 125        # waited as long as asked
+    assert "in 60 s (1 of 3" in said[0]
+    blocked[0] = 99                                                                 # it never lets up
+    more = rivens + [{"weapon": w} for w in ("Gram", "Zarr")]
+    asked.clear()
+    with pytest.raises(RuntimeError, match="1 of 2 weapons are done"):
+        core.fetch_riven_lows(more, "pc")
+    assert core.load_riven_lows()["Gram"]["low"] == 9 and len(asked) == 4                # the rest: next time
