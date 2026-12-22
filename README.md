@@ -8,9 +8,11 @@ It also reads a trade off your screen and prices the relics in it, finds people 
 you have, builds trade chat messages (with an optional auto-poster), plans relic runs from recruiting chat, rates
 your relic trades, and tracks your relics, plat and trades over time.
 
-![Prime Parts: parts worth your minimum and the relics that drop them](docs/screenshot.png)
+![Relics: the ones you have, what each is worth and what's inside](docs/relics.png)
 
-![Relics: every part in a relic, with chances and prices](docs/lookup.png)
+![Prime Parts: what every part sells for, its price history and the relics that drop it](docs/prime-parts.png)
+
+![Rivens: every stat graded, with rerolls and each weapon's trash price](docs/rivens.png)
 
 Fan-made; not affiliated with Digital Extremes, warframe.market or AlecaFrame. Reliquary only talks to
 warframe.market, the official drop tables, AlecaFrame (if you add a token) and GitHub (update check);
