@@ -4,9 +4,8 @@ Shows what your Warframe relics, prime parts, sets, mods, arcanes and rivens are
 sell for on warframe.market: which of **your** relics to crack or sell (with the average plat per crack), what a
 relic is worth before you buy it, and which prime parts are worth farming.
 
-It also reads a trade off your screen and prices the relics in it, finds people in trade chat who want something
-you have, builds trade chat messages (with an optional auto-poster), plans relic runs from recruiting chat, rates
-your relic trades, and tracks your relics, plat and trades over time.
+It also builds trade chat messages, plans relic runs from recruiting chat, rates your relic trades, and tracks your
+relics, plat and trades over time.
 
 ![Relics: the ones you have, what each is worth and what's inside](docs/relics.png)
 
@@ -42,8 +41,8 @@ the prices saved so far, and **Check prices** gets today's.
 | Prime Parts | *All*: every prime part worth at least your minimum, and which relics drop it. Click one for its price graph. *Mine*: the ones you have |
 | Sets, Mods, Arcanes, Misc | Everything else tradable you have, with prices, spares and WTS messages |
 | Rivens | Your unveiled rivens: every stat graded F to S, filters by stat and by 2p / 2p1n / 3p / 3p1n, rerolls, and each weapon's trash price. Picture… makes one image of the ones you're selling |
-| Trade Chat | Builds trade chat messages to copy into the game, with an optional auto-poster |
-| Trade Watch | Prices the relics someone puts in a trade with you, read off the screen with Windows' own OCR, or finds people in trade chat buying something you have |
+| Trade Chat | Builds trade chat messages to copy or post |
+| Trade Watch | Prices the relics in a trade, and shows who in trade chat wants what you have |
 | Relic Runs | Paste hosts' messages from recruiting chat to see which runs you can join |
 | Trades | Every trade AlecaFrame recorded, relic buys rated Bad / OK / Good / Great |
 | Stats | Plat, ducats, endo, credits, aya and vitus essence over time |
@@ -92,8 +91,7 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
 - **Vaulted status:** warframe.market's item catalogue (`vaulted` flag on relic items).
 - **Prime Resurgence:** Varzia's stock from the worldstate (`api.warframestat.us/pc/vaultTrader`), matched to
   relics by game path (the catalogue's `gameRef`). Saved for 6 h in `reliquary_resurgence.json`.
-- **Trade Watch:** Windows.Media.Ocr through a PowerShell helper (`-EncodedCommand`, no script file), reading
-  only the screen area the user picked, while it's on.
+- **Trade Watch:** reads only the screen area you pick, while it's on (Windows.Media.Ocr).
 - **Stats history:** AlecaFrame `/api/stats/public?token=` (same public token): `generalDataPoints` with
   plat, credits, endo, ducats, aya, vitus (balances) and relicOpened, trades (per-point counts), about one a day.
 - **Owned relics:** AlecaFrame relic inventory API (`/api/stats/public/getRelicInventory?publicToken=`), a JSON string of base64-encoded binary, decoded in `decode_aleca_relics`.
