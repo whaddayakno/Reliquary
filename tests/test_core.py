@@ -3448,6 +3448,17 @@ def test_riven_searches_stay_under_ten_a_minute(data_dir, monkeypatch):
     assert len(asked) == 3 and all(b - a >= 6 for a, b in zip(times, times[1:])) and times[0] == 100
 
 
+def test_a_price_that_is_not_meant_is_no_trash_price():
+    """d, Dec 23: Torid was "1p trash", so an offer of 200p looked great. Someone had two at 1p, "PMO"; the rest start at 280p."""
+    seller = lambda price, who, status="ingame": _auction(price, owner={"status": status, "ingame_name": who})
+    reply = lambda *a: {"payload": {"auctions": list(a)}}
+    assert core.riven_low(reply(seller(1, "a"), seller(1, "a"), seller(280, "b"), seller(299, "c"))) == (280, False)
+    assert core.riven_low(reply(*(seller(p, str(p), "offline") for p in (1, 280, 299)))) == (280, True)
+    assert core.riven_real([1, 1, 280, 299]) == [280, 299] and core.riven_real([1, 2, 3, 4, 280, 299]) == [280, 299]
+    for fine in [1, 9, 10], [5, 40, 50], [200, 300, 310], [1, 280], [30], []:       # cheap ones, and too few to tell
+        assert core.riven_real(fine) == fine
+
+
 def _riven_file(day, weapons):
     return {"format": 1, "day": core._day_name(day), "weapons": weapons}
 
@@ -3472,14 +3483,15 @@ def test_riven_prices_come_from_the_daily_file(data_dir, monkeypatch):
     monkeypatch.setattr(core, "get_v1", get_v1)
     core._write_json(core.RIVENS_FILE, {"rivens": [{"weapon": "Sobek", "name": "Sobek Crita-acrican", "price": 500}]})
     core._write_json(core.RIVEN_LOWS_FILE, {"platform": "pc", "weapons": {
-        "Boar": {"low": 25, "offline": False, "ts": now - 3600}, "Hek": {"low": 1, "offline": False, "ts": now - 8 * 3600}}})
+        "Boar": {"low": 25, "offline": False, "ts": now - 3600, "asked": True},
+        "Hek": {"low": 1, "offline": False, "ts": now - 3600}}})
     mine = [{"weapon": "Hek", "path": "/Hek"}, {"weapon": "Sobek"}, {"weapon": "Boar"}, {"weapon": "Lex"}]
     asks = []
     assert core.fetch_riven_lows(mine, "pc", "me", now=now, ask=asks.append) == 3
     lows = core.load_riven_lows()
-    assert lows["Hek"]["low"] == 9 and lows["Hek"]["day"] == 19999            # (looked up before that day was over)
+    assert lows["Hek"]["low"] == 9 and lows["Hek"]["day"] == 19999            # (one look, by an earlier check)
     assert lows["Sobek"]["low"] == 700                                        # 500 is your own listing
-    assert lows["Boar"]["low"] == 25                                          # looked up since: newer than the file
+    assert lows["Boar"]["low"] == 25                                          # you asked since: newer than the file
     assert lows["Lex"]["low"] == 3 and asked == ["lex"] and asks == [1]       # not in the file: looked up
     assert core.fetch_riven_lows(mine, "pc", "me", now=now + 60) == 0 and len(got) == 1 and len(asked) == 1
     core.fetch_riven_lows(mine, "pc", "me", now=now + 13 * 3600)
@@ -3541,6 +3553,8 @@ def test_the_job_makes_the_riven_file(data_dir, monkeypatch, tmp_path):
             row(14, 2), row(15, 2, "b"), row(90, 3), row(2, 3, closed=True), row(3, 3, source="price_desc"), row(None, 3),
             row(7, slug="lex", status="offline"), row(8, 2, slug="lex", status="offline", owner="b"), row(5, slug="../x")]
     assert tool.lowest(rows) == {"hek": [14, 12], "lex": [7, None, 1]}
+    torid = [row(p, look, who, slug="torid") for look in (1, 2, 3) for who, p in (("a", 1), ("b", 300), ("c", 310))]
+    assert tool.lowest(torid) == {"torid": [300, 310]}
     monkeypatch.setattr(tool, "LEAST", 2)
     monkeypatch.setattr(core, "setup_logging", lambda: None)
     monkeypatch.setattr(tool, "read_rows", lambda raw: rows)

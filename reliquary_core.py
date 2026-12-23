@@ -7527,23 +7527,32 @@ def riven_day(platform, now=None):
     return (day, weapons) if day is not None and day >= last - RIVEN_LATE else (None, {})
 
 
+def riven_real(prices):
+    """Prices, one per seller, cheapest first, without the ones that aren't meant: 1p with "PMO" (send me an offer) on a Torid that
+    everyone else has at 300. That's under 5p where the next two sellers want 25p or more. (5p for one at 40 can be real.)"""
+    meant = [p for p in prices if p >= 5]
+    return meant if len(meant) > 1 and meant[0] >= 25 else prices
+
+
 def riven_low(reply, me=""):
     """(lowest buyout of anyone but `me`, only offline sellers?) in a riven auction search. Someone online counts first: an old
-    listing of a player who's gone isn't a price you can get. (None, False) if nobody sells one."""
-    on, off = [], []
+    listing of a player who's gone isn't a price you can get. Without prices that aren't meant (riven_real).
+    (None, False) if nobody sells one."""
+    on, off = {}, {}
     for a in ((reply or {}).get("payload") or {}).get("auctions") or []:
         price = a.get("buyout_price")
         owner = a.get("owner") or {}
         if price and not a.get("closed") and a.get("visible", True) and \
                 (owner.get("ingame_name") or "").lower() != (me.strip().lower() or None):
-            (off if owner.get("status") in (None, "offline") else on).append(price)
-    return (min(on), False) if on else (min(off), True) if off else (None, False)
+            side, who = off if owner.get("status") in (None, "offline") else on, owner.get("ingame_name")
+            side[who] = min(price, side.get(who, price))
+    return (riven_real(sorted((on or off).values()))[0], not on) if on or off else (None, False)
 
 
 def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None, status=None, ask=None, live=False):
     """The trash price of every weapon in `rivens`: from the daily file, and what's not in it looked up on warframe.market
-    (one request each). Lookups under RIVEN_LOWS_AGE old are kept if they're newer than the file.
-    live: look them all up now. me: your warframe.market name, so your own listings don't count. When warframe.market says to slow down it
+    (one request each). Lookups under RIVEN_LOWS_AGE old are kept if they're newer than the file and you asked for them.
+    live: you ask for these, look them all up now. me: your warframe.market name, so your own listings don't count. When warframe.market says to slow down it
     waits as long as asked (status(text) says so), twice at most, then carries on where it was.
     ask(count): as in scan.
     Keeps what it has, returns how many got a price now. Raises Stopped / RuntimeError."""
@@ -7554,10 +7563,10 @@ def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None
     old = lambda weapon: live or now - age(weapon) > RIVEN_LOWS_AGE
     rivens = sorted(rivens, key=lambda r: age(r["weapon"]))                    # oldest first: Stop and later carry on
     day, daily = (None, {}) if live else riven_day(platform, now)
-    # (looked up before the file's day was over: the file is newer)
-    todo = {r["weapon"]: r.get("path") for r in rivens if old(r["weapon"]) or day is not None and age(r["weapon"]) < (day + 1) * DAY}
-    if day is not None and all((lows.get(w) or {}).get("day") == day for w in todo):
-        return 0
+    # (the file goes before what one look found, unless you asked for that after the file's day was over)
+    yours = lambda weapon: (lows.get(weapon) or {}).get("asked") and age(weapon) >= (day + 1) * DAY
+    todo = {r["weapon"]: r.get("path") for r in rivens if (old(r["weapon"]) if day is None else
+            (old(r["weapon"]) or not yours(r["weapon"])) and (lows.get(r["weapon"]) or {}).get("day") != day)}
     if not todo:
         return 0
     market = (get("/riven/weapons", platform) or {}).get("data") or []
@@ -7568,7 +7577,7 @@ def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None
     filed = 0
     if daily:
         listed = load_my_rivens().get("rivens") or [] if me.strip() else []
-        yours = {(slug_of(r["weapon"]), r["price"]) for r in listed if r.get("weapon")}
+        own = {(slug_of(r["weapon"]), r["price"]) for r in listed if r.get("weapon")}
         for weapon, path in list(todo.items()):
             slug = slug_of(weapon, path)
             if slug not in daily:
@@ -7576,7 +7585,7 @@ def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None
                     del todo[weapon]
             else:
                 low, following, offline = daily[slug]
-                lows[weapon] = {"low": following if (slug, low) in yours else low, "offline": offline,      # not your own
+                lows[weapon] = {"low": following if (slug, low) in own else low, "offline": offline,      # not your own
                                 "ts": (day + 1) * DAY, "day": day}
                 del todo[weapon]
                 filed += 1
@@ -7616,7 +7625,7 @@ def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None
             if reply is None:
                 raise short("warframe.market didn't answer")
             low, offline = riven_low(reply, me)
-            lows[weapon] = {"low": low, "offline": offline, "ts": now}
+            lows[weapon] = {"low": low, "offline": offline, "ts": now, **({"asked": True} if live else {})}
             done += 1
             if progress:
                 progress(done, len(todo))

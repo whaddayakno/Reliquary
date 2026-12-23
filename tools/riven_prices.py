@@ -5,7 +5,8 @@ Make the small file with every weapon's trash riven price, for the app to downlo
 
 From https://huggingface.co/datasets/LLukas22/wf-riven-data (CC BY-NC-SA 4.0): the riven listings of warframe.market, looked
 up 4-5 times a day, one file of about 12 MB per day (UTC). Each time counts the lowest price of a seller who's online; the
-middle one of the day is the price, as the lowest changes a lot within hours. Run once a day by
+middle one of the day is the price, as the lowest changes a lot within hours. Prices that aren't meant (1p, "send me an
+offer") are left out: core.riven_real. Run once a day by
 .github/workflows/daily-prices.yml. Exit code 0 = written, 3 = nothing new, 1 = yesterday isn't there yet.
 """
 import collections
@@ -65,7 +66,7 @@ def lowest(rows):
     out = {}
     for slug, by in sorted(looks.items()):
         online = bool(by[True])
-        looked = [sorted(sellers.values()) for sellers in by[online].values()]
+        looked = [core.riven_real(sorted(sellers.values())) for sellers in by[online].values()]
         out[slug] = [middle([p[0] for p in looked]), middle([p[1] for p in looked if len(p) > 1])] + ([] if online else [1])
     return out
 
