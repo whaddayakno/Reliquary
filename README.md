@@ -68,6 +68,7 @@ Running from source instead: a recent Python 3 (standard library only), then dou
 | `build_exe.bat` | Build `Reliquary.exe` locally |
 | `reliquary.ico`, `reliquary.png` | App icon: glowing orb (exe, window, taskbar), bundled into the exe |
 | `tools/backfill_history.py` | Loads years of price history from relics.run (run it once; it resumes) |
+| `tools/daily_prices.py`, `tools/riven_prices.py` | Make the daily price files, run by `.github/workflows/daily-prices.yml` |
 | `tools/make_icon.py` | Draws the icon (needs Pillow + numpy; only to change it) |
 | `CHANGELOG.md` | Version history |
 | `tests/` | pytest suite, including a headless GUI test using a fake tkinter |
@@ -81,7 +82,10 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
   Up to 3 requests in flight, but request starts are spaced by `DELAY` (0.35 s) so it never exceeds ~3/second.
 - **Today's prices in one go (PC):** the last 90 days of every item in `reliquary_daily_prices.db`, filled from a
   small file that a job here makes once a day out of [relics.run](https://relics.run)'s daily figures. Without it each item is asked for on warframe.market.
-- **Riven trash prices:** warframe.market's auction search, 10 a minute as its terms ask.
+- **Riven trash prices (PC):** one small file a day that a job here (`tools/riven_prices.py`) makes from the warframe.market riven
+  listings in [LLukas22/wf-riven-data](https://huggingface.co/datasets/LLukas22/wf-riven-data), thanks! That dataset and the
+  file made from it, `riven-prices.json`, are [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). What's not in it, and
+  "Look up trash price now", uses warframe.market's auction search, 10 a minute as its terms ask. Your own listings come from your profile there.
 - **Pictures:** the catalogue's `thumb` (the item) and `subIcon` (the part type) under
   `warframe.market/static/assets/`, downloaded once into `reliquary_images/`.
 - **Price history:** the v1 `/items/{slug}/statistics` 90 days (the same request as the Steady price), saved in
@@ -105,7 +109,7 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
 
 `reliquary_settings.json` (preferences + AlecaFrame token), `reliquary_my_relics.txt`,
 `reliquary_price_cache.json`, `reliquary_drop_tables.json`, `reliquary_resurgence.json`, `reliquary_relic_history.json` (Relics' History),
-`reliquary_price_history.db` (price graphs), `reliquary_daily_prices.db` (today's prices of every item), `reliquary_history_archive/` (relics.run days, if you ran the
+`reliquary_price_history.db` (price graphs), `reliquary_daily_prices.db` (today's prices of every item), `reliquary_riven_daily.json` (trash prices of every weapon), `reliquary_history_archive/` (relics.run days, if you ran the
 backfill), `reliquary_images/` (part and relic pictures), `reliquary_stats.json` (Stats and Trades), `Reliquary.log` (errors and tracebacks;
 "Open log" in the app), `reliquary_chat_lines.json` and `reliquary_chat_font.json` (learning chat letters, if ticked).
 

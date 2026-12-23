@@ -174,8 +174,11 @@ RIVENS
   Your unveiled rivens with their stats at max rank (R8), each graded F to S for how good the roll is.
   "Has" finds rivens with one, two or three stats at once; filter by the negative and by 2p, 2p1n, 3p or
   3p1n too. Rerolls sorts like any other column.
-  Trash p = the least anyone online asks for a riven for that weapon on warframe.market.
-  Listed p = what you ask for yours there (put your warframe.market name in Settings).
+  Trash p = the least anyone online asks for a riven for that weapon on warframe.market. Check prices gets
+  yesterday's for all weapons at once. For the price at this moment, right-click a riven > "Look up trash
+  price now".
+  Listed p = what you ask for yours there (put your warframe.market name in Settings), read from your profile
+  each time you press Check prices.
   Double-click a riven to open that weapon's rivens on warframe.market.
   Right-click > "Send ... to Trade Chat" makes WTS messages with the prices you list them at, or pick
   "no prices" for the names only.

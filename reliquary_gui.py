@@ -2394,7 +2394,7 @@ class App(tk.Tk):
         self.q = queue.Queue()
         self.stop_evt = threading.Event()
         self.worker = None
-        self.riven_worker, self.riven_stop = None, threading.Event()    # trash prices: minutes, beside other checks
+        self.riven_worker, self.riven_stop = None, threading.Event()    # trash prices: can take minutes, beside other checks
         core.daily_say["to"] = lambda text: self.q.put(("status", text))
         self.trade_watch = None   # the Trade Watch window, while it's on
         self.sort_state = {}
@@ -3762,8 +3762,9 @@ class App(tk.Tk):
                   "roll is, out of what that stat can be: S is within 0.5% of the top, B is the middle, F is "
                   "the bottom. For a negative, S is the smallest it can be.\n\n"
                   "Trash p = the least anyone online asks for a riven of that weapon, whatever the stats (* = only "
-                  "sellers who are offline). Listed p = what you ask on warframe.market (your name in Settings). "
-                  "Check prices looks up both.\n\nDouble-click: that weapon's rivens on warframe.market."}
+                  "sellers who are offline). Check prices gets yesterday's for all weapons at once; right-click a riven to look "
+                  "it up now.\n\nListed p = what you ask on warframe.market (your name in Settings), from your profile as "
+                  "it is when you press Check prices.\n\nDouble-click: that weapon's rivens on warframe.market."}
     INV_HELP_ALL = ("\n\nWhat you have comes from AlecaFrame's saved inventory (Settings, AlecaFrame) and updates "
                     "when AlecaFrame saves it. Prices are the 7 day avg of sales.\n\n"
                     "Worth / Spare worth count at most a week of sales: 300 Serrations at 3p that sell 1 a week "
@@ -3951,8 +3952,9 @@ class App(tk.Tk):
         on_sale = [r["price"] for r in shown if r["price"]]
         self.lbl_inv_total.config(text=f"{n} rivens" + (f"  ·  {len(on_sale)} listed for {sum(on_sale):,}p" if on_sale else ""))
 
-    def _run_riven_prices(self, shown):
-        """What you list yours at, and each weapon's trash price. On its own thread (riven_worker): it takes minutes."""
+    def _run_riven_prices(self, shown, live=False):
+        """What you list yours at (always from your profile), and each weapon's trash price: from the daily file, or looked up
+        now with `live`. On its own thread (riven_worker): lookups can take minutes."""
         t0 = time.time()
         say = lambda text: self.q.put(("riven_status", text))
 
@@ -3975,9 +3977,20 @@ class App(tk.Tk):
                 left = how_long((total - done) * core.RIVEN_LOWS_DELAY)
                 say(f"Rivens: checking {done:,} of {total:,}" + (f"  ({left} left)" if done < total else ""))
             n = core.fetch_riven_lows(shown, self.cfg["platform"], user, stop=self.riven_stop, progress=progress,
-                                      status=say, ask=ask)
-            note = f"Rivens: trash price checked for {n} weapons." if n else \
-                f"Rivens: trash prices are under {core.RIVEN_LOWS_AGE // 3600} hours old."
+                                      status=say, ask=ask, live=live)
+            lows = core.load_riven_lows()
+            days = [lows[w]["day"] for w in {r["weapon"] for r in shown} if (lows.get(w) or {}).get("day") is not None]
+            if live and n == 1:
+                low = lows[shown[0]["weapon"]]
+                note = f"{shown[0]['weapon']}: " + (f"{low['low']}p is the least anyone {'offline' if low['offline'] else 'online'} "
+                                                    "asks now." if low["low"] else "nobody sells one now.")
+            elif days and not live:
+                noon = (max(days) + 0.5) * core.DAY                # (its own day in any time zone)
+                note = f"Rivens: trash prices from {self._day_name(noon)}, your own listings from now."
+                note = note if user else note.replace(", your own listings from now", "")
+            else:
+                note = f"Rivens: trash price checked for {n} weapons." if n else \
+                    f"Rivens: trash prices are under {core.RIVEN_LOWS_AGE // 3600} hours old."
         except core.Stopped as e:
             note = str(e) or "Rivens: stopped, prices so far are saved."
         except Exception as e:  # noqa: BLE001
@@ -4176,10 +4189,7 @@ class App(tk.Tk):
             return
         if self._inv_sub() == "Rivens":
             shown = self._rivens_shown([r for r in core.rivens_you_have() if "pos" in r])
-            self.riven_stop.clear()
-            self.riven_worker = threading.Thread(target=self._run_riven_prices, args=(shown,), daemon=True)
-            self.riven_worker.start()
-            self._show_stop()
+            self._start_riven_prices(shown)
             return
         cache = core.load_cache(self.cfg["platform"])
         listed = {x.get("slug") for x in (core.load_my_listings().get("items") or [])}
@@ -4187,6 +4197,14 @@ class App(tk.Tk):
         self._begin()
         self.worker = threading.Thread(target=self._run_inv_prices, args=(shown,), daemon=True)
         self.worker.start()
+
+    def _start_riven_prices(self, rivens, live=False):
+        if self._rivens_busy():
+            return
+        self.riven_stop.clear()
+        self.riven_worker = threading.Thread(target=self._run_riven_prices, args=(rivens, live), daemon=True)
+        self.riven_worker.start()
+        self._show_stop()
 
     def _run_inv_prices(self, shown):
         log = lambda m: self.q.put(("status", m))
@@ -5628,6 +5646,10 @@ class App(tk.Tk):
                               command=lambda: self._send_inv_to_chat(sel, tree, prices=False))
             m.add_separator()
         if rivens:
+            picked = [r for r in (self._inv_rows.get(i, (None,))[0] for i in tree.selection()) if r and "pos" in r]
+            if picked:
+                m.add_command(label="Look up trash price now", state="disabled" if self._rivens_busy() else "normal",
+                              command=lambda: self._start_riven_prices(picked, live=True))
             m.add_command(label="Picture of these…" if len(tree.selection()) > 1 else "Picture…",
                           command=self.open_riven_picture)
             m.add_separator()

@@ -7465,7 +7465,14 @@ RIVEN_SHAPES = ["2p", "2p1n", "3p", "3p1n"]
 
 
 # A weapon's trash price: the least anyone asks for a riven of it on warframe.market, whatever the stats.
+# RIVEN_URL has every weapon's in one small file (PC), made once a day by a job on GitHub (tools/riven_prices.py) from the
+# listings LLukas22/wf-riven-data collects. Only what isn't in it, or everything without it, is looked up one by one.
+# Checked 2026-12-23: 8 in 10 within 5p or 20% of a lookup then. A price is that close to its own 6 hours later 3 in 4 times.
 
+RIVEN_URL = f"https://github.com/{GITHUB_REPO}/releases/download/prices/riven-prices.json"
+RIVEN_DAY_FILE = os.path.join(HERE, "reliquary_riven_daily.json")      # the last one downloaded
+RIVEN_LATE = 7                                 # days old it may be (10 days old: still 7 in 10 that close) before one by one
+_riven_day_failed = {"ts": 0.0}
 RIVEN_LOWS_FILE = os.path.join(HERE, "reliquary_riven_prices.json")
 RIVEN_LOWS_AGE = 12 * 3600
 RIVEN_LOWS_DELAY = 6.0   # warframe.market's terms: 10 searches a minute for contracts (its rivens), not 3 a second
@@ -7473,8 +7480,51 @@ _riven_asked = {"ts": None}   # when the last search went out (time.monotonic), 
 
 
 def load_riven_lows():
-    """{weapon: {"low": plat or None, "offline": True if nobody selling at it is on, "ts"}}, as last checked."""
+    """{weapon: {"low": plat or None, "offline": True if nobody selling at it is on, "ts", "day" if it's from the daily
+    file}}, as last checked."""
     return _read_json(RIVEN_LOWS_FILE, {}).get("weapons") or {}
+
+
+def riven_day_check(data):
+    """(day since 1970, {slug: (low, the next seller's low, only offline sellers?)}) of a riven-prices.json. Raises ValueError."""
+    if not isinstance(data, dict) or data.get("format") != 1 or not isinstance(data.get("weapons"), dict):
+        raise ValueError("riven prices: not a file this version knows")
+    plat = lambda v: v is None or type(v) is int and v > 0
+    out = {}
+    for slug, row in data["weapons"].items():
+        if not isinstance(row, list) or len(row) not in (2, 3) or not plat(row[0]) or not plat(row[1]):
+            raise ValueError("riven prices: an odd row")
+        out[slug] = (row[0], row[1], bool(row[2:] and row[2]))
+    import datetime as dt
+    try:
+        return dt.date.fromisoformat(data.get("day")).toordinal() - dt.date(1970, 1, 1).toordinal(), out
+    except TypeError as e:
+        raise ValueError("riven prices: no day") from e
+
+
+def riven_day(platform, now=None):
+    """The daily riven file, as riven_day_check gives it: downloaded when there can be a newer one (tried again after
+    DAILY_RETRY). (None, {}) without one, or when it's over RIVEN_LATE days old."""
+    if platform != "pc":                                             # (only PC's listings are in it)
+        return None, {}
+    now = now or time.time()
+    last = int(now // DAY) - 1
+    try:
+        day, weapons = riven_day_check(_read_json(RIVEN_DAY_FILE, None))
+    except ValueError:
+        day, weapons = None, {}
+    if RIVEN_URL and (day is None or day < last) and now - _riven_day_failed["ts"] >= DAILY_RETRY:
+        try:
+            data = json.loads(http_bytes(RIVEN_URL))
+            got = riven_day_check(data)
+            if day is None or got[0] > day:
+                day, weapons = got
+                _write_json(RIVEN_DAY_FILE, data)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            logger.warning("riven prices from GitHub: %s", e)
+        if day is None or day < last:
+            _riven_day_failed["ts"] = now
+    return (day, weapons) if day is not None and day >= last - RIVEN_LATE else (None, {})
 
 
 def riven_low(reply, me=""):
@@ -7490,25 +7540,50 @@ def riven_low(reply, me=""):
     return (min(on), False) if on else (min(off), True) if off else (None, False)
 
 
-def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None, status=None, ask=None):
-    """Look up the trash price of every weapon in `rivens` (one request each; under RIVEN_LOWS_AGE old: kept).
-    me: your warframe.market name, so your own listings don't count. When warframe.market says to slow down it
+def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None, status=None, ask=None, live=False):
+    """The trash price of every weapon in `rivens`: from the daily file, and what's not in it looked up on warframe.market
+    (one request each). Lookups under RIVEN_LOWS_AGE old are kept if they're newer than the file.
+    live: look them all up now. me: your warframe.market name, so your own listings don't count. When warframe.market says to slow down it
     waits as long as asked (status(text) says so), twice at most, then carries on where it was.
     ask(count): as in scan.
-    Keeps what it has, returns how many were looked up. Raises Stopped / RuntimeError."""
+    Keeps what it has, returns how many got a price now. Raises Stopped / RuntimeError."""
     now = now or time.time()
     saved = _read_json(RIVEN_LOWS_FILE, {})
     lows = dict(saved.get("weapons") or {}) if saved.get("platform") == platform else {}
     age = lambda weapon: (lows.get(weapon) or {}).get("ts", 0)
-    todo = {r["weapon"]: r.get("path") for r in sorted(rivens, key=lambda r: age(r["weapon"]))     # oldest first: Stop
-            if now - age(r["weapon"]) > RIVEN_LOWS_AGE}                                           # and later carry on
+    old = lambda weapon: live or now - age(weapon) > RIVEN_LOWS_AGE
+    rivens = sorted(rivens, key=lambda r: age(r["weapon"]))                    # oldest first: Stop and later carry on
+    day, daily = (None, {}) if live else riven_day(platform, now)
+    # (looked up before the file's day was over: the file is newer)
+    todo = {r["weapon"]: r.get("path") for r in rivens if old(r["weapon"]) or day is not None and age(r["weapon"]) < (day + 1) * DAY}
+    if day is not None and all((lows.get(w) or {}).get("day") == day for w in todo):
+        return 0
     if not todo:
         return 0
-    if ask:
-        ask(len(todo))
     market = (get("/riven/weapons", platform) or {}).get("data") or []
     by_ref = {w.get("gameRef"): w["slug"] for w in market if w.get("slug")}
     by_name = {name_of(w).lower(): w["slug"] for w in market if w.get("slug")}
+    slug_of = lambda weapon, path=None: path and by_ref.get(path) or by_name.get(weapon.lower()) or \
+        re.sub(r"[^a-z0-9]+", "_", weapon.lower()).strip("_")
+    filed = 0
+    if daily:
+        listed = load_my_rivens().get("rivens") or [] if me.strip() else []
+        yours = {(slug_of(r["weapon"]), r["price"]) for r in listed if r.get("weapon")}
+        for weapon, path in list(todo.items()):
+            slug = slug_of(weapon, path)
+            if slug not in daily:
+                if not old(weapon):
+                    del todo[weapon]
+            else:
+                low, following, offline = daily[slug]
+                lows[weapon] = {"low": following if (slug, low) in yours else low, "offline": offline,      # not your own
+                                "ts": (day + 1) * DAY, "day": day}
+                del todo[weapon]
+                filed += 1
+        _write_json(RIVEN_LOWS_FILE, {"platform": platform, "weapons": lows})
+        logger.info("riven prices: %d weapons from the file of %s, %d to look up", filed, _day_name(day), len(todo))
+    if ask and todo:
+        ask(len(todo))
     done = waits = 0
     short = lambda why: RuntimeError(f"{why}. {done} of {len(todo)} weapons are done and saved - press Check prices "
                                      "again in a few minutes for the rest")
@@ -7532,7 +7607,7 @@ def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None
         for weapon, path in todo.items():
             if stop is not None and stop.is_set():
                 raise Stopped()
-            slug = by_ref.get(path) or by_name.get(weapon.lower()) or re.sub(r"[^a-z0-9]+", "_", weapon.lower()).strip("_")
+            slug = slug_of(weapon, path)
             if _riven_asked["ts"] is not None:
                 rest(_riven_asked["ts"] + RIVEN_LOWS_DELAY)
             _riven_asked["ts"] = time.monotonic()
@@ -7549,7 +7624,7 @@ def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None
                 save()                                       # it takes minutes: closing the app loses little
     finally:
         save()
-    return done
+    return filed + done
 
 
 def riven_market_url(weapon):

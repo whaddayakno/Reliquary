@@ -2,6 +2,12 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.46 (not released yet)
+- **Rivens, trash prices in a second** (PC): every weapon's comes in one small file, made once a day, instead of one weapon every
+  6 seconds. It's yesterday's usual lowest price. Right-click > Look up trash price now asks warframe.market for the ones you
+  select. What you list your own at still comes straight from your profile. The listings are collected by LLukas22/wf-riven-data
+  (CC BY-NC-SA 4.0).
+
 ## 2.45 (2026-12-23)
 - **Checking prices takes seconds instead of minutes** (PC): all of today's prices come in one file, made once a day from
   relics.run's daily figures. Rivens are still looked up one by one, 10 weapons a minute as warframe.market asks, in the

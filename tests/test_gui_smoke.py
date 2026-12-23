@@ -1,5 +1,6 @@
 """Drives the GUI's logic end to end against a fake tkinter and fake web APIs (no screen needed)."""
 import csv
+import json
 import threading
 import time
 import importlib
@@ -3861,7 +3862,7 @@ def test_riven_prices_do_not_hold_up_other_checks(gui, monkeypatch):
     monkeypatch.setattr(core, "rivens_you_have", lambda: [])
     go, on, asks = threading.Event(), threading.Event(), []
 
-    def lows(rivens, platform, me="", progress=None, stop=None, status=None, ask=None):
+    def lows(rivens, platform, me="", progress=None, stop=None, status=None, ask=None, live=False):
         ask(74)
         progress(12, 74)
         on.set()
@@ -3890,6 +3891,44 @@ def test_riven_prices_do_not_hold_up_other_checks(gui, monkeypatch):
     first.join(5)
     app._poll()
     assert app.v_status.get() == "Rivens: stopped, prices so far are saved." and app.b_stop.cget("state") == "disabled"
+
+
+def test_riven_prices_from_the_file_and_looked_up_now(gui, monkeypatch, data_dir):
+    from test_core import INV_CATALOGUE, INV_DAT, INV_INFO, RIVEN_DAT, RIVEN_INFO
+    core.save_my_items(core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO), time.time(),
+                       core.inventory_rivens(RIVEN_DAT, RIVEN_INFO))
+    app = gui.App()
+    app._data = {"catalogue": INV_CATALOGUE}
+    app.cfg["aleca_dat"] = True
+    open_page(app, "Rivens")
+    monkeypatch.setattr(core, "get", lambda *a: {"data": []})
+    monkeypatch.setattr(core, "http_bytes", lambda url, timeout=30: json.dumps(
+        {"format": 1, "day": time.strftime("%Y-%m-%d", time.gmtime(time.time() - core.DAY)),
+         "weapons": {"hek": [9, 10], "sobek": [20, 30]}}).encode())
+    monkeypatch.setattr(core, "RIVEN_URL", "https://example.test/r.json")
+    monkeypatch.setattr(core, "RIVEN_LOWS_DELAY", 0)
+    asked = []
+    monkeypatch.setattr(core, "get_v1", lambda path, *a, **k: (asked.append(path), {"payload": {"auctions": [
+        {"buyout_price": 4, "owner": {"status": "ingame", "ingame_name": "Someone"}}]}})[1])
+    loaded = []
+    core.save_settings(wfm_user="Tenno")
+    monkeypatch.setattr(core, "fetch_my_rivens", lambda user, platform: loaded.append(user))
+
+    def done():
+        app.riven_worker.join(5)
+        app._poll()
+    app.start()
+    done()
+    t = app.inv_trees["Rivens"]
+    lows = lambda: {t.set(i, "name").split()[0]: t.set(i, "low") for i in t.get_children("")}
+    assert lows()["Hek"] == "9" and lows()["Sobek"] == "20" and loaded == ["Tenno"]      # your own: always from your profile
+    assert app.v_status.get().startswith("Rivens: trash prices from ") and app.v_status.get().endswith("listings from now.")
+    asked.clear()
+    hek = next(r for r, _ in app._inv_rows.values() if r["weapon"] == "Hek")
+    app._start_riven_prices([hek], live=True)
+    done()
+    assert len(asked) == 1 and lows()["Hek"] == "4" and lows()["Sobek"] == "20"
+    assert app.v_status.get() == "Hek: 4p is the least anyone online asks now."
 
 
 def test_mods_check_what_is_worth_it_first(gui, monkeypatch):

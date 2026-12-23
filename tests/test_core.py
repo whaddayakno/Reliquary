@@ -3448,6 +3448,125 @@ def test_riven_searches_stay_under_ten_a_minute(data_dir, monkeypatch):
     assert len(asked) == 3 and all(b - a >= 6 for a, b in zip(times, times[1:])) and times[0] == 100
 
 
+def _riven_file(day, weapons):
+    return {"format": 1, "day": core._day_name(day), "weapons": weapons}
+
+
+def test_riven_prices_come_from_the_daily_file(data_dir, monkeypatch):
+    """d, Dec 23: 74 weapons one by one took 7 minutes. The app only downloads from d's GitHub."""
+    monkeypatch.setattr(core, "RIVEN_URL", "https://example.test/riven-prices.json")
+    monkeypatch.setattr(core, "RIVEN_LOWS_DELAY", 0)
+    monkeypatch.setattr(core, "get", lambda *a: {"data": [
+        {"slug": "hek_market", "gameRef": "/Hek", "i18n": {"en": {"name": "Hek"}}}, {"slug": "sobek", "i18n": {"en": {"name": "Sobek"}}}]})
+    now = 20000 * core.DAY + 6 * 3600
+    file, got, asked = {"data": _riven_file(19999, {"hek_market": [9, 12], "sobek": [500, 700], "boar": [30, 40, 1]})}, [], []
+
+    def http_bytes(url, timeout=30):
+        got.append(url)
+        return json.dumps(file["data"]).encode()
+
+    def get_v1(path, platform, **k):
+        asked.append(path.split("=")[-1])
+        return {"payload": {"auctions": [_auction(3)]}}
+    monkeypatch.setattr(core, "http_bytes", http_bytes)
+    monkeypatch.setattr(core, "get_v1", get_v1)
+    core._write_json(core.RIVENS_FILE, {"rivens": [{"weapon": "Sobek", "name": "Sobek Crita-acrican", "price": 500}]})
+    core._write_json(core.RIVEN_LOWS_FILE, {"platform": "pc", "weapons": {
+        "Boar": {"low": 25, "offline": False, "ts": now - 3600}, "Hek": {"low": 1, "offline": False, "ts": now - 8 * 3600}}})
+    mine = [{"weapon": "Hek", "path": "/Hek"}, {"weapon": "Sobek"}, {"weapon": "Boar"}, {"weapon": "Lex"}]
+    asks = []
+    assert core.fetch_riven_lows(mine, "pc", "me", now=now, ask=asks.append) == 3
+    lows = core.load_riven_lows()
+    assert lows["Hek"]["low"] == 9 and lows["Hek"]["day"] == 19999            # (looked up before that day was over)
+    assert lows["Sobek"]["low"] == 700                                        # 500 is your own listing
+    assert lows["Boar"]["low"] == 25                                          # looked up since: newer than the file
+    assert lows["Lex"]["low"] == 3 and asked == ["lex"] and asks == [1]       # not in the file: looked up
+    assert core.fetch_riven_lows(mine, "pc", "me", now=now + 60) == 0 and len(got) == 1 and len(asked) == 1
+    core.fetch_riven_lows(mine, "pc", "me", now=now + 13 * 3600)
+    assert core.load_riven_lows()["Boar"] == {"low": 30, "offline": True, "ts": 20000 * core.DAY, "day": 19999}
+    asked.clear()
+    assert core.fetch_riven_lows(mine[:1], "pc", "me", now=now + 60, live=True) == 1 and asked == ["hek_market"]
+    assert core.load_riven_lows()["Hek"]["low"] == 3
+    core.fetch_riven_lows(mine[:1], "pc", "me", now=now + 120)                # pressed Check prices: the lookup stays
+    assert core.load_riven_lows()["Hek"]["low"] == 3 and len(asked) == 1
+
+
+def test_riven_file_missing_broken_or_old(data_dir, monkeypatch):
+    monkeypatch.setattr(core, "RIVEN_URL", "https://example.test/riven-prices.json")
+    now, got = 20000 * core.DAY + 6 * 3600, []
+    reply = {"raw": b"not json"}
+
+    def http_bytes(url, timeout=30):
+        got.append(url)
+        if isinstance(reply["raw"], Exception):
+            raise reply["raw"]
+        return reply["raw"]
+    monkeypatch.setattr(core, "http_bytes", http_bytes)
+    assert core.riven_day("pc", now) == (None, {}) and core.riven_day("pc", now + 60) == (None, {}) and len(got) == 1
+    assert core.riven_day("ps4", now + 9999) == (None, {}) and len(got) == 1
+    for n, bad in enumerate(({"format": 2}, _riven_file(1, {"hek": [0, 5]}), _riven_file(1, {"hek": ["9", 5]}), [],
+                             _riven_file(1, {"hek": 9}), {"format": 1, "weapons": {}}, {"format": 1, "day": "x", "weapons": {}})):
+        with pytest.raises(ValueError):
+            core.riven_day_check(bad)
+        reply["raw"] = json.dumps(bad).encode()
+        assert core.riven_day("pc", now + (n + 1) * 2000) == (None, {})
+    reply["raw"] = json.dumps(_riven_file(19997, {"hek": [9, None]})).encode()     # the job was late: good enough
+    assert core.riven_day("pc", now + 20000) == (19997, {"hek": (9, None, False)})
+    n = len(got)
+    core.riven_day("pc", now + 20060)
+    assert len(got) == n                                                          # asked for a newer one every half hour
+    reply["raw"] = OSError("offline")
+    assert core.riven_day("pc", now + 4 * core.DAY)[0] == 19997 and len(got) == n + 1
+    assert core.riven_day("pc", now + 6 * core.DAY) == (None, {})                  # too old: one by one
+
+
+def _load_tool(name):
+    import importlib.util
+    path = os.path.join(os.path.dirname(core.__file__), "tools", name + ".py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    return tool
+
+
+def test_the_job_makes_the_riven_file(data_dir, monkeypatch, tmp_path):
+    import datetime as dt
+    import urllib.error
+    tool = _load_tool("riven_prices")
+
+    def row(price, look=1, owner="a", status="ingame", slug="hek", **more):
+        return {"scraped_at": look, "platform": "pc", "source": "price_asc", "weapon_slug": slug, "buyout_price": price, "visible": True,
+                "closed": False, "private": False, "owner_status": status, "owner_id": owner, **more}
+    rows = [row(10), row(12, owner="b"), row(11), row(1, owner="c", status="offline"),        # the first look: 10, then 12
+            row(14, 2), row(15, 2, "b"), row(90, 3), row(2, 3, closed=True), row(3, 3, source="price_desc"), row(None, 3),
+            row(7, slug="lex", status="offline"), row(8, 2, slug="lex", status="offline", owner="b"), row(5, slug="../x")]
+    assert tool.lowest(rows) == {"hek": [14, 12], "lex": [7, None, 1]}
+    monkeypatch.setattr(tool, "LEAST", 2)
+    monkeypatch.setattr(core, "setup_logging", lambda: None)
+    monkeypatch.setattr(tool, "read_rows", lambda raw: rows)
+    there = {"2026-12-21"}
+
+    def http_bytes(url, timeout=30):
+        if "/api/" in url:
+            day = url[-10:]
+            if day not in there:
+                raise urllib.error.HTTPError(url, 404, "no", {}, None)
+            return json.dumps([{"type": "file", "path": f"auctions/date={day}/a.parquet"}]).encode()
+        return b""
+    monkeypatch.setattr(core, "http_bytes", http_bytes)
+    path = str(tmp_path / "riven-prices.json")
+    today = dt.date(2026, 12, 23)
+    assert tool.main(path, today) == 0 and json.load(open(path))["day"] == "2026-12-21"
+    assert tool.main(path, today) == 1                                          # yesterday isn't there yet
+    there.add("2026-12-22")
+    assert tool.main(path, today) == 0 and tool.main(path, today) == 3
+    monkeypatch.setattr(tool, "read_rows", lambda raw: rows[:1])
+    there.add("2026-12-23")
+    with pytest.raises(SystemExit):                                             # cut off: the old one stays
+        tool.main(path, dt.date(2026, 12, 24))
+    assert json.load(open(path))["day"] == "2026-12-22"
+
+
 # ---------- prices from relics.run's file of the day ----------
 
 NOW = 20000 * core.DAY + 12 * 3600            # noon UTC: 19999 is the newest day with figures
