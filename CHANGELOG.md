@@ -2,6 +2,42 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.45 (2026-12-23)
+- **Checking prices takes seconds instead of minutes** (PC): all of today's prices come in one file, made once a day from
+  relics.run's daily figures. Rivens are still looked up one by one, 10 weapons a minute as warframe.market asks, in the
+  background. Their prices are kept for 12 hours instead of 2.
+- **Trades has a new look:** every trade is a card with what it went for and its rank, under the day it was on. Click one
+  to see what it's compared with, everything in it, and what's inside its relics. At the top: plat earned and spent, and
+  how many trades were Great, Good, OK or Bad. Sort by plat, best or worst deals. The old table is still there: Table,
+  top right.
+- **Asks before a long price check:** when Check prices would take over 2 minutes, a window says how long and lets you
+  decide. On Mods, Arcanes, Sets, Misc and your Prime Parts it then checks what's worth your minimum or has no price yet
+  first. Lists stay usable while prices are checked.
+- **Worth ... under:** next to Worth at least you can set a maximum, e.g. everything under 15p.
+- **Worth at least works the same on every page:** a number, or empty for everything. The tick box is gone.
+- **Easier to read tables:** some space between a number and the name beside it, and in a wide window the columns stay
+  close together. Dates look the same everywhere (Dec 21). In the Trades table only the rank has a color.
+- **Mods and Arcanes start sorted by Worth,** what yours sell for, instead of the price of a maxed one.
+- **Sets:** Sell as stays empty for a set you have no parts of. **Rivens:** the negative always fits.
+- **OK trades have no color anymore,** so only good and bad ones stand out. A trade that's only off by rounding says
+  "At market".
+- **The status line says what's being checked:** "Mods: checking 20 of 34", also when you're on another page.
+- **Empty pages have a button to Settings** when something needs to be turned on there.
+- **Trade Chat:** Copy next is blue, Leave out is now Leave out selected, and messages say bp and r10 in lowercase.
+- **Fixed: a mod in one of your builds could count as a spare one.** Reliquary took your best copy for the one you use, and
+  missed unranked mods and the ones on exalted weapons.
+- **Fixed: Worth at least did nothing while prices were being checked.**
+- **Fixed: an error when saving Settings** after Trade Watch or the relic history had been closed.
+- **Fixed: on some PCs the check for updates failed without saying so,** now and then or most of the time. If it can't check
+  now, it says so at the bottom.
+- **Trade Watch:** Send answers a buyer with one click and brings you back; without "Send right away" it's Add, for the F9
+  list as before. Things worth 50p or more are purple, and Lowballs hides offers 25% or more under market price. Whispers
+  offer everything they want that you have.
+- **Trade Watch reads better:** "6x40p" is 40p for all six, "15p each" counts for everything before it, and parts written
+  another way ("blue print", "neur", "helmet") aren't taken for the set. Fewer mix-ups
+  with relics that have an I or G in the name.
+  You have says the rank ("1 R0", "1 max"), and a maxed mod or arcane gets the maxed price. It's always in screenshots now.
+
 ## 2.44 (2026-12-22)
 - **Trades ranks every trade:** what you sold or bought is compared with warframe.market's price on the day of the trade.
   Under it is Bad, at it is OK, 10% over is Good and 25% over is Great; for buying it's the other way round. Set parts sold

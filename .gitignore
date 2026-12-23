@@ -34,6 +34,7 @@ reliquary_chat_font.json
 reliquary_resurgence.json
 reliquary_price_history.json
 reliquary_price_history.db
+reliquary_daily_prices.db*
 reliquary_history_archive/
 reliquary_images/
 *.tmp

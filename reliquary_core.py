@@ -51,6 +51,7 @@ import math
 import os
 import re
 import sqlite3
+import ssl
 import statistics
 import sys
 import threading
@@ -59,8 +60,9 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
-__version__ = "2.44.0"
+__version__ = "2.45.0"
 
 # Where the app looks for new releases (shows "Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -69,6 +71,7 @@ API = "https://api.warframe.market/v2"
 RELICS_URL = "https://drops.warframestat.us/data/relics.json"
 DELAY = 0.35    # minimum gap between request *starts*: ~3 req/s, warframe.market's informal rate limit
 WORKERS = 3     # requests in flight at once, so network latency doesn't eat into that budget
+LONG_CHECK = 120    # seconds: a price check expected to take longer is asked about first
 
 
 class RateLimiter:
@@ -152,13 +155,43 @@ def _retry_after(e, default, most=10.0):
         return default
 
 
+def _roots_only():
+    """Checks certificates like Python does, against the authorities Windows trusts, but without the in-between
+    certificates Windows remembers from other programs."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)                    # (this kind always checks, the name too)
+    for cert, kind, trust in ssl.enum_certificates("ROOT"):
+        if kind == "x509_asn" and (trust is True or ssl.Purpose.SERVER_AUTH.oid in trust):
+            try:
+                ctx.load_verify_locations(cadata=cert)
+            except ssl.SSLError:                                     # one this OpenSSL can't read: do without
+                pass
+    return ctx
+
+
+def open_url(req, timeout):
+    """
+    urllib's urlopen, and once more against Windows' trusted authorities only when the site's certificate was refused.
+    Windows can remember two certificates of the same authority: the trusted one, and an old one signed by another
+    authority it doesn't have. Python takes either, by chance, and with the old one it refuses the site. Seen with GitHub
+    (USERTrust ECC), about every other start. A certificate that's really wrong is refused the second time too.
+    """
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.URLError as e:
+        if not isinstance(e.reason, ssl.SSLCertVerificationError) or not hasattr(ssl, "enum_certificates"):
+            raise
+        logger.info("certificate refused (%s), checking again with the trusted ones only: %s", e.reason.verify_message,
+                    urllib.parse.urlsplit(getattr(req, "full_url", req)).hostname)
+        return urllib.request.urlopen(req, timeout=timeout, context=_roots_only())
+
+
 def http_json(url, headers=None, retries=5, timeout=30, on_limit=None):
     """on_limit(seconds): does the waiting itself when the site says we ask too much (429), as long as it asks for."""
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": UA, **(headers or {})})
     backoff = 2
     for _ in range(retries):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with open_url(req, timeout) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
             if e.code == 429 and on_limit:
@@ -879,7 +912,8 @@ def skewed_avg(entry):
 
 # Steady is a 7-day average of completed sales from a daily history: it only changes when the history gains a
 # day, so a saved one is reused until then (steady_fresh). An explicit 0 (Refresh) still re-checks.
-STEADY_ROLLOVER_UTC = 2   # hour (UTC) by which warframe.market has added yesterday to its daily history
+STEADY_ROLLOVER_UTC = 3.5   # hour (UTC) by which warframe.market has added yesterday to its daily history, and
+                            # DAILY_URL has it too (relics.run at 02:22, then the job on GitHub, now and then late)
 
 
 def steady_rollover(now=None):
@@ -1002,14 +1036,16 @@ def fetch_prices(items, platform, cache, progress=None, stop=None, by="avg", spl
                 cache[item["slug"]] = {**old, "ts_steady": time.time(), **got}
                 if not split or is_prime_part(item, False):     # (split: Prime Parts > Mine checks its parts that way too)
                     days[item["slug"]] = history_points(payload)
-        request = lambda it: get_v1(f"/items/{it['slug']}/statistics", platform)
     else:
         def handle(item, top):
             if top.get("data"):
                 cache[item["slug"]] = {**cache.get(item["slug"], {}), "ts": time.time(), **summarize(top)}
         request = lambda it: get(f"/orders/item/{it['slug']}/top", platform)
     try:
-        _fetch_many(items, request, handle, save, progress, stop)
+        if by == "steady":
+            _fetch_statistics(items, platform, handle, save, progress, stop)
+        else:
+            _fetch_many(items, request, handle, save, progress, stop)
     finally:
         if days:
             record_price_history(platform, days)
@@ -1210,7 +1246,7 @@ def fetch_trade_prices(items, platform, progress=None, stop=None):
         new.clear()
         seen.clear()
 
-    _fetch_many(items, lambda it: get_v1(f"/items/{it['slug']}/statistics", platform), handle, save, progress, stop)
+    _fetch_statistics(items, platform, handle, save, progress, stop)
 
 
 # ---------- older price history: relics.run ----------
@@ -1322,6 +1358,315 @@ def backfill_history(catalogue, days=None, delay=2.0, progress=None, stop=None):
     return got
 
 
+# ---------- today's prices from one file on GitHub ----------
+# The Steady price needs an item's last 90 days, and warframe.market gives those one item at a time. DAILY_URL is one
+# packed file with those days of every item (daily_pack), so they're kept in DAILY_DB and a price check reads them from
+# there. The file is downloaded once a day, the first time prices are checked. Without it (other platforms, GitHub down,
+# the file too old) prices are checked one by one on warframe.market, as before. The app gets it from nowhere else.
+# .github/workflows/daily-prices.yml makes the file once a day, from relics.run's (every item's sales of a day in one
+# file). That's this same code with DAILY_URL = "" (tools/daily_prices.py): only then relics.run is asked.
+# Checked 2026-12-22: 910 of 912 items came out exactly as from warframe.market, 2 differed in the maxed price.
+
+DAILY_DB = os.path.join(HERE, "reliquary_daily_prices.db")
+DAILY_URL = f"https://github.com/{GITHUB_REPO}/releases/download/prices/daily-prices.json.gz"
+DAILY_DAYS = 90          # as many as warframe.market gives
+DAILY_LATE = 2           # days DAILY_URL may be behind (the job was late, or failed) before prices go one by one
+DAILY_FILL = 14          # days the job downloads at most to catch up (~4 MB each)
+DAILY_RETRY = 1800       # seconds before a download that failed is tried again
+DAILY_WHOLE = 0.8        # a file with fewer items than this share of the day before's is cut off or broken
+_DAILY_COLS = ("mod_rank", "subtype", "amber_stars", "cyan_stars", "moving_avg", "median", "avg_price", "volume",
+               "min_price", "max_price")
+_daily_lock = threading.Lock()                 # one download, also when two checks start at once
+_daily_failed = {"ts": 0.0}
+daily_say = {"to": None}                       # called with a line for the status bar while the day's file is fetched
+
+
+def _daily_db():
+    db = sqlite3.connect(DAILY_DB, timeout=60)
+    db.execute("CREATE TABLE IF NOT EXISTS days (day INTEGER PRIMARY KEY, items INTEGER)")    # 0 items: no file that day
+    db.execute("CREATE TABLE IF NOT EXISTS items (item TEXT PRIMARY KEY) WITHOUT ROWID")       # every item in the newest file
+    db.execute(f"CREATE TABLE IF NOT EXISTS sales (item TEXT, day INTEGER, n INTEGER, {', '.join(_DAILY_COLS)}, "
+               "PRIMARY KEY (item, day, n)) WITHOUT ROWID")
+    return db
+
+
+def daily_wanted(now=None):
+    """The newest day (days since 1970) prices can have now: yesterday, once its figures are out."""
+    return int(steady_rollover(now) // DAY) - 1
+
+
+def _day_name(day):
+    return time.strftime("%Y-%m-%d", time.gmtime(day * DAY))
+
+
+def _daily_rows(data, day):
+    """(ids of all items in a relics.run file, its sales as rows for DAILY_DB). Only what's expected is taken from it."""
+    name, ids, rows = _day_name(day), set(), []
+    number = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    for days in data.values():
+        n = 0
+        for d in days if isinstance(days, list) else []:
+            item = d.get("item_id") if isinstance(d, dict) else None
+            if not isinstance(item, str) or str(d.get("datetime"))[:10] != name:
+                continue
+            ids.add(item)
+            if d.get("order_type") != "closed":                      # what people ask or offer, not a sale
+                continue
+            subtype = d.get("subtype")
+            rows.append((item, day, n, *(number(d.get(c)) if c != "subtype" else subtype if isinstance(subtype, str)
+                                         else None for c in _DAILY_COLS)))
+            n += 1
+    return ids, rows
+
+
+def daily_pack():
+    """All of DAILY_DB as one packed file, for DAILY_URL."""
+    db = _daily_db()
+    try:
+        sales = {i: [] for i, in db.execute("SELECT item FROM items")}
+        for item, *row in db.execute(f"SELECT item, day, n, {', '.join(_DAILY_COLS)} FROM sales ORDER BY item, day, n"):
+            while row[-1] is None:                                   # most rows have no stars, no subtype...
+                row.pop()
+            sales.setdefault(item, []).append(row)
+        data = {"format": 1, "days": db.execute("SELECT day, items FROM days ORDER BY day").fetchall(),
+                "items": [i for i, in db.execute("SELECT item FROM items")], "sales": sales}
+    finally:
+        db.close()
+    return gzip.compress(json.dumps(data, separators=(",", ":")).encode(), 9, mtime=0)
+
+
+def _daily_unpack(db, raw):
+    """Put a daily_pack file in DAILY_DB, in place of what's there. False if that's as new as the file."""
+    data = json.loads(gzip.decompress(raw))
+    if not isinstance(data, dict) or data.get("format") != 1:
+        raise ValueError("daily prices: not a file this version knows")
+    days = {int(d): int(n) for d, n in data["days"]}
+    if max(d for d, n in days.items() if n) <= (db.execute("SELECT MAX(day) FROM days WHERE items > 0").fetchone()[0] or 0):
+        return False
+    size, number = 2 + len(_DAILY_COLS), (int, float, type(None))
+    text = 2 + _DAILY_COLS.index("subtype")
+    rows = []
+    for item, sales in data["sales"].items():
+        for r in sales:
+            r = tuple(r) + (None,) * (size - len(r))
+            if len(r) != size or not all(isinstance(v, number) or k == text and isinstance(v, str) for k, v in enumerate(r)):
+                raise ValueError("daily prices: an odd row")
+            rows.append((item, *r))
+    with db:
+        for table in ("days", "items", "sales"):
+            db.execute(f"DELETE FROM {table}")
+        db.executemany("INSERT INTO days VALUES (?, ?)", days.items())
+        db.executemany("INSERT INTO items VALUES (?)", [(str(i),) for i in data["items"]])
+        db.executemany(f"INSERT INTO sales VALUES (?{', ?' * size})", rows)
+    return True
+
+
+def _daily_download(db):
+    """The packed file from DAILY_URL. False if that didn't work, or when it has nothing new (yet)."""
+    try:
+        return _daily_unpack(db, http_bytes(DAILY_URL, timeout=60))
+    except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError, zlib.error, http.client.HTTPException,
+            sqlite3.Error) as e:
+        logger.warning("daily prices from GitHub: %s", e)
+        return False
+
+
+def _daily_file(day):
+    """relics.run's file of a day, or None if it has none. Kept only for who keeps them (backfill_history)."""
+    name = _day_name(day)
+    if os.path.isdir(HISTORY_ARCHIVE_DIR):
+        return archive_day(name, timeout=60)[0]
+    try:
+        data = json.loads(http_bytes(RELICS_RUN_DAY.format(day=name), timeout=60))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+    if not isinstance(data, dict):
+        raise ValueError(f"relics.run {name}: not an item list")
+    return data
+
+
+def _daily_add(db, day):
+    """Put one day in DAILY_DB. False if relics.run has no file for it."""
+    kept = archive_file(_day_name(day))
+    new = not os.path.exists(kept)
+    data = _daily_file(day)
+    if data is None:
+        return False
+    ids, rows = _daily_rows(data, day)
+    most = db.execute("SELECT MAX(items) FROM days").fetchone()[0] or 0
+    if not rows or len(ids) < most * DAILY_WHOLE:
+        if new and os.path.exists(kept):                             # get it again next time
+            os.remove(kept)
+        raise ValueError(f"relics.run {_day_name(day)}: only {len(ids)} items")
+    newest = db.execute("SELECT MAX(day) FROM days WHERE items > 0").fetchone()[0] or 0
+    with db:
+        db.execute("DELETE FROM sales WHERE day = ?", (day,))
+        db.executemany(f"INSERT INTO sales VALUES (?, ?, ?{', ?' * len(_DAILY_COLS)})", rows)
+        db.execute("INSERT OR REPLACE INTO days VALUES (?, ?)", (day, len(ids)))
+        if day >= newest:
+            db.execute("DELETE FROM items")
+            db.executemany("INSERT INTO items VALUES (?)", [(i,) for i in ids])
+    return True
+
+
+def daily_ready(platform, stop=None, now=None):
+    """
+    True when DAILY_DB has the last 90 days up to yesterday (or DAILY_LATE days before); downloads what's missing first.
+    False: check prices one by one. For a working thread. Raises Stopped.
+    """
+    if platform != "pc":                                             # (relics.run only has PC's)
+        return False
+    now = now or time.time()
+    return _daily_from_github(now) if DAILY_URL else _daily_from_relics_run(now, stop)
+
+
+def _daily_from_github(now):
+    """daily_ready for the app: the packed file, at most once a day (tried again after DAILY_RETRY if it isn't there yet)."""
+    last = daily_wanted(now)
+    with _daily_lock:
+        try:
+            db = _daily_db()
+            try:
+                newest = lambda: db.execute("SELECT MAX(day) FROM days WHERE items > 0").fetchone()[0] or 0
+                if newest() < last and now - _daily_failed["ts"] >= DAILY_RETRY:
+                    if daily_say["to"]:
+                        daily_say["to"]("Getting today's prices...")
+                    got = _daily_download(db)
+                    logger.info("daily prices: %s, newest day %s", "file from GitHub" if got else "nothing new on GitHub",
+                                _day_name(newest()))
+                    if newest() < last:
+                        _daily_failed["ts"] = now
+                    if got and daily_say["to"]:
+                        daily_say["to"]("Got today's prices.")
+                return newest() >= last - DAILY_LATE
+            finally:
+                db.close()
+        except (OSError, sqlite3.Error) as e:
+            logger.warning("daily prices: %s", e)
+            return False
+
+
+def _daily_from_relics_run(now, stop=None):
+    """daily_ready for the job that makes DAILY_URL (tools/daily_prices.py): each missing day from relics.run."""
+    if DAILY_FILL <= 0:
+        return False
+    last = daily_wanted(now)
+    wanted = range(last, last - DAILY_DAYS, -1)                      # newest first: without it the others don't help
+    with _daily_lock:
+        if now - _daily_failed["ts"] < DAILY_RETRY:
+            return False
+        try:
+            db = _daily_db()
+            try:
+                have = lambda: {d for d, in db.execute("SELECT day FROM days")}
+                missing = [d for d in wanted if d not in have()]
+                if not missing:
+                    return True
+                load = [d for d in missing if not os.path.exists(archive_file(_day_name(d)))]
+                if len(load) > DAILY_FILL:
+                    logger.info("daily prices: %d days missing, too many", len(load))
+                    _daily_failed["ts"] = now
+                    return False
+                t0 = time.monotonic()
+                if daily_say["to"]:
+                    daily_say["to"]("Getting today's prices...")
+                for k, day in enumerate(missing):
+                    if stop is not None and stop.is_set():
+                        raise Stopped
+                    if k and day in load:
+                        time.sleep(1)                                # be gentle: a community-run host
+                    if not _daily_add(db, day):
+                        if day == last:
+                            raise ValueError(f"relics.run has no file for {_day_name(day)} yet")
+                        with db:                                     # a day it never had: don't ask again
+                            db.execute("INSERT OR REPLACE INTO days VALUES (?, 0)", (day,))
+                with db:
+                    for table in ("sales", "days"):
+                        db.execute(f"DELETE FROM {table} WHERE day < ?", (last - DAILY_DAYS + 1,))
+                logger.info("daily prices: added %d days (%d downloaded) in %.1fs", len(missing), len(load),
+                            time.monotonic() - t0)
+                if daily_say["to"]:
+                    daily_say["to"]("Got today's prices.")
+                return True
+            finally:
+                db.close()
+        except (OSError, ValueError, http.client.HTTPException, sqlite3.Error) as e:   # (URLError is an OSError)
+            logger.warning("daily prices: %s", e)
+            _daily_failed["ts"] = now
+            return False
+
+
+def daily_statistics(items, platform, stop=None):
+    """{slug: what warframe.market's /statistics would say} for the items the day's file has; {} without the file."""
+    ids = {it["id"]: it["slug"] for it in items if it.get("id")}
+    if not ids or not daily_ready(platform, stop):
+        return {}
+    out = {}
+    try:
+        db = _daily_db()
+        try:
+            known = {i for i, in db.execute("SELECT item FROM items")}
+            first = daily_wanted() - DAILY_DAYS + 1
+            for item, slug in ids.items():
+                rows = [{"datetime": f"{_day_name(r[0])}T00:00:00.000+00:00",
+                         **{c: v for c, v in zip(_DAILY_COLS, r[1:]) if v is not None}}
+                        for r in db.execute(f"SELECT day, {', '.join(_DAILY_COLS)} FROM sales WHERE item = ? AND day >= ? "
+                                            "ORDER BY day, n", (item, first))]
+                if rows or item in known:                            # (known, no sales: that's what it's worth knowing)
+                    out[slug] = {"payload": {"statistics_closed": {"90days": rows}}}
+        finally:
+            db.close()
+    except sqlite3.Error as e:
+        logger.warning("daily prices: %s", e)
+        return {}
+    return out
+
+
+def live_checks(items, platform, stop=None):
+    """How many of these items warframe.market has to be asked about one by one: what a price check's time depends on."""
+    items = list(items)
+    if not items or not daily_ready(platform, stop):
+        return len(items)
+    try:
+        db = _daily_db()
+        try:
+            known = {i for i, in db.execute("SELECT item FROM items UNION SELECT DISTINCT item FROM sales")}
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return len(items)
+    return sum(it.get("id") not in known for it in items)
+
+
+def _fetch_statistics(items, platform, handle, save, progress=None, stop=None):
+    """_fetch_many for the price history of `items`: from the day's file where it can, the rest from warframe.market."""
+    items = list(items)
+    progress = progress or (lambda d, t: None)
+    replies = daily_statistics(items, platform, stop) if items else {}
+    rest = []
+    for it in items:
+        if stop is not None and stop.is_set():
+            save()
+            raise Stopped
+        if it["slug"] not in replies:
+            rest.append(it)
+            continue
+        try:
+            handle(it, replies[it["slug"]])
+        except Exception as e:  # noqa: BLE001 - a row in a shape we don't know: ask warframe.market
+            logger.warning("odd daily prices for %s: %s", it["slug"], e)
+            rest.append(it)
+    done = len(items) - len(rest)
+    if done:
+        save()
+        progress(done, len(items))
+    if rest or not items:
+        _fetch_many(rest, lambda it: get_v1(f"/items/{it['slug']}/statistics", platform), handle, save,
+                    lambda d, t: progress(done + d, len(items)), stop)
+
+
 def get_v1(path, platform, **k):
     """warframe.market's older API (price history, riven auctions) - the newer one doesn't have them yet."""
     return http_json(f"https://api.warframe.market/v1{path}", {"Platform": platform, "Language": "en"}, **k)
@@ -1362,9 +1707,10 @@ def popularity_stale(entry, now=None, trades=False):
             or (trades and now - entry.get("ts_trades", 0) > POPULARITY_MAX_AGE))
 
 
-def fetch_popularity(slugs, platform, progress=None, stop=None, trades=False):
+def fetch_popularity(slugs, platform, progress=None, stop=None, trades=False, items=()):
     """Count sellers for each slug (one request each, rate limited) and save them. trades=True also gets each
-    one's 90 day trade count (a second request each; used for relics). Returns the saved dict."""
+    one's 90 day trade count (used for relics): from the day's file for those in `items` (from the catalogue), else a
+    second request each. Returns the saved dict."""
     pop, now = load_popularity(platform), time.time()
     slugs = list(slugs)
 
@@ -1379,7 +1725,11 @@ def fetch_popularity(slugs, platform, progress=None, stop=None, trades=False):
     todo = [s for s in slugs if popularity_stale(pop.get(s), now)]
     jobs = [(s, "sellers") for s in todo]
     if trades:
-        jobs += [(s, "trades") for s in slugs if now - pop.get(s, {}).get("ts_trades", 0) > POPULARITY_MAX_AGE]
+        count = {s for s in slugs if now - pop.get(s, {}).get("ts_trades", 0) > POPULARITY_MAX_AGE}
+        for slug, reply in daily_statistics([it for it in items if it["slug"] in count], platform, stop).items():
+            handle_trades(slug, reply)
+            count.discard(slug)
+        jobs += [(s, "trades") for s in slugs if s in count]
     request = lambda j: (get(f"/orders/item/{j[0]}", platform) if j[1] == "sellers"
                          else get_v1(f"/items/{j[0]}/statistics", platform))
     _fetch_many(jobs, request, lambda j, r: (handle if j[1] == "sellers" else handle_trades)(j[0], r),
@@ -1420,7 +1770,7 @@ def part_row(item, entry, relics, by="steady"):
 def scan(threshold, by="sell", platform="pc", include_sets=False, full=False,
          week_margin=10, month_margin=20, reuse_min=30,
          catalogue=None, relic_index=None, progress=None, log=print, stop=None, only_names=None, below=None,
-         preview=None, saved=False):
+         preview=None, saved=False, ask=None):
     """
     Run a search. Returns a list of row dicts sorted by the chosen price, highest first.
     progress(done, total) is called during live checks; stop is a threading.Event (or None).
@@ -1428,6 +1778,7 @@ def scan(threshold, by="sell", platform="pc", include_sets=False, full=False,
     below: optional list - gets the parts under the threshold, at their last known price (for search boxes).
     preview(rows, below): called with saved prices before live checks start, and now and then during them.
     saved: only the prices saved so far, straight away and without any request.
+    ask(count): called before that many prices are checked one by one; raises Stopped if they shouldn't be.
     """
     progress = progress or (lambda d, t: None)
     if catalogue is None:
@@ -1447,10 +1798,17 @@ def scan(threshold, by="sell", platform="pc", include_sets=False, full=False,
     plan = {i["slug"]: ("fetch" if full else decide(cache.get(i["slug"]), by, threshold,
                                                     week_margin, month_margin, reuse_secs, now))
             for i in parts}
-    to_fetch = [] if saved else [i for i in parts if plan[i["slug"]] == "fetch"]
-    msg = (f"{len(parts)} prime items: {len(to_fetch)} to check live, "
+    live = 0
+    if not saved:
+        if by == "steady" and any(v != "reuse" for v in plan.values()) and daily_ready(platform, stop):
+            plan = {s: "fetch" if v == "skip" else v for s, v in plan.items()}     # from the day's file: nothing to save on
+        to_fetch = [i for i in parts if plan[i["slug"]] == "fetch"]
+        live = live_checks(to_fetch, platform, stop) if by == "steady" else len(to_fetch)
+    else:
+        to_fetch = []
+    msg = (f"{len(parts)} prime items: {len(to_fetch)} to check, "
            f"{sum(v == 'skip' for v in plan.values())} skipped (cheap last time), "
-           f"{sum(v == 'reuse' for v in plan.values())} reused  (~{len(to_fetch) * DELAY / 60:.1f} min)")
+           f"{sum(v == 'reuse' for v in plan.values())} reused  (~{live * DELAY / 60:.1f} min)")
     if not saved:
         logger.info("scan threshold=%s by=%s platform=%s: %s", threshold, by, platform, msg)
         log(msg)
@@ -1482,6 +1840,8 @@ def scan(threshold, by="sell", platform="pc", include_sets=False, full=False,
             tick(done, total)
             if done % 40 == 0 and done < total:
                 preview(*collect())
+    if ask and live:
+        ask(live)
     t0 = time.monotonic()
     fetch_prices(to_fetch, platform, cache, progress, stop, by=by)
     if to_fetch:
@@ -1826,7 +2186,7 @@ def http_bytes(url, timeout=30, packed=False):
     """packed: ask for it gzipped (a tenth of the size for AlecaFrame's stats)."""
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*",
                                                **({"Accept-Encoding": "gzip"} if packed else {})})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with open_url(req, timeout) as r:
         data = r.read()
     return gzip.decompress(data) if packed and data[:2] == b"\x1f\x8b" else data
 
@@ -2175,7 +2535,7 @@ def set_parts(catalogue):
 
 # Warframe / Archwing component blueprints are linked in game without "Blueprint": warframe.market's
 # "Vauban Prime Systems Blueprint" is [Vauban Prime Systems] in chat. A main blueprint can't be linked
-# at all ("Octavia Prime Blueprint is not a valid linkable item"): it's written [Octavia Prime] BP.
+# at all ("Octavia Prime Blueprint is not a valid linkable item"): it's written [Octavia Prime] bp.
 LINK_DROP_BLUEPRINT = ("Neuroptics", "Chassis", "Systems", "Harness", "Wings")
 
 
@@ -2187,18 +2547,18 @@ def short_name(name):
 
 def game_link(name):
     """warframe.market's name -> what to write in Warframe's chat: '[Vauban Prime Systems]',
-    '[Octavia Prime] BP', '[Kronen Prime Blade]'."""
+    '[Octavia Prime] bp', '[Kronen Prime Blade]'."""
     head, _, last = name.rpartition(" ")
     if last == "Blueprint" and head.rpartition(" ")[2] in LINK_DROP_BLUEPRINT:
         return f"[{head}]"
     if last == "Blueprint" and head.endswith(" Prime"):
-        return f"[{head}] BP"
+        return f"[{head}] bp"
     return f"[{name}]"
 
 
 def chat_link(item_or_name, kind):
     """In-game style link text: [Axi A1 Relic], [Ash Prime] (for a set), [Ash Prime Systems] (a component
-    blueprint), [Octavia Prime] BP (a main blueprint)."""
+    blueprint), [Octavia Prime] bp (a main blueprint)."""
     name = item_or_name if isinstance(item_or_name, str) else name_of(item_or_name)
     if kind == "Prime sets" and name.endswith(" Set"):
         return f"[{name[:-len(' Set')]}]"
@@ -2370,7 +2730,7 @@ AUTOPOST_OWNER_FILE = os.path.join(HERE, "reliquary_autopost_owner.txt")
 AUTOPOST_LAST_FILE = os.path.join(HERE, "reliquary_autopost_last.txt")
 WHISPER_FILE = os.path.join(HERE, "reliquary_whispers.txt")            # there = the send key whispers your list (Trade Watch)
 WHISPER_SENT_FILE = os.path.join(HERE, "reliquary_whispers_sent.txt")
-AUTOPOST_VERSION = 10
+AUTOPOST_VERSION = 12
 
 
 def save_chat_messages(msgs):
@@ -2383,6 +2743,7 @@ def save_chat_messages(msgs):
 
 
 BUY_OLD_SECS = 180        # Trade Watch, Buyers: a message older than this counts as old
+WHISPER_NOW_SECS = 30     # a whisper you clicked Send for that isn't out by then isn't sent by itself anymore
 
 AUTOPOST_AHK = r"""#Requires AutoHotkey v2.0
 #SingleInstance Force
@@ -2392,6 +2753,8 @@ AUTOPOST_AHK = r"""#Requires AutoHotkey v2.0
 ;   __L_NEXT__   send the next message now (one key press = one message, no wait - in trade chat, press it at
 ;        most once per 2 minutes: the game drops messages sent sooner, and that one gets skipped).
 ;        With "__L_NEXT__ sends my list" ticked in Reliquary's Trade Watch it whispers the next buyer on that list instead.
+;        With "Send right away" ticked there, clicking Send on a buyer's line whispers them without a key: Warframe is
+;        brought forward for it, then the window you clicked comes back. One click = one whisper.
 ;   __L_AUTO__   automatic posting on / off: one message every INTERVAL_SEC seconds, when you haven't touched the
 ;        keyboard or mouse for 2 seconds. Stops by itself after MAX_MINUTES. With BACKGROUND on, Warframe
 ;        doesn't have to be in front: for each message it's brought forward, the message is sent, and the
@@ -2421,11 +2784,13 @@ BACKGROUND   := true             ; automatic: true = post even while another win
 
 MSG_FILE := A_ScriptDir "\reliquary_chat_messages.txt"
 LAST_FILE := A_ScriptDir "\reliquary_autopost_last.txt"   ; the last message sent, for Reliquary to show
-WHISPER_FILE := A_ScriptDir "\reliquary_whispers.txt"     ; your list of buyers: number, when they posted, message (tabs between)
-WHISPER_SENT := A_ScriptDir "\reliquary_whispers_sent.txt" ; the numbers sent, for Reliquary to tick off
+WHISPER_FILE := A_ScriptDir "\reliquary_whispers.txt"     ; your list of buyers: number, when they posted, message (tabs between),
+                                                          ; and for one whose Send you just clicked: click number|when
+WHISPER_SENT := A_ScriptDir "\reliquary_whispers_sent.txt" ; the numbers sent, for Reliquary to tick off (-3 = click 3 wasn't sent)
 OLD_SEC := __OLD_SEC__                    ; the tips say so when a buyer's message is older than this
-whispered := Map(), busy := false
-idx := 0, lastSig := "", lastSent := 0, lastMsg := "", lastTotal := 0, auto := false, autoUntil := 0
+NOW_SEC := __NOW_SEC__                     ; a click on Send this long ago doesn't send anything anymore
+whispered := Map(), givenUp := Map(), busy := false
+idx := 0, lastSig := "", lastSent := 0, lastMsg := "", lastTotal := 0, auto := false, autoUntil := 0, backTo := 0
 CoordMode "ToolTip", "Screen"
 SetKeyDelay 15, 25                ; games miss keys that are pressed for 0 ms: hold each one briefly
 InstallKeybdHook
@@ -2445,6 +2810,7 @@ if FileExist(OWNER_FILE) {
 }
 if !FileExist(OWNER_FILE)
     try FileDelete WHISPER_FILE         ; those buyers are long gone
+SetTimer SendClicked, 200
 
 __K_LAST__:: ShowLast()
 __K_NEXT__:: SendNext()
@@ -2497,29 +2863,120 @@ SendNext() {
     return true
 }
 
-; One key press = one whisper, to the next buyer on your list. Never sent automatically, and never to anyone else.
-SendWhisper() {
-    global lastSent, lastMsg, lastTotal
+; The buyers on your list who haven't had theirs: [number, when they posted, message, (click)]
+Buyers() {
     todo := []
     try {
         for line in StrSplit(FileRead(WHISPER_FILE, "UTF-8"), "`n", "`r") {
-            part := StrSplit(line, "`t", , 3)
-            if (part.Length = 3 && !whispered.Has(part[1]))
+            part := StrSplit(line, "`t")
+            if (part.Length >= 3 && !whispered.Has(part[1]))
                 todo.Push(part)
         }
     }
+    return todo
+}
+
+; One key press = one whisper, to the next buyer on your list. Never sent automatically, and never to anyone else.
+SendWhisper() {
+    todo := Buyers()
     if (todo.Length = 0) {
-        Tip("Nobody on your list - nothing sent. Click + on a buyer in Reliquary's Trade Watch to add them.`n"
+        Tip("Nobody on your list - nothing sent. Add buyers in Reliquary's Trade Watch (or right-click them there).`n"
             . "To send your Trade Chat messages, untick '__L_NEXT__ sends my list' there.")
         return
     }
-    if !SendChat(todo[1][3])
+    if !Whisper(todo[1])
         return
-    whispered[todo[1][1]] := true
-    try FileAppend todo[1][1] "`n", WHISPER_SENT, "UTF-8-RAW"
-    lastSent := A_TickCount, lastMsg := todo[1][3], lastTotal := 0
     Tip("Sent:  " todo[1][3] OldNote(todo[1][2]) "`n"
         . (todo.Length > 1 ? "Next of " todo.Length - 1 ":  " todo[2][3] OldNote(todo[2][2]) : "That was the last one on your list."))
+}
+
+; Send one buyer's whisper, once.
+Whisper(buyer) {
+    global lastSent, lastMsg, lastTotal
+    if whispered.Has(buyer[1])
+        return true
+    whispered[buyer[1]] := true           ; before it goes out: a key press meanwhile can't send it again
+    if !SendChat(buyer[3]) {
+        whispered.Delete(buyer[1])
+        return false
+    }
+    try FileAppend buyer[1] "`n", WHISPER_SENT, "UTF-8-RAW"
+    lastSent := A_TickCount, lastMsg := buyer[3], lastTotal := 0
+    return true
+}
+
+; "Send right away": the buyers whose Send you clicked just now, one after the other in the order of your clicks. After the
+; last one the window you clicked in comes back.
+SendClicked() {
+    global backTo
+    if (busy || (lastSent && A_TickCount - lastSent < 1000))
+        return
+    if !(FileExist(WHISPER_FILE) && (buyer := NextClicked()))
+        return GoBack()                   ; (nothing to do, unless you took the last ones off while others went out)
+    if (buyer[3] = lastMsg && lastSent && A_TickCount - lastSent < 10000) {     ; clicked again: they just had this one
+        whispered[buyer[1]] := true
+        try FileAppend buyer[1] "`n", WHISPER_SENT, "UTF-8-RAW"
+        return
+    }
+    if !WinExist(GAME)
+        return GiveUp("Warframe isn't running")
+    Loop 3 {                              ; a click in Reliquary meanwhile takes the keyboard away: once more then
+        if !WinActive(GAME) {
+            KeyWait "LButton", "T2"       ; not in the middle of a click
+            if (from := WinExist("A"))
+                backTo := from
+            WinActivate GAME
+            if !WinWaitActive(GAME, , 3)
+                break
+            Sleep 500                     ; give the game a moment to take keyboard input
+        }
+        if !(buyer := NextClicked())      ; you took them off again
+            return GoBack()
+        if Whisper(buyer) {
+            Tip("Sent:  " buyer[3] OldNote(buyer[2]))
+            if !NextClicked()             ; more to send: Warframe stays in front until the last one
+                GoBack()
+            return
+        }
+    }
+    GiveUp("Warframe didn't come to the front")
+    GoBack()
+}
+
+; Back to the window you clicked Send in, unless you went somewhere else meanwhile.
+GoBack() {
+    global backTo
+    back := backTo, backTo := 0
+    if (back && WinActive(GAME) && WinExist(back))
+        try WinActivate back
+}
+
+; The first buyer whose Send you clicked and who hasn't had theirs, or 0.
+NextClicked() {
+    first := 0, firstClick := 0
+    for buyer in Buyers() {
+        click := buyer.Length > 3 ? StrSplit(buyer[4], "|") : []
+        if (click.Length != 2 || givenUp.Has(click[1]))
+            continue
+        try old := DateDiff(A_Now, click[2], "Seconds") > NOW_SEC
+        catch
+            continue
+        if (!old && (!first || Integer(click[1]) < firstClick))
+            first := buyer, firstClick := Integer(click[1])
+    }
+    return first
+}
+
+; Can't send now: don't do it later either, when nobody expects it. They stay on the list.
+GiveUp(why) {
+    for buyer in Buyers() {
+        click := buyer.Length > 3 ? StrSplit(buyer[4], "|")[1] : ""
+        if (click != "" && !givenUp.Has(click)) {
+            givenUp[click] := true
+            try FileAppend "-" click "`n", WHISPER_SENT, "UTF-8-RAW"
+        }
+    }
+    Tip(why " - nothing sent. The buyer is still on your list: __L_NEXT__ in game sends it.")
 }
 
 ; "   (old message: posted 5 min ago)", or nothing for a newer one.
@@ -2530,6 +2987,17 @@ OldNote(posted) {
     if (secs <= OLD_SEC)
         return ""
     return "   (old message: posted " (secs < 3600 ? secs // 60 " min ago)" : "over an hour ago)")
+}
+
+; Another window came in front while sending: stop, or the rest goes in there.
+Lost(saved) {
+    global busy
+    if WinActive(GAME)
+        return false
+    A_Clipboard := saved
+    busy := false
+    Tip("Warframe isn't in front anymore - nothing sent.")
+    return true
 }
 
 ; Open chat, paste msg, press Enter.
@@ -2553,18 +3021,25 @@ SendChat(msg) {
     }
     Send OPEN_CHAT
     Sleep OPEN_DELAY
+    if Lost(saved)
+        return false
     SendInput "{End}{BS 200}"          ; clear anything left in the chat box, so only this message is sent
     Sleep 100
+    if Lost(saved)
+        return false
     if PASTE {
         SendEvent "{Ctrl down}"        ; hold Ctrl, then press V - an instant Ctrl+V is often missed by games
         Sleep 60
-        SendEvent "v"
+        if WinActive(GAME)
+            SendEvent "v"
         Sleep 60
         SendEvent "{Ctrl up}"
     } else {
         SendEvent "{Text}" msg
     }
     Sleep 400
+    if Lost(saved)
+        return false
     Send "{Enter}"
     Sleep 300
     A_Clipboard := saved
@@ -2663,7 +3138,8 @@ Tip(text) {
     ToolTip(text, 20, 20, 1)
     SetTimer(() => ToolTip(, , , 1), -6000)
 }
-""".replace("__VERSION__", str(AUTOPOST_VERSION)).replace("__OLD_SEC__", str(BUY_OLD_SECS))
+""".replace("__VERSION__", str(AUTOPOST_VERSION)).replace("__OLD_SEC__", str(BUY_OLD_SECS)) \
+    .replace("__NOW_SEC__", str(WHISPER_NOW_SECS))
 
 
 def read_autopost_last():
@@ -2679,7 +3155,8 @@ def read_autopost_last():
 
 def save_whispers(lines):
     """[(number, '/w ...', when they posted: time.time())] for the send key, the next one first. []: nobody, the key
-    does nothing. None: the key sends the Trade Chat messages again."""
+    does nothing. None: the key sends the Trade Chat messages again.
+    With (click number, when) behind it, the script sends that one right away, without the key."""
     with _file_lock:
         if lines is None:
             for path in (WHISPER_FILE, WHISPER_SENT_FILE):
@@ -2690,16 +3167,17 @@ def save_whispers(lines):
             return
         tmp = WHISPER_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\r\n") as f:
-            f.writelines(f"{n}\t{time.strftime('%Y%m%d%H%M%S', time.localtime(posted))}\t{' '.join(text.split())}\n"
-                         for n, text, posted in lines)
+            stamp = lambda t: time.strftime("%Y%m%d%H%M%S", time.localtime(t))
+            f.writelines(f"{n}\t{stamp(posted)}\t{' '.join(text.split())}" + "".join(f"\t{c}|{stamp(at)}" for c, at in click) + "\n"
+                         for n, text, posted, *click in lines)
         os.replace(tmp, WHISPER_FILE)
 
 
-def read_whispers_sent():
-    """The numbers (save_whispers) the auto-post script has sent."""
+def read_whispers_sent(failed=False):
+    """The numbers (save_whispers) the auto-post script has sent. failed: the click numbers it couldn't send."""
     try:
         with open(WHISPER_SENT_FILE, encoding="utf-8") as f:
-            return {int(x) for x in f.read().split() if x.isdigit()}
+            return {abs(int(x)) for x in f.read().split() if x.lstrip("-").isdigit() and x.startswith("-") == failed}
     except OSError:
         return set()
 
@@ -3801,17 +4279,21 @@ _AS_DIGIT = str.maketrans("OQDILJSBZGT", "00011158267")
 _AS_DIGIT_ALT = str.maketrans("OQDILJSBZGT", "00011158261")   # a thin 1 read as T ('Neo DI T' is D11)
 
 
-_IL_GUESS = set("1l|")    # what an I or an L can come out as: Windows' reader never reads Warframe's I as I
-                          # (a capital I read as I - chat's font - is an I)
+# Two letters that can come out the same: Windows' reader never reads Warframe's I as I (a capital I read as I - chat's
+# font - is an I), nor its O as O, always 0; an L is often read as 1 too, and a G now and then as 0 (Axi G5 was 'Axi 05'
+# in up to 4 of 10 looks, 2026-12-19). The first of the two is what it is when the other is never read cleanly.
+_ALIKE = {"IL": "1l|", "OG": "0Oo"}
 
 
-def _il_alts(name, raw, known_up):
-    """A relic named from a code whose letter was read as '1' or 'l' ('Neo 12'): it could be the I or the L one.
-    [I name, L name] when both are relics, else None (a clean 'L' read, or no sibling: no doubt)."""
+def _alike(name, raw, known_up, strict=False):
+    """A relic named from a code whose letter was read as '1' ('Neo 12') or '0' ('Axi 05'): it could be the I or the L
+    one, the O or the G one. Both names when both are relics, else None (a clean 'L' or 'G', or no sibling: no doubt).
+    strict: chat, where a G is always read as G."""
     tier, code = name.split(" ", 1)
-    if not raw or code[0] not in "IL" or raw[0] not in _IL_GUESS:
+    two = next((p for p in _ALIKE if code[0] in p and raw[:1] and raw[0] in _ALIKE[p]), None)
+    if not two or strict and two == "OG":
         return None
-    pair = [known_up.get(f"{tier} {c}{code[1:]}".upper()) for c in "IL"]
+    pair = [known_up.get(f"{tier} {c}{code[1:]}".upper()) for c in two]
     return pair if all(pair) else None
 
 
@@ -3821,9 +4303,9 @@ def _close(word, choices, cutoff):
     return m[0] if m else None
 
 
-def _ocr_codes(token):
-    """Relic codes an OCR'd token could be: '05' -> O5, 'AI' -> A1, 'N25RELIC' -> N25, 'l1' -> I1 then L1
-    (1 or 2 letters). Case matters only for 'l', which OCR mostly writes for a capital I."""
+def _ocr_codes(token, strict=False):
+    """Relic codes an OCR'd token could be: '05' -> O5 then G5 (not in chat: strict), 'AI' -> A1, 'N25RELIC' -> N25,
+    'l1' -> I1 then L1 (1 or 2 letters). Case matters only for 'l', which OCR mostly writes for a capital I."""
     token = re.sub(r"[^A-Za-z0-9]", "", re.sub(r"(?i)RELIC.*$", "", token))
     # lowercase g/q in a code are a 9 read badly ('Gg' is G9); l is mostly a capital I, sometimes an L
     token = re.sub(r"(?<=.)[gq]", "9", token)
@@ -3838,22 +4320,24 @@ def _ocr_codes(token):
                 code = head.translate(_AS_LETTER) + tail.translate(table)
                 if re.fullmatch(r"[A-Z]{1,2}\d{1,2}", code) and code not in out:
                     out.append(code)
-    return out
+    return out if strict or token[:1] not in ("0", "O", "o") else out + [f"G{c[1:]}" for c in out if c[0] == "O"]
 
 
-def _ocr_tokens(lines):
+def _ocr_tokens(lines, strict=False):
     """[(token, box or None)]: the words of OCR'd lines (strings, or ScreenReader lines with word boxes), split
-    the way the parser wants ('[RADIANT]' -> RADIANT), each piece keeping its word's box."""
+    the way the parser wants ('[RADIANT]' -> RADIANT), each piece keeping its word's box. An H can be read as '1-1':
+    'Axi 1-16 Relic' is H6, not I1 (strict, chat: people do write 1-16)."""
     out = []
+    split = lambda t: re.findall(r"[A-Za-z0-9]+", t if strict else re.sub(r"(?<!\w)[1lI]-{1,2}[1lI](?=\d{1,2}(?!\w))", "H", t))
     lines = _in_screen_order(lines)
     for line in lines:
         if isinstance(line, str):
-            out += [(t, None) for t in re.findall(r"[A-Za-z0-9]+", line)]
+            out += [(t, None) for t in split(line)]
             continue
         words = line.get("words") or [(w, None) for w in (line.get("text") or "").split()]
         for w in words:
             box = tuple(w[1:5]) if len(w) == 5 else None
-            out += [(t, box) for t in re.findall(r"[A-Za-z0-9]+", str(w[0]))]
+            out += [(t, box) for t in split(str(w[0]))]
     return out
 
 
@@ -3895,10 +4379,11 @@ def _read_pass(lines, known_up, tiers, proper, strict=False):
     strict (chat, where people write prose): an era word that's only close ('one' ~ Neo, 'Mesa') counts only
     with 'Relic' right after the code - 'the expensive one f...' isn't Neo F2.
     """
-    toks = _ocr_tokens(lines)
+    toks = _ocr_tokens(lines, strict)
     orig = [t for t, _ in toks]                                   # as read ('l' vs 'I' matters for codes)
     words = [t.upper() for t in orig]
     is_relic = lambda w: len(w) >= 4 and _close(w, ["RELIC"], 0.7)
+    codes = lambda token: _ocr_codes(token, strict)
     found = []
     i = 0
     while i < len(words):
@@ -3912,19 +4397,19 @@ def _read_pass(lines, known_up, tiers, proper, strict=False):
             tries.append((glued.group(1), orig[i][len(glued.group(1)):], 1))
         for t, tok, used in tries:
             # the code split in two by OCR ("C1 5", "C 15"): only codes that need the second piece, so
-            # "Axi A1 x3" stays A1. Tried first: "C1 5" is C15, not C1.
+            # "Axi A1 x3" stays A1. Tried first: "C1 5" is C15, not C1. ("axi g1 s3" is two codes, not G15)
             nxt = orig[i + used] if i + used < len(words) else ""
             nxt2 = orig[i + used + 1] if i + used + 1 < len(words) else ""
             joined, joined3 = [], []
-            if 1 <= len(nxt) <= 2 and not _close(nxt.upper(), ["RELIC"], 0.6):
-                joined = [c for c in _ocr_codes(tok + nxt) if c not in _ocr_codes(tok)]
+            if (len(nxt) == 1 or len(nxt) == 2 and len(tok) == 1) and not _close(nxt.upper(), ["RELIC"], 0.6):
+                joined = [c for c in codes(tok + nxt) if c not in codes(tok)]
                 if len(tok) <= 2 and len(nxt) == 1 and len(nxt2) == 1 and nxt2.isdigit():   # "B 1 4": B14
-                    joined3 = [c for c in _ocr_codes(tok + nxt + nxt2) if c not in _ocr_codes(tok + nxt)]
+                    joined3 = [c for c in codes(tok + nxt + nxt2) if c not in codes(tok + nxt)]
             for code, n in [(c, used + 2) for c in joined3] + [(c, used + 1) for c in joined] + \
-                    [(c, used) for c in _ocr_codes(tok)]:
+                    [(c, used) for c in codes(tok)]:
                 name = known_up.get(f"{t} {code}")
                 if name:
-                    hit = (name, n, t, _il_alts(name, re.sub(r"[^A-Za-z0-9|]", "", tok), known_up))
+                    hit = (name, n, t, _alike(name, re.sub(r"[^A-Za-z0-9|]", "", tok), known_up, strict))
                     if strict and tok[:1] in "158267":      # chat: '23' is Z3 only if the S wasn't just lost
                         hit = (None, n, t, None)
                     break
@@ -3997,7 +4482,7 @@ def trade_relics_on_screen(lines, known, limit=6, strict=False):
                 slots.append(slot)
             if f["name_box"] and slot["name_box"] and f["name_box"][2] > slot["name_box"][2]:
                 slot["name_box"] = f["name_box"]                  # the read that saw the whole name
-            if f["maybe"]:                                        # 'Neo 12': I2 or L2 - a guess, not a vote
+            if f["maybe"]:                                        # 'Neo 12': I2 or L2, 'Axi 05': O5 or G5 - a guess, not a vote
                 slot["maybe"] = slot["maybe"] or f["maybe"]
                 slot["box"] = f["box"] if slot["box"] is None else slot["box"]
             elif f["relic"]:
@@ -4013,7 +4498,7 @@ def trade_relics_on_screen(lines, known, limit=6, strict=False):
         relic = max(votes, key=votes.get) if votes else None
         maybe = None if relic else s["maybe"]     # one clean read ('L2') settles it, whatever the guesses say
         if maybe and not boxed:
-            relic = maybe[0]                        # plain text, nothing to look at again: the I one, as before
+            relic = maybe[0]                        # plain text, nothing to look at again: the I or O one
         out.append({"relic": relic, "ref": s["ref"], "box": s["box"], "name_box": s["name_box"] or s["box"],
                     "tier": s["tier"], "maybe": maybe, "raw": s["raw"]})
     if not boxed:                                   # plain text: each relic + refinement once, unread ones dropped
@@ -4036,7 +4521,9 @@ SLOT_TRIES = 3                          # close reads of a slot that never gets 
 SLOT_EVERY = 5                          # ...to one every 5 looks (each close read is 3 more OCR passes)
 CLOSE_PER_LOOK = 3                      # close reads in one look at most (an inventory grid has 20+ names)
 IL_SETTLE = 3     # looks in a row a slot reads only '12' (I or L) before it's taken as I: an L reads cleanly
-                  # in about 1 pass in 3, so 3 looks of 4 passes + close reads without one is an I
+                  # in about 1 pass in 3, so 3 looks of 4 passes + close reads without one is an I. The same for '05', O or G
+O_AGAIN = 10      # looks in a row a slot that was a G reads only '05' before it's an O: the other player swapped it (a G never
+                  # was read as 0 for more than 5 s)
 
 
 def _scaled(passes, k):
@@ -4153,23 +4640,26 @@ def read_trade(reader, area, known, memory, limit=6, chat=False):
                 m = {"tier": f["tier"], "box": f["box"]}
                 memory.append(m)
             m["checked"] = checked
+        zero = bool(f["maybe"]) and f["maybe"][0].split()[1][0] == "O"      # 'Axi 05': O5 or G5
+        zeros = (m or {}).get("zeros", 0) + 1 if zero else 0
         if f["relic"] is None and m and m["relic"] and (not f["maybe"] or m["relic"] in f["maybe"]):
-            f["relic"], f["ref"] = m["relic"], f["ref"] or m["ref"]       # read cleanly here before
+            f["relic"], f["ref"] = f["maybe"][0] if zeros > O_AGAIN else m["relic"], f["ref"] or m["ref"]    # read cleanly here before
             f["maybe"] = None
         looks = (m or {}).get("unread", 0)          # looks in a row this slot's code hasn't been made out
         due = f["relic"] is None and (looks < SLOT_TRIES or looks % SLOT_EVERY == 0)
-        waiting = due and not close_left              # its close read waits for a look with room: not counted
+        # its close read waits for a look with room: not counted (a G is read as G often enough without one)
+        waiting = due and not close_left and not zero
         if due and close_left:
             close_left -= 1
             got = _close_read(reader, f, known)
             if got:
                 f["relic"], f["ref"], f["maybe"] = got["relic"], f["ref"] or got["ref"], None
         if f["relic"] is None and f["maybe"] and looks + 1 >= IL_SETTLE and not waiting:
-            f["relic"], f["maybe"] = f["maybe"][0], None     # never a clean L: it's the I one (a clean L still wins)
+            f["relic"], f["maybe"] = f["maybe"][0], None     # never a clean L or G: it's the I or O one (a clean one still wins)
         if m is None:
             m = {"tier": f["tier"]}
             memory.append(m)
-        m.update(box=f["box"], miss=0, relic=f["relic"] or m.get("relic"), ref=f["ref"] or m.get("ref"),
+        m.update(box=f["box"], miss=0, zeros=zeros, relic=f["relic"] or m.get("relic"), ref=f["ref"] or m.get("ref"),
                  unread=(looks if waiting else looks + 1) if f["relic"] is None and not m.get("relic") else 0)
         seen.add(id(m))
     for m in list(memory):
@@ -4250,14 +4740,30 @@ _RANK_AFTER_RE = re.compile(rf"[\s\](]*(?:{_RANK}|((?:10\s?/\s?10|8\s?/\s?8|5\s?
 _PRICE_RE = re.compile(r"(?:\b(?:for|at|max|only|each|offer(?:ing)?|paying|full|set|blueprint|bp|unrolled|trash|mods?|"
                        r"r[i1l]v(?:en)?s?|x\s?\d+|\d+x)(?=[\W\d])|[\s=:~\-(@\]])*"
                        r"(\d\s\d\d(?!\d)|\d[\dOo]{0,4})\s?(p(?:l(?:at)?s?|latinum)?\b)?(?:each\b|ea\b)?(?![\dA-Za-z/:]|,\d{3})", re.I)
-_DEAL_RE = re.compile(r"(?:x\s?6\s*(?:for|=|:)|\b6\s*x?\s*(?:for\b|[:=]))\s*(\d{1,3})(?![\d/])", re.I)      # '6:12', 'x6 for 10'
-# right after a name: 'Full 6x:30p', '6 for 30plat' - a price for several
-_SEVERAL_RE = re.compile(r"[\s\])]*(?:relics?\s*)?(?:full\s*)?(?:x\s?)?(?:([2-9]|1\d)\s?x?\s*(?:for\b|[:=])|(6)\s?/(?=\s?(?:[7-9]|\d\d)))\s*(\d{1,3})(?![\d/:])", re.I)
+# not a price for several but for one: '6x 5p each', 'x6: 5p/ea' ('6:12p per stack' is for the six)
+_NOT_EACH = (r"(?!\s?(?:p(?:l(?:at)?s?|latinum)?)?\s?/?\s?(?:for\s+)?(?:each|ea|per|a\s?piece)(?![a-z])"
+             r"(?!\s+(?:full\s+)?(?:sets?|stacks?|trades?|6)(?!\w)))")
+_PLAT = r"p(?:l(?:at)?s?|latinum)?(?![a-z])"
+_DEAL_RE = re.compile(r"(?:(?:x\s?6\s*(?:for|=|:)|\b6\s*x?\s*(?:for\b|[:=]))\s*(\d{1,3})(?![\d/])|"           # '6:12', 'x6 for 10'
+                      rf"(?:\bx\s?6\s+|\b6\s?x\s*)(\d{{1,3}})(?=\s?{_PLAT})){_NOT_EACH}", re.I)               # '6x40p', 'x6 40p'
+# right after a name, a price for several: 'Full 6x:30p', '6 for 30plat', '6/20', '7 copies r0 for 20p', 'x3 5p total'. Six is a
+# full trade, so '6x40p' and 'x6 40p' are for all six; 'x2 10p' can be for each (price_unclear)
+_SEVERAL_RES = [re.compile(r"[\s\])]*(?:(?:relics?|veiled|rivens?|mods?|full|trade)(?![a-z])[\s:]*)*" + amount +
+                           rf"\s*(\d[\dOo]{{0,3}})(?![\dOo/:]){_NOT_EACH}" + after, re.I) for amount, after in (
+    (r"(?:[x*\u00d7]\s?)?([2-9]|[1-9]\d)\s?(?:x|copies|pcs|pieces)?(?:\s*r\d+)?\s*for\b", ""),
+    (r"(?:[x*\u00d7]\s?)?([2-9]|1\d)\s?(?:x|copies|pcs|pieces)?\s*[:=]", ""),
+    (r"(6)\s?/(?=\s?(?:[7-9]|\d\d))", ""),
+    (r"(?:[x*\u00d7]\s?(?=6(?!\d))|(?=6\s?[x*\u00d7]))(6)\s?[x*\u00d7]?", rf"(?:(?<=\d[\dOo])|(?=\s?{_PLAT}))"),
+    (r"(?:[x*\u00d7]\s?(?=\d)|(?=\d+\s?(?:[x*\u00d7]|copies|pcs|pieces)))([2-9]|[1-9]\d)(?!\d)\s?(?:[x*\u00d7]|copies|pcs|pieces)?(?:\s*r\d+)?",
+     rf"\s?(?:{_PLAT})?\s*(?:in\s+)?(?:for\s+)?(?:total|all|both|(?:al)?together|everything)(?![a-z])"))]
+_EACH_RE = re.compile(r"(?<![\w.])(?:(\d{1,4})\s?p(?:l(?:at)?s?|latinum)?|(\d{2,4}))\s?/?\s?(?:for\s+)?(?:each|ea|a\s?piece)(?![a-z])", re.I)
+_COUNT_RE = re.compile(r"(?<!\w)(?:x\s?\d+|\d+\s?x|r(?:ank)?\s?\d+)(?!\w)", re.I)       # numbers that aren't a price
 _TOTAL_RE = re.compile(r"((?:\[[^\[\]]+\][\s,&+/]*(?:and\s+)?){2,9})(?:for\s*)?(\d{1,4})\s?p\w*\s*"
                        r"(?:in\s+)?(?:total|(?:for\s+)?(?:all|both|everything)\b|(?:al)?together)", re.I)
 _SHORT = {"bp": "blueprint", "bps": "blueprint", "neuro": "neuroptics", "neuros": "neuroptics", "sys": "systems",
           "syst": "systems", "chas": "chassis", "p": "prime", "system": "systems", "neuroptic": "neuroptics",
-          "nuro": "neuroptics", "nuros": "neuroptics", "recvr": "receiver", "recv": "receiver", "rec": "receiver"}
+          "nuro": "neuroptics", "nuros": "neuroptics", "neur": "neuroptics", "neurop": "neuroptics", "nuero": "neuroptics",
+          "nueros": "neuroptics", "neruo": "neuroptics", "neruos": "neuroptics", "recvr": "receiver", "recv": "receiver", "rec": "receiver"}
 # 'riven', 'rivs', 'AnyRivenOf' - and what's only said of rivens
 _RIVEN_WORD = re.compile(r"(?<![a-z])(?:any)?r[il1(]v(?:e-?n)?s?(?:of\w?)?(?![a-z])|(?<![a-z])(?:unroll|g?roll|spliced)", re.I)
 _NOT_VEILED = re.compile(r"(?<![a-z])(?:unveil|(?:un)?roll|spliced|trash|stats?|r1?[80])", re.I)
@@ -4502,9 +5008,14 @@ def _chat_text(text):
     return re.sub(r"\s+", " ", text).strip()
 
 
+_ERA_BEFORE = re.compile(r"(?<![A-Za-z])(?:lith|meso|neo|axi)[\s_-]*(?:[A-Za-z]\d{1,2}[\s,/&+]+)*$", re.I)      # 'lith i1 l1' too
+
+
 def _fix_numbers(text):
-    """Numbers as Windows' reader gives them: 'rl O' r10, 'ro' r0, '1 Op' 10p, '1 oop' 100p, 'IO' 10, '1 65' 165."""
+    """Numbers as Windows' reader gives them: 'rl O' r10, 'ro' r0, '1 Op' 10p, '1 oop' 100p, 'IO' 10, '1 65' 165.
+    Not a relic's: the I2 of [Meso I2 Relic] stays ('neo l5p' is a price)."""
     digits = lambda t: re.sub(r"\s", "", t).translate(str.maketrans("lIiOo", "11100"))
+    relic = lambda m: _ERA_BEFORE.search(m.string[:m.start()]) and not re.match(r"\s?[pe](?![a-z\d])", m.string[m.end():], re.I)
     text = re.sub(r"(?<![A-Za-z])([rR])\s?([l1I])\s?([O0o])(?![A-Za-z0-9])", r"\g<1>10", text)
     text = re.sub(r"(?<![A-Za-z])([rR])[Oo](?![A-Za-z0-9])", r"\g<1>0", text)
     text = re.sub(r"(?<=\d,)[O0o]{3}(?![A-Za-z0-9])", "000", text)
@@ -4513,7 +5024,7 @@ def _fix_numbers(text):
     text = re.sub(r"(?<![A-Za-z])(mods?|r[il1]v(?:en)?s?)\s?[lI1]\s?([O0o\d]{2})(?=\s?p)",          # 'modl 50p': mod150p
                   lambda m: f"{m[1]} 1{digits(m[2])}", text, flags=re.I)
     text = re.sub(r"(?<![A-Za-z0-9])[l1I]\s?[Oo0-9]{1,2}(?=\s?(?:p|e)|\W|$)(?![Oo0-9])|(?<![A-Za-z0-9])[2-9][Oo]{1,2}(?=\s?p)",
-                  lambda m: digits(m[0]), text, flags=re.I)
+                  lambda m: m[0] if relic(m) else digits(m[0]), text, flags=re.I)
     return text
 
 
@@ -4524,6 +5035,7 @@ def _fix_links(text, known):
     """
     text = re.sub(r"(?<=[\])}lJj])\s4\s(?=[\[(])", " / ", text)        # '[A] / [B]'
     text = re.sub(r"((?:lith|meso|neo|axi)\s[A-Z])\s(?=\d{1,2}\srelic)", r"\1", text, flags=re.I)              # 'Axi N 14 Relic'
+    text = re.sub(r"([\[(](?:lith|meso|neo|axi)\s[A-Z][\dlI])\s(?=\d\srelic)", r"\1", text, flags=re.I)        # '[Neo Nl 3 Relic': N13
     text = re.sub(r"\[((?:lith|meso|neo|axi)\s\w{2,4}\srelic)[)}lJj1I|](?![A-Za-z])", r"[\1]", text, flags=re.I)
     text = re.sub(r"\(([^()\[\]]{3,40}?)[)\]lJj1I|](?![A-Za-z])", lambda m: f"[{m[1]}]" if known(m[1]) else m[0], text)
     text = re.sub(r"\[([A-Za-z&' ]{3,40}?)(?=\s\d)", lambda m: f"[{m[1]}]" if known(m[1]) else m[0], text)      # no ] at all
@@ -4633,7 +5145,8 @@ class BuyerBook:
         Only what you could sell: built gear can't be traded, and a mod or arcane in a build is in use."""
         have = {}
         for slug, r in items.items():
-            n = r.get("complete", 0) if r["tab"] == "Sets" else r["have"] - (r.get("equipped") or 0)
+            n = r.get("complete", 0) if r["tab"] == "Sets" else sum(free_copies(r).values()) if r.get("ranks") else \
+                r["have"] - (r.get("equipped") or 0)
             if n > 0:
                 have[slug] = (n, r)
         self.have, self.relics, self.rivens = have, {r: n for r, n in relics.items() if n}, {}
@@ -4701,14 +5214,10 @@ class BuyerBook:
         {rank: copies}). A mod takes Endo, an arcane other copies of it: 21 at R0 make one R5, and one at R4 takes 6
         more."""
         n, r = self.have[slug]
-        top, used = r.get("max_rank"), r.get("equipped") or 0
+        top = r.get("max_rank")
         if rank is None or not top:
             return n, 0, {}
-        rank = top if rank == "max" else min(rank, top)
-        ranks = dict(r.get("ranks") or {})
-        for k in sorted(ranks, reverse=True):               # the ones in use are the best ones
-            take = min(used, ranks[k])
-            ranks[k], used = ranks[k] - take, used - take
+        rank, ranks = top if rank == "max" else min(rank, top), self.free_ranks(slug)
         ready, lower = ranks.get(rank, 0), {k: q for k, q in ranks.items() if k < rank and q}
         if r["tab"] != "Arcanes":
             return ready, sum(lower.values()), lower
@@ -4720,6 +5229,31 @@ class BuyerBook:
             if k and n:
                 of[k] = n
         return ready, made, of if made else lower
+
+    def free_ranks(self, slug):
+        """{rank: copies that aren't in a build} of a mod or arcane you have."""
+        return free_copies(self.have[slug][1])
+
+    def copies_text(self, slug, rank):
+        """How many you can sell at the rank asked for, and which rank they are: '1 R0', '1 max', '6 R0 / 1 max' (no rank
+        asked for: Worth says '4p / 80p max' then), '302 R0-R3'. Just the number for something without ranks."""
+        n, top = self.copies(slug, rank)[0], self.have[slug][1].get("max_rank")
+        if not top:
+            return n
+        ranks = self.free_ranks(slug) if rank is None else {top if rank == "max" else min(rank, top): n}
+        low, maxed = {k: q for k, q in ranks.items() if k < top}, sum(q for k, q in ranks.items() if k >= top)
+        if sum(ranks.values()) != n:                        # (which ranks isn't known)
+            return n
+        span = "-".join(f"R{k}" for k in sorted({min(low), max(low)})) if low else ""
+        return " / ".join([f"{sum(low.values())} {span}"] * bool(low) + [f"{maxed} max"] * bool(maxed))
+
+    def rank_left(self, slug):
+        """The rank of the one you'd sell to a buyer who names none: 'max' if you have none at R0 to sell but a maxed one, a
+        number if only partly ranked ones (the highest). None if you have one at R0, or it has no ranks."""
+        n, r = self.have.get(slug) or (0, {})
+        top = r.get("max_rank")
+        ranks = list(free_copies(r)) if top and n else []
+        return None if not ranks or min(ranks) == 0 else "max" if max(ranks) >= top else max(ranks)
 
     def only_copy(self, slug, rank):
         """Would they get your only one? For an arcane at a rank: your only one at that rank or higher, when your lower
@@ -4757,10 +5291,37 @@ def _price_after(text):
     return None
 
 
+def _price_each_later(text):
+    """The plat of an 'each' further on, for a name without a price of its own: '[A] neuro, B bp/ 15p each', '[A] x15 (r0)
+    10p each'. Not past another price."""
+    m = _EACH_RE.search(text)
+    return int(m[1] or m[2]) or None if m and not re.search(r"\d", _COUNT_RE.sub("", text[:m.start()])) else None
+
+
 def _several(text):
-    """{'deal': '6 for 30p', 'offer': None} when what follows a name is a price for several, else {}."""
-    m = _SEVERAL_RE.match(text)
-    return {"deal": f"{m[1] or m[2]} for {m[3]}p", "offer": None} if m else {}
+    """{'deal': '6 for 30p', 'offer': None} when what follows a name is a price for several, else {}. Names side by side share
+    it: '[A][B] x6:42p' is six of either."""
+    shared = _SHARED_RE.match(text)
+    for rest in (text, text[shared.end():] if shared else ""):
+        rank = _RANK_AFTER_RE.match(rest)
+        for part in (rest, rest[rank.end():] if rank else ""):
+            m = next(filter(None, (r.match(part) for r in _SEVERAL_RES)), None)
+            if m and int(re.sub("[Oo]", "0", m[2])):
+                return {"deal": f"{m[1]} for {int(re.sub('[Oo]', '0', m[2]))}p", "offer": None}
+    return {}
+
+
+def _amount_unsure(text, start, end, offer):
+    """An amount with the name at start:end that leaves open if the price is for one or for all of them: '[A] x2 10p',
+    '18 [A] 50p'. Your whisper then names no price, so it never asks for one what they pay for all."""
+    if offer is None or price_each(text, offer):
+        return False
+    rank = _RANK_AFTER_RE.match(text[end:])
+    after = [text[end:]] + ([text[end + rank.end():]] if rank else [])
+    return bool(re.search(r"(?:^\W*(?:x\s?)?(?:[2-9]|\d\d)\s?x?|(?<![\w-])(?:x\s?(?:[2-9]|\d\d)|(?:[2-9]|\d\d)\s?x))"
+                          r"(?:\s+(?:r\s?\d+|rank\s?\d+|maxed|unranked))?\s*[\[(]?$", text[:start], re.I)
+                or any(re.match(r"[\s\])]*(?:x\s?(?:[2-9]|\d\d)(?![\d-])|(?:[2-9]|\d\d)\s?(?:x(?![a-z-])|(?:copies|pcs|pieces)(?![a-z])))",
+                                t, re.I) for t in after))
 
 
 def _totals(text):
@@ -4772,6 +5333,22 @@ def deal_each(deal):
     """Plat for one of '6 for 30p' or '55p for 2' (different things together), None for no deal."""
     m = re.match(r"(\d+) for (\d+)p|(\d+)p for (\d+)", deal or "")
     return None if not m else int(m[2]) / int(m[1]) if m[1] else int(m[3]) / int(m[4])
+
+
+def deal_total(deal):
+    """40 of '6 for 40p', None for anything else."""
+    m = re.match(r"\d+ for (\d+)p", deal or "")
+    return int(m[1]) if m else None
+
+
+def deal_share(deal, have):
+    """'6 for 40p' when you have only 4 of them: '4 for 27p', their fair share. '7p' for just one. The deal itself if you have
+    enough, or it's for different things together."""
+    m = re.match(r"(\d+) for (\d+)p", deal or "")
+    if not m or not 0 < have < int(m[1]):
+        return deal
+    plat = max(1, int(int(m[2]) * have / int(m[1]) + 0.5))
+    return f"{have} for {plat}p" if have > 1 else f"{plat}p"
 
 
 def offer_rank(offer, low, high, n=1):
@@ -4804,7 +5381,7 @@ def price_unclear(text, offer, names):
                 re.match(r"\s?p?[a-z]*\W*(?:for\s+)?(?:both|all|total|everything|together)(?![a-z])", text[m.end():], re.I):
             return True
     return names > 1 and len(at) < names or bool(re.search(r"(?<![a-z])wtb\W*(?:[2-9]|\d\d)\s+(?!p(?:l|\W))[a-z\[]", text, re.I)) or \
-        bool(re.search(r"(?<![\w-])(?:x\s?(?:[2-9]|\d\d)|(?:[2-9]|\d\d)\s?x)(?![\w-])", text, re.I))
+        bool(re.search(r"(?<![\w-])(?:x\s?(?:[2-9]|\d\d)(?![\w-])|(?:[2-9]|\d\d)\s?x(?![a-z_-]))", text, re.I))
 
 
 def _rank_wanted(text, start, end):
@@ -4858,7 +5435,8 @@ _LOOKS_RE = re.compile(r"[\s\]]*(?:[A-Za-z']+\s+)?(?:skins?|helm(?:et)?s?|noggle
 
 def _find_names(text, find):
     """[(start, end, what)]: names in text, longest first at each word. A [link] is matched whole or not at all:
-    '[Arcane Esprit Helmet]' isn't an arcane. find(words, linked, alone) -> what, or None."""
+    '[Arcane Esprit Helmet]' isn't an arcane. find(words, linked, alone) -> what, or None. linked: 2 if it starts with the
+    link, 1 if there's one further on."""
     toks = [(m[0], m.start(), m.end()) for m in re.finditer(r"[A-Za-z0-9&'’|]+", text) if _fold(m[0])]
     links = [m.span() for m in re.finditer(r"\[[^\[\]]+\]", text)]
     out, i = [], 0
@@ -4872,7 +5450,7 @@ def _find_names(text, find):
             before, after = text[:start].rstrip(), text[end:].lstrip()
             alone = (not before or not before[-1].isalnum() or bool(_AND_BEFORE.search(before))) and \
                 (not after or not after[0].isalpha() or bool(_AND_AFTER.match(after)))
-            what = find([t[0] for t in toks[i:i + n]], bool(inside), alone)
+            what = find([t[0] for t in toks[i:i + n]], bool(inside) + (toks[i] in inside), alone)
             if what:
                 hit = (start, end, what, n)
                 break
@@ -4918,6 +5496,24 @@ def want_passes(want, who, off=(), only=(), hide=()):
     return (not only or any(map(has, only))) and not any(map(has, hide))
 
 
+def wants_names(wants):
+    """The things of wants_text one by one: ['Saryn Prime Set', 'Magistar', 'Torid riven']."""
+    return [short_name(w["name"]) for w in [w for w in wants if w["have"]] or wants]
+
+
+def names_that_fit(names, fits, before="", after=""):
+    """'Saryn Prime Set, Magistar +2': as many names as there's room for (fits(text) says so) and how many more, the first
+    one cut short if need be; '' if there's room for none. before, after: what each one gets around it."""
+    for n in range(len(names), 0, -1):
+        text = ("" if before else ", ").join(before + name + after for name in names[:n]) + (
+            f" +{len(names) - n}" if n < len(names) else "")
+        if fits(text):
+            return text
+    rest = f" +{len(names) - 1}" if len(names) > 1 else ""
+    return next((text for n in range(len(names[0]), 4, -1) for text in (f"{before}{names[0][:n].rstrip()}…{rest}",)
+                 if fits(text)), "") if names else ""
+
+
 def wants_text(wants, most=4):
     """A buyer's list in one line: 'Saryn Prime Set, Magistar, Torid rivens'. Only what you have, if there is any
     (missing_text is the rest)."""
@@ -4935,19 +5531,21 @@ def wants_text(wants, most=4):
     return ", ".join(out) + (f"  (+{more} more)" if more else "")
 
 
+def name_spot(text, name):
+    """(start, end) of one of wants_names in what wants_text or names_that_fit made of them, None if it isn't in there.
+    Rivens share one 'rivens' at the end, and a name can be cut short."""
+    for n in (name, name.removesuffix(" riven")):
+        m = re.search(rf"(?:^|(?<=, )){re.escape(n)}(?=, | \+\d| rivens?(?![a-z])|  |$)", text)
+        if m:
+            return m.span()
+    cut, dots, _ = text.partition("…")
+    return (0, len(cut) + 1) if dots and name.startswith(cut) else None
+
+
 def missing_text(names, fits):
     """What goes behind wants_text for the things you don't have: ', Hammer Shot x0, Bite x0 +3'. As many names as
     there's room for (fits(text) says so), the first one cut short if need be, or else just how many."""
-    for n in range(len(names), 0, -1):
-        text = "".join(f", {name} x0" for name in names[:n]) + (f" +{len(names) - n}" if n < len(names) else "")
-        if fits(text):
-            return text
-    rest = f" +{len(names) - 1}" if len(names) > 1 else ""
-    for n in range(len(names[0]), 4, -1):
-        text = f", {names[0][:n].rstrip()}…{rest}"
-        if fits(text):
-            return text
-    return f" +{len(names)}"
+    return names_that_fit(names, fits, ", ", " x0") or f" +{len(names)}"
 
 
 def buyer_wants(message, book, missing=False):
@@ -4959,7 +5557,7 @@ def buyer_wants(message, book, missing=False):
     """
     message = re.sub(r"(?<![A-Za-z])(W ?T[BS])(?:(?=[A-Z][a-z]|ANY)|[J'](?=\s?[\[(]))", r"\1 ", message)      # 'WTBAnyRivenOf', 'WTSJ ['
     message = re.sub(r"\{\s*([A-Za-z][A-Za-z' ]*?)\W*\}", r"[\1]", message)           # '{Akaten}'
-    message = _fix_numbers(_fix_links(message, book.knows))
+    message = _fix_parts(_fix_numbers(_fix_links(message, book.knows)))
     out, marks = [], list(_SIDE_RE.finditer(message))
     for n, m in enumerate(marks):
         if m["buy"]:
@@ -4973,6 +5571,15 @@ def buyer_wants(message, book, missing=False):
             seen.add(w["key"])
             uniq.append({"rank": None, "deal": "", "detail": "", "offer": None, "group": want_group(w, book), **w})
     return uniq
+
+
+def _fix_parts(text):
+    """Part names people split or write their own way, as the names have them: 'Xaku prime blue print', 'main bp', 'b.p.',
+    'xaku prime helmet' (its Neuroptics; without prime it's a skin)."""
+    text = re.sub(r"(?<![a-z])(?:blue?[\s\-]+prints?|b\s?\.\s?p(?![a-z])\.?)(?![a-z])", "blueprint", text, flags=re.I)
+    text = re.sub(r"(?<![a-z])main\s+(?=(?:bps?|blueprints?)(?![a-z]))", "", text, flags=re.I)
+    text = re.sub(r"(?<![a-z])(prime\]?\s+)prints?(?![a-z])", r"\1blueprint", text, flags=re.I)
+    return re.sub(r"(?<![a-z])(prime\]?\s+)(?:helm(?:et)?s?|optics)(?![a-z])", r"\1neuroptics", text, flags=re.I)
 
 
 def _name_finder(book, riven_msg, missing=False):
@@ -4996,6 +5603,8 @@ def _name_finder(book, riven_msg, missing=False):
         if not hit and fixed[1:2] == ["prime"] and len(fixed[0]) > 3 and fixed[0] not in book.words:    # 'kull prime neuro'
             full = {n for n in book.primes if n.startswith(fixed[0])}
             hit = book.keys.get("".join([*full, *fixed[1:]])) if len(full) == 1 else None
+        if not hit and len(words) > 1 and len(words[-1]) > 4 and words[-1][-1] in "sS":      # 'soma prime barrels'
+            hit = book.keys.get("".join(fixed)[:-1])
         if not hit and "and" in fixed[1:-1]:              # 'cobra and crane prime' is Cobra & Crane
             hit = book.keys.get("".join(w for w in fixed if w != "and"))
             if hit and "&" not in name_of(book.items[hit[0]]):
@@ -5021,7 +5630,7 @@ def _name_finder(book, riven_msg, missing=False):
             hit = riven(words) if linked else None       # [Magistar] 310: only its riven can be traded
         if hit and slug and " Prime " in name:
             base[0] = name.partition(" Prime ")[0] + " Prime"
-        elif linked:
+        elif linked > 1:                                  # (not 'neuro, chassis, [Gyre Prime]': the neuro is still the last one's)
             base[0] = ""
         return hit
     return find
@@ -5036,6 +5645,7 @@ def _rivens_text(rivens, most=5):
 
 
 _NO_BEFORE = re.compile(r"(?<![A-Za-z])(?:no|not|except|without)[\s_]+\[?$", re.I)
+_JUST_PARTS = re.compile(r"[\s\]:]*(?:(?:only|just|i|need|the|for|its)(?![a-z])[\s:]*)+$", re.I)
 _SHORT_WEAPON = re.compile(r"(?<![A-Za-z\[])([A-Za-z]{4,})(?=\s+r[il1]v(?:en)?s?(?![a-z]))", re.I)
 
 
@@ -5050,10 +5660,20 @@ def _wants(text, book, missing=False):
     not_veiled = _NOT_VEILED.search(text)
     totals, veiled = _totals(text), False
     first = re.match(rf"\W*(?:{_RANK})", text, re.I)      # 'WTB R5 [Arcane Fury] 20p [Arcane Aegis] 50p': both R5
-    for start, end, (kind, key) in _find_names(text, _name_finder(book, riven_msg, missing)):
+    names = _find_names(text, _name_finder(book, riven_msg, missing))
+    for n, (start, end, (kind, key)) in enumerate(names):
         if _NO_BEFORE.search(text[:start]):               # 'GOD rivens! NO Sobeks_NO Ocucors'
             continue
+        after = names[n + 1] if n + 1 < len(names) else None
+        if after and key.endswith("_prime_set") and after[2][1].startswith(key[:-len("set")]) and \
+                not after[2][1].endswith("_set") and _JUST_PARTS.match(text[end:after[0]]) and \
+                not re.search(r"(?<![a-z])set", text[start:end], re.I):
+            continue                                      # '[Hildryn Prime] Need BP, Chassis': those, not the set
         offer, several = _price_after(text[end:]), _several(text[end:])
+        if several and re.match(r"[^\d]*(?<![a-z])relics?(?![a-z])", text[end:], re.I):
+            several = {}                                  # 'any part of Nekros/Vauban, relics 6:48': that's for relics
+        if offer is None and not several and not junk:
+            offer = _price_each_later(text[end:])
         for a, z, deal in totals:
             if a < start < z:
                 offer, several = None, {"deal": deal, "offer": None}
@@ -5065,7 +5685,8 @@ def _wants(text, book, missing=False):
             weapon = mine[0]["weapon"] if mine else used[0]["weapon"] if used else book.weapons.get(key)
             if mine or missing:
                 out.append({"kind": kind, "key": f"riven {key}", "name": f"{weapon} riven", "slug": None, "have": len(mine),
-                            "offer": offer, "detail": _rivens_text(mine) if mine else "in a build" if used else ""})
+                            "offer": None if several else offer,
+                            "detail": _rivens_text(mine) if mine else "in a build" if used else ""})
         elif key.endswith("_set") and re.match(r"[\s\]]*parts(?![a-z])", text[end:], re.I):    # '[Okina Prime] parts'
             out += _parts_of(key, book)
             junk = None
@@ -5092,7 +5713,8 @@ def _wants(text, book, missing=False):
             if n or missing:
                 label = "" if rank is None else f" R{r['max_rank'] if rank == 'max' else rank}"
                 out.append({"kind": kind, "key": key, "name": r["name"] + label, "slug": key, "have": n,
-                            "offer": offer, "rank": rank, **several})
+                            "offer": offer, "rank": rank, **several,
+                            "unsure": not several and _amount_unsure(text, start, end, offer)})
     if not veiled:                                        # 'veiled rivens [Rifle Riven Mod] 5p': only those named
         out += _wants_veiled(text, book)
     if junk:
@@ -5129,13 +5751,18 @@ def _wants_veiled(text, book):
 def _wants_relics(text, book, missing=False):
     """Relics by name, 'any Lith/Meso relic', and relics for a prime: 'relic Limbo chassis', '[Khora][Wukong] relics'."""
     out = []
+    text = re.sub(r"(?<![\[(A-Za-z])((?:lith|meso|neo|axi)\s?)(?-i:l)(?=\d{1,2}(?!\w))", r"\1L", text, flags=re.I)    # 'meso l2', typed: no link has a small l
     for relic, _ref in trade_relics_from_text([text], book.known, None, strict=True):
         if book.relics.get(relic) or missing:
             at = re.search(re.escape(relic.split()[1]) + r"(?:\s*relics?)?\]?", text, re.I)
+            if at:
+                after = text[at.end():]
+                offer, several = _price_after(after) or _price_each_later(after), _several(after)
             slug = relic.lower().replace(" ", "_") + "_relic"
             out.append({"kind": "relic", "key": relic, "name": f"{relic} Relic",
                         "slug": slug if slug in book.items else None, "have": book.relics.get(relic, 0),
-                        **({"offer": _price_after(text[at.end():]), **_several(text[at.end():])} if at else {})})
+                        **({"offer": offer, "unsure": not several and _amount_unsure(text, at.start(), at.end(), offer), **several}
+                           if at else {})})
     prose = re.sub(r"\[?\b(?:Lith|Meso|Neo|Axi|Requiem)\s+\w{1,4}\s+Relic\]?", " ", text, flags=re.I)
     if not _RELIC_WORD.search(prose):
         return out
@@ -5158,7 +5785,7 @@ def _wants_relics(text, book, missing=False):
 
     wanted, unwanted = holding(keep), set().union(*(r for _, r in holding(drop)))
     m = _DEAL_RE.search(prose)                           # (keys stay the same however many names were made out)
-    deal = f"6 for {m[1]}p" if m else ""
+    deal = f"6 for {m[1] or m[2]}p" if m else ""
     if wanted:
         names = list(dict.fromkeys(n for n, _ in wanted))
         relics = set().union(*(r for _, r in wanted)) - unwanted
@@ -5204,7 +5831,10 @@ def _merge_wants(reads):
         offers = [w["offer"] for w in same if w["offer"] is not None]
         best = next((w for w in same if w["rank"] is not None), max(same, key=lambda w: (w["have"], bool(w["deal"]))))
         deal = best["deal"] or next((w["deal"] for w in same if w["deal"]), "")
-        merged.append({**best, "deal": deal, "offer": _likely(offers)})
+        offers = [n for n in offers if n != deal_total(deal)]        # '6x40p': a pass that lost the 6 read 40p for one
+        if sum(bool(w["deal"]) for w in same) >= len(offers):
+            offers = []
+        merged.append({**best, "deal": deal, "offer": _likely(offers), "unsure": any(w.get("unsure") for w in same)})
     return merged
 
 
@@ -5706,7 +6336,7 @@ class ChatLearner:
         return better, harm
 
 
-WHISPER_TEXT = "Hi! WTS {items}"
+WHISPER_TEXT = "hi! wts {items}"
 
 
 def round_price(price, step):
@@ -5715,18 +6345,23 @@ def round_price(price, step):
 
 
 def _whisper_item(want, price=None, prices=True):
-    """'[Primed Flow] R10 60p': what you're selling, at the buyer's price or yours."""
+    """'[Primed Flow] r10 60p' (lowercase but the [links]): what you're selling, at the buyer's price or yours. want["sells"]: the rank
+    of yours when they named none and it isn't R0 (BuyerBook.rank_left), '[Primed Flow] maxed 60p'."""
     name = want["name"]
     if want["kind"] == "item":
         name, _, rank = name.partition(" R") if want.get("rank") is not None else (name, "", "")
-        name = game_link(name[:-len(" Set")] if name.endswith(" Set") else name) + (f" R{rank}" if rank else "")
+        name = game_link(name[:-len(" Set")] if name.endswith(" Set") else name) + (f" r{rank}" if rank else "")
+        sells = want.get("sells")
+        name += "" if sells is None else " maxed" if sells == "max" else f" r{sells}"
     elif want["kind"] == "relic":
         name = f"[{name}]"
-    if not prices:
+    else:
+        name = name.lower()                               # 'torid riven': not a link
+    if not prices or want.get("unsure") and want.get("offer"):       # (_amount_unsure)
         return name
     if not want.get("offer") and want.get("deal"):        # '6 for 30p', but its share of '55p for 2' different things
         if "p for " not in want["deal"]:
-            return f"{name} {want['deal']}"
+            return f"{name} {deal_share(want['deal'], want.get('can') or 0)}"     # (as many as you have)
         price = deal_each(want["deal"])
     price = want.get("offer") or price
     return name + (f" {int(round(price))}p" if price else "")
@@ -5737,26 +6372,38 @@ def whisper_to(who):
     return f"/w '{who}'" if " " in who else f"/w {who}"
 
 
+def _whisper_text(who, text, what):
+    text = " ".join((text or "").split()) or WHISPER_TEXT
+    return f"{whisper_to(who)} " + (text if "{items}" in text else text + " {items}").replace("{items}", what)
+
+
+def whisper_fits(who, wants, text="", prices=True):
+    """The ones of wants [(one of buyer_wants, your price)] that whisper_line names: as many as fit in a chat message, and
+    not 'Prime parts (any)' beside others."""
+    named, what = [], ""
+    for w, p in wants:
+        if w["kind"] == "any":
+            continue
+        more = (what + ", " if named else "") + _whisper_item(w, p, prices)
+        if named and chat_length(_whisper_text(who, text, more)) > CHAT_MAX_LEN:
+            break
+        named.append(w)
+        what = more
+    return named or [w for w, _p in wants[:1]]
+
+
 def whisper_line(who, wants, price=None, text="", prices=True):
     """
-    What to paste in game to answer a buyer: '/w Syruplite Hi! WTS [Kullervo Prime Neuroptics] 30p'.
+    What to paste in game to answer a buyer: '/w Syruplite hi! wts [Kullervo Prime Neuroptics] 30p'.
     wants: one of buyer_wants, or a list of (one, your price) - as many as fit in a chat message.
     text: your own message, {items} is where they go (at the end without it). prices=False: only what you have.
     """
     wants = wants if isinstance(wants, list) else [(wants, price)]
-    items = [_whisper_item(w, p, prices) for w, p in wants if w["kind"] != "any"]
-    text = " ".join((text or "").split()) or WHISPER_TEXT
-    if not items:                                         # 'Relics with Limbo Prime Chassis': say it's about those
-        name = wants[0][0]["name"].removesuffix(" (any)")
-        return f"{whisper_to(who)} Hi! Still buying {name[:1].lower() + name[1:]}?"
-    text = text if "{items}" in text else text + " {items}"
-    line = lambda what: f"{whisper_to(who)} " + text.replace("{items}", what)
-    what = items[0]
-    for x in items[1:]:
-        if chat_length(line(f"{what}, {x}")) > CHAT_MAX_LEN:
-            break
-        what += f", {x}"
-    return line(what)
+    named = whisper_fits(who, wants, text, prices)
+    if named[0]["kind"] == "any":                         # 'Relics with Limbo Prime Chassis': say it's about those
+        name = named[0]["name"].removesuffix(" (any)")
+        return f"{whisper_to(who)} hi! still buying {name.lower()}?"
+    return _whisper_text(who, text, ", ".join(_whisper_item(w, p, prices) for w, p in wants if any(w is n for n in named)))
 
 
 # ---------- AlecaFrame's saved inventory (lastData.dat) ----------
@@ -6049,6 +6696,15 @@ def add_trades_to_items(items, catalogue, traded):
             del items[slug]
 
 
+def free_copies(r):
+    """{rank: copies} of an Inventory row that aren't in a build. A list saved before 2.45 doesn't say which ranks are in
+    builds ("in_use"), only how many: any of them could be, so then only what's surely free counts."""
+    used, n = r.get("in_use") or {}, r.get("equipped") or 0
+    known = sum(used.values()) == n
+    left = {k: q - (used.get(k, 0) if known else n) for k, q in (r.get("ranks") or {}).items()}
+    return {k: q for k, q in left.items() if q > 0}
+
+
 def _take_copies(r, n, rank=None):
     """n copies of an item left in a trade. Mods and arcanes: the ones that aren't in a build, of that rank. None left of
     it: a lower one was ranked up first. AlecaFrame doesn't say an arcane's rank: one by itself is the best you have
@@ -6060,11 +6716,7 @@ def _take_copies(r, n, rank=None):
         return
     ranks = {k: q for k, q in r["ranks"].items() if q}
     for _ in range(n):
-        free, used = dict(ranks), r["equipped"]
-        for k in sorted(free, reverse=True):              # the ones in use are the best ones
-            take = min(used, free[k])
-            free[k], used = free[k] - take, used - take
-        free = [k for k, q in free.items() if q] or list(ranks)
+        free = list(free_copies({**r, "ranks": ranks})) or list(ranks)
         if not free:
             break
         lower = [k for k in free if rank is not None and k <= rank]
@@ -6075,6 +6727,9 @@ def _take_copies(r, n, rank=None):
         ranks[k] -= gone
         ranks = {k: q for k, q in ranks.items() if q}
     r["ranks"], r["have"] = ranks, sum(ranks.values())
+    if sum((r.get("in_use") or {}).values()) == r["equipped"]:       # (one out of a build was sold after all)
+        r["in_use"] = {k: min(q, ranks[k]) for k, q in (r.get("in_use") or {}).items() if k in ranks}
+        r["equipped"] = sum(r["in_use"].values())
     r["equipped"] = min(r["equipped"], r["have"])
 
 
@@ -6178,15 +6833,11 @@ def _tab_of(item):
 
 
 def _equipped_mods(inv):
-    """Ids of the mod copies sitting in a build."""
-    equipped = set()
-    for coll in BUILT + ("Scoops", "DataKnives", "OperatorLoadOuts", "AdultOperatorLoadOuts"):
-        for g in inv.get(coll) or []:
-            for cfg in (g.get("Configs") or []) if isinstance(g, dict) else []:
-                for u in (cfg.get("Upgrades") or []) if isinstance(cfg, dict) else []:
-                    if isinstance(u, str) and _OID.match(u):
-                        equipped.add(u)
-    return equipped
+    """What sits in a build, on anything you have (exalted weapons are in a list of their own): the ids of mod copies, and
+    the path of an unranked mod, which has no id."""
+    return {u for gear in inv.values() if isinstance(gear, list) for g in gear if isinstance(g, dict)
+            for cfg in g.get("Configs") or [] if isinstance(cfg, dict)
+            for u in cfg.get("Upgrades") or [] if isinstance(u, str) and u}
 
 
 def _fingerprint(u):
@@ -6202,7 +6853,7 @@ def _item_row(it):
     """An Inventory row for something you have none of."""
     tags = set(it.get("tags") or [])
     return {"slug": it["slug"], "name": name_of(it), "tab": _tab_of(it), "have": 0, "ranks": {}, "equipped": 0,
-            "built": 0, "mastered": None, "prime": "prime" in tags, "vaulted": it.get("vaulted"),
+            "in_use": {}, "built": 0, "mastered": None, "prime": "prime" in tags, "vaulted": it.get("vaulted"),
             "ducats": it.get("ducats"), "max_rank": it.get("maxRank"), "item": it}
 
 
@@ -6224,7 +6875,7 @@ def inventory_items(inv, catalogue, info=None):
     """
     What you have that warframe.market trades, from a lastData.dat inventory:
     {slug: {"slug", "name", "tab" (ITEM_TABS), "have", "ranks" {rank: copies}, "equipped" (mod copies in a
-    build), "built", "mastered" (True / False / None), "prime", "vaulted", "ducats", "max_rank", "item"}}.
+    build), "in_use" ({rank: those copies}), "built", "mastered" (True / False / None), "prime", "vaulted", "ducats", "max_rank", "item"}}.
     Sets are added for every set you have a part of or have built, with "parts": [{"slug", "name", "need",
     "have"}] and "complete" (full sets your parts make). Relics are left out (they have their own list).
     """
@@ -6253,6 +6904,7 @@ def inventory_items(inv, catalogue, info=None):
         r["ranks"][lvl] = r["ranks"].get(lvl, 0) + 1
         if (u.get("ItemId") or {}).get("$oid") in equipped:
             r["equipped"] += 1
+            r["in_use"][lvl] = r["in_use"].get(lvl, 0) + 1
     for coll in ("RawUpgrades", "MiscItems", "Recipes", "FusionTreasures"):   # unranked stacks
         for m in inv.get(coll) or []:
             it = by_ref.get(m.get("ItemType")) or by_slug.get(VEILED_RIVENS.get(m.get("ItemType")))
@@ -6262,6 +6914,9 @@ def inventory_items(inv, catalogue, info=None):
             r = row(it)
             r["have"] += n
             r["ranks"][0] = r["ranks"].get(0, 0) + n
+            if coll == "RawUpgrades" and m["ItemType"] in equipped:     # one copy does for all your builds
+                r["equipped"] += 1
+                r["in_use"][0] = r["in_use"].get(0, 0) + 1
     xp = {x.get("ItemType"): x.get("XP") or 0 for x in inv.get("XPInfo") or []}
     for coll in BUILT:                                  # built gear: counts toward its set
         for g in inv.get(coll) or []:
@@ -6299,7 +6954,7 @@ def inv_vaulted(catalogue, relic_data):
 
 
 def save_my_items(items, ts, rivens=()):
-    keep = ("have", "ranks", "equipped", "built", "mastered", "complete", "parts", "owned")
+    keep = ("have", "ranks", "equipped", "in_use", "built", "mastered", "complete", "parts", "owned")
     _write_json(MY_ITEMS_FILE, {"ts": ts, "rivens": list(rivens),
                                 "items": {slug: {k: r[k] for k in keep if k in r} for slug, r in items.items()}})
 
@@ -6316,7 +6971,8 @@ def load_my_items(catalogue):
             continue
         row = _item_row(it)
         row.update(r)
-        row["ranks"] = {int(k): n for k, n in (r.get("ranks") or {}).items()}     # JSON keys are strings
+        for key in ("ranks", "in_use"):
+            row[key] = {int(k): n for k, n in (r.get(key) or {}).items()}         # JSON keys are strings
         out[slug] = row
     traded = traded_since(saved.get("ts"))
     if traded:
@@ -6364,7 +7020,7 @@ def item_values(r, cache, listed=()):
              "spare_worth": _sellable(spare, price, week),
              "parts_total": None if unknown else round(parts_total, 1),
              "missing": None if unknown or not r.get("parts") else round(missing, 1)}
-        if price is not None and not unknown and parts_total:
+        if price is not None and not unknown and parts_total and any(p["have"] for p in r["parts"]):
             v["sell_as"] = "set" if price >= parts_total else "parts"
     else:
         maxed = r.get("max_rank")
@@ -6374,6 +7030,10 @@ def item_values(r, cache, listed=()):
         spare = max(0, r["have"] - keep)
         keep_top = min(keep, n_top)                     # keep the maxed ones first
         spare_top, spare_low = n_top - keep_top, n_low - (keep - keep_top)
+        if r["equipped"] and r["tab"] in ("Mods", "Arcanes"):       # keep the ones in your builds, whichever those are
+            free = free_copies(r)
+            spare, spare_top = sum(free.values()), sum(q for rk, q in free.items() if maxed and rk >= maxed)
+            spare_low = spare - spare_top
         both = lambda a, b: None if a is None and b is None else round((a or 0) + (b or 0), 1)
         v = {"price": price, "max": top, "spare": spare, "spare_top": spare_top,
              "worth": both(_sellable(n_low, price, week), _sellable(n_top, top, top_week) if n_top else None),
@@ -6408,6 +7068,23 @@ def items_to_price(rows, cache, catalogue, now=None):
     return out
 
 
+def split_by_worth(items, cache, minimum, now=None):
+    """What items_to_price gave, in two: (worth `minimum` or more, or without a usable price yet; the rest), and how
+    many seconds old the oldest price of the rest is."""
+    now = now or time.time()
+    first, rest, oldest = [], [], 0
+    for it in items:
+        e = cache.get(it["slug"])
+        ts = entry_ts(e, "steady")
+        if ts is None or (_needs_split(it) and not e.get("split")) or \
+                max(item_price(e) or 0, item_price(e, "max") or 0) >= minimum:
+            first.append(it)
+        else:
+            rest.append(it)
+            oldest = max(oldest, now - ts)
+    return first, rest, oldest
+
+
 def rank_text(ranks, max_rank=None):
     """{0: 2, 10: 1} -> '2× R0, 1× R10' ('R10' alone for one maxed copy); '' for things without ranks."""
     if not max_rank:
@@ -6416,12 +7093,12 @@ def rank_text(ranks, max_rank=None):
 
 
 def wts_line(r, v):
-    """'[Primed Continuity] R10 46p' / '[Ash Prime] 85p' / '[Ayatan Anasa Sculpture]' - for WTS messages:
+    """'[Primed Continuity] r10 46p' / '[Ash Prime] 85p' / '[Ayatan Anasa Sculpture]' - for WTS messages:
     the spare copies' rank and price."""
     link = chat_link(r["item"], "Prime sets" if r["tab"] == "Sets" else "")
     maxed = bool(v.get("spare_top")) and v.get("max") is not None              # a maxed copy you don't use
     price = v["max"] if maxed else v.get("price")
-    return link + (f" R{r['max_rank']}" if maxed else "") + (f" {int(round(price))}p" if price else "")
+    return link + (f" r{r['max_rank']}" if maxed else "") + (f" {int(round(price))}p" if price else "")
 
 
 # ---------- your rivens for sale (warframe.market auctions) ----------
@@ -6555,7 +7232,7 @@ def parse_listings(reply, catalogue):
         if kind == "set" and name.endswith(" Set"):
             link = f"[{name[:-len(' Set')]}]"             # sets aren't items in game: link the frame / weapon
         else:
-            link = game_link(name) + (f" R{rank}" if rank else "")
+            link = game_link(name) + (f" r{rank}" if rank else "")
         rows.append({"name": name, "link": link, "price": o.get("platinum"), "qty": o.get("quantity") or 1,
                      "rank": rank, "kind": kind, "slug": it.get("slug"),
                      "type": "Mods & arcanes" if kind == "mod" else item_type(it)})
@@ -6577,8 +7254,9 @@ def sort_listings(rows, order=LISTING_ORDERS[0]):
 
 
 def listing_link(row, with_price=True):
-    """'[Volt Prime] 75p' (a set), '[Galvanized Hell] R10 65p'."""
-    return row["link"] + (f" {row['price']}p" if with_price and row.get("price") else "")
+    """'[Volt Prime] 75p' (a set), '[Galvanized Hell] r10 65p'."""
+    name, end, rest = row["link"].partition("]")
+    return name + end + rest.lower() + (f" {row['price']}p" if with_price and row.get("price") else "")
 
 
 def fetch_my_listings(user, platform, catalogue):
@@ -6789,8 +7467,9 @@ RIVEN_SHAPES = ["2p", "2p1n", "3p", "3p1n"]
 # A weapon's trash price: the least anyone asks for a riven of it on warframe.market, whatever the stats.
 
 RIVEN_LOWS_FILE = os.path.join(HERE, "reliquary_riven_prices.json")
-RIVEN_LOWS_AGE = 2 * 3600
-RIVEN_LOWS_DELAY = 1.0   # auction searches have a tighter limit than the rest: 3 a second got blocked after 20
+RIVEN_LOWS_AGE = 12 * 3600
+RIVEN_LOWS_DELAY = 6.0   # warframe.market's terms: 10 searches a minute for contracts (its rivens), not 3 a second
+_riven_asked = {"ts": None}   # when the last search went out (time.monotonic), also in an earlier check
 
 
 def load_riven_lows():
@@ -6811,18 +7490,22 @@ def riven_low(reply, me=""):
     return (min(on), False) if on else (min(off), True) if off else (None, False)
 
 
-def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None, status=None):
+def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None, status=None, ask=None):
     """Look up the trash price of every weapon in `rivens` (one request each; under RIVEN_LOWS_AGE old: kept).
     me: your warframe.market name, so your own listings don't count. When warframe.market says to slow down it
     waits as long as asked (status(text) says so), twice at most, then carries on where it was.
+    ask(count): as in scan.
     Keeps what it has, returns how many were looked up. Raises Stopped / RuntimeError."""
     now = now or time.time()
     saved = _read_json(RIVEN_LOWS_FILE, {})
     lows = dict(saved.get("weapons") or {}) if saved.get("platform") == platform else {}
-    todo = {r["weapon"]: r.get("path") for r in rivens
-            if now - (lows.get(r["weapon"]) or {}).get("ts", 0) > RIVEN_LOWS_AGE}
+    age = lambda weapon: (lows.get(weapon) or {}).get("ts", 0)
+    todo = {r["weapon"]: r.get("path") for r in sorted(rivens, key=lambda r: age(r["weapon"]))     # oldest first: Stop
+            if now - age(r["weapon"]) > RIVEN_LOWS_AGE}                                           # and later carry on
     if not todo:
         return 0
+    if ask:
+        ask(len(todo))
     market = (get("/riven/weapons", platform) or {}).get("data") or []
     by_ref = {w.get("gameRef"): w["slug"] for w in market if w.get("slug")}
     by_name = {name_of(w).lower(): w["slug"] for w in market if w.get("slug")}
@@ -6837,17 +7520,22 @@ def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None
             raise short("warframe.market is limiting us")
         if status:
             status(f"warframe.market asked for a break: carrying on in {seconds:.0f} s ({done} of {len(todo)} weapons done)")
-        until = time.monotonic() + seconds
+        rest(time.monotonic() + seconds)
+
+    def rest(until):
         while time.monotonic() < until:
             if stop is not None and stop.is_set():
                 raise Stopped()
             time.sleep(min(0.5, max(0, until - time.monotonic())))
+    save = lambda: _write_json(RIVEN_LOWS_FILE, {"platform": platform, "weapons": lows})
     try:
         for weapon, path in todo.items():
             if stop is not None and stop.is_set():
                 raise Stopped()
             slug = by_ref.get(path) or by_name.get(weapon.lower()) or re.sub(r"[^a-z0-9]+", "_", weapon.lower()).strip("_")
-            t0 = time.monotonic()
+            if _riven_asked["ts"] is not None:
+                rest(_riven_asked["ts"] + RIVEN_LOWS_DELAY)
+            _riven_asked["ts"] = time.monotonic()
             reply = get_v1(f"/auctions/search?type=riven&sort_by=price_asc&weapon_url_name={urllib.parse.quote(slug)}", platform,
                            on_limit=pause)
             if reply is None:
@@ -6857,9 +7545,10 @@ def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None
             done += 1
             if progress:
                 progress(done, len(todo))
-            time.sleep(max(0, RIVEN_LOWS_DELAY - (time.monotonic() - t0)))
+            if done % 10 == 0:
+                save()                                       # it takes minutes: closing the app loses little
     finally:
-        _write_json(RIVEN_LOWS_FILE, {"platform": platform, "weapons": lows})
+        save()
     return done
 
 
@@ -7160,7 +7849,7 @@ def value_trade(trade, value_of):
 # One scale for every price: your trades, and what buyers offer in Trade Watch. warframe.market's Steady price is an OK
 # trade and anything under it a Bad one.
 DEAL_LEVELS = ["Bad", "OK", "Good", "Great"]
-DEAL_COLORS = {"Bad": "red", "OK": "orange", "Good": "green", "Great": "green"}   # palette names; Great is bold too
+DEAL_COLORS = {"Bad": "red", "OK": "fg", "Good": "green", "Great": "green"}   # palette names; Great is filled too
 RATE_GOOD, RATE_GREAT = (0.10, 2), (0.25, 5)      # this share and at least this much plat better than Steady
 
 
@@ -7882,22 +8571,26 @@ def find_relics(query, contents):
     return sorted(found, key=relic_sort_key)
 
 
+def stale_parts(names, contents, catalogue, cache, by, reuse_min):
+    """The parts in these relics, and those of them whose price is older than `reuse_min` minutes."""
+    wanted, now = owned_part_names(names, contents), time.time()
+    parts = [i for i in catalogue if is_prime_part(i, False) and norm(name_of(i)) in wanted]
+    return parts, [i for i in parts if decide(cache.get(i["slug"]), by, 0, float("inf"), float("inf"),
+                                              reuse_min * 60, now) == "fetch"]
+
+
 def lookup_relics(names, contents, catalogue, platform, by, reuse_min, owned=None,
-                  on_update=None, stop=None):
+                  on_update=None, stop=None, ask=None):
     """
     Relics, All: report on `names` right away from saved prices, then refresh any price older than
     `reuse_min` minutes live, calling on_update(rows, done, total) after each one arrives.
     Every part is refreshed if stale - cheap ones too, since they make up most of the average per crack.
-    Returns the final rows. Raises Stopped if `stop` is set (rows shown so far stay valid).
+    Returns the final rows. Raises Stopped if `stop` is set (rows shown so far stay valid). ask(count): as in scan.
     """
     owned = {n: (owned or {}).get(n, 0) for n in names}
     on_update = on_update or (lambda rows, done, total: None)
-    wanted = owned_part_names(owned, contents)
-    parts = [i for i in catalogue if is_prime_part(i, False) and norm(name_of(i)) in wanted]
     cache = load_cache(platform)
-    now = time.time()
-    stale = [i for i in parts if decide(cache.get(i["slug"]), by, 0, float("inf"), float("inf"),
-                                        reuse_min * 60, now) == "fetch"]
+    parts, stale = stale_parts(owned, contents, catalogue, cache, by, reuse_min)
     report = lambda: relic_report(owned, contents, catalogue, platform, by, 0, cache=cache)
     rows = report()
     on_update(rows, 0, len(stale))                      # instant: whatever we already know
@@ -7909,6 +8602,9 @@ def lookup_relics(names, contents, catalogue, platform, by, reuse_min, owned=Non
         on_update(rows, done, total)
 
     if stale:
+        live = live_checks(stale, platform, stop) if by == "steady" else len(stale)
+        if ask and live:
+            ask(live)
         fetch_prices(stale, platform, cache, progress=progress, stop=stop, by=by)
     return rows
 
@@ -7954,13 +8650,15 @@ def check_for_update(timeout=8):
     """
     If GITHUB_REPO is set, ask GitHub for the latest release. Never raises.
     Returns, when it's newer than this build: {"version", "url" (release page), "notes" (its text),
-    "exe_url" / "exe_size" (Reliquary.exe attached to it, or None)} - else None.
+    "exe_url" / "exe_size" (Reliquary.exe attached to it, or None)} - else None, or False if GitHub couldn't be asked.
     """
     if not GITHUB_REPO:
         return None
     try:
         data = http_json(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
-                         {"Accept": "application/vnd.github+json"}, retries=1, timeout=timeout) or {}
+                         {"Accept": "application/vnd.github+json"}, retries=1, timeout=timeout)
+        if data is None:
+            return False
         tag = data.get("tag_name", "")
         if tag and _vtuple(tag) > _vtuple(__version__):
             exe = next((a for a in data.get("assets") or [] if a.get("name", "").lower() == "reliquary.exe"), {})
@@ -7971,6 +8669,7 @@ def check_for_update(timeout=8):
                     "exe_sha256": (exe.get("digest") or "").removeprefix("sha256:").lower() or None}
     except Exception as e:  # noqa: BLE001 - an update check must never break the app
         logger.info("Update check failed: %s", e)
+        return False
     return None
 
 
@@ -7989,7 +8688,7 @@ def download_update(info, folder=None, progress=None, stop=None):
     final, part = os.path.join(folder, "Reliquary.new.exe"), os.path.join(folder, "Reliquary.new.exe.part")
     req = urllib.request.Request(info["exe_url"], headers={"User-Agent": UA})
     done, total, sha = 0, info.get("exe_size") or 0, hashlib.sha256()
-    with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as f:   # follows GitHub's redirect
+    with open_url(req, 60) as r, open(part, "wb") as f:   # follows GitHub's redirect
         total = total or int(r.headers.get("Content-Length") or 0)
         while True:
             if stop is not None and stop.is_set():

@@ -27,13 +27,12 @@ your token and data stay on your PC.
    *relics* → Generate token). Then press **Sync AlecaFrame**.
 3. **Relics**, *Mine*: press **Check prices** to see what yours are worth. *All*: type a relic code (e.g. A1) to see
    its parts and what a crack is worth before you buy it.
-4. **Prime Parts**: set *Worth at least* (e.g. 40) and press **Check prices**. The first time takes a few minutes;
-   later ones are quick.
+4. **Prime Parts**: set *Worth at least* (e.g. 40) and press **Check prices**.
 
 ## The pages
 
 Pick one on the left. They all work the same way: *Mine* is what you have and *All* is everything there is, lists show
-the prices saved so far, and **Check prices** gets today's.
+the prices saved so far, and **Check prices** gets today's. It asks first when that would take over 2 minutes.
 
 | Page | What it's for |
 |---|---|
@@ -44,7 +43,7 @@ the prices saved so far, and **Check prices** gets today's.
 | Trade Chat | Builds trade chat messages to copy or post |
 | Trade Watch | Prices the relics in a trade, and shows who in trade chat wants what you have |
 | Relic Runs | Paste hosts' messages from recruiting chat to see which runs you can join |
-| Trades | Every trade AlecaFrame recorded, ranked Bad / OK / Good / Great by the market price on that day |
+| Trades | Every trade AlecaFrame recorded, as cards or a table, ranked Bad / OK / Good / Great by the market price on that day |
 | Stats | Plat, ducats, endo, credits, aya and vitus essence over time |
 
 Relics and Prime Parts also show an **Outlook** (Prime Resurgence end date, a new price
@@ -80,6 +79,9 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
 
 - **Prices:** warframe.market v2 API (`/items`, `/orders/item/{slug}/top`), top 5 orders from online users.
   Up to 3 requests in flight, but request starts are spaced by `DELAY` (0.35 s) so it never exceeds ~3/second.
+- **Today's prices in one go (PC):** the last 90 days of every item in `reliquary_daily_prices.db`, filled from a
+  small file that a job here makes once a day out of [relics.run](https://relics.run)'s daily figures. Without it each item is asked for on warframe.market.
+- **Riven trash prices:** warframe.market's auction search, 10 a minute as its terms ask.
 - **Pictures:** the catalogue's `thumb` (the item) and `subIcon` (the part type) under
   `warframe.market/static/assets/`, downloaded once into `reliquary_images/`.
 - **Price history:** the v1 `/items/{slug}/statistics` 90 days (the same request as the Steady price), saved in
@@ -103,7 +105,7 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
 
 `reliquary_settings.json` (preferences + AlecaFrame token), `reliquary_my_relics.txt`,
 `reliquary_price_cache.json`, `reliquary_drop_tables.json`, `reliquary_resurgence.json`, `reliquary_relic_history.json` (Relics' History),
-`reliquary_price_history.db` (price graphs), `reliquary_history_archive/` (relics.run days, if you ran the
+`reliquary_price_history.db` (price graphs), `reliquary_daily_prices.db` (today's prices of every item), `reliquary_history_archive/` (relics.run days, if you ran the
 backfill), `reliquary_images/` (part and relic pictures), `reliquary_stats.json` (Stats and Trades), `Reliquary.log` (errors and tracebacks;
 "Open log" in the app), `reliquary_chat_lines.json` and `reliquary_chat_font.json` (learning chat letters, if ticked).
 

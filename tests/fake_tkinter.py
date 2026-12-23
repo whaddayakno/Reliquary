@@ -143,8 +143,10 @@ class Canvas(_W):
     def create_image(self, *c, **k):
         return self._add("image", c, k)
 
-    def itemconfigure(self, i, **k):
-        self.items[i][2].update(k)
+    def itemconfigure(self, i, **k):                 # i: one item, or a tag
+        for n, item in self.items.items():
+            if n == i or i in item[2]["tags"]:
+                item[2].update(k)
 
     def tag_lower(self, *a):
         pass
@@ -229,7 +231,8 @@ class Notebook(_W):
 class Treeview(_W):
     def __init__(self, *a, **k):
         super().__init__()
-        self.cols, self.rows, self.order, self.sel, self.tags = k["columns"], {}, [], (), {}
+        # (columns that start with ~ are always empty: the app's space between columns)
+        self.cols, self.rows, self.order, self.sel, self.tags = [c for c in k["columns"] if c[0] != "~"], {}, [], (), {}
         self.row_tags, self.parent, self.opened = {}, {}, {}
         self.headings, self.columns, self.images = {}, {}, {}
 

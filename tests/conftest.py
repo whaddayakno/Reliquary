@@ -117,6 +117,10 @@ def nothing_starts_for_real(monkeypatch):
         raise AssertionError(f"a test tried to start a real program: {a[:1]}")
     import subprocess
     monkeypatch.setattr(subprocess, "Popen", no_programs)   # the updater's restart, Trade watch's OCR helper
+    monkeypatch.setattr(core, "DAILY_URL", "")
+    monkeypatch.setattr(core, "DAILY_FILL", 0)              # no test downloads relics.run's file, unless it brings its own
+    monkeypatch.setattr(core, "_daily_failed", {"ts": 0.0})
+    monkeypatch.setattr(core, "_riven_asked", {"ts": None})
     return opened
 
 
@@ -138,7 +142,8 @@ def data_dir(tmp_path, monkeypatch):
                         ("RELIC_DROPS_FILE", "reliquary_relic_drops.json"),
                         ("MY_PARTS_FILE", "reliquary_my_parts.json"), ("DE_RELICS_FILE", "reliquary_de_relics.json"),
                         ("MY_ITEMS_FILE", "reliquary_my_items.json"), ("LISTINGS_FILE", "reliquary_my_listings.json"), ("RIVEN_LOWS_FILE", "reliquary_riven_prices.json"), ("DE_ITEMS_FILE", "reliquary_de_items.json"),
-                        ("PRICE_HISTORY_DB", "reliquary_price_history.db"), ("IMAGE_DIR", "reliquary_images"),
+                        ("PRICE_HISTORY_DB", "reliquary_price_history.db"), ("DAILY_DB", "reliquary_daily_prices.db"),
+                        ("IMAGE_DIR", "reliquary_images"),
                         ("_OLD_HISTORY_JSON", "reliquary_price_history.json"),
                         ("HISTORY_ARCHIVE_DIR", "reliquary_history_archive"),
                         ("ALECA_DAT_FILE", "AlecaFrame/lastData.dat")]:   # never the real AlecaFrame file

@@ -22,7 +22,6 @@ GETTING STARTED
      and what one crack is worth.
 
   5. Find parts worth selling: on Prime Parts, set "Worth at least" (e.g. 40) and press "Check prices".
-     The first time takes a few minutes; after that it's quick.
 
   6. New versions: Reliquary tells you when one is out and shows what's new - "Update now" downloads
      it and restarts on the new version.
@@ -66,7 +65,12 @@ GETTING AROUND
     what the page is for (× hides that line; Settings brings it back), then the filters, then the list.
   - Lists show the prices saved so far straight away. "Check prices" (top right) gets today's for the
     page you're on. In boxes like the minimum price, Enter does the same.
-  - "Worth at least" is one number for the whole app: Relics and Prime Parts both follow it.
+  - When that would take over 2 minutes, Reliquary asks first and says how long. On Mods, Arcanes, Sets, Misc
+    and your Prime Parts it then checks what's worth your "Worth at least" or has no price yet, and the rest
+    keep their saved price: press "Check prices" again to get those too.
+  - "Worth at least" works the same on every page: empty = everything. Relics and Prime Parts share one number.
+    "under" next to it sets a maximum, for the page you're on. If it's the first number or less, you see everything
+    under it.
   - Click a column title to sort. Drag its edge to make it wider. In a narrow window the least needed
     columns are left out; make the window wider and they come back.
   - Ctrl+Tab goes to the next page. Reliquary opens on the page you left it on, at the size you left it.
@@ -93,9 +97,8 @@ GETTING AROUND
 PRIME PARTS
   All = every prime part:
   1. Set "Worth at least" (e.g. 40). The list follows it straight away, from saved prices.
-  2. "Check prices" gets today's. The first time it checks every prime part and takes a few minutes.
-     Later checks remember prices and are much faster: prices are warframe.market's daily figures,
-     so each is checked once a day, after they update.
+  2. "Check prices" gets today's, all of them in one file (PC; otherwise one by one, which takes a few minutes).
+     Prices are warframe.market's daily figures, so there are new ones once a day.
   3. "× min" compares each price with your minimum (2.0× = twice it); parts worth 2× or more are bold.
      Click a part to see its price history and which relics drop it. Double-click to open it on
      warframe.market. Search finds parts under your minimum too (grey).
@@ -136,9 +139,9 @@ RELICS, Mine
   its most valuable part and what one crack
   is worth on average ("Avg/crack"; compare with "Avg Rad" to see if refining pays off).
   Search by relic (A1), era (Axi) or part name (chroma), and filter by refinement (e.g. only Radiant).
-  "Worth at least" shows only relics with a part worth that much. Untick it to see them all, with the
+  "Worth at least" shows only relics with a part worth that much. Empty it to see them all, with the
   ones worth it in green.
-  Shortcuts in Search: >30 (best part 30p+, instead of the tick box), int / exc / flaw / rad,
+  Shortcuts in Search: >30 (best part 30p+, instead of your minimum), int / exc / flaw / rad,
   vaulted / unvaulted / resurgence. E.g. "lith >30 rad".
   Relics you trade count straight away (AlecaFrame's relic list only updates at loading screens).
   Tick "Show what's inside" to see every part of the relic you click (it follows as you click others).
@@ -194,14 +197,25 @@ TRADE WATCH
   "Read:" at the bottom shows the text it saw - if a relic is missing, check its name is inside the
   area. Press Stop (or "Trade Watch" again) to turn it off. Untick "Always on top" to let other windows
   cover it; "Trade Watch" then brings it back to the front.
+  The window and the labels are in your screenshots. Only while the window is over the area being read it isn't, because
+  Reliquary has to see through it there; the window says so.
   Relics in chat: pick it next to "Look for" to price every relic named in the chat box instead.
   Buyers in chat (WTB): pick it next to "Look for" to watch trade chat for people buying something you have.
   Search trade chat for "wtb" in game, leave it open, and drag the box around the messages. It looks about
   once a second. One line per buyer: what they want that you have, the price they offer, what it's worth and
   how many you have. Click the arrow in front for each thing by itself; what you don't have is gray, with x0 (+2 = two more).
-  An offer has the color of its rank, the same ranks as your trades: red = Bad, under Worth. Orange = OK, at Worth.
+  An offer has the color of its rank, the same ranks as your trades: red = Bad, under Worth. Only bold = OK, at Worth.
   Green = Good, 10% and 2p or more over it. Green with a star = Great, 25% and 5p or more over. The line above the list
-  says so too. Worth is green when they name no price and it's worth your minimum ("Worth at least" on the Relics page).
+  says so too. An orange time = posted over 3 minutes ago.
+  The whisper offers everything they want that you have, cheap things too. "Copy 5 of 7" = the rest doesn't fit in one
+  message, or you have none maxed; hold the mouse on it to see what.
+  Worth is in whole plat. For several things it's the price of each, in the order of their names (+2 = two more).
+  Worth is green when they name no price and it's worth your minimum ("Worth at least" on the Relics page).
+  Purple = something expensive you have, 50p or more (you set the amount above the list): the whole line if
+  they name no price, only its name and Worth if they do.
+  If they name no rank and you only have a maxed one, it's the price of a maxed one and the whisper says "maxed". If
+  yours is only partly ranked, the whisper says its rank and no price: there's no price for those.
+  "6 for 40p" = 40p for all six ("6x40p" in chat). If you have fewer, the whisper offers yours at a fair share: 4 for 27p.
   "100p each" = they want several things and say it's for each. "30p?" = not clear if it's for each or for everything.
   No color when it isn't clear what the price is for: one price behind several things (unless it's good even for all of
   them together), a mod that may be a maxed one,
@@ -209,7 +223,8 @@ TRADE WATCH
   to see their message, and how far their offer is over or under Worth. It follows how people write: "khora neuro and bp" (a warframe means its Prime, the only one that
   trades; a weapon doesn't), "R5", "any riv", "relic Limbo
   chassis" (click it to see which of your relics fit), "[Hydroid Prime] mods" (his augment mods you have). You have = what you could sell: mods, arcanes and rivens
-  in a build don't count (a riven you list on warframe.market does): "1 spare" = one, and another in a build.
+  in a build don't count (a riven you list on warframe.market does). Mods and arcanes say the rank:
+  "1 R0" = one, not ranked up; "1 max" = one at its highest rank; "6 R0 / 1 max" = both, and Worth then has both prices.
   "1 (rank up)" = none at the rank they want yet, but you can make one: 21 arcanes at R0 make an R5. Click the
   line to see what it takes, and rank it up before you trade.
   It knows what you have from AlecaFrame's saved inventory (turn it on in Settings) and your relic list.
@@ -221,10 +236,16 @@ TRADE WATCH
   you clicked or whispered 10 minutes. When the list is full, whoever left chat longest ago goes first.
   Show: a lit button = you see those, click it to change that. One for each kind (Relics, Prime parts, Sets, ...),
   "Things I don't have" (everyone who's buying, in gray) and "Mods/arcanes I have 1 of" (off = you don't sell your only
-  one, or your only maxed arcane; copies in a build count as yours too). Only show and Never show are for words from an
+  one, or your only maxed arcane; copies in a build count as yours too). "Lowballs" off hides who offers 25% or more
+  under Worth, and the top line says how many there are. Someone who names no price stays, and so does one who offers
+  enough for one of several things, or who you clicked, whispered or put on your list.
+  Only show and Never show are for words from an
   item's name or a buyer's name. Right-click a line to hide that item, kind or buyer.
   To answer: press Copy on a buyer's line (or double-click the line) and paste the whisper in game. The button says what
-  price it asks. To answer several, press + on their lines: that puts them on a list, 1 goes first. Then each press of F9 (your Auto-post send key) in game
+  price it asks. Or press Send: it whispers that buyer straight away. Warframe comes to the front, the whisper is pasted in
+  chat and sent, and after the last one the window you clicked is in front again. One click = one whisper; click a few and they go out one after the other. Anything typed in chat and not sent is cleared.
+  Nothing is sent if Warframe isn't running or chat isn't in view (closed, a loading screen); the buyer is on your F9 list then.
+  To collect buyers first, untick "Send right away" (or right-click a line): the button is Add then and puts them on a list, 1 goes first, and each press of F9 (your Auto-post send key) in game
   whispers the next one. Nobody else gets one, and it stops when the list is empty. Click a number to take that
   buyer off. Buyers on the list stay in the window until they had theirs, and what they get goes by their
   newest message. A check mark shows who had theirs. "F9 sends my list" goes on by itself when you add the
@@ -239,9 +260,9 @@ TRADE WATCH
   Message = your whisper, {items} is where the items go. "Say the price" off leaves the prices out. +20 % asks a fifth
   more than Worth, "at least + 5 p" makes that 5p or more, for cheap things (8p: 13p instead of 10p), and Nearest 5
   or Nearest 10 rounds it. A price the buyer named stays as it is.
-  The second Copy and + ask a higher price: a bigger % on top, 20 unless you change it, and at least 15p. The whisper
+  The second Copy and Send ask a higher price: a bigger % on top, 20 unless you change it, and at least 15p. The whisper
   says what you ask, and the buyer can say no. When the buyer named a price they aren't there: the whisper asks what
-  they named. The blue number is on the + for the price they get; press the other + to change it.
+  they named. The blue number is beside the price they get; press the button beside the other price to change it.
   A name with a space gets the quotes the game needs: /w 'Some Player' Hi! ...
   Both chat modes only read while chat is on the Trade tab, and pause on any other. They tell by the gray
   SEND MESSAGE TO TRADING in the box you type in, or by the Trade tab's icon while there's text in the box. The
@@ -297,9 +318,12 @@ TRADES
   part and junk -> a bit lower. Overall it pays the same as the best part alone would.
   Several trades with the same person (each within 30 minutes of the last) show as one row:
   relics added up (e.g. Axi C11 x12), Best part = the relics' best parts averaged, one Rank
-  for the lot; the arrow opens the single trades.
+  for the lot. The single trades are beside the cards, or under the arrow in the table.
   "Pay up to" on Relics, All uses the same rule: the most to pay per relic (and for 6)
   that's still a Good deal.
+  Cards / Table (top right): cards show each trade with its picture under the day it was on, and sort by
+  newest, most plat, best or worst deals. The band above them has your plat and how many trades got
+  each rank. The table has every number in columns.
   Click a trade to see what it was compared with, or what's inside its relics. '?' = no price for it
   yet: press "Check prices", it prices the trades listed. warframe.market goes back 90 days.
 
@@ -312,7 +336,7 @@ TRADE CHAT
   shows that count), each starting with "WTB" (or what you type). Double-click a
   message or press "Copy next", then paste in game with Ctrl+V. "Add prices" puts your
   Pay up to price after relics and the market price after sets / parts. Select items and press
-  "Leave out" (or Delete) to drop them; "Put all back" undoes it.
+  "Leave out selected" (or Delete) to drop them; "Put all back" undoes it.
   Sellers = how many people sell the item on warframe.market (counted with the prices, kept for a
   day). "Most sellers first" (the default) puts common relics in the first messages and rare ones
   at the end; switch to "Highest price first" to order by price.
@@ -328,7 +352,7 @@ TRADE CHAT
   (6 rivens: 1-5, then 6 + 1-4). Each list remembers its own Start / Between / End text, order
   and Add prices - e.g. WTB for relics, WTS for your rivens.
   "My items for sale" lists everything else you sell on warframe.market (sets, parts, mods,
-  arcanes): WTS [Volt Prime] 75p [Galvanized Hell] R10 65p. Show only sets, parts or mods &
+  arcanes): WTS [Volt Prime] 75p [Galvanized Hell] r10 65p. Show only sets, parts or mods &
   arcanes, and only Warframes / Weapons / Companions. "Load my listings" (top button) reloads them.
   Order them by price, name or weapon type; untick "Add prices" for names only. Options that
   don't apply to rivens (minimum, type, vaulted) are hidden while you list rivens.

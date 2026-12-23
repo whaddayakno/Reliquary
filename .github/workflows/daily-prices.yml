@@ -1,0 +1,42 @@
+name: daily-prices
+
+# Once a day: add yesterday's prices (one file from relics.run) to the packed file the app downloads, attached to the
+# release "prices". That one is a pre-release, so it never becomes the "latest" release the app updates itself to.
+
+on:
+  schedule:
+    - cron: "35 2 * * *"    # relics.run has the new day at 02:22 UTC
+    - cron: "55 2 * * *"    # again, in case it was late or GitHub skipped one; does nothing when it's done
+    - cron: "15 3 * * *"    # (the app wants it by 03:30: STEADY_ROLLOVER_UTC)
+    - cron: "35 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write           # to replace the file on the release
+
+concurrency: daily-prices
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Add yesterday and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          gh release download prices --pattern daily-prices.json.gz
+          code=0
+          python tools/daily_prices.py daily-prices.json.gz || code=$?
+          if [ "$code" = 3 ]; then exit 0; fi
+          if [ "$code" != 0 ] && [ "$SCHEDULE" != "" ] && [ "$SCHEDULE" != "35 5 * * *" ]; then
+            echo "::warning::Not there yet, a later run tries again"
+            exit 0
+          fi
+          if [ "$code" != 0 ]; then exit "$code"; fi
+          gh release upload prices daily-prices.json.gz --clobber
