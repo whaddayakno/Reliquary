@@ -1,10 +1,13 @@
 import time
 """Shared fixtures: an isolated data folder and fake versions of every web API the app talks to."""
+import atexit
 import base64
 import json
 import os
+import shutil
 import struct
 import sys
+import tempfile
 
 import pytest
 
@@ -12,6 +15,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import reliquary_core as core  # noqa: E402
+
+# Every data file the app would write next to itself goes to a throwaway folder for the whole run. data_dir gives a test a
+# folder of its own, but a thread still busy when its test ends used to save into the real reliquary_price_cache.json.
+_SCRATCH = tempfile.mkdtemp(prefix="reliquary-tests-")
+atexit.register(shutil.rmtree, _SCRATCH, ignore_errors=True)
+for _name, _path in list(vars(core).items()):
+    if isinstance(_path, str) and os.path.dirname(_path) == core.HERE and os.path.basename(_path).startswith(
+            ("reliquary_", "Reliquary.log")) and not _path.endswith(".py"):
+        setattr(core, _name, os.path.join(_SCRATCH, os.path.basename(_path)))
 
 
 def mk_item(slug, name, tags, **extra):

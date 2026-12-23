@@ -44,7 +44,7 @@ the prices saved so far, and **Check prices** gets today's.
 | Trade Chat | Builds trade chat messages to copy or post |
 | Trade Watch | Prices the relics in a trade, and shows who in trade chat wants what you have |
 | Relic Runs | Paste hosts' messages from recruiting chat to see which runs you can join |
-| Trades | Every trade AlecaFrame recorded, relic buys rated Bad / OK / Good / Great |
+| Trades | Every trade AlecaFrame recorded, ranked Bad / OK / Good / Great by the market price on that day |
 | Stats | Plat, ducats, endo, credits, aya and vitus essence over time |
 
 Relics and Prime Parts also show an **Outlook** (Prime Resurgence end date, a new price

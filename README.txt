@@ -52,7 +52,7 @@ THE PAGES (the list on the left)
   Relic Runs    Paste hosts' messages from recruiting chat to see which runs you can join with
                 the relics you have.
   HISTORY
-  Trades        Every trade AlecaFrame recorded, with relic buys rated Bad / OK / Good / Great.
+  Trades        Every trade AlecaFrame recorded, ranked Bad / OK / Good / Great.
   Stats         Your plat, ducats, endo, credits, aya and vitus essence over time.
   Trades, Stats and Relics' History need your AlecaFrame token. Sets, Mods, Arcanes, Rivens and Misc
   need AlecaFrame's saved inventory (step 2 above).
@@ -199,13 +199,14 @@ TRADE WATCH
   Search trade chat for "wtb" in game, leave it open, and drag the box around the messages. It looks about
   once a second. One line per buyer: what they want that you have, the price they offer, what it's worth and
   how many you have. Click the arrow in front for each thing by itself; what you don't have is gray, with x0 (+2 = two more).
-  Green = a good price: they offer at least what it's worth, or name no price and it's worth your minimum
-  ("Worth at least" on the Relics page). The line above the list says so too.
-  A star = a great offer: 30% and 10p or more over Worth. Red with "low" = a lowball, that much under it.
+  An offer has the color of its rank, the same ranks as your trades: red = Bad, under Worth. Orange = OK, at Worth.
+  Green = Good, 10% and 2p or more over it. Green with a star = Great, 25% and 5p or more over. The line above the list
+  says so too. Worth is green when they name no price and it's worth your minimum ("Worth at least" on the Relics page).
   "100p each" = they want several things and say it's for each. "30p?" = not clear if it's for each or for everything.
-  No star or "low" when it isn't clear what the price is for: one price behind several things, a mod that may be a maxed one,
-  or a riven you don't list (a star only if they want any). Click a buyer
-  to see their message. It follows how people write: "khora neuro and bp" (a warframe means its Prime, the only one that
+  No color when it isn't clear what the price is for: one price behind several things (unless it's good even for all of
+  them together), a mod that may be a maxed one,
+  or a riven you don't list (unless they want any). Click a buyer
+  to see their message, and how far their offer is over or under Worth. It follows how people write: "khora neuro and bp" (a warframe means its Prime, the only one that
   trades; a weapon doesn't), "R5", "any riv", "relic Limbo
   chassis" (click it to see which of your relics fit), "[Hydroid Prime] mods" (his augment mods you have). You have = what you could sell: mods, arcanes and rivens
   in a build don't count (a riven you list on warframe.market does): "1 spare" = one, and another in a build.
@@ -234,7 +235,7 @@ TRADE WATCH
   F9 skips a buyer once you have nothing left of what they want, at the rank they want. The line under the
   list says so.
   In a wide window the message, your whisper and your list are beside the table, and the list also says what each
-  buyer will be told. In a narrow one they're under it.
+  buyer will be told. In a tall window they're under it, with the list beside your whisper. In a small one they're under it too.
   Message = your whisper, {items} is where the items go. "Say the price" off leaves the prices out. +20 % asks a fifth
   more than Worth, "at least + 5 p" makes that 5p or more, for cheap things (8p: 13p instead of 10p), and Nearest 5
   or Nearest 10 rounds it. A price the buyer named stays as it is.
@@ -273,11 +274,19 @@ STATS
   seconds while Trade Watch looks for buyers.
 
 TRADES
-  Every trade AlecaFrame recorded. "Relic trades" (the default) shows only relic buys - trades
-  where you got relics and nothing else (what you gave - plat, plus any extras like an Ayatan - doesn't
-  matter); a trade where you also got parts, mods or plat is under "All trades", with everything else.
+  Every trade AlecaFrame recorded, compared with warframe.market's Steady price (7-day average of
+  completed sales) on the day of the trade. Market is that price for everything in the trade, vs market
+  how far over or under it you were, and Rank says how good that is. Selling: under it = Bad, at it = OK,
+  10% and at least 2p over = Good, 25% and at least 5p over = Great. Buying is the other way round: over
+  it = Bad, and half price is as good as selling for double.
+  All the parts of a set together count as the set. Several things are added up, and so is anything
+  that came with the plat, at its own price. AlecaFrame doesn't say an arcane's rank: it counts as
+  unranked or maxed, whichever is nearer to what was paid. Trades with a riven get no rank: rivens have
+  no Steady price. Show has All trades (the default), Sales, Buys and Relic trades.
+  "Relic trades" are the ones where you got relics and nothing else (what you gave - plat, plus any
+  extras like an Ayatan - doesn't matter). They're ranked by what's inside instead, at today's prices.
   For relic buys: Paid/relic, the relic's Best part price, and its average plat per crack at
-  Intact and Radiant. Deal rates the buy Bad / OK / Good / Great by the best part's price vs
+  Intact and Radiant. Rank goes by the best part's price vs
   what you paid per relic. At 3p a relic (6 for 18p): best part 14p or less = Bad, 24p+ = Good,
   33p+ = Great, in between = OK - scaled to what you actually paid. One level lower if the
   average per crack (Radiant, or Intact if higher) is below what you paid.
@@ -287,12 +296,12 @@ TRADES
   best part: two good parts or a good common (drops often even Intact) -> a bit higher; one good
   part and junk -> a bit lower. Overall it pays the same as the best part alone would.
   Several trades with the same person (each within 30 minutes of the last) show as one row:
-  relics added up (e.g. Axi C11 x12), Best part = the relics' best parts averaged, one Deal grade
+  relics added up (e.g. Axi C11 x12), Best part = the relics' best parts averaged, one Rank
   for the lot; the arrow opens the single trades.
   "Pay up to" on Relics, All uses the same rule: the most to pay per relic (and for 6)
   that's still a Good deal.
-  Click a trade to see what's inside its relics. '?' = no price yet: press "Check prices", it prices
-  the trades listed. Values use today's prices.
+  Click a trade to see what it was compared with, or what's inside its relics. '?' = no price for it
+  yet: press "Check prices", it prices the trades listed. warframe.market goes back 90 days.
 
 TRADE CHAT
   Builds lists to paste into trade chat. Pick a list - relics with a part worth X+, Prime sets or

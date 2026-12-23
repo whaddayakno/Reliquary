@@ -2,6 +2,15 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.44 (2026-12-22)
+- **Trades ranks every trade:** what you sold or bought is compared with warframe.market's price on the day of the trade.
+  Under it is Bad, at it is OK, 10% over is Good and 25% over is Great; for buying it's the other way round. Set parts sold
+  together count as the set. New: Market and vs market columns, and Show has Sales and Buys. Check prices gets the days
+  that are missing. Rivens have no market price, so they get no rank.
+- **Fixed: Galvanized Elementalist and Reflex were missing** from Mods, and from the names in Trades.
+- **Trade Watch:** buyers' offers get the same ranks, compared with Worth. Click a line to see how far over or under it is.
+  A tall window has more room for the message, your whisper and the F9 list.
+
 ## 2.43 (2026-12-22)
 - **Your inventory follows your trades:** what you sold goes and what you bought comes in with the next sync, instead
   of at AlecaFrame's next update at a loading screen. Sets, prime parts, mods, arcanes and sold rivens, on every page.

@@ -707,7 +707,7 @@ def test_stats_trade_list_and_auto_sync(gui, web):
     assert rows[1]["when"] < rows[0]["when"]                                     # dates sort as text
 
     app.cfg["by"] = "sell"
-    app._price_trades()                                    # "Check prices for these trades"
+    app._price_trades()                                    # "Check prices"
     app.worker.join(timeout=10)
     run_queue(app)
     rows = [app.trades.rows[i] for i in app.trades.order]
@@ -2648,9 +2648,9 @@ def test_buyers_one_line_each_with_what_you_have_first(gui, monkeypatch):
     assert places() == ["Ann"]                                               # Bob wants what you don't have
     assert row("Ann")["want"] == "Sobek, Verglas rivens"                     # and behind it, in grey:
     assert tw.buy_missing == {tree.get_children()[0]: ["Torid riven", "Magistar riven"]}
-    assert (row("Ann")["offer"], row("Ann")["have"]) == ("60p, 20p low", "1, 1")     # (you list them at 100p)
+    assert (row("Ann")["offer"], row("Ann")["have"]) == ("60p, 20p", "1, 1")     # (you list them at 100p)
     kids = [tree.rows[i] for i in tree.get_children(tree.get_children()[0])]
-    assert [(k["want"], k["offer"]) for k in kids] == [("Sobek riven", "60p low"), ("Verglas riven", "20p low"),
+    assert [(k["want"], k["offer"]) for k in kids] == [("Sobek riven", "60p"), ("Verglas riven", "20p"),
                                                        ("Torid riven, Magistar riven", "")]
     tree.sel = (tree.get_children(tree.get_children()[0])[1],)               # one of them: a whisper about that
     tw._pick_buyer()
@@ -2692,7 +2692,7 @@ def test_buyers_says_what_green_means(gui, monkeypatch):
     tree = tw.buy_tree
     green = lambda: {tree.rows[i]["who"] for i in tree.get_children() if {"hit", "great"} & set(tree.item(i, "tags"))}
     tw.show_prices({"akstiletto_prime_barrel": (45, None)})
-    assert green() == {"Ann", "Bob"} and "Green = a good price" in tw.lbl_green.cget("text")
+    assert green() == {"Ann", "Bob"} and "no price named" in tw.lbl_green.cget("text")
     assert "40p or more" in tw.lbl_green.cget("text")
     tw.show_prices({"akstiletto_prime_barrel": (8, 170)})                    # 150p for something of 8p: a maxed one
     assert green() == set()
@@ -2700,8 +2700,8 @@ def test_buyers_says_what_green_means(gui, monkeypatch):
     app.stop_trade_watch()
 
 
-def test_buyers_great_offers_and_lowballs(gui, monkeypatch):
-    """A great offer and a lowball stand out, but only when it's clear what the price is for."""
+def test_buyers_offers_have_a_rank(gui, monkeypatch):
+    """An offer has the colour of its rank (core.rate_price), but only when it's clear what the price is for."""
     app, tw, look, places = buyers_window(gui, monkeypatch, [], rivens=("Sobek", "Verglas"))
     mk = lambda slug, name, *tags, **k: {"slug": slug, "tags": list(tags), "i18n": {"en": {"name": name}}, **k}
     cat = [mk("lavos_prime_set", "Lavos Prime Set", "set", "prime", "warframe", setRoot=True),
@@ -2723,39 +2723,50 @@ def test_buyers_great_offers_and_lowballs(gui, monkeypatch):
         look([("13:01", "Ann", text)], 60)
         look([("13:01", "Ann", text)], 60)                                   # (no longer new)
         i = tree.get_children()[0]
-        return (tree.item(i, "tags") or ("",))[0], tree.rows[i]["offer"]
-    assert shown("WTB [Lavos Prime] set 60p") == ("great", "60p ★")          # d's example
+        assert ("offer" in tw.buy_good[i]) == bool(tw._offer_ranks(tw.buys[0], tw.buys[0]["wants"].values()))
+        return tw.buy_good[i].get("offer", (tree.item(i, "tags") or ("",))[0]), tree.rows[i]["offer"]
+    assert shown("WTB [Lavos Prime] set 60p") == ("Great", "60p ★")
     assert "1 great" in tw.lbl.cget("text")
-    assert shown("WTB [Lavos Prime] set 30p") == ("hit", "30p")
-    assert shown("WTB [Lavos Prime] set 22p") == ("", "22p")
-    assert shown("WTB [Lavos Prime] set 15p") == ("low", "15p low")
+    assert shown("WTB [Lavos Prime] set 30p") == ("Good", "30p") and "1 worth a look" in tw.lbl.cget("text")
+    assert shown("WTB [Lavos Prime] set 27p") == ("OK", "27p") and "1 worth a look" in tw.lbl.cget("text")
+    assert shown("WTB [Lavos Prime] set 26p") == ("Bad", "26p") and "0 worth a look" in tw.lbl.cget("text")
+    tree.sel = (tree.get_children()[0],)
+    tw._pick_buyer()
+    assert "bad offer, 1.2p under Worth" in tw.lbl_buyer.cget("text")
     assert "great" not in tw.lbl.cget("text")
     assert shown("WTB [Lavos Prime] set") == ("", "")                        # no price: neither
-    assert shown("WTB [Lavos Prime Systems] 60p") == ("great", "60p ★")
+    assert shown("WTB [Lavos Prime Systems] 60p") == ("Great", "60p ★")
     # one price behind two things: for each, or for both? 70p is a lot for one, but not for the two of them
     assert shown("WTB [Lavos Prime Set][Saryn Prime Set] 80p") == ("hit", "80p?")
-    assert shown("WTB [Lavos Prime Set][Saryn Prime Set] 80p each") == ("great", "80p each ★")
-    assert shown("WTB [Lavos Prime] and [Saryn Prime] offering 80pl for each") == ("great", "80p each ★")
-    assert shown("WTB [Lavos Prime Set] [Saryn Prime Set] 130p total")[0] == "great"
-    assert shown("WTB [Lavos Prime Set] [Saryn Prime Set] 60p total")[0] == "low"          # (30p for Lavos isn't a hit here)
-    # one lowball between other offers: only that thing is marked
-    assert shown("WTB [Lavos Prime Set] 30p [Saryn Prime Set] 30p") == ("hit", "30p")
+    assert shown("WTB [Lavos Prime Set][Saryn Prime Set] 130p") == ("Great", "130p? ★")    # good even for both together
+    tree.sel = (tree.get_children()[0],)
+    tw._pick_buyer()
+    assert tw.lbl_buyer.cget("text").count("Great offer even if the 130p is for all 2 together: 43p over Worth") == 1
+    assert shown("WTB [Lavos Prime Set][Saryn Prime Set] 87p")[0] == "OK"
+    assert shown("WTB [Lavos Prime Set][Saryn Prime Set] 20p")[0] == "Bad"
+    assert shown("WTB [Lavos Prime Set][Saryn Prime Set] 80p each") == ("Great", "80p each ★")
+    assert shown("WTB [Lavos Prime] and [Saryn Prime] offering 80pl for each") == ("Great", "80p each ★")
+    assert shown("WTB [Lavos Prime Set] [Saryn Prime Set] 130p total")[0] == "Great"
+    assert shown("WTB [Lavos Prime Set] [Saryn Prime Set] 60p total")[0] == "Bad"          # (30p for Lavos isn't a hit here)
+    # several with a price of their own: all of them together, but a bad one doesn't count between others
+    assert shown("WTB [Lavos Prime Set] 27p [Saryn Prime Set] 80p") == ("Good", "27p, 80p")
+    assert shown("WTB [Lavos Prime Set] 30p [Saryn Prime Set] 30p") == ("Good", "30p")
     kids = tree.get_children(tree.get_children()[0])
     assert [tuple(tree.item(k, "tags")) for k in kids] == [("hit",), ("low",)]
     # mods: a price that's great for R0 can be meant for a maxed one
-    assert shown("WTB [Bite] 38p") == ("hit", "38p") and shown("WTB [Bite] R0 38p") == ("great", "38p ★")
+    assert shown("WTB [Bite] 38p") == ("hit", "38p") and shown("WTB [Bite] R0 38p") == ("Great", "38p ★")
     # relics by the six, also what you don't have six of
-    assert shown("WTB [Axi A1 Relic] 6 for 36p")[0] == "great"
+    assert shown("WTB [Axi A1 Relic] 6 for 36p")[0] == "Great"
     tw.book.relics["Axi A1"] = 4
     tw.book._read = {}
     assert shown("WTB [Axi A1 Relic] 6 for 36p")[0] == "hit"
     # rivens: against what you list it at. One you don't list may be worth more than the trash price
-    assert shown("WTB [Sobek] riven 150p")[0] == "great" and shown("WTB [Sobek] riven 50p")[0] == "low"
-    assert shown("WTB [Verglas] riven 60p")[0] == "hit" and shown("WTB any [Verglas] riven 60p")[0] == "great"
-    assert shown("WTB [Verglas] riven 10p")[0] == "low"
+    assert shown("WTB [Sobek] riven 150p")[0] == "Great" and shown("WTB [Sobek] riven 50p")[0] == "Bad"
+    assert shown("WTB [Verglas] riven 60p")[0] == "hit" and shown("WTB any [Verglas] riven 60p")[0] == "Great"
+    assert shown("WTB [Verglas] riven 10p")[0] == "Bad"
     assert shown("WTB unrolled [Verglas] riven 60p")[0] == "hit"             # yours isn't known to be
     tw.book.rivens[core._fold("Verglas")][0]["rolls"] = 0
-    assert shown("WTB unrolled [Verglas] riven 60p")[0] == "great"
+    assert shown("WTB unrolled [Verglas] riven 60p")[0] == "Great"
     app.stop_trade_watch()
 
 
@@ -3184,16 +3195,23 @@ def test_cheap_things_get_a_bigger_bump(gui, monkeypatch):
     app.stop_trade_watch()
 
 
-def test_buyers_window_wide_and_narrow(gui, monkeypatch):
+def test_buyers_window_wide_tall_and_small(gui, monkeypatch):
     app, tw, look, places = buyers_window(gui, monkeypatch, [A])
     monkeypatch.setattr(tw, "after", lambda ms, fn: None)
     tw._put_on_list(*tw.buy_rows[tw.buy_tree.get_children()[0]])
-    assert not tw.wide and tw.lbl_list.cget("text").startswith("F9 list:  1 Ann")
+    assert tw.shape == "small" and tw.lbl_list.cget("text").startswith("F9 list:  1 Ann")
     tw._lay_out(gui.BUY_WIDE)                                                # room beside the table: also what they'll get
-    assert tw.wide and tw.lbl_list.cget("text").splitlines()[1].strip() == tw._whisper_for(
-        tw.buys[0], tw._listed_wants(tw.buy_list[0])).removeprefix("/w Ann ")
-    tw._lay_out(gui.BUY_WIDE - 1)
-    assert not tw.wide and "\n" not in tw.lbl_list.cget("text")
+    gets = lambda: tw.lbl_list.cget("text").splitlines()[1].strip()
+    whisper = tw._whisper_for(tw.buys[0], tw._listed_wants(tw.buy_list[0])).removeprefix("/w Ann ")
+    assert tw.shape == "wide" and gets() == whisper
+    tw._lay_out(gui.BUY_WIDE - 1, 2000)                                      # a tall window: under it, with the same room
+    assert tw.shape == "tall" and gets() == whisper and tw.buy_tree.cget("style") == "BuyTall.Treeview"
+    monkeypatch.setattr(tw.buy_tree, "winfo_height", lambda: 1200, raising=False)
+    assert tw._room() == 1200 // gui.BUY_ROW_TALL - 1
+    tw._lay_out(gui.BUY_TALL_WIDE - 1, 2000)                                 # too narrow for two side by side
+    assert tw.shape == "small"
+    tw._lay_out(gui.BUY_WIDE - 1, gui.BUY_TALL - 1)
+    assert tw.shape == "small" and "\n" not in tw.lbl_list.cget("text") and tw.buy_tree.cget("style") == "Buy.Treeview"
 
     tree = tw.buy_tree                                                       # the numbers stay close to the names
     monkeypatch.setattr(tree, "winfo_width", lambda: 1900, raising=False)
@@ -3681,3 +3699,43 @@ def test_check_chat_lines_window(gui, monkeypatch):
     monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
     d.forget()
     assert not os.path.exists(core.CHAT_LINES_FILE) and d.line is None and s.b_lines.cget("text") == "Check lines…"
+
+
+def test_trades_page_ranks_sales(gui, web):
+    app = gui.App()
+    app._preload()
+    run_queue(app)
+    barrel, now = "/Lotus/Types/Recipes/Weapons/WeaponParts/AkstilettoPrimeBarrel", time.time()
+    web.steady["akstiletto_prime_barrel"] = 40
+
+    def trade(plat, item, ago):
+        paid, thing = [(core.PLAT_PATH, abs(plat))], [(item, 1)]
+        return {"ts": now - ago, "user": None, "plat_in": max(plat, 0), "plat_out": max(-plat, 0),
+                "gave": thing if plat > 0 else paid, "got": paid if plat > 0 else thing}
+    app._stats["trades"] = [trade(39, barrel, 50), trade(40, barrel, 40), trade(60, barrel, 30),
+                            trade(90, "/AF_Special/Riven/Lato/Sati-argi", 20), trade(-20, barrel, 10)]
+    open_page(app, "Trades")
+    assert app.v_trade_show.get() == "All trades"                             # every trade, at first
+    shown = lambda *cols: [tuple(app.trades.rows[i][c] for c in cols) for i in app.trades.order]
+    assert shown("deal") == [("?",), ("",), ("?",), ("?",), ("?",)]           # no prices saved yet; a riven has none
+    app._price_trades()
+    app.worker.join(timeout=10)
+    run_queue(app)
+    assert shown("market", "vs", "deal") == [("40", "-50%", "Great"), ("", "", ""), ("40", "+50%", "Great"),
+                                             ("40", "0%", "OK"), ("40", "-3%", "Bad")]
+    assert plain(app.trades.row_tags[app.trades.order[4]]) == ("deal_bad",)
+    assert "2 great, 0 good, 1 ok, 1 bad" in app.lbl_trades.cget("text")
+    assert "sold 16% over market" in app.lbl_trades.cget("text")              # 139p for 120p worth
+    app.trades.selection_set(app.trades.order[2])
+    app._on_trade_select()
+    assert app.lbl_trade_parts.cget("text") == "Sold for 60p.  Market that day: Akstiletto Prime Barrel 40p"
+    before = len(web.price_calls())
+    app._price_trades()                                                       # nothing new to ask
+    app.worker.join(timeout=10)
+    run_queue(app)
+    assert len(web.price_calls()) == before
+    for show, n in (("Sales", 4), ("Buys", 1), ("Relic trades", 0)):
+        app.v_trade_show.set(show)
+        app._fill_trades()
+        assert len(app.trades.order) == n
+    assert "market" not in app.trades._show and "best" in app.trades._show

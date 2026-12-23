@@ -43,6 +43,7 @@ import argparse
 import csv
 import gzip
 import http.client
+import itertools
 import json
 import logging
 import logging.handlers
@@ -59,7 +60,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "2.43.0"
+__version__ = "2.44.0"
 
 # Where the app looks for new releases (shows "Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -1051,6 +1052,8 @@ def _history_db():
     db = sqlite3.connect(PRICE_HISTORY_DB, timeout=60)
     db.execute("CREATE TABLE IF NOT EXISTS daily (platform TEXT, slug TEXT, day INTEGER, avg REAL, median REAL, "
                "volume INTEGER, low REAL, high REAL, PRIMARY KEY (platform, slug, day)) WITHOUT ROWID")
+    db.execute("CREATE TABLE IF NOT EXISTS checked (platform TEXT, slug TEXT, ts REAL, PRIMARY KEY (platform, slug)) "
+               "WITHOUT ROWID")                          # when fetch_trade_prices last got an item's days
     return db
 
 
@@ -1105,6 +1108,109 @@ def fetch_price_history(slug, platform):
     reply = get_v1(f"/items/{slug}/statistics", platform)
     record_price_history(platform, {slug: history_points((reply or {}).get("payload"))})
     return price_history(platform, slug)
+
+
+def history_key(item, rank=0):
+    """The name an item's days are saved under: its slug for prime parts, sets and relics; for the rest one per rank
+    ('galvanized_hell#10'), or 'slug#' when it has none (fish, Ayatans: the cheapest size)."""
+    tags = set(item.get("tags") or [])
+    if "relic" in tags or _is_set(item, False) or is_prime_part(item, False):
+        return item["slug"]
+    return f"{item['slug']}#{rank or 0}" if item.get("maxRank") else item["slug"] + "#"
+
+
+def _history_by_key(item, payload):
+    """{history_key: {day: point}} from a /statistics reply: unranked and maxed apart, like summarize_ranked."""
+    if "#" not in history_key(item):
+        return {item["slug"]: history_points(payload)}
+    rows = ((payload or {}).get("statistics_closed") or {}).get("90days") or []
+    if item.get("maxRank"):
+        return {history_key(item, k): _closed_points([d for d in rows if (d.get("mod_rank") or 0) == k])
+                for k in (0, item["maxRank"])}
+    groups = {}
+    for d in rows:
+        groups.setdefault(tuple(d.get(k) for k in VARIANT_KEYS), []).append(d)
+    kinds = [pts for pts in map(_closed_points, groups.values()) if pts]
+    return {history_key(item): min(kinds, key=lambda pts: pts[max(pts)][0]) if kinds else {}}
+
+
+class PastPrices:
+    """The Steady price of an item on the day of a trade, from the saved price history. Make a new one after prices
+    were checked: it remembers what it read."""
+
+    def __init__(self, platform):
+        self.platform, self._days, self._checked, self._known = platform, {}, {}, {}
+
+    def _read(self, keys):
+        """Load the days of these history keys (one connection for all of them)."""
+        new = [k for k in dict.fromkeys(keys) if k not in self._days]
+        if not new or not os.path.exists(PRICE_HISTORY_DB):
+            return
+        try:
+            db = sqlite3.connect(PRICE_HISTORY_DB, timeout=10)
+            try:
+                for key in new:
+                    self._days[key] = db.execute(
+                        "SELECT day, avg, median, volume FROM daily WHERE platform = ? AND slug = ? ORDER BY day",
+                        (self.platform, key)).fetchall()
+                try:
+                    self._checked = dict(db.execute("SELECT slug, ts FROM checked WHERE platform = ?", (self.platform,)))
+                except sqlite3.Error:                    # a history from before 'checked' was added
+                    pass
+            finally:
+                db.close()
+        except sqlite3.Error as e:                       # locked by a long write: no prices this time
+            logger.info("price history for trades: %s", e)
+
+    def at(self, item, ts, rank=0):
+        """(Steady price then, thin?) - what the app would have shown when the trade was made: the 7-day average up
+        to the day before, or the new level after a sudden drop or jump (find_shift). (None, False): not known."""
+        key, today = history_key(item, rank), int(ts // DAY)
+        if (key, today) not in self._known:
+            self._read([key])
+            days = [d for d in self._days.get(key) or [] if today - STEADY_MAX_AGE <= d[0] < today]
+            price, thin = None, False
+            if days:
+                shift = find_shift([{"datetime": time.strftime("%Y-%m-%d", time.gmtime(d * DAY)), "median": m,
+                                     "moving_avg": a} for d, a, m, _v in days])
+                price = shift["price"] if shift else round(days[-1][1], 1)
+                thin = sum(v or 0 for d, _a, _m, v in days if d >= today - 7) < MIN_SALES
+            self._known[key, today] = price, thin
+        return self._known[key, today]
+
+    def missing(self, item, ts, rank=0, now=None):
+        """True when checking the price now could tell more about that day: its last days aren't saved, they haven't
+        been asked for since, and warframe.market still has them (90 days)."""
+        key, today = history_key(item, rank), int(ts // DAY)
+        self._read([key])
+        if (now or time.time()) - ts > 89 * DAY or any(today - 3 <= d[0] < today for d in self._days.get(key) or []):
+            return False
+        return self._checked.get(item["slug"], 0) < today * DAY + STEADY_ROLLOVER_UTC * 3600
+
+
+def fetch_trade_prices(items, platform, progress=None, stop=None):
+    """The daily prices of these items from warframe.market into the price history, for rating trades."""
+    new, seen = {}, {}
+
+    def handle(item, reply):
+        new.update(_history_by_key(item, reply.get("payload")))
+        seen[item["slug"]] = time.time()
+
+    def save():
+        record_price_history(platform, new)
+        if seen:
+            with _file_lock:
+                db = _history_db()
+                try:
+                    with db:
+                        db.executemany("INSERT OR REPLACE INTO checked VALUES (?, ?, ?)",
+                                       [(platform, slug, ts) for slug, ts in seen.items()])
+                finally:
+                    db.close()
+        new.clear()
+        seen.clear()
+
+    _fetch_many(items, lambda it: get_v1(f"/items/{it['slug']}/statistics", platform), handle, save, progress, stop)
 
 
 # ---------- older price history: relics.run ----------
@@ -2276,7 +2382,6 @@ def save_chat_messages(msgs):
         os.replace(tmp, CHAT_FILE)
 
 
-OFFER_SHARE, OFFER_LEAST = 0.3, 10   # Trade Watch, Buyers: great / lowball = this share and this much plat off Worth
 BUY_OLD_SECS = 180        # Trade Watch, Buyers: a message older than this counts as old
 
 AUTOPOST_AHK = r"""#Requires AutoHotkey v2.0
@@ -4669,14 +4774,14 @@ def deal_each(deal):
     return None if not m else int(m[2]) / int(m[1]) if m[1] else int(m[3]) / int(m[4])
 
 
-def offer_mark(offer, low, high, n=1):
-    """'great' for an offer well above Worth, 'low' for a lowball, else ''. low, high: the least and the most one can be
-    worth (the same if that's certain, None: not known). n: how many the trade is for, so 6 relics at 3p over count as 18p."""
-    if high is not None and offer >= high * (1 + OFFER_SHARE) and (offer - high) * n >= OFFER_LEAST:
-        return "great"
-    if low is not None and offer <= low * (1 - OFFER_SHARE) and (low - offer) * n >= OFFER_LEAST:
-        return "low"
-    return ""
+def offer_rank(offer, low, high, n=1):
+    """rate_price's rank for what a buyer offers, '' if it isn't clear. low, high: the least and the most one can be worth (the
+    same if that's certain, None: not known). It's ranked against the most, and it's Bad if it's under even the least.
+    n: how many the trade is for."""
+    rank = rate_price(offer * n, high * n) if high is not None else None
+    if rank and rank != "Bad":
+        return rank
+    return "Bad" if low is not None and rate_price(offer * n, low * n) == "Bad" else ""
 
 
 def price_each(text, offer):
@@ -5846,8 +5951,16 @@ def my_parts(catalogue=None):
 # before the saved inventory is in it and a later one isn't (178 of 178 relics traded, checked Dec 2026). So the saved
 # lists stay as they are, and the trades after them are put on top each time they're read: none can count twice.
 
-AF_OTHER, AF_RIVEN = "/AF_Special/Other/", "/AF_Special/Riven/"      # AlecaFrame's own names in trades
+AF_SPECIAL = "/AF_Special/"                                          # AlecaFrame's own names in trades
+AF_OTHER, AF_RIVEN = AF_SPECIAL + "Other/", AF_SPECIAL + "Riven/"
 _finder = (None, None)                                               # the item list the last trade_finder was for
+
+
+def _with_sub_mods(by_ref):
+    """warframe.market has Galvanized Elementalist and Reflex under '...SPSubMod', the game calls them '...SPMod'."""
+    for ref in [r for r in by_ref if r.endswith("SPSubMod")]:
+        by_ref.setdefault(ref[:-len("SubMod")] + "Mod", by_ref[ref])
+    return by_ref
 
 
 def trade_finder(catalogue):
@@ -5856,7 +5969,7 @@ def trade_finder(catalogue):
     made_for, find = _finder
     if made_for is catalogue:
         return find
-    by_ref = {split_refinement(i["gameRef"])[0]: i for i in catalogue if i.get("gameRef")}
+    by_ref = _with_sub_mods({split_refinement(i["gameRef"])[0]: i for i in catalogue if i.get("gameRef")})
     by_slug, by_name = {i["slug"]: i for i in catalogue}, {}
     for i in catalogue:
         by_name.setdefault(norm(name_of(i)), i)
@@ -5866,6 +5979,8 @@ def trade_finder(catalogue):
         it = by_ref.get(base) or by_slug.get(VEILED_RIVENS.get(path))
         if not it and base.endswith("Component"):         # trades say HelmetComponent, the inventory HelmetBlueprint
             it = by_ref.get(base[:-len("Component")] + "Blueprint")
+        if not it and path.startswith(AF_SPECIAL) and path.count("/") == 2:    # '/AF_Special/Legendary Fusion Core'
+            it = by_name.get(norm(path[len(AF_SPECIAL):]))
         if it or not path.startswith(AF_OTHER):
             return it, state, None
         # one AlecaFrame had no path for: 'Axi K14 Relic [RADIANT]', 'Shotgun Chipflip' and a dot for each rank it has
@@ -6114,7 +6229,7 @@ def inventory_items(inv, catalogue, info=None):
     "have"}] and "complete" (full sets your parts make). Relics are left out (they have their own list).
     """
     info = info or {"caps": {}, "qty": {}}
-    by_ref = {i.get("gameRef"): i for i in catalogue if i.get("gameRef")}
+    by_ref = _with_sub_mods({i.get("gameRef"): i for i in catalogue if i.get("gameRef")})
     by_slug = {i["slug"]: i for i in catalogue}
     out = {}
 
@@ -7042,11 +7157,132 @@ def value_trade(trade, value_of):
     return {"gave": gave, "got": got, "deal": None if unknown else got - gave, "unknown": unknown}
 
 
+# One scale for every price: your trades, and what buyers offer in Trade Watch. warframe.market's Steady price is an OK
+# trade and anything under it a Bad one.
+DEAL_LEVELS = ["Bad", "OK", "Good", "Great"]
+DEAL_COLORS = {"Bad": "red", "OK": "orange", "Good": "green", "Great": "green"}   # palette names; Great is bold too
+RATE_GOOD, RATE_GREAT = (0.10, 2), (0.25, 5)      # this share and at least this much plat better than Steady
+
+
+def rate_price(price, steady, buying=False):
+    """
+    'Bad' / 'OK' / 'Good' / 'Great' for selling something worth `steady` at `price`, or buying it (then lower is
+    better); None if either isn't known. Prices are whole plat, so 52p for something worth 52.4p isn't under it.
+    Several things: the totals of all of them.
+    """
+    if price is None or not steady:
+        return None
+    if price > math.ceil(steady) if buying else price < int(steady):
+        return "Bad"
+    more = steady - price if buying else price - steady
+    share = more / max(min(price, steady), 0.01)         # half the price is as good as double the price
+    return next((level for level, (part, plat) in (("Great", RATE_GREAT), ("Good", RATE_GOOD))
+                 if share >= part and more >= plat), "OK")
+
+
+class TradeRater:
+    """Ranks trades by the Steady price on their own day (rate_price). prices: PastPrices. qty: how many of each part a
+    set takes (de_item_info)."""
+
+    def __init__(self, catalogue, prices, qty=None):
+        self.find, self.prices, self.qty = trade_finder(catalogue), prices, qty or {}
+        by_slug = {i["slug"]: i for i in catalogue}
+        self.sets, self.set_of = {}, {}                  # set slug -> (set, {part slug: how many}); part -> its set
+        for slug, parts in all_set_parts(catalogue).items():
+            need = self.qty.get(by_slug[slug].get("gameRef"), {})
+            self.sets[slug] = by_slug[slug], {p["slug"]: need.get(p.get("gameRef"), 1) for p in parts}
+            self.set_of.update({p["slug"]: slug for p in parts})
+
+    def _things(self, trades, side):
+        """What was on one side: ([(item, how many, rank or None: not said)], [paths without a market price])."""
+        things, other, parts = [], [], {}
+        for t in trades:
+            ranks = t.get(f"{side}_ranks") or [None] * len(t[side])
+            for (path, n), rank in zip(t[side], ranks):
+                if path == PLAT_PATH:
+                    continue
+                it, state, said = self.find(path)
+                if not it or path.startswith(AF_RIVEN) or state not in (None, "Intact"):
+                    other.append(path)                   # (a relic's saved price is mostly Intact ones)
+                elif it["slug"] in self.set_of:
+                    parts[it["slug"]] = parts.get(it["slug"], 0) + n
+                    things.append([it, n, 0])
+                else:
+                    things.append([it, n, (said if rank is None else rank) if it.get("maxRank") else 0])
+        for slug in dict.fromkeys(self.set_of[p] for p in parts):      # all the parts of a set are sold as the set
+            whole, need = self.sets[slug]
+            n = min(parts.get(p, 0) // k for p, k in need.items())
+            if n:
+                things.append([whole, n, 0])
+                for p, k in need.items():
+                    left = n * k
+                    for x in things:
+                        if x[0]["slug"] == p:
+                            took = min(left, x[1])
+                            x[1], left = x[1] - took, left - took
+        return [x for x in things if x[1]], other
+
+    def items(self, trades):
+        """[(item, rank)] whose prices a rating of these trades needs."""
+        out = {}
+        for side in ("gave", "got"):
+            for it, _n, rank in self._things(trades, side)[0]:
+                for r in (0, it["maxRank"]) if rank is None else (rank,):
+                    out[it["slug"], r] = it, r
+        return list(out.values())
+
+    def _worth(self, things, ts, paid=None):
+        """[(item, how many, rank, price each or None, thin?)]. AlecaFrame doesn't say an arcane's rank: unranked or
+        maxed, whichever comes nearest to what was `paid` (None: not known, so no price). Two lines of the same arcane
+        are two different ranks."""
+        out = [[it, n, rank, *((None, False) if rank is None else self.prices.at(it, ts, rank))] for it, n, rank in things]
+        unsaid = [x for x in out if x[2] is None]
+        if not unsaid or not paid or len(unsaid) > 8 or any(x[3] is None for x in out if x[2] is not None):
+            return out
+        rest, best = sum(x[1] * x[3] for x in out if x[2] is not None), None
+        for ranks in itertools.product((0, 1), repeat=len(unsaid)):
+            ranks = [x[0]["maxRank"] * r for x, r in zip(unsaid, ranks)]
+            if len({(x[0]["slug"], r) for x, r in zip(unsaid, ranks)}) < len(unsaid):
+                continue
+            each = [self.prices.at(x[0], ts, r) for x, r in zip(unsaid, ranks)]
+            total = rest + sum(x[1] * (p or 0) for x, (p, _t) in zip(unsaid, each))
+            if total and all(p for p, _t in each):
+                off = abs(math.log(total / paid))
+                if best is None or off < best[0]:
+                    best = off, ranks, each
+        if best:
+            for x, r, (price, thin) in zip(unsaid, best[1], best[2]):
+                x[2:] = r, price, thin
+        return out
+
+    def rate(self, trades):
+        """
+        One trade, or several with the same person as one deal: {"level" (None: no rank), "buying", "price" (plat, plus
+        what came with it), "steady" (what it was worth that day), "thin", "things": _worth's rows, "why": "" or
+        'riven', 'other' (something without a market price), 'price' (not known, checking may help)}.
+        A sale: what you gave against the plat and anything else you got. A buy: the other way round. No plat: like a
+        sale. None when there's nothing on one side.
+        """
+        ts, plat = trades[-1]["ts"], sum(t["plat_in"] - t["plat_out"] for t in trades)
+        buying = plat < 0
+        (main, odd), (extra, odd2) = (self._things(trades, side) for side in (("got", "gave") if buying else ("gave", "got")))
+        if not main and not odd or not plat and not extra and not odd2:
+            return None
+        extra = self._worth(extra, ts)
+        with_it = None if any(x[3] is None for x in extra) else sum(x[1] * x[3] for x in extra)
+        price = None if with_it is None else abs(plat) + with_it
+        main = self._worth(main, ts, price)
+        steady = None if any(x[3] is None for x in main) else round(sum(x[1] * x[3] for x in main), 1)
+        why = ("riven" if any(p.startswith(AF_RIVEN) for p in odd + odd2) else "other" if odd or odd2
+               else "price" if price is None or steady is None else "")
+        return {"level": None if why else rate_price(price, steady, buying), "buying": buying, "price": price,
+                "steady": steady, "thin": any(x[4] for x in main + extra), "things": main, "extra": extra, "why": why}
+
+
 # Relic buys are rated mainly by the best part's price vs what you paid per relic (plus a third from the
 # average per crack - deal_value). Tuned from
 # "6 relics for 18p (3p each): best part 15p or less = bad, 25p+ = good, 35p+ = great" and scaled
 # to the price actually paid, so a 25p best part is good at 3p each but not at 6p.
-DEAL_LEVELS = ["Bad", "OK", "Good", "Great"]
 DEAL_REF_PAID = 3                       # plat per relic the steps below are written for
 DEAL_BEST_STEPS = (14, 24, 33)          # best part at that price: <=14 Bad, OK, 24+ Good, 33+ Great
 #                                         (in Steady prices; you set 15/25/35 in Typical sell prices,

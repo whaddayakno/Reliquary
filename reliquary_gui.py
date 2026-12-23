@@ -97,7 +97,7 @@ PAGE_TIPS = {
     "Trade Chat": "Pick what to list and a minimum, then press Copy next and paste it in game (Ctrl+V).",
     "Relic Runs": "Paste hosts' messages, or Primes like  Vaub, Limbo, Nek & Boar,  to see which runs you have "
                   "relics for.",
-    "Trades": "Every trade AlecaFrame recorded, relic buys rated Bad to Great. Click one to see inside its relics.",
+    "Trades": "Every trade AlecaFrame recorded, ranked Bad to Great by warframe.market's price on that day.",
     "Stats": "Your plat, ducats, relics opened and more over time. Hover the graph for exact values.",
 }
 CHAT_HELP = """Make lists to paste into trade chat, e.g.
@@ -173,7 +173,7 @@ WHERE TO FIND WHAT
 •  Make WTB / WTS messages  Trade Chat
 •  What's in this trade? Who's buying what I have?  Trade Watch reads it off your screen
 •  Which relic runs can I join?  Relic Runs: paste the hosts' messages
-•  How good were my buys? Where did my plat go?  Trades, Stats
+•  How good were my trades? Where did my plat go?  Trades, Stats
 
 Help (bottom left) opens this again."""
 LOOKUP_DELAY_MS = 700  # Relics > All checks live prices this long after you stop typing
@@ -249,9 +249,13 @@ TRADE_COLS = [
     ("best", "Best part", 72, "center", True),
     ("ev", "Avg/crack", 72, "center", True),
     ("ev_rad", "Avg Rad", 64, "center", True),
-    ("deal", "Deal", 62, "center", False),
+    ("market", "Market", 64, "center", True),
+    ("vs", "vs market", 76, "center", True),
+    ("deal", "Rank", 62, "center", False),
 ]
-TRADE_SHOW = ["Relic trades", "All trades"]
+TRADE_SHOW = ["All trades", "Sales", "Buys", "Relic trades"]
+TRADE_RELICS = TRADE_SHOW[-1]
+TRADE_NOT_IN = {"Sales": ("each", "best", "ev", "ev_rad"), TRADE_RELICS: ("market", "vs")}   # columns with nothing to say there
 CHAT_ITEM_COLS = [
     ("name", "Item", 230, "w", False),
     ("type", "Type", 130, "center", False),
@@ -364,7 +368,7 @@ GIVE_WAY = [
     (MINE_COLS, ("ev_rad", "outlook", "rarity")),
     (LOOKUP_COLS, ("ev_rad", "outlook", "rarity")),
     (LOOKUP_PART_COLS, ("outlook", "age")),
-    (TRADE_COLS, ("ev_rad", "ev", "each", "plat")),
+    (TRADE_COLS, ("ev_rad", "ev", "best", "each", "market", "plat")),
     (RUN_COLS, ("status", "missions", "alts", "cycles")),
     (CHAT_ITEM_COLS, ("trades", "status")),
 ]
@@ -582,6 +586,7 @@ def style_ttk(root, mode):
     # kept for the open / close arrow, which they don't have
     st.configure("Icon.Treeview", rowheight=ICON_ROW)
     st.configure("Buy.Treeview", rowheight=BUY_ROW)
+    st.configure("BuyTall.Treeview", rowheight=BUY_ROW_TALL)
     st.layout("Icon.Treeview.Item", [("Treeitem.padding", {"sticky": "nswe", "children": [image, text]})])
     # the pages: a notebook without its row of tabs (the sidebar opens them)
     st.layout("Pages.TNotebook", [("Notebook.client", {"sticky": "nswe"})])
@@ -2011,10 +2016,9 @@ class App(tk.Tk):
         self.mine.tag_configure("hit", foreground=p["green"])
         self.mine.tag_configure("unknown", foreground=p["red"])
         self._theme_history(p)
-        self.trades.tag_configure("deal_great", foreground=p["green"], font=ui_font(9, "bold"))
-        self.trades.tag_configure("deal_good", foreground=p["green"])
-        self.trades.tag_configure("deal_ok", foreground=p["orange"])
-        self.trades.tag_configure("deal_bad", foreground=p["red"])
+        for level, color in core.DEAL_COLORS.items():
+            self.trades.tag_configure("deal_" + level.lower(), foreground=p[color],
+                                      **({"font": ui_font(9, "bold")} if level == "Great" else {}))
         self.runs.tag_configure("ready", foreground=p["green"])
         self.chat_msgs.tag_configure("sent", foreground=p["green"], font=ui_font(9, "bold"))
         self.runs.tag_configure("refine", foreground=p["orange"])
@@ -2986,25 +2990,36 @@ class App(tk.Tk):
         self.nb.add(tab, text="Trades")
         top = ttk.Frame(tab)
         bar = self._list_bar(
-            top, "Every trade AlecaFrame recorded. 'Relic trades' shows only trades where you got "
-                 "relics and nothing else - what you gave (plat, plus anything extra) doesn't matter. "
-                 "A trade where you also got parts, mods or plat is under 'All trades'.\n\n"
+            top, "Every trade AlecaFrame recorded, ranked by what warframe.market's price was on that day.\n\n"
+                 "Market = the Steady price (7-day average of completed sales) of what you sold or bought, on the day of the "
+                 "trade. vs market = how far over or under it the trade was.\n"
+                 "Selling: under the market price = Bad, at it = OK, "
+                 f"{core.RATE_GOOD[0]:.0%} over (and {core.RATE_GOOD[1]}p) = Good, "
+                 f"{core.RATE_GREAT[0]:.0%} over (and {core.RATE_GREAT[1]}p) = Great. Buying is the other way round: "
+                 "over the market price is Bad, half price is as good as selling for double.\n\n"
+                 "•  All the parts of a set together count as the set.\n"
+                 "•  Several things in one trade are added up. So is anything you got or gave besides plat, at its own "
+                 "market price.\n"
+                 "•  AlecaFrame doesn't say an arcane's rank: it counts as unranked or maxed, whichever is nearer "
+                 "to what was paid.\n"
+                 "•  Rivens have no Steady price, so a trade with one gets no rank.\n"
+                 "•  '?' = no price saved for that day: press Check prices. warframe.market only goes back 90 days.\n"
+                 "•  * = fewer than 3 sales that week.\n\n"
+                 "Relic trades (you got relics and nothing else) are ranked by what's inside, at today's prices:\n"
                  "Paid/relic = what you gave (plat, plus parts at their price) ÷ relics you got.\n"
                  "Best part = price of the most valuable part in the relic.\n"
                  "Avg/crack and Avg Rad = average plat per crack at Intact and Radiant.\n"
-                 "(Several kinds of relic in one trade: Best part shows the top one; the Deal uses each relic's "
+                 "(Several kinds of relic in one trade: Best part shows the top one; the rank uses each relic's "
                  "best part averaged by count, so 1 good relic in 6 doesn't rate like 6. Averages are "
-                 "weighted by count too.)\n\n"
-                 "Deal is mostly the best part's price vs what you paid per relic (a third from the average "
+                 "weighted by count too.)\n"
+                 "The rank is mostly the best part's price vs what you paid per relic (a third from the average "
                  "per crack vs a typical relic, so two good parts or a good common count too). At 3p a relic "
                  "(6 for 18p): best part 14p or less = Bad, 24p+ = Good, 33p+ = Great, in between = OK - "
                  "scaled to what you actually paid (at 6p each you'd need 48p+ for Good). One level lower "
                  "if the average per crack (Radiant, or Intact if higher) is below what you paid.\n\n"
-                 "All values are today's Steady prices. '?' = not checked yet: press Check prices, it prices the "
-                 "trades listed.\n\n"
-                 "Several trades with the same person, each within 30 minutes of the last, are one row: "
-                 "relics added up (Axi C11 x12), Best part = all their best parts averaged, rated as one deal. "
-                 "▸ opens the single trades.")
+                 "Several trades with the same person, each within 30 minutes of the last, are one row, "
+                 "ranked as one deal (Axi C11 x12). ▸ opens the single trades. Relic trades together with "
+                 "others: only the single ones have a rank.")
         self.v_trade_show = tk.StringVar(value=TRADE_SHOW[0])
         self._pick(bar, self.v_trade_show, TRADE_SHOW, self._fill_trades, label="Show")
         self.v_trade_range = tk.StringVar(value="Last 30 days")
@@ -3019,7 +3034,7 @@ class App(tk.Tk):
         bot = ttk.Frame(tab)
         pbar = ttk.Frame(bot)
         pbar.pack(fill="x", pady=4)
-        self.lbl_trade_parts = ttk.Label(pbar, text="Click a trade to see what's inside its relics",
+        self.lbl_trade_parts = ttk.Label(pbar, text="Click a trade to see what it was worth",
                                          font=ui_font(10, "bold"))
         self.lbl_trade_parts.pack(side="left")
         self.v_trade_relic = tk.StringVar()
@@ -3031,6 +3046,7 @@ class App(tk.Tk):
         self._trade_rows = {}        # tree iid -> {"relics": [relic names]}
         self._trade_auto = None      # the trade shown before you clicked one
         self._trade_part_row = None  # relic_report row shown in the parts pane
+        self._rater = None           # (item list, core.TradeRater for it)
         self._trade_live = set()     # relics whose prices were refreshed live from this tab
 
     # ---------- Prime Parts > Mine, Sets, Mods, Arcanes, Rivens, Misc: one tab, a list each ----------
@@ -4173,6 +4189,16 @@ class App(tk.Tk):
         value_of.relic_avg = relic_avg
         return value_of, rows
 
+    def _trade_rater(self):
+        """core.TradeRater for the item list that's loaded (None: not yet). Kept until prices are checked again."""
+        d = self._data
+        if not d:
+            return None
+        if self._rater is None or self._rater[0] is not d["catalogue"]:
+            qty = core._read_json(core.DE_ITEMS_FILE, {}).get("qty")
+            self._rater = d["catalogue"], core.TradeRater(d["catalogue"], core.PastPrices(d["platform"]), qty)
+        return self._rater[1]
+
     def _trade_since(self):
         days = STAT_RANGES.get(self.v_trade_range.get())
         return time.time() - days * 86400 if days else None
@@ -4188,9 +4214,16 @@ class App(tk.Tk):
         shown = [t for t in trades if since is None or t["ts"] >= since]
         names = self._item_names()
         value_of, relic_rows = self._trade_valuer(shown)
-        relic_only = self.v_trade_show.get() == TRADE_SHOW[0]
+        show = self.v_trade_show.get()
+        relic_only = show == TRADE_RELICS
         if relic_only:
             shown = [t for t in shown if self._wants_deal(t, relic_rows)]
+        elif show != TRADE_SHOW[0]:
+            sign = 1 if show == "Sales" else -1
+            shown = [t for t in shown if (t["plat_in"] - t["plat_out"]) * sign > 0]
+        want = [c[0] for c in TRADE_COLS if c[0] not in TRADE_NOT_IN.get(show, ())]
+        self._show_cols(self.trades, want)
+        rater = self._trade_rater()
         period = self.v_trade_range.get().lower()
 
         def items(lst):
@@ -4199,9 +4232,10 @@ class App(tk.Tk):
 
         cell = lambda v, thin=False: "?" if v is None else star(v, thin)
 
-        def line(t, when, who, group=False):
+        def line(t, when, who, group=False, single=None):
             """Row values, deal and relics for one trade - or for a group merged into one (group=True:
-            Best part shows the relics' best parts averaged by count, not the single top part)."""
+            Best part shows the relics' best parts averaged by count, not the single top part; single: the trades
+            in it)."""
             net = t["plat_in"] - t["plat_out"]
             gave, got = items(t["gave"]), items(t["got"])
             if t["plat_out"]:
@@ -4216,6 +4250,9 @@ class App(tk.Tk):
                 n = sum(c for _r, c in relics)
                 gave_value = core.value_trade({"gave": t["gave"], "got": []}, value_of)
                 each = None if gave_value["unknown"] else gave_value["gave"] / n
+                if each is None and rater:               # plat plus a mod, an Ayatan...: its price on that day
+                    paid = (rater.rate(single or [t]) or {}).get("price")
+                    each = None if paid is None else paid / n
                 priced = [r for r, _c in relics if r["price"] is not None]
                 if len(priced) == len(relics):
                     top_r = max(priced, key=lambda r: r["price"])
@@ -4232,31 +4269,44 @@ class App(tk.Tk):
                         if all(r["ev_radiant"] is not None for r, _c in relics):
                             ev_rad = round(sum(r["ev_radiant"] * c for r, c in relics) / n, 1)
                 deal = core.rate_relic_buy(each, best_avg if best is not None else None, ev, ev_rad)
+            # relic buys go by what's inside, the rest by the market price: a group with both has no rank of its own
+            mixed = any(self._wants_deal(x, relic_rows) for x in single or ())
+            d = None if rated or mixed or not rater else rater.rate(single or [t])
+            market, vs = "", ""
+            if d and not d["why"]:
+                deal, market = d["level"], cell(d["steady"], d["thin"])
+                off = round((d["price"] / d["steady"] - 1) * 100) if d["steady"] else None
+                vs = "" if off is None else f"{off:+d}%" if off else "0%"
+            unsure = rated or d and d["why"] == "price"
             values = (when, who, gave, got, f"{net:+,}" if net else "",
                       "" if not rated else cell(each and round(each, 1)), "" if not rated else cell(best, thin),
                       "" if not rated else cell(ev, ev_thin), "" if not rated else cell(ev_rad, ev_thin),
-                      deal or ("?" if rated else ""))
+                      market, vs, deal or ("?" if unsure else ""))
             names_ = list(dict.fromkeys(relic_rows[p][0]["relic"] for p, _c in t["gave"] + t["got"]
                                         if p in relic_rows))
-            return values, deal, names_
+            return values, deal, {"relics": names_, "rated": d}
 
         stamp = lambda ts: time.strftime("%Y-%m-%d  %H:%M", time.localtime(ts))
         index = {id(t): i for i, t in enumerate(trades)}
         ratings, unpriced = [], 0          # per single trade - a group of 3 counts as 3
+        sold = [0, 0]                      # your ranked sales: what you got, what the market price was
 
-        def count(values, deal):
+        def count(values, deal, row):
             nonlocal unpriced
             if deal:
                 ratings.append(deal)
-            elif values[-1] == "?":        # a relic buy whose relics aren't priced yet
+                d = row["rated"]
+                if d and values[4].startswith("+"):       # sold for plat, not swapped
+                    sold[0], sold[1] = sold[0] + d["price"], sold[1] + d["steady"]
+            elif values[-1] == "?":        # no price for it yet
                 unpriced += 1
         for group in reversed(core.group_trades(shown)):  # newest first
             if len(group) == 1:
                 t = group[0]
-                values, deal, relics = line(t, stamp(t["ts"]), t.get("user") or "")
-                count(values, deal)
+                values, deal, row = line(t, stamp(t["ts"]), t.get("user") or "")
+                count(values, deal, row)
                 iid = f"t{index[id(t)]}"
-                self._trade_rows[iid] = {"relics": relics}
+                self._trade_rows[iid] = row
                 self.trades.insert("", "end", iid=iid, tags=(("deal_" + deal.lower(),) if deal else ()),
                                    values=values)
             else:
@@ -4264,23 +4314,26 @@ class App(tk.Tk):
                 # the single trades sit underneath (▸)
                 m = core.merge_trades(group)
                 end = time.strftime("%H:%M", time.localtime(m["ts"]))
-                values, deal, relics = line(m, f"{stamp(m['ts_first'])}–{end}", f"{m['user']} ({m['count']} trades)",
-                                            group=True)
+                values, deal, row = line(m, f"{stamp(m['ts_first'])}–{end}", f"{m['user']} ({m['count']} trades)",
+                                         group=True, single=group)
                 gid = f"g{index[id(group[0])]}"
-                self._trade_rows[gid] = {"relics": relics}
+                self._trade_rows[gid] = row
                 self.trades.insert("", "end", iid=gid, open=gid in was_open,
                                    tags=(("deal_" + deal.lower(),) if deal else ()), values=values)
                 for t in reversed(group):
                     v, d, r = line(t, stamp(t["ts"]), "")
-                    count(v, d)
+                    count(v, d, r)
                     iid = f"t{index[id(t)]}"
-                    self._trade_rows[iid] = {"relics": r}
+                    self._trade_rows[iid] = r
                     self.trades.insert(gid, "end", iid=iid, tags=(("deal_" + d.lower(),) if d else ()), values=v)
         if not trades:
             self.lbl_trades.config(text="Trades: none recorded by AlecaFrame yet")
         else:
             counts = "   ·   " + ", ".join(f"{ratings.count(d)} {d.lower()}" for d in reversed(core.DEAL_LEVELS)) \
                 if any(ratings) else ""
+            if sold[1]:
+                over = round((sold[0] / sold[1] - 1) * 100)
+                counts += f"   ·   sold {abs(over)}% {'under' if over < 0 else 'over'} market"
             if unpriced:
                 counts += f"   ·   {unpriced} not priced yet"
             if relic_only:
@@ -4289,9 +4342,11 @@ class App(tk.Tk):
                 self.lbl_trades.config(text=f"Relic trades ({period}): {len(shown)}   ·   {got_n:,} relics for "
                                             f"{spent:,} plat{counts}")
             else:
-                sm = core.trade_summary(trades, since)
-                self.lbl_trades.config(text=f"Trades ({period}): {sm['count']}   ·   plat earned +{sm['earned']:,}   ·   "
-                                            f"spent −{sm['spent']:,}   ·   net {sm['net']:+,}{counts}")
+                sm = core.trade_summary(shown)
+                money = {"Sales": f"plat earned +{sm['earned']:,}", "Buys": f"plat spent −{sm['spent']:,}"}.get(
+                    show, f"plat earned +{sm['earned']:,}   ·   spent −{sm['spent']:,}   ·   net {sm['net']:+,}")
+                self.lbl_trades.config(text=f"{'Trades' if show == TRADE_SHOW[0] else show} ({period}): {sm['count']}   ·   "
+                                            + money + counts.replace("   ·   ", "\n", 1))    # the ranks on their own line
         self._reapply_sort(self.trades)
         first = self.trades.get_children("")
         if sel and self.trades.exists(sel[0]):
@@ -4881,8 +4936,9 @@ class App(tk.Tk):
         self._trade_part_row = None
         if not relics:
             self.cb_trade_relic.pack_forget()
-            self.lbl_trade_parts.config(text="No relics in this trade" if sel else
-                                        "Click a trade to see what's inside its relics")
+            row = self._trade_rows.get(sel[0], {}) if sel else {}
+            self.lbl_trade_parts.config(text=self._trade_says(row.get("rated")) if sel else
+                                        "Click a trade to see what it was worth")
             return
         self.cb_trade_relic.config(values=relics)
         if len(relics) > 1:
@@ -4892,6 +4948,28 @@ class App(tk.Tk):
             self.cb_trade_relic.pack_forget()
         self.v_trade_relic.set(relics[0])
         self._show_trade_relic()
+
+    @staticmethod
+    def _trade_says(d):
+        """What a trade was compared with: 'Sold for 65p. That day: Sevagoth Prime Set 58p'."""
+        if not d:
+            return "No relics in this trade"
+        if d["why"] == "riven":
+            return "Not ranked: rivens have no market price to compare with"
+        if d["why"] == "other":
+            return "Not ranked: something in it has no market price"
+
+        def listed(things):
+            out = []
+            for it, n, rank, price, thin in things[:4]:
+                name = core.name_of(it) + ("" if not it.get("maxRank") or rank is None else f" R{rank}")
+                out.append(f"{name}{f' x{n}' if n > 1 else ''} "
+                           + ("?" if price is None else f"{star(price, thin)}p{' each' if n > 1 else ''}"))
+            return ", ".join(out) + (f" and {len(things) - 4} more" if len(things) > 4 else "")
+        text = "" if d["price"] is None else f"{'Bought' if d['buying'] else 'Sold'} for {d['price']:g}p"
+        if text and d["extra"]:
+            text += f" (with {listed(d['extra'])})"
+        return f"{text}{'.  ' if text else ''}Market that day: {listed(d['things'])}"
 
     def _show_trade_relic(self):
         relic = self.v_trade_relic.get()
@@ -4974,7 +5052,7 @@ class App(tk.Tk):
         self.v_status.set(f"Saved {len(points)} data points to {path}")
 
     def _price_trades(self):
-        """Fetch prices for the relics and prime parts in the trades currently listed (background)."""
+        """Fetch prices for what's in the trades currently listed (background)."""
         if self._busy():
             return
         since = self._trade_since()
@@ -4991,12 +5069,16 @@ class App(tk.Tk):
             catalogue, _, contents = self._game_data(self.cfg["platform"], log)
             by_ref = self._catalogue_by_ref(catalogue)
             relics, parts = set(), {}
+            platform = self.cfg["platform"]
+            past, then = core.PastPrices(platform), {}         # everything but relic buys: the price on that day
+            rater = core.TradeRater(catalogue, past, core._read_json(core.DE_ITEMS_FILE, {}).get("qty"))
             for t in trades:
-                if t["plat_in"]:
-                    continue                                   # sales aren't valued
                 found = {p: self._relic_item(p, by_ref) for p, _c in t["gave"] + t["got"]}
-                if not any(found.values()):
-                    continue                                   # only trades with relics
+                relic_buy = self._wants_deal(t, {p for p, r in found.items() if r})
+                then.update({it["slug"]: it for it, rank in rater.items([t]) if past.missing(it, t["ts"], rank)
+                             and not (relic_buy and ("relic" in it["tags"] or core.is_prime_part(it, True)))})
+                if not relic_buy:
+                    continue
                 for path, r in found.items():
                     it = by_ref.get(path)
                     if r:
@@ -5019,6 +5101,10 @@ class App(tk.Tk):
                 log(f"Checking prices for {len(stale)} prime parts in your trades...")
                 core.fetch_prices(stale, self.cfg["platform"], cache, progress=prog, stop=self.stop_evt,
                                   by=self.cfg["by"])
+            if then:
+                log(f"Checking what {len(then)} things you traded were worth...")
+                t0 = time.time()
+                core.fetch_trade_prices(list(then.values()), platform, progress=prog, stop=self.stop_evt)
             self.q.put(("trades_priced",))
             self.q.put(("status", "Trade values updated."))
         except core.Stopped:
@@ -5763,6 +5849,7 @@ class App(tk.Tk):
                     if self._chat_tab_active():
                         self._fill_chat()
                 elif kind == "trades_priced":
+                    self._rater = None                       # read the saved prices again
                     if self._trades_tab_active():
                         self._fill_trades()
                 elif kind == "trade_parts":
@@ -5841,6 +5928,7 @@ class App(tk.Tk):
                     if self._history_tab_active():
                         self._fill_history()
                 elif kind == "idle":
+                    self._rater = None                       # prices may have been checked: read them again
                     self._finish()
                 elif kind == "inv_priced":
                     if self._inv_tab_active():
@@ -6565,10 +6653,13 @@ BUY_COLS = [  # Buyers: who wants something you have. A line reads: who, what th
     ("slist", "List", 48, "center", False),
     ("fill", "", 1, "center", False),               # empty: what's left in a wide window, so the others stay together
 ]
-BUY_ROW = 30              # Buyers: how high a line is
+BUY_ROW, BUY_ROW_TALL = 30, 34            # Buyers: how high a line is, and in a tall window
 BUY_MOST = {"who": 170, "want": 380}      # Buyers: no wider than this
 BUY_WIDE, BUY_SIDE = 1400, (400, 560)     # Buyers: from this width on, the message, your whisper and the list go beside the table,
 #                                           this wide: the least, the most
+BUY_TALL, BUY_TALL_WIDE = 900, 820        # Buyers: in a window at least this high and wide they go under it side by side,
+BUY_TALL_SHARE, BUY_TALL_MESSAGE = 0.27, 112        # with this much of the height, and this many pixels for the message (so
+#                                           nothing under it moves when you click another line)
 WATCH_MODES = {"trade": "Relics in a trade", "chat": "Relics in chat", "buyers": "Buyers in chat (WTB)"}  # saved name -> shown
 TRADE_SYNC_SECS = 30      # Buyers: how often AlecaFrame is asked for new trades, so what you sold isn't offered again
 BOOK_SECS = 60            # Buyers: how often what you own is looked at again
@@ -6587,7 +6678,7 @@ BUY_TIP_MS = 600          # Buyers: hold the mouse on a line's button this long 
 BUY_SIZE = "1000x760"      # Buyers: the window's size, until you change it
 BUY_HIGH = 20             # Buyers: % on top for the Scam buttons, until you change it
 BUY_LEAST, BUY_HIGH_LEAST = 5, 15         # Buyers: at least this much plat on top, regular and Scam: 20% of an 8p part is nothing
-OFFER_MARKS = {"great": " ★", "low": " low", "": ""}   # Buyers: behind an offer that's really good, or a lowball
+RANK_TAGS = {"Great": "great", "Good": "hit", "OK": "hit", "Bad": "low"}      # Buyers: a line's tag for how good the offer is
 WHISPER_ROUND = {0: "No rounding", 5: "Nearest 5", 10: "Nearest 10"}
 BUY_COPIED_MS = 1500      # Buyers: a button that copies says Copied this long
 BUY_NEW_SECS = 4          # Buyers: a new line is tinted this long
@@ -6609,10 +6700,11 @@ WATCH_HELP = ("Trade Watch reads the relic names in one part of your screen - pi
               "could sell: mods and arcanes in a build don't count, and 'R5' counts arcanes you could rank up; "
               "'3 things' = three of the things they ask for. "
               "Click a relic buyer to see which of your relics fit. Worth = warframe.market's price (for a riven, "
-              "what you list it at, or else the weapon's trash price from Rivens). Green = a good price: they offer at least that, or name none and it's worth your minimum. "
-              f"★ = a great offer, {core.OFFER_SHARE:.0%} and {core.OFFER_LEAST}p or more over Worth. Red with 'low' = a lowball, that much "
-              "under it. No mark when it isn't clear what the price is for: one price behind several things, a mod that may be a "
-              "maxed one, or a riven you don't list (★ only if they want any). "
+              "what you list it at, or else the weapon's trash price from Rivens). In green: they name no price and it's worth your minimum. "
+              "An offer has the color of its rank, the same ranks as on the Trades page: Bad (red) = under Worth, OK (orange) = at Worth, "
+              f"Good (green) = {core.RATE_GOOD[0]:.0%} and {core.RATE_GOOD[1]}p or more over it, Great (★) = {core.RATE_GREAT[0]:.0%} and {core.RATE_GREAT[1]}p or "
+              "more. Click a line to see how much it is over or under. No color when it isn't clear what the price is for: one price behind "
+              "several things (unless it's good even for all of them together), a mod that may be a maxed one, or a riven you don't list (unless they want any, or it's under the trash price). "
               "Beep = a sound for each new buyer. What you sell or buy in a trade is counted within a minute (needs your "
               "AlecaFrame token and its saved inventory, both in Settings).\n\n"
               "To answer a buyer, press Copy on their line and paste it in game (Ctrl+V). The button says what price the whisper "
@@ -6621,7 +6713,7 @@ WATCH_HELP = ("Trade Watch reads the relic names in one part of your screen - pi
               "that buyer off. ✓ = copied or sent. If a message is over 3 minutes old, a note at the mouse says so when you copy or add "
               "it, and so does the F9 list. Write the message your way in the Message "
               "box, leave out the price, or ask some % more than Worth (and at least so many plat, for cheap things), "
-              "rounded to 5 or 10. In a wide window all that is beside the list.\n\n"
+              "rounded to 5 or 10. In a wide window all that is beside the list, in a tall one under it, side by side.\n\n"
               "Scam price: the same two buttons again, for a higher price (the Scam % on top of Worth instead of the usual one). "
               "The blue number is on the + for the price they get; press the other + to change it. If the buyer named a "
               "price, your whisper always asks that one, and there's no Scam price.\n\n"
@@ -7138,7 +7230,7 @@ class TradeWatch(tk.Toplevel):
         self.thread.start()
 
     def _build_buyers(self, app):
-        """Buyers mode's part of the window: filters, the list, and beside it (or under it, _lay_out) the message of the
+        """Buyers mode's part of the window: filters, the list, and beside or under it (_lay_out) the message of the
         line you click, your whisper, and who the send key whispers."""
         cfg, tree_box = app.cfg, self.buy_table
         bar = FilterBar(tree_box, BUY_FILTER_HELP)
@@ -7165,27 +7257,29 @@ class TradeWatch(tk.Toplevel):
              "Mods and arcanes when they'd get your only copy. Copies in a build count as yours, so a second one always "
              "shows. The same goes for your only maxed arcane, unless your R0 ones make another", True)
         self.v_only, self.v_hide = (tk.StringVar(value=cfg.get(k) or "") for k in ("watch_only", "watch_hide"))
+        words, self.word_boxes = bar.box(), []           # (one box: they go on to a second line together)
         for label, v, tip in (("Only show", self.v_only, "Only lines with one of these words, e.g.  saryn, arcane"),
                               ("Never show", self.v_hide, "Leave these out: items, kinds or buyers, with a comma between, e.g.  "
                                                     "magistar riven, some_buyer. Right-click a line to add it here")):
-            f = bar.box()
-            ttk.Label(f, text=label).pack(side="left")
-            e = ttk.Entry(f, textvariable=v, width=15)
+            ttk.Label(words, text=label).pack(side="left", padx=(12 if self.word_boxes else 0, 0))
+            e = ttk.Entry(words, textvariable=v, width=15)
             e.pack(side="left", padx=(6, 0))
+            self.word_boxes.append(e)
             Tooltip(e, tip)
             v.trace_add("write", lambda *_: self._filter_buyers())
         p = PALETTES[current_mode()]
         row = ttk.Frame(tree_box)                        # what the colours mean, right above the list
         row.pack(fill="x", pady=(0, 4))
+        ttk.Label(row, text="Their offer:", style="Muted.TLabel").pack(side="left")
+        for rank, text, tip in (("Great", "★ Great", f"{core.RATE_GREAT[0]:.0%} over Worth"), ("Good", "Good", f"{core.RATE_GOOD[0]:.0%} over"),
+                                ("OK", "OK", "at Worth"), ("Bad", "Bad", "under Worth")):
+            lbl = ttk.Label(row, text=text, foreground=p[core.DEAL_COLORS[rank]], font=ui_font(9, "bold"))
+            lbl.pack(side="left", padx=(10, 0))
+            ttk.Label(row, text=tip, style="Muted.TLabel").pack(side="left", padx=(4, 0))
         self.lbl_green = ttk.Label(row, text="", foreground=p["green"])
-        self.lbl_green.pack(side="left")
-        Tooltip(self.lbl_green, "They offer Worth or more, or they name no price and it's worth your minimum "
-                                "('Worth at least' on the Relics and Prime Parts pages)")
-        much = f"{core.OFFER_SHARE:.0%} and {core.OFFER_LEAST}p or more"
-        for text, colour, tip in (("★ = great offer", "green", f"{much} over Worth"), ("Red = lowball", "red", f"{much} under Worth")):
-            lbl = ttk.Label(row, text=text, foreground=p[colour])
-            lbl.pack(side="left", padx=(16, 0))
-            Tooltip(lbl, tip + ". No mark when it isn't clear what the price is for")
+        self.lbl_green.pack(side="left", padx=(20, 0))
+        Tooltip(self.lbl_green, "They name no price, and it's worth your minimum ('Worth at least' on the Relics and Prime Parts "
+                                "pages)")
 
         main = self.buy_main = ttk.Frame(tree_box)
         main.pack(fill="both", expand=True)
@@ -7197,12 +7291,14 @@ class TradeWatch(tk.Toplevel):
         self.side = side
 
         def group(title):
-            """A part of it, with a small title that only shows beside the list."""
+            """A part of it, with a small title and a line over it if there's room (_lay_out)."""
             f = ttk.Frame(side)
-            f.pack(fill="x", pady=(6, 0))
-            head, box = ttk.Label(f, text=title, style="Group.TLabel"), ttk.Frame(f)
+            head, box = ttk.Frame(f), ttk.Frame(f)
+            lbl = ttk.Label(head, text=title, style="Group.TLabel")
+            lbl.pack(side="left")
+            ttk.Frame(head, height=1, style="Rule.TFrame").pack(side="left", fill="x", expand=True, padx=(10, 0))
             box.pack(fill="x")
-            self.side_groups.append((f, head, box))
+            self.side_groups.append((f, head, lbl, box))
             return box
         key = app._autopost_labels()["next"]
         box = self.message_box = group("HOW IT WORKS")       # (_show_buyer: or the line you clicked)
@@ -7232,16 +7328,17 @@ class TradeWatch(tk.Toplevel):
                     (pct, 300, 5, f"{name} = Worth +", "%", f"{tip}. Only when the buyer names no price"),
                     (least, 100, 1, ", at least +", "p", "For cheap things: 20% of 8p is next to nothing. "
                                                        "Doesn't count while the % is 0")):
-                ttk.Label(f, text=before).pack(side="left", padx=(0, 4))
+                ttk.Label(f, text=before, width=-18 if v is pct else 0).pack(side="left", padx=(0, 4))      # (in line)
                 sp = ttk.Spinbox(f, from_=0, to=most, increment=step, textvariable=v, width=4)
                 sp.pack(side="left")
                 Tooltip(sp, more)
                 ttk.Label(f, text=after).pack(side="left", padx=(2, 0))
         self.v_round = tk.StringVar(value=WHISPER_ROUND.get(cfg.get("whisper_round") or 0, WHISPER_ROUND[0]))
-        app._pick(prices, self.v_round, list(WHISPER_ROUND.values()), self._whisper_options,
+        last = prices.box()
+        app._pick(last, self.v_round, list(WHISPER_ROUND.values()), self._whisper_options,
                   "Round your price, after the % and the least. A price the buyer named stays as it is")
-        app._tick(prices, self.v_say_price, "Say the price", self._whisper_options,
-                  "Unticked, your whisper only says what you have")
+        app._tick(last, self.v_say_price, "Say the price", self._whisper_options,
+                  "Unticked, your whisper only says what you have").pack_configure(padx=(14, 0))
         for v in (self.v_say, self.v_boost, self.v_least, self.v_high_pct, self.v_high_least):
             v.trace_add("write", lambda *_: self._whisper_options())
 
@@ -7251,9 +7348,9 @@ class TradeWatch(tk.Toplevel):
         Tooltip(self.c_whisper, f"Each press of {key} in game whispers the next buyer on your list (+ on a line adds them). Goes on "
                                 f"by itself when you add the first one. Untick it and {key} sends your Trade Chat messages")
         self.lbl_list = ttk.Label(box, text="", justify="left")
-        self.wide = None
+        self.shape = None
         self._lay_out(0)
-        main.bind("<Configure>", lambda e: self._lay_out(e.width))
+        main.bind("<Configure>", lambda e: self._lay_out(e.width, e.height))
         tree = self.buy_tree = app._tree(tree_box, BUY_COLS, groups=True, copyable=False)
         tree.configure(height=14, style="Buy.Treeview")
         tree._most, tree._give_way = BUY_MOST, ("time",)
@@ -7268,7 +7365,7 @@ class TradeWatch(tk.Toplevel):
         tree.bind("<Double-1>", self._double_click)
         tree.bind("<Button-3>", self._buyer_menu)
         self.buy_missing, self.grey, self.grey_due = {}, [], False      # {row id: names you don't have}, their labels
-        self.buy_good, self.colours = {}, []             # {row id: {column: 'great', 'hit' or 'low'}}, their labels
+        self.buy_good, self.colours = {}, []             # {row id: {column: the offer's rank, or 'hit' for Worth}}, their labels
         self.row_btns, self.row_down, self.copied = {}, None, None      # {(row id, column): button}, what's pressed / copied
         tree.configure(yscrollcommand=lambda *a: (tree._scrolled(*a), self._grey_soon()))
         self.bind("<Motion>", self._mouse_moved, add="+")
@@ -7276,29 +7373,40 @@ class TradeWatch(tk.Toplevel):
                       "<ButtonRelease-1>"):              # (the last two: a column dragged wider, a click on a title)
             tree.bind(event, lambda e: self._grey_soon(), add="+")
 
-    def _lay_out(self, width):
-        """The message, your whisper and your list: beside the table in a wide window, so its columns stay close together
-        and there's room for the list; under it in a narrow one."""
-        wide = width >= BUY_WIDE
+    def _lay_out(self, width, height=0):
+        """The message, your whisper and your list. Wide window: beside the table, so its columns stay close together. Tall one:
+        under it, side by side in the bottom third. Small one: under it, in as few lines as possible."""
+        shape = "wide" if width >= BUY_WIDE else "tall" if height >= BUY_TALL and width >= BUY_TALL_WIDE else "small"
         beside = min(max(width - sum(c[2] for c in BUY_COLS) - 230, BUY_SIDE[0]), BUY_SIDE[1])     # (230: room for names)
-        if wide != self.wide:
-            built, self.wide = self.wide is not None, wide
-            self.side.grid(row=0 if wide else 1, column=1 if wide else 0, sticky="nsew", padx=(16, 0) if wide else 0)
-            for n, (f, head, box) in enumerate(self.side_groups):
-                f.pack_configure(pady=(18 if wide and n else 6, 0))
-                if wide:
-                    head.pack(anchor="w", pady=(0, 6), before=box)
-                else:
+        wide, tall, small = (shape == x for x in ("wide", "tall", "small"))
+        if shape != self.shape:
+            built, self.shape = self.shape is not None, shape
+            self.side.grid(row=0 if wide else 1, column=1 if wide else 0, sticky="nsew", padx=(16, 0) if wide else 0,
+                           pady=(14, 0) if tall else 0)
+            self.side.columnconfigure(0, weight=1, uniform="half" if tall else "")
+            self.side.columnconfigure(1, weight=1 if tall else 0, uniform="half" if tall else "")
+            self.side.rowconfigure(0, minsize=BUY_TALL_MESSAGE if tall else 0)
+            for n, (f, head, _lbl, box) in enumerate(self.side_groups):
+                pair = tall and n == 2                   # your list, beside your whisper
+                f.grid(row=1 if pair else n, column=int(pair), columnspan=2 if tall and not n else 1, sticky="new",
+                       padx=(28, 0) if pair else 0, pady=(6 if small or not n else 18, 0))
+                if small:
                     head.pack_forget()
+                else:
+                    head.pack(fill="x", pady=(0, 8), before=box)
             for w in (self.c_whisper, self.lbl_list):
                 w.pack_forget()
-            self.c_whisper.pack(**(dict(anchor="w") if wide else dict(side="left", anchor="n")))
-            self.lbl_list.pack(**(dict(anchor="w", pady=(6, 0)) if wide else dict(side="left", padx=(10, 0))))
+            self.c_whisper.pack(**(dict(side="left", anchor="n") if small else dict(anchor="w")))
+            self.lbl_list.pack(**(dict(side="left", padx=(10, 0)) if small else dict(anchor="w", pady=(6, 0))))
             if built:
+                self.buy_tree.configure(style="BuyTall.Treeview" if tall else "Buy.Treeview")
                 self._show_list()
         self.buy_main.columnconfigure(1, minsize=beside if wide else 0)
+        self.buy_main.rowconfigure(1, minsize=int(height * BUY_TALL_SHARE) if tall else 0)
+        for e in self.word_boxes:                        # on a line of their own there's room for more
+            e.configure(width=15 if wide or width < BUY_TALL_WIDE + 80 else 38 if tall else 28)
         room = beside - 24 if wide else max(width, 400) - 8
-        for lbl, less in ((self.lbl_buyer, 0), (self.lbl_whisper, 0), (self.lbl_list, 0 if wide else 150)):
+        for lbl, less in ((self.lbl_buyer, 0), (self.lbl_whisper, 0), (self.lbl_list, 0 if wide else room // 2 + 14 if tall else 150)):
             lbl.config(wraplength=room - less)
 
     def _grey_soon(self):
@@ -7361,12 +7469,12 @@ class TradeWatch(tk.Toplevel):
                 x, y, w, h = box
                 back = self._row_back(i)
                 lbl, text = self.colours[used], str(tree.set(i, cid))
-                if look == "great":                      # filled
+                if look == "Great":                      # filled
                     wide = min(self.bold_font.measure(text) + 12, w)
                     lbl.config(text=text, foreground=p["fg"], background=mix(back, p["green"], 0.4), padx=5)
                     lbl.place(x=x + w - wide, y=y + 4, width=wide, height=h - 8)
                 else:
-                    lbl.config(text=text, foreground=p["red" if look == "low" else "green"], background=back, padx=3)
+                    lbl.config(text=text, foreground=p[core.DEAL_COLORS.get(look, "green")], background=back, padx=3)
                     lbl.place(x=x, y=y, width=w, height=h)
                 used += 1
         for lbl in self.colours[used:]:
@@ -7946,15 +8054,16 @@ class TradeWatch(tk.Toplevel):
         ranks = top is not None or self.book and (self.book.items.get(w["slug"]) or {}).get("maxRank")
         return price, top if ranks else price            # (no rank named: it may be a maxed one they mean)
 
-    def _offer_marks(self, b, mine):
-        """{key: 'great' or 'low'} for the offers that are really good, or lowballs (core.offer_mark). Only for what you
-        can sell, when it's clear what the price is for."""
+    def _offer_ranks(self, b, mine):
+        """{key: (rank, (offer, the least and the most it's worth), 2 if that's for 2 of them together)}: how
+        good each offer is, on the scale of the Trades page (core.offer_rank). Only for what you can sell, when it's clear
+        what the price is for."""
         out, all_wants = {}, list(b["wants"].values())
         for w in mine:
             each, _shown = self._buy_offer(w)
-            if each is None or not self._have(w)[0]:
+            if each is None or not self._have(w)[0] or w["key"] in out:
                 continue
-            low, high = self._worth_range(w)
+            (low, high), n, group, together = self._worth_range(w), 1, [w], 0
             total = re.match(r"(\d+)p for (\d+)$", w["deal"] or "") if w["offer"] is None else None
             several = re.match(r"(\d+) for", w["deal"] or "") if w["offer"] is None else None
             if total:                                    # '55p for 2': different things, against all of them together
@@ -7962,16 +8071,33 @@ class TradeWatch(tk.Toplevel):
                 ranges = [self._worth_range(x) for x in group]
                 if len(group) != int(total[2]) or any(None in r for r in ranges) or not all(self._have(x)[0] for x in group):
                     continue
-                mark = core.offer_mark(int(total[1]), sum(r[0] for r in ranges), sum(r[1] for r in ranges))
+                each, low, high = int(total[1]), sum(r[0] for r in ranges), sum(r[1] for r in ranges)
             elif several:                                # '6 for 30p'
                 n = int(several[1])
-                mark = core.offer_mark(each, low, high if w["have"] >= n else None, n)
+                high = high if w["have"] >= n else None
             else:
-                names = sum((x["text"], x["offer"]) == (w["text"], each) for x in all_wants)
-                mark = core.offer_mark(each, low, None if core.price_unclear(w["text"], each, names) else high)
-            if mark:
-                out[w["key"]] = mark
+                same = [x for x in all_wants if (x["text"], x["offer"]) == (w["text"], each)]
+                if core.price_unclear(w["text"], each, len(same)):       # it's good if it is for all of them together
+                    highs = [self._worth_range(x)[1] if self._have(x)[0] else None for x in same]
+                    high = None if None in highs or core.price_unclear(w["text"], each, 1) else sum(highs)
+                    if high is not None and core.offer_rank(each, high, high) not in ("", "Bad"):
+                        low, group, together = high, same, len(same)
+            rank = core.offer_rank(each, low, high, n)
+            if rank:
+                rated = rank, (each * n, *(None if x is None else x * n for x in (low, high))), together
+                out.update((x["key"], rated) for x in group)
         return out
+
+    @staticmethod
+    def _line_rank(ranks):
+        """The rank of a line about several things (_offer_ranks): of all of them together, without the bad ones if there are
+        others, because the whisper leaves those out too."""
+        ranks = [r for r in ranks.values() if r[0] != "Bad"] or list(ranks.values())
+        if len({r[0] for r in ranks}) < 2:
+            return ranks[0][0] if ranks else ""
+        each = list({id(r): r[1] for r in ranks}.values())
+        low, high = (None if any(x[n] is None for x in each) else sum(x[n] for x in each) for n in (1, 2))
+        return core.offer_rank(sum(x[0] for x in each), low, high) or min((r[0] for r in ranks), key=core.DEAL_LEVELS.index)
 
     def _rank_meant(self, w):
         """The rank they ask for; 'max' too when they don't say and offer far more than one at R0 costs."""
@@ -8063,51 +8189,51 @@ class TradeWatch(tk.Toplevel):
             if not wants:
                 continue
             mine, rows = [w for w in wants if w["have"]], []
-            marks = self._offer_marks(b, mine)
+            ranks = self._offer_ranks(b, mine)
             for w in mine:
                 worth, shown = self._buy_worth(w)
                 offer, offered = self._buy_offer(w)
                 can, have = self._have(w)
-                w["hit"] = can and (offer >= (worth if worth is not None else threshold) if offer is not None else
-                                    worth is not None and worth >= threshold)
-                mark = marks.get(w["key"], "")
-                w["hit"] = mark == "great" or w["hit"] and mark != "low"     # (a total: not each thing by itself)
+                rank = ranks.get(w["key"], ("",))[0]
+                w["hit"] = rank != "Bad" if rank else can and (       # (not clear how good: at least worth reading)
+                    offer >= (worth if worth is not None else threshold) if offer is not None else
+                    worth is not None and worth >= threshold)
                 w["worth"], w["offers"] = worth, offer
                 tick = "  ✓" if (b["who"], w["key"]) in self.buy_sent else ""
-                rows.append((w["key"], (mark,) if mark else ("hit",) if w["hit"] else (),
+                rows.append((w["key"], (RANK_TAGS[rank],) if rank else ("hit",) if w["hit"] else (),
                              cells(want=core.short_name(w["name"]) + tick, have=have, worth=shown,
-                                   offer=offered + self._offer_says(b, w) + OFFER_MARKS[mark], **self._button_cells(b, w["key"])),
-                             "offer" if offer is not None else "worth"))
-            hit = any(w["hit"] for w in mine)              # the line: great if one is, low if nothing else is offered
-            mark = "great" if "great" in marks.values() else \
-                "low" if marks and not hit and all(w["key"] in marks for w in mine if w["offers"] is not None) else ""
-            tags = (mark,) if mark else ("hit",) if hit else () if mine else ("none",)
+                                   offer=offered + self._offer_says(b, w) + " ★" * (rank == "Great"), **self._button_cells(b, w["key"])),
+                             {"offer": rank} if rank else {"worth": "hit"} if w["hit"] and offer is None else {}))
+            hit = any(w["hit"] for w in mine)
+            rank = self._line_rank(ranks)                  # the line: bad only if there's nothing else in it
+            if rank == "Bad" and (hit or any(w["key"] not in ranks for w in mine if w["offers"] is not None)):
+                rank = ""
+            tags = (RANK_TAGS[rank],) if rank else ("hit",) if hit else () if mine else ("none",)
             sent = any((b["who"], w["key"]) in self.buy_sent for w in mine)
             line = dict(time=b["time"], who=b["who"] + ("  ✓" if sent else ""), want=core.wants_text(wants))
             if len(mine) == 1:
                 says = dict(zip((c[0] for c in BUY_COLS), rows[0][2]))
                 line = {**says, **line, "want": line["want"]}
             elif mine:
-                line.update(self._together(b, mine, mark), **self._button_cells(b, None))
+                line.update(self._together(b, mine, rank), **self._button_cells(b, None))
             else:
                 line.update(have="-", offer=span([w["offer"] for w in wants if w["offer"] is not None]))
-            if tags[:1] and tags[0] != "none":
-                self.buy_good[b["id"]] = {"offer" if mark or any(w["hit"] and w["offers"] is not None for w in mine) else "worth": tags[0]}
-            if self.clock - b["since"] < BUY_NEW_SECS and mark != "great":     # (that has its own background)
+            self.buy_good[b["id"]] = {"offer": rank} if rank else \
+                {"worth": "hit"} if any(w["hit"] and w["offers"] is None for w in mine) else {}
+            if self.clock - b["since"] < BUY_NEW_SECS and rank != "Great":     # (that has its own background)
                 tags += ("new",)
             if len(mine) == 1:
                 rows = []                                  # nothing the line itself doesn't say
             if mine and len(wants) > len(mine):
                 names = self.buy_missing[b["id"]] = [core.short_name(w["name"]) for w in wants if not w["have"]]     # (_draw_grey)
-                rows.append((None, ("none",), cells(want=", ".join(names), have="-"), ""))
-            for k, (_key, look, _cells, where) in enumerate(rows):
-                if look and look[0] != "none":
-                    self.buy_good[f"{b['id']}/{k}"] = {where: look[0]}
+                rows.append((None, ("none",), cells(want=", ".join(names), have="-"), {}))
+            for k, row in enumerate(rows):
+                self.buy_good[f"{b['id']}/{k}"] = row[3]
             lines[b["id"]] = (tags, cells(**line), [r[:3] for r in rows])
             self.buy_rows[b["id"]] = (b, None)
         self._place_buyers(lines)
         self._grey_soon()
-        self.lbl_green.config(text=f"Green = a good price: they offer Worth or more, or it's worth {threshold:g}p or more")
+        self.lbl_green.config(text=f"Green Worth: no price named, {threshold:g}p or more")
         self._show_buyer()
         self._show_list()
         self._save_whispers()
@@ -8122,7 +8248,7 @@ class TradeWatch(tk.Toplevel):
         cant = "Paused: chat is on another tab" if self.paused else "Can't see trade chat" if self.blind >= 3 else ""
         self.lbl.config(text=(f"{cant}  ·  {text}" if n else cant) if cant else text)
 
-    def _together(self, b, mine, mark):
+    def _together(self, b, mine, rank):
         """You have, They offer and Worth of a line about several things: of two in the order of their names ('4, 2'), of
         more from the least to the most."""
         offered = [self._buy_offer(w)[1] + self._offer_says(b, w) for w in mine]
@@ -8131,7 +8257,7 @@ class TradeWatch(tk.Toplevel):
         offer = offered[0] if len(set(offered)) == 1 else ", ".join(x or "–" for x in offered) if two else \
             span([w["offers"] for w in mine if w["offers"] is not None])
         return {"have": ", ".join(str(self._have(w)[1]) for w in mine) if two else f"{len(mine)} things",
-                "offer": offer + OFFER_MARKS[mark],
+                "offer": offer + " ★" * (rank == "Great"),
                 "worth": ", ".join(x or "–" for x in worth) if two and any(worth) else
                 span([w["worth"] for w in mine if w["worth"] is not None])}
 
@@ -8210,7 +8336,7 @@ class TradeWatch(tk.Toplevel):
 
     def _room(self):
         """How many lines the list shows without scrolling."""
-        tall = (self.buy_tree.winfo_height() or 0) // BUY_ROW
+        tall = (self.buy_tree.winfo_height() or 0) // (BUY_ROW_TALL if self.shape == "tall" else BUY_ROW)
         return tall - 1 if tall > 4 else 14              # (less the titles; not on screen yet: what it asks for)
 
     def _longest_gone(self, slots, lines):
@@ -8248,7 +8374,7 @@ class TradeWatch(tk.Toplevel):
 
     def _show_buyer(self):
         b = self.sel_buy
-        self.side_groups[0][1].config(text=f"{b['who']}'S MESSAGE".upper() if b else "HOW IT WORKS")
+        self.side_groups[0][2].config(text=f"{b['who']}'S MESSAGE".upper() if b else "HOW IT WORKS")
         if not b:
             key = self.app._autopost_labels()["next"]
             self.lbl_buyer.config(text="Copy: the whisper for that buyer, with that price. Paste it in the game's chat with Ctrl+V.\n"
@@ -8269,8 +8395,20 @@ class TradeWatch(tk.Toplevel):
             have[0]["slug"] in self.book.have else 0
         if used:
             text += f"\n{have[0]['name']}: you have {'another one' if used == 1 else f'{used} more'} in a build. Not counted here"
+        ranks = self._offer_ranks(b, have)
         for w in have[:3]:
-            if self._offer_says(b, w) == "?":
+            together = w["key"] in ranks and ranks[w["key"]][2]
+            if together:                                     # (one line for all of them)
+                rank, (offer, _low, high), _n = ranks[w["key"]]
+                line = f"\n{rank} offer even if the {offer}p is for all {together} together: {plat(offer - high)} over Worth"
+                text += line if line not in text else ""
+            elif w["key"] in ranks:
+                rank, (offer, low, high), _n = ranks[w["key"]]
+                over = offer - (low if rank == "Bad" else high)
+                text += f"\n{core.short_name(w['name'])}: {rank if rank == 'OK' else rank.lower()} offer, " + (
+                    "right at Worth" if abs(over) < 0.5 else f"{plat(abs(over))} {'over' if over > 0 else 'under'} Worth") + (
+                    f" for {w['deal'].partition(' for ')[0 if 'p for' not in w['deal'] else 2]}" if w["deal"] and not w["offer"] else "")
+            if self._offer_says(b, w) == "?" and not together:
                 text += f"\n{w['name']}: it isn't clear what the {w['offer']}p is for, each one or everything together"
             note = self.book.rank_note(w["slug"], self._rank_meant(w)) if self.book and w["slug"] in self.book.have else ""
             if note:
@@ -8459,11 +8597,12 @@ class TradeWatch(tk.Toplevel):
             old = old or bool(ago)
             high = any(w["key"] in on["high"] and not self._named(w) for w in wants)
             names.append(f"{n} {on['b']['who']}" + (" at Scam price" if high else "") + (f" ({ago})" if ago else ""))
-            if self.wide:                                # room to say what they'll get
+            if self.shape != "small":                    # room to say what they'll get
                 names[-1] += "\n    " + self._whisper_for(on["b"], wants, on["high"]).removeprefix(core.whisper_to(on["b"]["who"])).strip()
         p = PALETTES[current_mode()]
-        self.lbl_list.config(text="\n".join(names) if names and self.wide else f"{key} list:  " + "  ·  ".join(names) if names else
-                             ("Empty. " if self.wide else f"{key} list: empty. ") + "Press + on a line to add that buyer",
+        small = self.shape == "small"
+        self.lbl_list.config(text="\n".join(names) if names and not small else f"{key} list:  " + "  ·  ".join(names) if names else
+                             (f"{key} list: empty. " if small else "Empty. ") + "Press + on a line to add that buyer",
                              foreground=p["orange"] if old else p["fg"] if names else p["muted"])
 
     def _warn_old(self, secs):

@@ -2882,13 +2882,16 @@ def test_a_name_with_no_in_front_isnt_wanted():
         assert wants(text) == ["Sobek riven"], text
 
 
-def test_offer_marks():
-    mark = core.offer_mark
-    assert mark(60, 27.2, 27.2) == "great" and mark(30, 27.2, 27.2) == "" and mark(15, 27.2, 27.2) == "low"
-    assert mark(12, 4, 4) == "" and mark(1, 9, 9) == ""                      # a few plat on something cheap
-    assert mark(230, 200, 200) == "" and mark(260, 200, 200) == "great" and mark(140, 200, 200) == "low"
-    assert mark(5, 3, 3) == "" and mark(5, 3, 3, 6) == "great"               # 6 for 30p, worth 18p
-    assert mark(60, 40, 90) == "" and mark(60, None, None) == ""             # it depends on which one they mean
+def test_offer_ranks():
+    rank = core.offer_rank
+    assert [rank(p, 24, 24) for p in (20, 24, 26, 27, 30)] == ["Bad", "OK", "OK", "Good", "Great"]
+    assert rank(5, 3, 3) == "Good" and rank(5, 3, 3, 6) == "Great"           # 6 for 30p, worth 18p
+    # it depends on which one they mean: ranked against the most, and bad only if it's under the least too
+    assert rank(60, 40, 50) == "Good" and rank(60, 40, 90) == "" and rank(30, 40, 90) == "Bad"
+    assert rank(60, 40, None) == rank(60, None, None) == "" and rank(30, 40, None) == "Bad"
+
+
+def test_price_for_each_or_for_everything():
     for text in ("WTB [A] and [B] offering 60pl for each", "WTB [A][B] 60p each", "WTB [A][B] 60p/ea", "WTB [A] [B] 60 a piece",
                  "WTB [A][B] each 60p", "WTB [A][B] 60plat per"):
         assert core.price_each(text, 60) and not core.price_unclear(text, 60, 2), text
@@ -3437,3 +3440,99 @@ def test_chat_link_names():
     item = lambda name: {"slug": name.lower().replace(" ", "_"), "i18n": {"en": {"name": name}}}
     assert core.chat_link_names([item("Arcane Grace"), item("Ash Prime Set"), item("Ash Prime Systems Blueprint"),
                                  item("Ash Prime Blueprint")]) == {"Arcane Grace", "Ash Prime", "Ash Prime Systems"}
+
+
+# ---------- ranking trades ----------
+
+def test_rate_price_is_ok_at_the_market_price():
+    rate = core.rate_price
+    assert [rate(p, 50) for p in (49, 50, 54, 55, 62, 63, 200)] == ["Bad", "OK", "OK", "Good", "Good", "Great", "Great"]
+    assert rate(52, 52.4) == "OK" and rate(51, 52.4) == "Bad"                  # whole plat: 52 isn't under 52.4
+    assert rate(4, 3) == "OK" and rate(5, 3) == "Good" and rate(8, 3) == "Great"    # cheap things: 1p over is nothing
+    assert [rate(p, 50, buying=True) for p in (51, 50, 46, 45, 40, 25, 0)] == \
+        ["Bad", "OK", "OK", "Good", "Great", "Great", "Great"]
+    assert rate(None, 50) is None and rate(50, None) is None and rate(50, 0) is None
+    assert list(core.DEAL_COLORS) == core.DEAL_LEVELS
+
+
+_item = lambda slug, name, tags, **more: {"slug": slug, "tags": tags, "i18n": {"en": {"name": name}}, **more}
+TRADE_DAY = 20000                                                             # the trades below are on this day
+_ref = "/Lotus/Trade/".__add__
+RANK_CAT = [
+    _item("sol_prime_set", "Sol Prime Set", ["prime", "set", "weapon"], setRoot=True, gameRef=_ref("Sol")),
+    _item("sol_prime_blueprint", "Sol Prime Blueprint", ["prime", "weapon", "blueprint"], gameRef=_ref("SolBp")),
+    _item("sol_prime_barrel", "Sol Prime Barrel", ["prime", "weapon", "component"], gameRef=_ref("SolBarrel")),
+    _item("arcane_test", "Arcane Test", ["arcane_enhancement"], gameRef=_ref("Arcane"), maxRank=5),
+    _item("big_mod", "Big Mod", ["mod"], gameRef=_ref("ModSPSubMod"), maxRank=10),
+    _item("legendary_fusion_core", "Legendary Fusion Core", ["fusion core"], gameRef=""),
+]
+
+
+def _rank_trade(plat, gave=(), got=(), ranks=None, day=TRADE_DAY):
+    gave, got = [(_ref(p) if "/" not in p else p, n) for p, n in gave], [(_ref(p) if "/" not in p else p, n) for p, n in got]
+    t = {"ts": day * core.DAY + 3600, "user": "Someone", "plat_in": max(plat, 0), "plat_out": max(-plat, 0),
+         "gave": gave, "got": got, "gave_ranks": ranks or [None] * len(gave), "got_ranks": [None] * len(got)}
+    if plat:
+        t["got" if plat > 0 else "gave"].append((core.PLAT_PATH, abs(plat)))
+        t["got_ranks" if plat > 0 else "gave_ranks"].append(None)
+    return t
+
+
+@pytest.fixture
+def rater(data_dir):
+    days = lambda p, sales=9: {TRADE_DAY - n: (p, p, sales) for n in range(1, 8)}
+    core.record_price_history("pc", {
+        "sol_prime_set": {**days(50), TRADE_DAY: (500, 500, 9), TRADE_DAY - 40: (5, 5, 9)},
+        "sol_prime_blueprint": days(10, 0), "sol_prime_barrel": days(12),
+        "arcane_test#0": days(4), "arcane_test#5": days(60), "big_mod#10": days(70), "legendary_fusion_core#": days(80)})
+    return core.TradeRater(RANK_CAT, core.PastPrices("pc"), {_ref("Sol"): {_ref("SolBarrel"): 2}})
+
+
+def test_trades_are_ranked_by_the_price_on_their_day(rater):
+    level = lambda *a, **k: (lambda d: (d["level"], d["steady"]))(rater.rate([_rank_trade(*a, **k)]))
+    whole = [("SolBp", 1), ("SolBarrel", 2)]
+    assert level(49, whole) == ("Bad", 50)                                    # the set's price, not its parts'; not
+    assert level(50, whole) == ("OK", 50) and level(63, whole) == ("Great", 50)   # the day of the trade itself
+    assert level(34, [("SolBp", 1), ("SolBarrel", 1)]) == ("Great", 22)       # a set takes 2 barrels
+    assert level(62, whole + [("SolBarrel", 1)]) == ("OK", 62)                # a spare one on top
+    assert level(-30, got=whole) == ("Great", 50) and level(-51, got=whole) == ("Bad", 50)
+    assert level(80, [("ModSPMod", 1)], ranks=[10]) == ("Good", 70)           # warframe.market says ...SPSubMod
+    assert level(80, [("/AF_Special/Legendary Fusion Core", 1)]) == ("OK", 80)
+    assert rater.rate([_rank_trade(10, [("SolBp", 1)])])["thin"]              # no sales that week
+    assert level(28, whole, [("SolBarrel", 2)]) == ("OK", 50)                 # what else you got counts: 28 + 24
+    two = [_rank_trade(30, [("SolBp", 1)]), _rank_trade(33, [("SolBarrel", 2)])]
+    assert rater.rate(two)["level"] == "Great" and rater.rate(two)["steady"] == 50        # a set in two trades
+
+
+def test_arcane_ranks_come_from_what_was_paid(rater):
+    ranks = lambda *a: [x[2] for x in rater.rate([_rank_trade(*a)])["things"]]
+    assert ranks(75, [("Arcane", 1)]) == [5] and ranks(5, [("Arcane", 1)]) == [0]
+    assert ranks(20, [("Arcane", 6)]) == [0] and ranks(110, [("Arcane", 2)]) == [5]
+    assert ranks(72, [("Arcane", 1), ("Arcane", 3)]) == [5, 0]                # two lines: two different ranks
+
+
+def test_trades_that_cant_be_ranked(rater):
+    why = lambda *a, **k: (lambda d: (d["level"], d["why"]))(rater.rate([_rank_trade(*a, **k)]))
+    assert why(90, [("/AF_Special/Riven/Lato/Sati-argi", 1)]) == (None, "riven")
+    assert why(90, [("SolBp", 1), ("Unknown", 1)]) == (None, "other")
+    assert why(90, [("ModSPMod", 1)], ranks=[4]) == (None, "price")
+    assert why(90, [("SolBp", 1)], day=TRADE_DAY + 60) == (None, "price")     # nothing saved near that day
+    assert rater.rate([_rank_trade(0, [("SolBp", 1)])]) is None               # a gift
+
+
+def test_trade_prices_are_fetched_once(data_dir, monkeypatch):
+    now = time.time()
+    today = int(now // core.DAY)
+    iso = lambda n: time.strftime("%Y-%m-%dT00:00:00.000+00:00", time.gmtime((today - n) * core.DAY))
+    rows = [{"datetime": iso(n), "median": p, "moving_avg": p, "volume": 5, "mod_rank": r}
+            for n in (9, 8) for r, p in ((0, 4), (10, 60))]
+    monkeypatch.setattr(core, "get_v1", lambda path, platform: {"payload": {"statistics_closed": {"90days": rows}}})
+    mod, old = RANK_CAT[4], now - 100 * core.DAY
+    past = core.PastPrices("pc")
+    assert past.missing(mod, now, 10) and past.missing(mod, now - 8 * core.DAY, 10)
+    assert not past.missing(mod, old, 10)                                     # warframe.market only has 90 days
+    core.fetch_trade_prices([mod], "pc")
+    past = core.PastPrices("pc")
+    assert past.at(mod, now - 7 * core.DAY, 10) == (60, False) and past.at(mod, now - 7 * core.DAY, 0) == (4, False)
+    assert not past.missing(mod, now - 5 * core.DAY, 10)                      # no sales since, but it was asked
+    assert core.price_history("pc", "big_mod") == []                          # its ranks aren't mixed up
