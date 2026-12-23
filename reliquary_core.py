@@ -59,7 +59,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "2.42.0"
+__version__ = "2.43.0"
 
 # Where the app looks for new releases (shows "Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -999,7 +999,7 @@ def fetch_prices(items, platform, cache, progress=None, stop=None, by="avg", spl
                        if k not in ("max", "max_rank", "variants", "split")}
                 got = summarize_ranked(payload, max_rank=item.get("maxRank")) if split else summarize_stats(payload)
                 cache[item["slug"]] = {**old, "ts_steady": time.time(), **got}
-                if not split:
+                if not split or is_prime_part(item, False):     # (split: Prime Parts > Mine checks its parts that way too)
                     days[item["slug"]] = history_points(payload)
         request = lambda it: get_v1(f"/items/{it['slug']}/statistics", platform)
     else:
@@ -1283,6 +1283,34 @@ def fetch_popularity(slugs, platform, progress=None, stop=None, trades=False):
 
 # ---------- search ----------
 
+def part_row(item, entry, relics, by="steady"):
+    """A prime part as Prime Parts lists it: its saved prices (entry, None if never checked) and the relics that
+    drop it."""
+    e, slug, vaulted, ts = entry or {}, item["slug"], part_vaulted(relics, item), entry_ts(entry, by)
+    return {
+        "name": name_of(item),
+        "slug": slug,
+        "sell": e.get("sell"),
+        "avg3_sell": e.get("avg"),
+        "steady": e.get("steady"),
+        "thin_steady": is_thin(e, "steady"),
+        "n_steady": e.get("n_steady"),
+        "trend": e.get("trend"),
+        "buy": e.get("buy"),
+        "n_sell": e.get("n_sell"),
+        "n_buy": e.get("n_buy"),
+        "thin_sell": is_thin(e, "sell"),
+        "thin_buy": is_thin(e, "buy"),
+        "ducats": item.get("ducats"),
+        "vaulted": vaulted,
+        "outlook": outlook(e, vaulted),
+        "age_min": round((time.time() - ts) / 60) if ts else None,
+        "relics": relics,
+        "farmable": sum(1 for r in relics if r["vaulted"] is False),
+        "url": f"https://warframe.market/items/{slug}",
+    }
+
+
 def scan(threshold, by="sell", platform="pc", include_sets=False, full=False,
          week_margin=10, month_margin=20, reuse_min=30,
          catalogue=None, relic_index=None, progress=None, log=print, stop=None, only_names=None, below=None,
@@ -1336,29 +1364,7 @@ def scan(threshold, by="sell", platform="pc", include_sets=False, full=False,
             if not shown and below is None:
                 continue
             relics = (relic_index or {}).get(norm(name_of(item)), [])
-            vaulted = part_vaulted(relics, item)
-            (rows if shown else low).append({
-                "name": name_of(item),
-                "slug": s,
-                "sell": e.get("sell"),
-                "avg3_sell": e.get("avg"),
-                "steady": e.get("steady"),
-                "thin_steady": is_thin(e, "steady"),
-                "n_steady": e.get("n_steady"),
-                "trend": e.get("trend"),
-                "buy": e.get("buy"),
-                "n_sell": e.get("n_sell"),
-                "n_buy": e.get("n_buy"),
-                "thin_sell": is_thin(e, "sell"),
-                "thin_buy": is_thin(e, "buy"),
-                "ducats": item.get("ducats"),
-                "vaulted": vaulted,
-                "outlook": outlook(e, vaulted),
-                "age_min": round((time.time() - entry_ts(e, by)) / 60) if entry_ts(e, by) else None,
-                "relics": relics,
-                "farmable": sum(1 for r in relics if r["vaulted"] is False),
-                "url": f"https://warframe.market/items/{s}",
-            })
+            (rows if shown else low).append(part_row(item, e, relics, by))
         rows.sort(key=lambda r: r[key] or 0, reverse=True)
         return rows, low
 
@@ -1485,7 +1491,9 @@ def record_relic_update(totals, detail=None, source="Edited list", now=None):
     with _file_lock:
         h = load_history()
         snap = h.get("snapshot")
-        if snap is not None and h.get("trade_pending"):
+        if source == DAT_SOURCE:                          # read from the game at `now`: every trade before that is in it
+            h["trade_pending"] = [p for p in h.get("trade_pending") or [] if p[0] > now]
+        elif snap is not None and h.get("trade_pending"):
             _settle_trades(h, diff_relics(snap["totals"], totals, snap.get("detail"), dmap), snap["ts"], now)
         if snap is None:
             entry = {"ts": now, "source": source, "start": True, "changes": {},
@@ -1544,9 +1552,12 @@ def add_trades_to_inventory(trades, relic_of, now=None):
             return False
         seen = h.get("trades_seen") or snap["ts"]
         pending = h.get("trade_pending") or []
+        exact = snap.get("source") == DAT_SOURCE
+        if exact:                                         # worked out afresh each time: just the trades after it
+            before, pending = pending, []
         added = False
         for t in trades or []:
-            if t["ts"] <= seen or now - t["ts"] > TRADE_CARRY_SECONDS:
+            if t["ts"] <= (snap["ts"] if exact else seen) or now - t["ts"] > TRADE_CARRY_SECONDS:
                 continue
             for side, sign in (("got", 1), ("gave", -1)):
                 for path, cnt in t[side]:
@@ -1554,6 +1565,8 @@ def add_trades_to_inventory(trades, relic_of, now=None):
                     if r and not r[0].startswith("Requiem"):
                         pending.append([t["ts"], r[0], r[1], sign * cnt])
                         added = True
+        if exact:
+            added = pending != before
         newest = max([t["ts"] for t in trades or []] + [seen])
         if added or newest != h.get("trades_seen"):
             h["trade_pending"], h["trades_seen"] = pending, newest
@@ -1614,6 +1627,7 @@ def current_inventory():
     return totals, detail, snap["ts"], f"{snap.get('source') or 'your list'} + {trades} trade{'s' * (trades > 1)}"
 
 
+DAT_SOURCE = "AlecaFrame file"   # a relic list from lastData.dat
 TRADE_CARRY_SECONDS = 86400  # a trade can show up in a later relic update (AlecaFrame updates at loading screens)
 
 
@@ -1702,10 +1716,13 @@ def save_settings(**kw):
     _update_json(SETTINGS_FILE, lambda s: s.update(kw))
 
 
-def http_bytes(url, timeout=30):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+def http_bytes(url, timeout=30, packed=False):
+    """packed: ask for it gzipped (a tenth of the size for AlecaFrame's stats)."""
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*",
+                                               **({"Accept-Encoding": "gzip"} if packed else {})})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+        data = r.read()
+    return gzip.decompress(data) if packed and data[:2] == b"\x1f\x8b" else data
 
 
 def discover_aleca_endpoints(log=print):
@@ -2056,6 +2073,12 @@ def set_parts(catalogue):
 LINK_DROP_BLUEPRINT = ("Neuroptics", "Chassis", "Systems", "Harness", "Wings")
 
 
+def short_name(name):
+    """A part's name without a "Blueprint" that says nothing: 'Vauban Prime Systems'. Main blueprints keep it."""
+    head = name.removesuffix(" Blueprint")
+    return head if head.rpartition(" ")[2] in LINK_DROP_BLUEPRINT else name
+
+
 def game_link(name):
     """warframe.market's name -> what to write in Warframe's chat: '[Vauban Prime Systems]',
     '[Octavia Prime] BP', '[Kronen Prime Blade]'."""
@@ -2239,9 +2262,9 @@ CHAT_FILE = os.path.join(HERE, "reliquary_chat_messages.txt")
 AUTOPOST_FILE = os.path.join(HERE, "reliquary_autopost.ahk")
 AUTOPOST_OWNER_FILE = os.path.join(HERE, "reliquary_autopost_owner.txt")
 AUTOPOST_LAST_FILE = os.path.join(HERE, "reliquary_autopost_last.txt")
-WHISPER_FILE = os.path.join(HERE, "reliquary_whispers.txt")            # there = the send key whispers buyers (Trade Watch)
+WHISPER_FILE = os.path.join(HERE, "reliquary_whispers.txt")            # there = the send key whispers your list (Trade Watch)
 WHISPER_SENT_FILE = os.path.join(HERE, "reliquary_whispers_sent.txt")
-AUTOPOST_VERSION = 9
+AUTOPOST_VERSION = 10
 
 
 def save_chat_messages(msgs):
@@ -2253,6 +2276,9 @@ def save_chat_messages(msgs):
         os.replace(tmp, CHAT_FILE)
 
 
+OFFER_SHARE, OFFER_LEAST = 0.3, 10   # Trade Watch, Buyers: great / lowball = this share and this much plat off Worth
+BUY_OLD_SECS = 180        # Trade Watch, Buyers: a message older than this counts as old
+
 AUTOPOST_AHK = r"""#Requires AutoHotkey v2.0
 #SingleInstance Force
 ; Reliquary auto-post (script version __VERSION__) - types Reliquary's Trade Chat messages into Warframe's chat,
@@ -2260,7 +2286,7 @@ AUTOPOST_AHK = r"""#Requires AutoHotkey v2.0
 ;
 ;   __L_NEXT__   send the next message now (one key press = one message, no wait - in trade chat, press it at
 ;        most once per 2 minutes: the game drops messages sent sooner, and that one gets skipped).
-;        With "whispers buyers" ticked in Reliquary's Trade Watch it sends the next buyer's whisper instead.
+;        With "__L_NEXT__ sends my list" ticked in Reliquary's Trade Watch it whispers the next buyer on that list instead.
 ;   __L_AUTO__   automatic posting on / off: one message every INTERVAL_SEC seconds, when you haven't touched the
 ;        keyboard or mouse for 2 seconds. Stops by itself after MAX_MINUTES. With BACKGROUND on, Warframe
 ;        doesn't have to be in front: for each message it's brought forward, the message is sent, and the
@@ -2290,8 +2316,9 @@ BACKGROUND   := true             ; automatic: true = post even while another win
 
 MSG_FILE := A_ScriptDir "\reliquary_chat_messages.txt"
 LAST_FILE := A_ScriptDir "\reliquary_autopost_last.txt"   ; the last message sent, for Reliquary to show
-WHISPER_FILE := A_ScriptDir "\reliquary_whispers.txt"     ; buyers to whisper, one per line: number, tab, message
+WHISPER_FILE := A_ScriptDir "\reliquary_whispers.txt"     ; your list of buyers: number, when they posted, message (tabs between)
 WHISPER_SENT := A_ScriptDir "\reliquary_whispers_sent.txt" ; the numbers sent, for Reliquary to tick off
+OLD_SEC := __OLD_SEC__                    ; the tips say so when a buyer's message is older than this
 whispered := Map(), busy := false
 idx := 0, lastSig := "", lastSent := 0, lastMsg := "", lastTotal := 0, auto := false, autoUntil := 0
 CoordMode "ToolTip", "Screen"
@@ -2365,27 +2392,39 @@ SendNext() {
     return true
 }
 
-; One key press = one whisper, to the first buyer in the list who hasn't had theirs. Never sent automatically.
+; One key press = one whisper, to the next buyer on your list. Never sent automatically, and never to anyone else.
 SendWhisper() {
     global lastSent, lastMsg, lastTotal
     todo := []
     try {
         for line in StrSplit(FileRead(WHISPER_FILE, "UTF-8"), "`n", "`r") {
-            part := StrSplit(line, "`t", , 2)
-            if (part.Length = 2 && !whispered.Has(part[1]))
+            part := StrSplit(line, "`t", , 3)
+            if (part.Length = 3 && !whispered.Has(part[1]))
                 todo.Push(part)
         }
     }
     if (todo.Length = 0) {
-        Tip("Nobody left to whisper - click a buyer in Reliquary to whisper them anyway.")
+        Tip("Nobody on your list - nothing sent. Click + on a buyer in Reliquary's Trade Watch to add them.`n"
+            . "To send your Trade Chat messages, untick '__L_NEXT__ sends my list' there.")
         return
     }
-    if !SendChat(todo[1][2])
+    if !SendChat(todo[1][3])
         return
     whispered[todo[1][1]] := true
     try FileAppend todo[1][1] "`n", WHISPER_SENT, "UTF-8-RAW"
-    lastSent := A_TickCount, lastMsg := todo[1][2], lastTotal := 0
-    Tip("Sent:  " todo[1][2] "`n" (todo.Length > 1 ? "Next:  " todo[2][2] : "Nobody else yet."))
+    lastSent := A_TickCount, lastMsg := todo[1][3], lastTotal := 0
+    Tip("Sent:  " todo[1][3] OldNote(todo[1][2]) "`n"
+        . (todo.Length > 1 ? "Next of " todo.Length - 1 ":  " todo[2][3] OldNote(todo[2][2]) : "That was the last one on your list."))
+}
+
+; "   (old message: posted 5 min ago)", or nothing for a newer one.
+OldNote(posted) {
+    try secs := DateDiff(A_Now, posted, "Seconds")
+    catch
+        return ""
+    if (secs <= OLD_SEC)
+        return ""
+    return "   (old message: posted " (secs < 3600 ? secs // 60 " min ago)" : "over an hour ago)")
 }
 
 ; Open chat, paste msg, press Enter.
@@ -2431,7 +2470,7 @@ SendChat(msg) {
 ToggleAuto() {
     global auto, autoUntil
     if (!auto && FileExist(WHISPER_FILE)) {
-        Tip("__L_NEXT__ is whispering buyers now. Untick that in Reliquary's Trade Watch to post automatically.")
+        Tip("__L_NEXT__ sends your whisper list now. Untick that in Reliquary's Trade Watch to post automatically.")
         return
     }
     auto := !auto
@@ -2456,7 +2495,7 @@ AutoTick() {
         return
     }
     if FileExist(WHISPER_FILE) {          ; a whisper can leave chat on that player's tab: don't post there
-        ToolTip("Auto-post paused - __L_NEXT__ is whispering buyers   (__L_AUTO__ = stop)", 20, 60, 2)
+        ToolTip("Auto-post paused - __L_NEXT__ sends your whisper list   (__L_AUTO__ = stop)", 20, 60, 2)
         return
     }
     wait := lastSent ? INTERVAL_SEC * 1000 - (A_TickCount - lastSent) : 0
@@ -2519,7 +2558,7 @@ Tip(text) {
     ToolTip(text, 20, 20, 1)
     SetTimer(() => ToolTip(, , , 1), -6000)
 }
-""".replace("__VERSION__", str(AUTOPOST_VERSION))
+""".replace("__VERSION__", str(AUTOPOST_VERSION)).replace("__OLD_SEC__", str(BUY_OLD_SECS))
 
 
 def read_autopost_last():
@@ -2534,7 +2573,8 @@ def read_autopost_last():
 
 
 def save_whispers(lines):
-    """[(number, '/w ...')] for the send key, the next one first; None: the key sends the Trade Chat messages again."""
+    """[(number, '/w ...', when they posted: time.time())] for the send key, the next one first. []: nobody, the key
+    does nothing. None: the key sends the Trade Chat messages again."""
     with _file_lock:
         if lines is None:
             for path in (WHISPER_FILE, WHISPER_SENT_FILE):
@@ -2545,7 +2585,8 @@ def save_whispers(lines):
             return
         tmp = WHISPER_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\r\n") as f:
-            f.writelines(f"{n}\t{' '.join(text.split())}\n" for n, text in lines)
+            f.writelines(f"{n}\t{time.strftime('%Y%m%d%H%M%S', time.localtime(posted))}\t{' '.join(text.split())}\n"
+                         for n, text, posted in lines)
         os.replace(tmp, WHISPER_FILE)
 
 
@@ -2881,6 +2922,119 @@ public static class RqPrep {
 }
 // Trade chat by the shapes of the game's own letters (CHAT_FONT, at the size chat has on a 1920x1080 screen): right to
 // the letter where Windows' reader guesses, and many times faster. Rows seen the last time aren't read again.
+public static class RqTab {
+    // Which chat tab is open: "trade", "other", or "" (can't tell). By the gray text in the box you type in, or, with
+    // something typed there, by the Trade tab's icon (CHAT_TAB): dark on white while it's open, light on dark otherwise.
+    // CHAT_BOX is a picture of SEND MESSAGE TO TRADING, 11 rows high, column by column; compared letter by letter, so the
+    // mouse can lie over a few.
+    const int Tall = 11, First = 13;                     // letters before TRADING
+    const int IconW = 22, IconH = 19;
+    static int[] icon; static int[][] spots; static int[] iconAt;
+    static int[] pic; static int wide; static int[][] letters, probes; static int[] at;
+    static RqTab() {
+        var d = Convert.FromBase64String("__CHAT_BOX__");
+        wide = d.Length * 2 / Tall; pic = new int[wide * Tall];
+        for (int i = 0; i < pic.Length; i++) pic[i] = i % 2 == 0 ? d[i / 2] >> 4 : d[i / 2] & 15;
+        var found = new System.Collections.Generic.List<int[]>(); var pairs = new System.Collections.Generic.List<int[]>();
+        int from = -1;
+        for (int x = 0; x <= wide; x++) {
+            bool ink = false;
+            for (int y = 0; y < Tall && x < wide; y++) ink |= pic[x * Tall + y] > 4;
+            if (ink && from < 0) from = x;
+            if (!ink && from >= 0) { found.Add(new[] { from, x }); from = -1; }
+        }
+        letters = found.ToArray();
+        for (int n = 0; n < First; n++) {                 // a bright spot of each letter and a dark one next to it
+            bool done = false;
+            for (int x = letters[n][0]; x < letters[n][1] && !done; x++) for (int y = 2; y < Tall - 1 && !done; y++)
+                foreach (int to in new[] { 3, -3 })
+                    if (!done && x + to >= 0 && pic[x * Tall + y] >= 14 && pic[(x + to) * Tall + y] == 0) {
+                        pairs.Add(new[] { x, y, x + to }); done = true;
+                    }
+        }
+        probes = pairs.ToArray();
+        d = Convert.FromBase64String("__CHAT_TAB__"); icon = new int[IconW * IconH];
+        for (int i = 0; i < icon.Length; i++) icon[i] = i % 2 == 0 ? d[i / 2] >> 4 : d[i / 2] & 15;
+        pairs.Clear();
+        for (int x = 0; x + 4 < IconW; x += 2) for (int y = 1; y < IconH; y += 3)
+            if (Math.Abs(icon[x * IconH + y] - icon[(x + 4) * IconH + y]) >= 12) pairs.Add(new[] { x, y, icon[x * IconH + y] > icon[(x + 4) * IconH + y] ? 1 : -1 });
+        spots = pairs.ToArray();
+    }
+    // The Trade tab's icon there?
+    static string Icon(byte[] v, int W, int x0, int y0) {
+        int up = 0, down = 0, wrong = spots.Length / 4;
+        foreach (var p in spots) {
+            int c = (v[(y0 + p[1]) * W + x0 + p[0]] - v[(y0 + p[1]) * W + x0 + p[0] + 4]) * p[2];
+            if (c < 25) up++;
+            if (c > -25) down++;
+            if (up > wrong && down > wrong) return "";
+        }
+        double p1 = 0, q = 0, pp = 0, qq = 0, pq = 0; int n = icon.Length;
+        for (int x = 0; x < IconW; x++) for (int y = 0; y < IconH; y++) {
+            double g = icon[x * IconH + y], h = v[(y0 + y) * W + x0 + x];
+            p1 += g; q += h; pp += g * g; qq += h * h; pq += g * h;
+        }
+        double there = qq - q * q / n, same = (pq - p1 * q / n) / Math.Sqrt((pp - p1 * p1 / n) * Math.Max(there, 1));
+        return there < n * 100 ? "" : same > 0.85 ? "trade" : same < -0.8 ? "other" : "";
+    }
+    // Does that letter of the picture stand there, on whatever is behind it?
+    static bool Fits(byte[] v, int W, int x0, int y0, int[] letter) {
+        int a = Math.Max(0, letter[0] - 1), b = Math.Min(wide, letter[1] + 1), n = (b - a) * Tall;
+        double p = 0, q = 0, pp = 0, qq = 0, pq = 0;
+        for (int x = a; x < b; x++) for (int y = 0; y < Tall; y++) {
+            double g = pic[x * Tall + y], h = v[(y0 + y) * W + x0 + x];
+            p += g; q += h; pp += g * g; qq += h * h; pq += g * h;
+        }
+        double across = pp - p * p / n, there = qq - q * q / n;
+        return there > n * 100 && pq - p * q / n > 0.8 * Math.Sqrt(across * there);
+    }
+    static string Tab(byte[] v, int W, int x0, int y0) {
+        int off = 0;
+        foreach (var p in probes)
+            if (v[(y0 + p[1]) * W + x0 + p[0]] - v[(y0 + p[1]) * W + x0 + p[2]] < 25 && ++off > probes.Length / 3) return "";
+        int same = 0, trade = 0, ink = 0;
+        for (int n = 0; n < First; n++) if (Fits(v, W, x0, y0, letters[n])) same++;
+        if (same < 9) return "";
+        for (int n = First; n < letters.Length; n++) {
+            if (Fits(v, W, x0, y0, letters[n])) trade++;
+            int lo = 255, hi = 0;
+            for (int x = letters[n][0]; x < letters[n][1]; x++) for (int y = 0; y < Tall; y++) {
+                int c = v[(y0 + y) * W + x0 + x]; lo = Math.Min(lo, c); hi = Math.Max(hi, c);
+            }
+            if (hi - lo > 40) ink++;
+        }
+        return trade >= 4 ? "trade" : trade <= 2 && ink >= 3 ? "other" : "";
+    }
+    public static string Look(Bitmap shot) {
+        int W = shot.Width, H = shot.Height;
+        if (W < wide || H < Tall) return "";
+        var d = shot.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        int S = d.Stride; var px = new byte[S * H];
+        Marshal.Copy(d.Scan0, px, 0, px.Length);
+        shot.UnlockBits(d);
+        var v = new byte[W * H];
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            int i = y * S + x * 4; v[y * W + x] = Math.Max(px[i], Math.Max(px[i + 1], px[i + 2]));
+        }
+        if (at != null && at[0] + wide <= W && at[1] + Tall <= H) {       // where it was the last time
+            string tab = Tab(v, W, at[0], at[1]);
+            if (tab != "") return tab;
+        }
+        for (int y = H - Tall; y >= 0; y--) for (int x = 0; x + wide <= W; x++) {
+            string tab = Tab(v, W, x, y);
+            if (tab != "") { at = new[] { x, y }; return tab; }
+        }
+        if (iconAt != null && iconAt[0] + IconW <= W && iconAt[1] + IconH <= H) {
+            string tab = Icon(v, W, iconAt[0], iconAt[1]);
+            if (tab != "") return tab;
+        }
+        for (int y = 0; y + IconH <= Math.Min(H, Math.Max(180, H / 3)); y++) for (int x = 0; x + IconW <= W; x++) {
+            string tab = Icon(v, W, x, y);
+            if (tab != "") { iconAt = new[] { x, y }; return tab; }
+        }
+        return "";
+    }
+}
 public static class RqRead {
     public const int Tall = 20, Low = 16, Ph = 4;        // rows of pixels per text row, those with letters; pen positions per pixel
     class Glyph { public char Ch; public byte[] T; public int[] N; public int From, Wide, Step; }
@@ -2945,9 +3099,9 @@ public static class RqRead {
         return o;
     }
     const int Bad = 6, One = 255 * 255;                        // a pixel that's all wrong
-    // The letters that fit best, left to right: text, where each starts (quarter px), and the misfit (in wrong pixels).
+    // The letters that fit best, left to right: text, where each starts (quarter px), and its misfit (in 1/100 wrong pixels).
     // \u0001 stands for a picture, \u0002 for what isn't a letter it knows.
-    static string Read(byte[] o, int W, out int[] pens, out double cost) {
+    static string Read(byte[] o, int W, out int[] pens, out int[] off) {
         int N = W * Ph + 1, end = 0;
         for (int x = 0; x < W; x++) for (int y = 0; y < Tall; y++) if (o[x * Tall + y] > 120) end = x + 2;
         end = Math.Min(W, end);
@@ -2994,10 +3148,9 @@ public static class RqRead {
         }
         int at = last; for (int p = last; p < last + 60 && p < best.Length; p++) if (best[p] < best[at]) at = p;
         for (int p = Math.Max(0, last - 3 * Ph); p < last; p++) if (best[p] < best[at] - One) at = p;
-        cost = best[at] / (double)One;
-        var s = new System.Text.StringBuilder(); var pen = new System.Collections.Generic.List<int>();
-        while (at > 0 && by[at] != 0) { s.Insert(0, by[at]); pen.Insert(0, from[at]); at = from[at]; }
-        pens = pen.ToArray();
+        var s = new System.Text.StringBuilder(); var pen = new System.Collections.Generic.List<int>(); var bad = new System.Collections.Generic.List<int>();
+        while (at > 0 && by[at] != 0) { s.Insert(0, by[at]); pen.Insert(0, from[at]); bad.Insert(0, (int)((best[at] - best[from[at]]) * 100L / One)); at = from[at]; }
+        pens = pen.ToArray(); off = bad.ToArray();
         return s.ToString();
     }
     // Where the rows are: the bottoms of the brackets (a line 15 or 16 px tall with ticks at both ends), then every 20 px.
@@ -3025,7 +3178,7 @@ public static class RqRead {
         for (int y = first - 20; y <= end + 20; y += 20) if (y - 15 >= -2 && y <= H + 2) rows.Add(y);
         return rows.ToArray();
     }
-    class Row { public int Y; public byte[] Ink; public string Text; }
+    class Row { public int Y; public byte[] Ink; public string Text, More; }
     static Row[] last = new Row[0];
     // Nothing a letter could hide in differs between two rows?
     static bool Same(byte[] a, byte[] b) {
@@ -3035,7 +3188,9 @@ public static class RqRead {
         return true;
     }
     // Chat in that picture as JSON: [[y, "text", where its last letter ends], ...] top to bottom, y the middle of the row.
-    public static string Look(Bitmap shot) {
+    // more: a row that wasn't there the last time also gets every letter it was read as, where each starts, each one's
+    // misfit, and its ink (for ChatLearner).
+    public static string Look(Bitmap shot, bool more) {
         int W = shot.Width, H = shot.Height;
         var d = shot.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         int S = d.Stride; var px = new byte[S * H];
@@ -3045,16 +3200,39 @@ public static class RqRead {
         System.Threading.Tasks.Parallel.For(0, ys.Length, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 4 }, n => {
             var row = new Row { Y = ys[n], Ink = Ink(px, S, W, H, ys[n]) };
             foreach (var old in before) if (Same(old.Ink, row.Ink)) { row.Text = old.Text; break; }
-            if (row.Text == null) row.Text = Said(px, S, W, H, row);
+            if (row.Text == null) row.Text = Said(px, S, W, H, row, more);
             now[n] = row;
         });
         last = now;
         var s = new System.Text.StringBuilder("[");
-        foreach (var row in now) { if (s.Length > 1) s.Append(','); s.Append('[').Append(row.Y - 8).Append(',').Append(row.Text).Append(']'); }
+        foreach (var row in now) { if (s.Length > 1) s.Append(','); s.Append('[').Append(row.Y - 8).Append(',').Append(row.Text).Append(row.More).Append(']'); }
         return s.Append(']').ToString();
     }
-    static string Said(byte[] px, int S, int W, int H, Row row) {
-        int[] pens; double cost; string text = Read(row.Ink, W, out pens, out cost);
+    // Another font (packed like CHAT_FONT): the letters ChatLearner has learned.
+    public static void Font(string packed) { Load(packed); last = new Row[0]; }
+    // What it makes of pieces of ink (base64, ';' between), as JSON: [["text", misfit], ...]
+    public static string Check(string inks) {
+        var s = new System.Text.StringBuilder("[");
+        foreach (var one in inks.Split(';')) {
+            var o = Convert.FromBase64String(one); int[] pens, off; string text = Read(o, o.Length / Tall, out pens, out off);
+            int sum = 0; foreach (int k in off) sum += k;
+            if (s.Length > 1) s.Append(',');
+            s.Append('['); Quote(s, text); s.Append(',').Append(sum).Append(']');
+        }
+        return s.Append(']').ToString();
+    }
+    static void Quote(System.Text.StringBuilder s, string text) {
+        s.Append('"');
+        foreach (char c in text) if (c == '"' || c == '\\') s.Append('\\').Append(c); else if (c < ' ' || c > '~') s.Append("\\u").Append(((int)c).ToString("x4")); else s.Append(c);
+        s.Append('"');
+    }
+    static string Said(byte[] px, int S, int W, int H, Row row, bool more) {
+        int[] pens, off; string text = Read(row.Ink, W, out pens, out off);
+        if (more) {
+            var m = new System.Text.StringBuilder(","); Quote(m, text);
+            m.Append(",[").Append(string.Join(",", pens)).Append("],[").Append(string.Join(",", off)).Append("],\"").Append(Convert.ToBase64String(row.Ink)).Append('"');
+            row.More = m.ToString();
+        }
         // a dot or two far behind the last word is the game showing through
         text = System.Text.RegularExpressions.Regex.Replace(text, "(?:\\s{4,}\\S{1,2}|\\s+['\"`~_,.|=+*\\-\u0001])*\\s*$", "");
         var s = new System.Text.StringBuilder("\"");
@@ -3091,11 +3269,24 @@ while ($true) {
     $cmd = [Console]::In.ReadLine()
     if ($cmd -eq $null -or $cmd -eq 'quit') { break }
     try {
+        if ($cmd.StartsWith('font ')) {
+            [RqRead]::Font($cmd.Substring(5)); [Console]::Out.WriteLine('{"ok":true}'); [Console]::Out.Flush()
+            continue
+        }
+        if ($cmd.StartsWith('check ')) {
+            [Console]::Out.WriteLine('{"said":' + [RqRead]::Check($cmd.Substring(6)) + '}'); [Console]::Out.Flush()
+            continue
+        }
         $parts = $cmd.Split(' ')
         $x, $y, $w, $h = $parts[0..3] | ForEach-Object { [int]$_ }
         $shot = New-Object System.Drawing.Bitmap $w, $h
         $g = [System.Drawing.Graphics]::FromImage($shot)
         $g.CopyFromScreen($x, $y, 0, 0, $shot.Size)
+        if ($parts[4] -eq 'b') {
+            $said = [RqTab]::Look($shot); $g.Dispose(); $shot.Dispose()
+            [Console]::Out.WriteLine('{"tab":"' + $said + '"}'); [Console]::Out.Flush()
+            continue
+        }
         if ($parts.Count -gt 5) {
             foreach ($box in $parts[5].Split(';')) {
                 $a = [int[]]$box.Split(',')
@@ -3103,8 +3294,8 @@ while ($true) {
             }
         }
         $g.Dispose()
-        if ($parts[4] -eq 't') {
-            $said = [RqRead]::Look($shot); $shot.Dispose()
+        if ('tl'.Contains($parts[4])) {
+            $said = [RqRead]::Look($shot, $parts[4] -eq 'l'); $shot.Dispose()
             [Console]::Out.WriteLine('{"chat":' + $said + '}'); [Console]::Out.Flush()
             continue
         }
@@ -3155,6 +3346,29 @@ while ($true) {
 # Picked on a 22-relic inventory grid (2026-12-15): '1p,1i,1g,3p' got 15 right and 7 wrong (N26 read as N2...);
 # these two got 21 right, none wrong. Gray all but drops blue, and the names are light blue on navy.
 OCR_PASSES = "4x3x,4x3m"
+# The gray text in the box you type in while trade chat is open, at 1920x1080 (RqTab): 11 rows, column by column, half a
+# byte a pixel. From two screenshots, 2026-12-22. CHAT_TAB: the Trade tab's icon while it's open, 19 rows.
+CHAT_TAB = (
+    "7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6oiIiIiIru7u7kARERERBO7u7uUbzMzMs07u7u513u7u2SKu7u7u7u7u7SAF7u7uzO7u7u"
+    "kBvu7u5T3u7u7Tbu7u6xCu7u7uzO7u7EAC3u7u7u7u7sojne7u7Vfu7u7TO8zMzKFe7u7uMBEREREE7u7u6oiIiIiIru7u7u7u7u7u7u7u7u7u"
+    "7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u4="
+)
+CHAT_BOX = (
+    "A81wBcUA/a9wPPWPAF0ACurQAOMAP58ACpAE8vogP1PcBfwAfv8gABAAAQAAAAAAAAeqqqqqqq/Mz8zM+sAD8QAurAA/EALqwAPxAC6sAD8QAu"
+    "igABAALAAAAAAABFVVVUVVr///7u/xz7UAAAAAf/UAAAAALfoAAAAACP9AAAAAA++QWIh4iO/a//////8AAAAAAAAAAAAAAJ3d7d3d2vmZmZmf"
+    "rAAAAAP6wAAAAD+PAAAAB/L4AAAC+gf+mZv+AAOu7scAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAr//////6/7d3d3cY//gAAA"
+    "AAXP+jAAAAAY/8UAAAAAb/AAABj/1QAFz/swAY//gQAAr/2ZmZmJ7u7u7u4AAAAAAAAAAAAAAK//////+uiI+IiPrAA/EAP6wAPxAD+sAD8QA/"
+    "rAA/EAP2cAAAACkAAAAAAAAIlAA4IA799QT/R/EHwADNrQAOIAT54ADIAE9PgAXyC9CPwAr/9QAVAANRAAAAAAAAAFYQAlAAz/8wX/FfQJwAHc"
+    "rQAOIAX64ADHAD9fUAbgCeCvwAz/9wBXAAaEAAAAAAAEAAAAA5/wAAKO/7QAff/OoAj/xgDKAJ/8YAygAAff/OoAAAAX7/xQAAAAKP8AAAAAAE"
+    "AARmZRAAPv///5AOwgAAj3fxAAAAn60AAAAE+uAAnABPbzAKwAfgz5CvmPkAnAru7AAAAAAAAAAAAAAAB6qqqqqqr8zPzMz6wAPxAD+sAD8QA/"
+    "rAA/EAP6wAPxAD+bAAEAA8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAJoAAAAACsAAAAAArAAAAAAK53d3d3ev///+7/rAAAAAAKwAAAAACsAAAAAA"
+    "RQAAAAAAAAMzIAAAv///9QDOUAAq9V8gAAAK2eAAAABPrQAAAAP28AAAAI4OsAAAX4A+/d3/oAAGmqgwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "mwAAAAAKwAAAAACsAAAAAAroiIiIiK/u7t3e6sAAAAAArAAAAAAKwAAAAAA0AAAAAAAAAAAAAIzMzMzMyvqq76qqrAAKwAAKwACsAACeAAvQAA"
+    "X2BN9gAAr/94//0AAhABM4AAAAAAAwAAAAGO8AAAbP/GAFv/36AH/9cQygCf+1AMoAAo7/vqAAAAOf/6MAAAAEr/AAAAAABQAAAAAAB7u7u7vM"
+    "r7u7u7v6wAAAAD+sAAAAA/jwAAAAby9wAAAfsI/Id5/xAFz//pAAAAAAAAAAAAAAAAaIiIiIiK7u7u7u4AAAAAAAAAAAAAADRERERESv//////"
+    "LfpBAAAACP9AAAAAA++QAAAAAJ/jAAAAAE/4BGZmZm78r//////wAAAAAAAAAlVUAAAt////gA7TAACPZvEAAACvnQAAAAT50ACbAD9fIArABu"
+    "DPgK6I+QCsCv/9AA=="
+)
 # How each letter looks in the game's chat at 1920x1080 (rows 20 px apart), for RqRead: measured on 12 screenshots with
 # a typed-out copy (2026-12-22), 4 positions per pixel across. Letters nobody typed there are Roboto's, which is close.
 # With it 99.8% of 18,000 letters came out right, against 97% with Windows' reader.
@@ -3307,9 +3521,12 @@ def _helper_parts():
     import base64
     head, rest = OCR_PS1.split("@'\n", 1)
     source, tail = rest.split("\n'@\n", 1)
-    source = source.replace("__CHAT_FONT__", CHAT_FONT)
+    source = source.replace("__CHAT_FONT__", CHAT_FONT).replace("__CHAT_BOX__", CHAT_BOX).replace("__CHAT_TAB__", CHAT_TAB)
     script = head + "([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine())))\n" + tail
     return base64.b64encode(script.encode("utf-16-le")).decode(), base64.b64encode(source.encode()).decode()
+
+
+TAB_AROUND = 60       # how far above and under the picked area the tabs and the box you type in are looked for (pixels)
 
 
 class ScreenReader:
@@ -3321,6 +3538,7 @@ class ScreenReader:
         self.closed = False
         self.lock = threading.Lock()
         self.skip = []                          # [(x, y, w, h)] on screen that's painted over before it's read
+        self.learner = None                     # a ChatLearner: gets the new rows of chat, and gives the letters it learned
 
     def _start(self):
         import subprocess
@@ -3348,6 +3566,10 @@ class ScreenReader:
             self._end(proc)                     # (not close(): the next look may try again)
             self.proc = None
             raise OcrError(first.get("error") or "Windows text recognition didn't start")
+        if self.learner and self.learner.font:
+            said = self._say(proc, f"font {self.learner.font}")
+            if said.get("error"):               # (it goes on with the built-in letters)
+                logger.warning("chat letters: the learned ones don't load: %s", said["error"])
 
     @staticmethod
     def _end(proc):
@@ -3376,9 +3598,43 @@ class ScreenReader:
     def read_chat(self, x, y, w, h):
         """Trade chat by the shapes of the game's letters (RqRead): [(middle of the row, text, where it ends)], top to
         bottom. Nothing where chat has another size. In the text the character 1 is a picture, 2 the platinum one."""
-        return [(y + mid, text, x + end) for mid, text, end in self._ask(x, y, w, h, "t").get("chat") or []]
+        rows = self._ask(x, y, w, h, "l" if self.learner else "t").get("chat") or []
+        if self.learner:
+            try:
+                self.learner.saw(rows)
+            except Exception:  # noqa: BLE001 - reading goes on without
+                logger.exception("chat letters: couldn't look at the new rows")
+        return [(y + r[0], r[1], x + r[2]) for r in rows]
+
+    def use_font(self, packed):
+        """Read chat with these letters from now on (packed like CHAT_FONT)."""
+        self._tell(f"font {packed}")
+
+    def check(self, inks):
+        """What RqRead makes of pieces of ink (base64 of its bytes): [(text, misfit)]."""
+        return [tuple(x) for x in self._tell("check " + ";".join(inks))["said"]]
+
+    def _say(self, proc, line):
+        try:
+            proc.stdin.write(line + "\n")
+            proc.stdin.flush()
+        except (OSError, ValueError) as e:
+            self.proc = None
+            raise OcrError(f"Windows text recognition stopped: {e}") from None
+        return self._reply(proc)
+
+    def read_tab(self, x, y, w, h):
+        """Which chat tab is open: "trade", "other", or "" when it can't tell (chat is closed or has another size). By the
+        box you type in, or, with something typed there, by the Trade tab's icon. The area needn't have either in it:
+        it looks a bit further up and down."""
+        return self._ask(x, y - TAB_AROUND, w, h + 2 * TAB_AROUND, "b").get("tab") or ""
 
     def _ask(self, x, y, w, h, passes):
+        x, y, w, h = int(x), int(y), max(1, int(w)), max(1, int(h))
+        skip = ";".join(f"{a - x},{b - y},{c},{d}" for a, b, c, d in self.skip if overlap((a, b, c, d), (x, y, w, h)))
+        return self._tell(f"{x} {y} {w} {h} {passes} {skip}".rstrip())
+
+    def _tell(self, line):
         with self.lock:
             if self.closed:
                 raise OcrError("stopped")
@@ -3387,15 +3643,7 @@ class ScreenReader:
             proc = self.proc                    # close() may clear self.proc while this waits for the reply
             if proc is None:
                 raise OcrError("stopped")
-            x, y, w, h = int(x), int(y), max(1, int(w)), max(1, int(h))
-            skip = ";".join(f"{a - x},{b - y},{c},{d}" for a, b, c, d in self.skip if overlap((a, b, c, d), (x, y, w, h)))
-            try:
-                proc.stdin.write(f"{x} {y} {w} {h} {passes} {skip}".rstrip() + "\n")
-                proc.stdin.flush()
-            except (OSError, ValueError) as e:
-                self.proc = None
-                raise OcrError(f"Windows text recognition stopped: {e}") from None
-            reply = self._reply(proc)
+            reply = self._say(proc, line)
         if reply.get("error"):
             raise OcrError(reply["error"])
         return reply
@@ -3726,21 +3974,61 @@ def _close_read(reader, f, known, strict=False):
     return got[0] if got else None
 
 
+TAB_KEEP = 30         # seconds another tab counts as open while nothing says which one is
+_TAB_RE = re.compile(r".{0,4}SEND\s?MESSAGE\s?TO\s+(\S.*)")
+
+
+def _other_tab(reader, area):
+    """
+    Is chat on another tab than Trade? The box you type in says "SEND MESSAGE TO TRADING", or else the Trade tab's icon
+    tells. When neither does (you're typing and the tabs are out of view), the last tab seen counts, another tab only
+    for TAB_KEEP seconds; never seen one: it reads whatever is there.
+    Kept in reader.tab for the window.
+    """
+    seen = reader.read_tab(*area) if hasattr(reader, "read_tab") else ""
+    if seen:
+        reader.box_seen = True
+    elif not getattr(reader, "box_seen", False):
+        return False                                      # chat of another size: _other_tab_in
+    return _tab_is(reader, seen)
+
+
+def _other_tab_in(reader, lines):
+    """_other_tab from what Windows' reader made out, for chat of another size than RqTab knows."""
+    if getattr(reader, "box_seen", False):
+        return False
+    said = [m[1] for m in (_TAB_RE.match(x if isinstance(x, str) else x.get("text", "")) for x in lines) if m]
+    trade = any(_close(re.sub(r"[^A-Z]", "", t.upper()), ["TRADING"], 0.7) for t in said)
+    return _tab_is(reader, "trade" if trade else "other" if said else "")
+
+
+def _tab_is(reader, seen):
+    if seen:
+        reader.tab, reader.tab_at = seen, time.monotonic()
+    elif getattr(reader, "tab", "") == "other" and time.monotonic() - reader.tab_at > TAB_KEEP:
+        reader.tab = ""
+    return getattr(reader, "tab", "") == "other"
+
+
 def read_trade(reader, area, known, memory, limit=6, chat=False):
     """
     One look at the trade: (lines read, [{"relic", "tier", "ref", "box", "name_box"}]).
     A slot whose code wasn't made out ('Neo … Relic') gets what was read there before (memory: a list this
     keeps between calls - so a card doesn't flicker when one read misses), or else a closer, stretched read of
     just that name. relic stays None if neither works.
-    chat=True: a chat window - no cap, nothing filled in from where it was before (chat scrolls: that spot is
+    chat=True: a chat window - nothing read on another tab than Trade (_other_tab), no cap, nothing filled in from where it was before (chat scrolls: that spot is
     another message now), and names not made out are dropped. Close reads still happen (they see the screen as it
     is now); what they made of a name is kept by its text and place, so a still grid isn't read again and again.
     The enlargement follows the size of the names (reader.text_h, measured each look).
     """
+    if chat and _other_tab(reader, area):
+        return [], []
     h = getattr(reader, "text_h", None)
     lines = reader.read(*area, passes=_scaled(OCR_PASSES, TEXT_H / h) if h else OCR_PASSES)
     reader.text_h = _text_height(lines) or h
     if chat:
+        if _other_tab_in(reader, lines):
+            return [], []
         return lines, _read_chat(reader, lines, known, memory)
     found = trade_relics_on_screen(lines, known, limit)
     seen, close_left, known_set = set(), CLOSE_PER_LOOK, set(known)
@@ -3853,7 +4141,7 @@ _LINK = r"\[[^\[\]]*\]"
 _SHARED_RE = re.compile(rf"\]?(?:\s*(?:[/&,+|\\]|and\b)?\s*(?:{_LINK}|[/|\\]\s*\w+))+", re.I)
 _RANK = r"r(?:ank)?\s?(\d{1,2}|[Oo])(?:\s?/\s?\d+)?(?![\w])|(max(?:ed)?(?:\s+rank)?|full(?:y)?\s+ranked)\b|(singles?|unranked)\b"
 _RANK_BEFORE_RE = re.compile(rf"(?:{_RANK})\s*\[?$", re.I)
-_RANK_AFTER_RE = re.compile(rf"[\s\]]*(?:{_RANK})", re.I)
+_RANK_AFTER_RE = re.compile(rf"[\s\](]*(?:{_RANK}|((?:10\s?/\s?10|8\s?/\s?8|5\s?/\s?5|3\s?/\s?3)(?![\d/])))\)?", re.I)     # '(10/10)'
 _PRICE_RE = re.compile(r"(?:\b(?:for|at|max|only|each|offer(?:ing)?|paying|full|set|blueprint|bp|unrolled|trash|mods?|"
                        r"r[i1l]v(?:en)?s?|x\s?\d+|\d+x)(?=[\W\d])|[\s=:~\-(@\]])*"
                        r"(\d\s\d\d(?!\d)|\d[\dOo]{0,4})\s?(p(?:l(?:at)?s?|latinum)?\b)?(?:each\b|ea\b)?(?![\dA-Za-z/:]|,\d{3})", re.I)
@@ -4059,8 +4347,9 @@ _COVERED_ROW = re.compile(r"[^\[]*\w\s*[\x01\x03]+\s*:\s|.{0,24}?\[\d?\d:\d|[^\[
 _SYSTEM_ROW = re.compile(r"\W*(?:No online player|You are now|You have been|.{2,40} (?:is now|has) (?:online|offline|joined|left))", re.I)
 
 
-def messages_in_chat(rows):
-    """Every message on screen from ScreenReader.read_chat's rows: [(time, who, text)], top to bottom."""
+def messages_in_chat(rows, best=None):
+    """Every message on screen from ScreenReader.read_chat's rows: [(time, who, text)], top to bottom.
+    best: a dict kept between looks, so a message something lies over now is given as it was read before."""
     out, last = [], None                                  # last: where the row above ended, when more can follow
     right = max((end for _, text, end in rows if re.search(r"\w{3}", text)), default=0)
     for mid, text, end in rows:
@@ -4082,7 +4371,23 @@ def messages_in_chat(rows):
                 last = None
         else:
             last = None
-    return [(when, who, _chat_text(_join_rows(texts))) for when, who, texts in out]
+    out = [(when, who, _join_rows(texts)) for when, who, texts in out]
+    return [(when, who, _chat_text(text if best is None else _best_reading(best, when, who, text))) for when, who, text in out]
+
+
+def _best_reading(best, when, who, text):
+    """The most complete way that message was ever read. Trade chat takes one message in 2 minutes, so the same name and
+    time is the same message; one that isn't like it at all is taken as it is."""
+    import difflib
+    whole = lambda t: len(re.findall(r"[^\W_]", t)) - 4 * len(re.findall(r"(?<=[^\W_])[\x01\x03]|[\x01\x03](?=[^\W_])", t))
+    old = best.pop((when, who), None)                     # (back in as the newest)
+    if old and old != text and whole(old) >= whole(text) and (
+            _chat_text(old).startswith(_chat_text(text)) or difflib.SequenceMatcher(None, old, text, autojunk=False).ratio() > 0.6):
+        text = old
+    best[(when, who)] = text
+    while len(best) > 200:
+        del best[next(iter(best))]
+    return text
 
 
 def _chat_text(text):
@@ -4364,6 +4669,39 @@ def deal_each(deal):
     return None if not m else int(m[2]) / int(m[1]) if m[1] else int(m[3]) / int(m[4])
 
 
+def offer_mark(offer, low, high, n=1):
+    """'great' for an offer well above Worth, 'low' for a lowball, else ''. low, high: the least and the most one can be
+    worth (the same if that's certain, None: not known). n: how many the trade is for, so 6 relics at 3p over count as 18p."""
+    if high is not None and offer >= high * (1 + OFFER_SHARE) and (offer - high) * n >= OFFER_LEAST:
+        return "great"
+    if low is not None and offer <= low * (1 - OFFER_SHARE) and (low - offer) * n >= OFFER_LEAST:
+        return "low"
+    return ""
+
+
+def price_each(text, offer):
+    """Does the message say the price is for each thing? '20p each', '100pl for each', '5p/ea'."""
+    return bool(re.search(rf"(?<!\d){offer}\s?(?:p\w*)?\s?(?:/\s?)?(?:for\s+)?(?:each|ea|per|a\s?piece)(?![a-z])|"
+                          rf"(?<![a-z])each\s+(?:for\s+)?{offer}(?!\d)", text, re.I))
+
+
+def price_unclear(text, offer, names):
+    """Could the price in a message be for more than one thing? It's named once behind several (names: how many), after
+    'this and that' (also when only one of them was made out), 'for both', or with a number like 'x2'. Not with 'each'."""
+    if price_each(text, offer):
+        return False
+    at = list(re.finditer(rf"(?<![a-z0-9]){offer}(?!\d)", text, re.I))
+    for m in at:
+        before = re.split(r"(?<![a-z0-9])(?:\d{2,}|\d\s?p)(?:\s?p\w*)?(?![a-z0-9])|(?<![a-z])wt[bs](?![a-z])",
+                          text[:m.start()], flags=re.I)[-1]                 # (since the last price, links left out)
+        before = re.sub(r"^\W*(?:and(?![a-z])|[&+])", "", re.sub(r"\[[^\[\]]*\]", "[]", before), flags=re.I)
+        if re.search(r"(?<![a-z])and(?![a-z])|[&+]", before, re.I) or \
+                re.match(r"\s?p?[a-z]*\W*(?:for\s+)?(?:both|all|total|everything|together)(?![a-z])", text[m.end():], re.I):
+            return True
+    return names > 1 and len(at) < names or bool(re.search(r"(?<![a-z])wtb\W*(?:[2-9]|\d\d)\s+(?!p(?:l|\W))[a-z\[]", text, re.I)) or \
+        bool(re.search(r"(?<![\w-])(?:x\s?(?:[2-9]|\d\d)|(?:[2-9]|\d\d)\s?x)(?![\w-])", text, re.I))
+
+
 def _rank_wanted(text, start, end):
     """The rank asked for with the name at start:end - 'r10 [Primed Flow]', '[A][B] R5 50p' - or None."""
     shared = _SHARED_RE.match(text[end:])
@@ -4375,7 +4713,7 @@ def _rank_wanted(text, start, end):
 
 
 def _rank_of(m):
-    return int(m[1].replace("O", "0").replace("o", "0")) if m[1] else "max" if m[2] else 0
+    return int(m[1].replace("O", "0").replace("o", "0")) if m[1] else 0 if m[3] else "max"
 
 
 def _parts_of(set_slug, book):
@@ -4442,8 +4780,8 @@ def _find_names(text, find):
 
 
 # what kind of thing a buyer wants, for the filter: {want's "group": its name on screen}
-WANT_GROUPS = {"rivens": "Rivens", "relics": "Relics", "sets": "Sets", "parts": "Prime parts", "mods": "Mods",
-               "arcanes": "Arcanes", "other": "Other"}
+WANT_GROUPS = {"relics": "Relics", "parts": "Prime parts", "sets": "Sets", "mods": "Mods", "arcanes": "Arcanes",
+               "rivens": "Rivens", "other": "Other"}
 
 
 def want_group(want, book):
@@ -4458,9 +4796,6 @@ def want_group(want, book):
     item = book.items.get(key)
     tab = _tab_of(item) if item else "Misc"
     return tab.lower() if tab != "Misc" else "parts" if key == "prime junk" or "_prime_" in key else "other"
-
-
-MISSING = "you don't have"
 
 
 def filter_words(text):
@@ -4479,19 +4814,35 @@ def want_passes(want, who, off=(), only=(), hide=()):
 
 
 def wants_text(wants, most=4):
-    """A buyer's whole list in one line: 'Saryn Prime Set, Magistar, Torid rivens (+3 you don't have)'."""
+    """A buyer's list in one line: 'Saryn Prime Set, Magistar, Torid rivens'. Only what you have, if there is any
+    (missing_text is the rest)."""
     mine = [w for w in wants if w["have"]]
     shown = mine or wants[:most]
     rivens = [w["name"].removesuffix(" riven") for w in shown if w["kind"] == "riven"]
     out = []
     for w in shown:
         if w["kind"] != "riven":
-            out.append(w["name"])
+            out.append(short_name(w["name"]))
         elif rivens:                                      # all of them together, where the first one is
             out.append(", ".join(rivens) + (" rivens" if len(rivens) > 1 else " riven"))
             rivens = None
-    more = len(wants) - len(shown)
-    return ", ".join(out) + (f"  (+{more} {MISSING if mine else 'more'})" if more else "")
+    more = 0 if mine else len(wants) - len(shown)
+    return ", ".join(out) + (f"  (+{more} more)" if more else "")
+
+
+def missing_text(names, fits):
+    """What goes behind wants_text for the things you don't have: ', Hammer Shot x0, Bite x0 +3'. As many names as
+    there's room for (fits(text) says so), the first one cut short if need be, or else just how many."""
+    for n in range(len(names), 0, -1):
+        text = "".join(f", {name} x0" for name in names[:n]) + (f" +{len(names) - n}" if n < len(names) else "")
+        if fits(text):
+            return text
+    rest = f" +{len(names) - 1}" if len(names) > 1 else ""
+    for n in range(len(names[0]), 4, -1):
+        text = f", {names[0][:n].rstrip()}…{rest}"
+        if fits(text):
+            return text
+    return f" +{len(names)}"
 
 
 def buyer_wants(message, book, missing=False):
@@ -4579,6 +4930,7 @@ def _rivens_text(rivens, most=5):
     return "\n".join(riven_text(r) for r in rivens[:most]) + more
 
 
+_NO_BEFORE = re.compile(r"(?<![A-Za-z])(?:no|not|except|without)[\s_]+\[?$", re.I)
 _SHORT_WEAPON = re.compile(r"(?<![A-Za-z\[])([A-Za-z]{4,})(?=\s+r[il1]v(?:en)?s?(?![a-z]))", re.I)
 
 
@@ -4594,6 +4946,8 @@ def _wants(text, book, missing=False):
     totals, veiled = _totals(text), False
     first = re.match(rf"\W*(?:{_RANK})", text, re.I)      # 'WTB R5 [Arcane Fury] 20p [Arcane Aegis] 50p': both R5
     for start, end, (kind, key) in _find_names(text, _name_finder(book, riven_msg, missing)):
+        if _NO_BEFORE.search(text[:start]):               # 'GOD rivens! NO Sobeks_NO Ocucors'
+            continue
         offer, several = _price_after(text[end:]), _several(text[end:])
         for a, z, deal in totals:
             if a < start < z:
@@ -4782,8 +5136,12 @@ def read_buyers(reader, area, book):
     One look at trade chat: (its lines, [] when no chat was seen; buyers_in_chat, things you don't have included, or None:
     couldn't tell). By the shapes of the game's letters; Windows' reader is for chat of another size, which that can't read.
     """
+    if _other_tab(reader, area):
+        return [], []
     if hasattr(reader, "read_chat"):
-        messages = messages_in_chat(reader.read_chat(*area))
+        if not hasattr(reader, "best"):
+            reader.best = {}
+        messages = messages_in_chat(reader.read_chat(*area), reader.best)
         if messages:
             reader.exact, reader.blind = True, 0
             return ([f"[{when}] {who}: {text}" for when, who, text in messages],
@@ -4797,10 +5155,450 @@ def read_buyers(reader, area, book):
     hs = sorted(w[4] for x in lines if not isinstance(x, str) and not x.get("pass")
                 for w in x.get("words") or [] if len(w) == 5 and w[4] and len(str(w[0])) >= 4)
     reader.chat_h = hs[len(hs) // 2] if hs else h
+    if _other_tab_in(reader, lines):
+        return [], []
     found = buyers_in_chat(lines, book)
     if found:
         reader.exact = False                              # names can be a letter off from here on
     return lines, found
+
+
+# ---------- Trade Watch: learning the letters of trade chat (off unless chat_learn is ticked in Settings) ----------
+# Two things, both on this PC only:
+# - rows with a letter that fits badly, and could as well be another, are kept in CHAT_LINES_FILE until you say what they are (Settings, Check lines).
+#   They have players' names in them, so that file never leaves the PC and is git-ignored.
+# - letters are learned by themselves only where something else says what they are: a [link] that can only be one item's
+#   name, a time that is the PC's clock, or the WT of WTB and WTS. Never from the reader's own guess. Only that piece of the row is kept.
+# The font is worked out afresh from the pieces each time, and used only when it reads pieces it didn't learn from better
+# than the one in use, and breaks nothing that was right (ChatLearner.relearn).
+
+CHAT_LINES_FILE = os.path.join(HERE, "reliquary_chat_lines.json")
+CHAT_FONT_FILE = os.path.join(HERE, "reliquary_chat_font.json")
+CHAT_LINES_MAX = 300                                      # rows waiting to be checked; the oldest make room
+CHAT_UNSURE = 200                                         # a letter isn't sure when it's this far off (1/100 wrong pixels) and
+                                                          # another fits less than this much worse (W: 210 off, but it can't be else)
+LEARN_MIN, LEARN_MAX = 8, 40                              # examples of a letter before it's learned; enough of them
+LEARN_PIECES = 600                                        # pieces kept; past that, one nobody needs makes room for one with a rare letter
+LEARN_TRUST = 8                                           # the built-in letter counts as this many examples
+LEARN_BAD = 60                                            # only letters whose usual misfit is over this: the others are fine
+LEARN_NEVER = "Il"                                        # as good as the same in the game: a learned I took the l of names
+LEARN_EVERY, LEARN_NEW = 300, 20                          # seconds between tries at a better font, new pieces it takes
+_TALL, _PH = 20, 4                                        # RqRead.Tall, RqRead.Ph
+_CHAT_END = re.compile(r"(?:\s{4,}\S{1,2}|\s+['\"`~_,.|=+*\-\x01])*\s*$")          # as in RqRead.Said
+CHAT_PICTURE = "\u25fb"                                   # what a picture looks like in the box where you check a row
+
+
+def _unpack_font(packed):
+    """CHAT_FONT's letters: {char: (advance in 1/64 px, {(quarter px from the pen, row): 0-255})}."""
+    import base64
+    import struct
+    import zlib
+    d, i, out = zlib.decompress(base64.b64decode(packed), -15), 0, {}
+    while i < len(d):
+        ch, adv, r0, rows, c0, cols = struct.unpack_from("<HHBBBB", d, i)
+        i += 8
+        out[chr(ch)] = adv, {(c0 - 32 + c, r0 + r): d[i + c * rows + r] for c in range(cols) for r in range(rows)
+                             if d[i + c * rows + r]}
+        i += rows * cols
+    return out
+
+
+def _pack_font(letters):
+    import base64
+    import struct
+    import zlib
+    out = b""
+    for ch, (adv, dots) in letters.items():
+        dots = dots or {(0, 0): 0}
+        c0, c1, r0, r1 = (f(k[n] for k in dots) for n in (0, 1) for f in (min, max))
+        out += struct.pack("<HHBBBB", ord(ch), adv, r0, r1 - r0 + 1, c0 + 32, c1 - c0 + 1)
+        out += bytes(dots.get((c, r), 0) for c in range(c0, c1 + 1) for r in range(r0, r1 + 1))
+    z = zlib.compressobj(9, zlib.DEFLATED, -15)
+    return base64.b64encode(z.compress(out) + z.flush()).decode()
+
+
+def _letter_cells(pen, adv):
+    """Which columns a letter covers from that pen (quarter px): [(column, quarter px from the pen)], as RqRead lays it."""
+    ph, half = pen % _PH, lambda v: int(v + 0.5)
+    return [(pen // _PH + x, x * _PH - ph) for x in range(half(ph / _PH), half(ph / _PH + adv / 64))]
+
+
+def _misfit(ink, pen, letter):
+    """How badly a letter fits there, in 1/100 wrong pixels, like RqRead's."""
+    adv, dots = letter
+    n = 0
+    for x, c in _letter_cells(pen, adv):
+        for r in range(_TALL):
+            at = x * _TALL + r
+            n += ((ink[at] if 0 <= at < len(ink) else 0) - dots.get((c, r), 0)) ** 2
+    return n * 100 // 255 ** 2
+
+
+def _draw_letters(text, font):
+    """That text in those letters, as RqRead sees a row: (its ink, where each letter starts and the last one ends)."""
+    pens, ink = [0], bytearray()
+    for ch in text:
+        adv, dots = font[ch]
+        pen = pens[-1]
+        for x, c in _letter_cells(pen, adv):
+            ink += bytes(max(0, (x + 1) * _TALL - len(ink)))
+            for r in range(_TALL):
+                ink[x * _TALL + r] = dots.get((c, r), 0)
+        pens.append(pen + int(adv * _PH / 64 + 0.5))
+    return bytes(ink), pens
+
+
+def _pack_ink(ink):
+    import base64
+    import zlib
+    return base64.b64encode(zlib.compress(ink, 9)).decode()
+
+
+def _unpack_ink(text):
+    import base64
+    import zlib
+    return zlib.decompress(base64.b64decode(text))
+
+
+def chat_link_names(catalogue):
+    """What a [link] in chat can say, for every item on warframe.market: {'Arcane Grace', 'Ash Prime', ...}."""
+    out = set()
+    for it in catalogue:
+        name = name_of(it)
+        out.add(game_link(name[:-len(" Set")] if name.endswith(" Set") else name).partition("]")[0][1:])
+    return out
+
+
+def _worth_asking(read, odd):
+    """
+    Can you tell what that row says, and is there a doubt that matters? Not when its name or message isn't all there (chat
+    opening, something over the name), a picture touches the text (something bright behind it), there's a gap, or the doubt is
+    only in the time or before it (the edge of the chat box looks like an l).
+    """
+    m = _ROW_RE.match(read.lstrip())
+    text = read[read.find("["):].partition("\x01")[2]                                  # (after the name's own picture)
+    return bool(m and m[3] and max(odd or [-1]) > read.find("]") and not re.search(r"[^\s\x01:]\x01|\x01[^\s\x01:]|\s{4}", text))
+
+
+def _load_chat_lines():
+    lines = _read_json(CHAT_LINES_FILE, {})
+    lines = lines.get("lines") if isinstance(lines, dict) else None
+    # (the first versions kept a lot that nobody needs to look at)
+    return [x for x in lines if isinstance(x, dict) and x.get("id") and x.get("ink") and x.get("read")
+            and (x.get("right") or _worth_asking(x["read"], x.get("odd")))] if isinstance(lines, list) else []
+
+
+def chat_lines_to_check():
+    """The rows it wasn't sure about, oldest first: [{"id", "read", "pens", "ink", "odd": which letters}]."""
+    return [x for x in _load_chat_lines() if not x.get("right")]
+
+
+def _change_chat_lines(fn):
+    with _file_lock:
+        lines = fn(_load_chat_lines())
+        _write_json(CHAT_LINES_FILE, {"lines": lines})
+
+
+def check_chat_line(id, text):
+    """You said what a row is (text as chat_line_text gives it), or None: can't tell, throw it away."""
+    right = text and text.replace(CHAT_PICTURE, "\x01").strip()
+    _change_chat_lines(lambda lines: [{**x, "right": right} if x["id"] == id else x for x in lines
+                                      if right or x["id"] != id])
+
+
+def chat_line_picture(line, zoom=2):
+    """A kept row as the reader sees it, light on dark, as a picture file Tk can show (PGM)."""
+    ink = _unpack_ink(line["ink"])
+    wide = len(ink) // _TALL
+    rows = [bytes(ink[x * _TALL + y] for x in range(wide) for _ in range(zoom)) for y in range(_TALL)]
+    return b"P5 %d %d 255\n" % (wide * zoom, _TALL * zoom) + b"".join(r * zoom for r in rows)
+
+
+def chat_line_text(line):
+    """A kept row's text to show and correct: pictures as a small square."""
+    return line["read"].replace("\x01", CHAT_PICTURE)
+
+
+def chat_line_doubts(line):
+    """The words with a letter it wasn't sure about: ['Rclic]']."""
+    read = line["read"]
+    return list(dict.fromkeys(m[0].replace("\x01", CHAT_PICTURE) for m in re.finditer(r"\S+", read)
+                              if any(m.start() <= i < m.end() for i in line.get("odd") or [])))
+
+
+def forget_chat_lines():
+    """Delete every kept row and everything learned."""
+    with _file_lock:
+        for path in (CHAT_LINES_FILE, CHAT_FONT_FILE):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+
+
+def _true_letters(read, pens, right, font):
+    """
+    Which letter stands where in a row that says `right` but was read as `read`: [(index in read, letter)]. Only where the two
+    match one for one and the next letter starts where this one ends.
+    """
+    import difflib
+    out = []
+    for op, a, b, c, d in difflib.SequenceMatcher(None, read, right, autojunk=False).get_opcodes():
+        if op == "equal" or op == "replace" and b - a == d - c:
+            out += [(a + k, right[c + k]) for k in range(b - a)]
+    return [(i, ch) for i, ch in out if ch in font and ch != " " and i + 1 < len(pens)
+            and abs(pens[i + 1] - pens[i] - font[ch][0] * _PH / 64) <= 2]
+
+
+class ChatLearner:
+    """Keeps the rows of chat RqRead isn't sure about, and learns its letters from pieces it can be sure of. Used by
+    ScreenReader.read_chat (saw) and by Trade Watch's reading thread (work)."""
+
+    def __init__(self, names=()):
+        self.base = _unpack_font(CHAT_FONT)
+        self.names = {}                                   # {length: names}
+        for name in names:
+            self.names.setdefault(len(name), set()).add(name)
+        d = _read_json(CHAT_FONT_FILE, {})
+        d = d if isinstance(d, dict) else {}
+        self.pieces = [p for p in d.get("pieces") or [] if isinstance(p, dict) and p.get("ink")]
+        # learned on top of another built-in font: the pieces are still good, the result isn't
+        self.font = d.get("font") if d.get("base") == self._base_id() else None
+        try:
+            whole = not self.font or _unpack_font(self.font).keys() == self.base.keys()
+        except Exception:  # noqa: BLE001 - a damaged file
+            whole = False
+        if not whole:                                     # it would read nothing with that
+            self.font = None
+        self.learned = d.get("learned") or "" if self.font else ""
+        self.counts = {}                                  # examples per letter
+        for p in self.pieces:
+            self._count(p)
+        self.new_lines, self.fresh, self.tried, self.saved, self.unsaved = [], 0, 0, 0, False
+        lines = _load_chat_lines()
+        self.known = {self._said(x["read"]) for x in lines}
+        self.checked = sum(1 for x in lines if x.get("right"))
+
+    @staticmethod
+    def _base_id():
+        import zlib
+        return zlib.crc32(CHAT_FONT.encode() + b"2")      # (count up when learning changes: then it's worked out again)
+
+    def _count(self, piece, n=1):
+        for ch in set(piece["right"]):
+            self.counts[ch] = self.counts.get(ch, 0) + n
+
+    # ---------- what's on screen
+
+    def saw(self, rows, now=None):
+        """RqRead's rows with `more`: [y, text, end] and, for a new one, [..., letters, pens, misfits, ink]."""
+        import base64
+        if sum(bool(re.search(r"\bWT[BS]\b", r[1], re.I)) for r in rows) < 2:
+            return                                        # not trade chat: that's nobody's business
+        clock = time.strftime("%H:%M", time.localtime(now))
+        for r in rows:
+            if len(r) < 7:
+                continue
+            read, pens, off = r[3], r[4], r[5]
+            if not _ROW_RE.match(read.lstrip()):
+                continue
+            ink = base64.b64decode(r[6])
+            for m in re.finditer(r"\[([^\[\]]{4,45})\]", read):
+                sure = self._surely(m[1])
+                self._learn(read, pens, off, ink, m, sure and f"[{sure}]")
+            for m in re.finditer(r"(?<![A-Za-z])[Ww][Tt](?=[BSbs](?![A-Za-z]))", read):       # WTB, WTS: nothing else it could be
+                self._learn(read, pens, off, ink, m, m[0], most=LEARN_MAX // 2)
+            m = re.compile(r"\[\d\d:\d\d\]").search(read)  # (not at the start: the edge of the chat box can come first)
+            if m and m[0] == f"[{clock}]" and "[" not in read[:m.start()]:     # just posted: the clock says the same
+                self._learn(read, pens, off, ink, m, m[0])
+            self._keep(read, pens, off, ink)
+
+    def _surely(self, text):
+        """The one item that link can be: read right, or with one letter wrong. None when in doubt ('Axi N1 Relic': N7?)."""
+        near = [n for n in self.names.get(len(text), ()) if sum(a != b for a, b in zip(n, text)) <= 1]
+        return near[0] if len(near) == 1 and len(text) >= (6 if near[0] == text else 8) else None
+
+    def _doubted(self, ch, ink, pen, off):
+        """Could that letter as well be another one about as wide?"""
+        if off <= CHAT_UNSURE or ch not in self.base:
+            return False
+        adv, own = self.base[ch][0], _misfit(ink, pen, self.base[ch])
+        return any(_misfit(ink, pen, x) < own + CHAT_UNSURE for c, x in self.base.items()
+                   if c not in (ch, " ") and abs(x[0] - adv) * _PH / 64 <= 2)
+
+    def _learn(self, read, pens, off, ink, m, right, most=5):
+        """Keep a piece of a row (most: this often) when it's surely that text and nothing lies over it."""
+        a, b = m.start(), m.end()
+        if not right or "\x01" in read[a:b]:              # (a picture in it: something lies over a letter)
+            return
+        if b >= len(pens) or all(self.counts.get(c, 0) >= LEARN_MAX for c in right) \
+                or sum(p["right"] == right for p in self.pieces) >= most:
+            return
+        if any(off[a + k] > CHAT_UNSURE * 3 // 2 for k, c in enumerate(right) if c == read[a + k]):
+            return
+        x0 = pens[a] // _PH
+        cut = [p - x0 * _PH for p in pens[a:b + 1]]
+        ink = ink[x0 * _TALL:(pens[b] + _PH - 1) // _PH * _TALL]
+        if len(_true_letters(read[a:b], cut, right, self.base)) < len(right.replace(" ", "")):
+            return
+        if any(c != read[a + k] and _misfit(ink, cut[k], self.base[c]) > 3 * CHAT_UNSURE for k, c in enumerate(right)):
+            return
+        if len(self.pieces) >= LEARN_PIECES:
+            spare = next((p for p in self.pieces if all(self.counts[c] > LEARN_MAX for c in set(p["right"]))), None)
+            if not spare:
+                return
+            self.pieces.remove(spare)
+            self._count(spare, -1)
+        piece = {"read": read[a:b], "right": right, "pens": cut, "ink": _pack_ink(ink)}
+        self.pieces.append(piece)
+        self._count(piece)
+        self.fresh, self.unsaved = self.fresh + 1, True
+
+    @staticmethod
+    def _said(read):
+        """Who says what, without the time: the same message posted again needs no second look."""
+        return read[read.find("]") + 1:].strip()
+
+    def _keep(self, read, pens, off, ink):
+        """Keep the whole row for you to check when a letter or two in it fit badly."""
+        end, start = _CHAT_END.search(read).start(), read.find("]")
+        text = read[:end]
+        letters = [i for i, c in enumerate(text) if c.isalnum() and i > start]
+        odd = [i for i in letters if i < len(pens) and self._doubted(text[i], ink, pens[i], off[i])]
+        if not _worth_asking(text, odd) or len(odd) > max(2, len(letters) // 6) or self._said(text) in self.known:
+            return                                        # (many: something lies over it, nobody can tell)
+        self.known.add(self._said(text))
+        wide = pens[end] if end < len(pens) else len(ink) // _TALL * _PH
+        self.new_lines.append({"id": f"{time.time():.3f}-{len(self.known)}", "read": text, "pens": pens[:end + 1], "odd": odd,
+                               "ink": _pack_ink(ink[:(wide // _PH + 4) * _TALL])})
+
+    # ---------- getting better at it
+
+    def work(self, reader):
+        """Now and then, between two looks: save what's new, and try for a better font."""
+        now = time.monotonic()
+        if now - self.saved < 20 and self.saved:
+            return
+        self.saved = now
+        self.save()
+        checked = sum(1 for x in _load_chat_lines() if x.get("right"))
+        if (self.fresh >= LEARN_NEW or checked > self.checked) and (not self.tried or now - self.tried > LEARN_EVERY):
+            self.tried, self.fresh, self.checked = now, 0, checked
+            self.relearn(reader)
+
+    def save(self):
+        new, self.new_lines = self.new_lines, []
+        if new:
+            def add(lines):
+                wait = [x for x in lines if not x.get("right")] + new
+                return [x for x in lines if x.get("right")] + wait[-CHAT_LINES_MAX:]
+            _change_chat_lines(add)
+        if self.unsaved:
+            self._save_font()
+
+    def _save_font(self):
+        _write_json(CHAT_FONT_FILE, {"base": self._base_id(), "font": self.font, "learned": self.learned,
+                                     "pieces": self.pieces})
+        self.unsaved = False
+
+    def examples(self):
+        """(to learn from, to check with): of the pieces every 4th is only for checking; rows you checked are for both."""
+        lines = [x for x in _load_chat_lines() if x.get("right")]
+        return [p for n, p in enumerate(self.pieces) if n % 4 != 3] + lines, self.pieces[3::4] + lines
+
+    def make_font(self, examples):
+        """The built-in letters, moved toward how they look in the examples: ({char: letter}, the ones that changed)."""
+        sums, seen, off = {}, {}, {}
+        for p in examples:
+            ink = _unpack_ink(p["ink"])
+            for i, ch in _true_letters(p["read"], p["pens"], p["right"], self.base):
+                pen = p["pens"][i]
+                bad = _misfit(ink, pen, self.base[ch])
+                if ch in LEARN_NEVER or seen.get(ch, 0) >= LEARN_MAX or bad > 3 * CHAT_UNSURE:
+                    continue
+                off.setdefault(ch, []).append(bad)
+                seen[ch] = seen.get(ch, 0) + 1
+                got = sums.setdefault(ch, {})
+                for x, c in _letter_cells(pen, self.base[ch][0]):
+                    for r in range(_TALL):
+                        at = x * _TALL + r
+                        n, total = got.get((c, r), (0, 0))
+                        got[c, r] = n + 1, total + (ink[at] if 0 <= at < len(ink) else 0)
+        font, changed = dict(self.base), ""
+        for ch, got in sums.items():
+            if seen[ch] < LEARN_MIN or sorted(off[ch])[seen[ch] // 2] <= LEARN_BAD:
+                continue
+            adv, dots = self.base[ch]
+            new = dict(dots)
+            for k, (n, total) in got.items():
+                new[k] = round((dots.get(k, 0) * LEARN_TRUST + total) / (LEARN_TRUST + n))
+            font[ch] = adv, {k: v for k, v in new.items() if v}
+            changed += ch
+        return font, "".join(sorted(changed))
+
+    def _drawn(self):
+        """Rows made of the built-in letters, every one next to others: a learned letter mustn't be taken for another."""
+        import base64
+        chars = [c for c in self.base if c.isalnum() or c in "_-."]
+        out = []
+        for step in (1, 7, 23):
+            text = "".join(chars[n * step % len(chars)] for n in range(len(chars)))
+            out.append((text, base64.b64encode(_draw_letters(text, self.base)[0]).decode()))
+        return out
+
+    def relearn(self, reader):
+        """Try the font the pieces give, and use it from now on if it reads better. True if it does. Letters it breaks
+        something with go back to the built-in ones."""
+        import base64
+        learn, check = self.examples()
+        letters, changed = self.make_font(learn)
+        if not changed or len(check) < 10:
+            return False
+        # (a piece starts right at its [: 6 empty columns before it, or that can be taken for the edge)
+        tests = [(p["right"], base64.b64encode(bytes(0 if p.get("id") else 6 * _TALL) + _unpack_ink(p["ink"])).decode())
+                 for p in check] + self._drawn()
+        before = reader.check([ink for _, ink in tests])
+        for _ in range(4):
+            better, back = self._try(reader, letters, changed, tests, before, len(learn))
+            back = [c for c in changed if c in back]
+            if better or not back:
+                return better
+            letters.update((c, self.base[c]) for c in back)       # those did harm: without them, then
+            changed = "".join(c for c in changed if c not in back)
+            if not changed:
+                break
+        return False
+
+    def _try(self, reader, letters, changed, tests, before, learned_from):
+        """One font: (is it better, and in use from now on; the letters that were read right before and aren't with it)."""
+        import difflib
+        font, harm = _pack_font(letters), set()
+        reader.use_font(font)
+        try:
+            after = reader.check([ink for _, ink in tests])
+            clean = lambda text: _CHAT_END.sub("", text).strip(" '\"`.,")     # (a sliver of the next letter reads as ')
+            good = [[clean(text) == clean(want) for (text, _), (want, _) in zip(got, tests)] for got in (before, after)]
+            broke = 0
+            for (want, _), (text, _), was, now in zip(tests, after, *good):
+                if was and not now:
+                    broke += 1
+                    for op, a, b, c, d in difflib.SequenceMatcher(None, clean(want), clean(text), autojunk=False).get_opcodes():
+                        harm.update(clean(want)[a:b] + clean(text)[c:d] if op != "equal" else "")
+            own = len(tests) - 3                          # (not the drawn rows: those can only fit the built-in letters)
+            off = [sum(x[1] for x in got[:own]) for got in (before, after)]
+            better = not broke and (sum(good[1]) > sum(good[0]) or off[1] < off[0] * 0.98)
+        except OcrError:
+            better = False
+            raise
+        finally:
+            if not better:
+                reader.use_font(self.font or CHAT_FONT)
+        logger.info("chat letters: %s learned from %d pieces; right %d -> %d of %d, misfit %d -> %d, %d broken: %s",
+                    changed, learned_from, sum(good[0]), sum(good[1]), len(tests), *off, broke, "used" if better else "not used")
+        if better:
+            self.font, self.learned = font, changed
+            self._save_font()
+        return better, harm
 
 
 WHISPER_TEXT = "Hi! WTS {items}"
@@ -4916,6 +5714,15 @@ def read_aleca_dat(path=None):
     return data
 
 
+def inventory_time(inv, mtime):
+    """When the game gave AlecaFrame this inventory (epoch). The file's own time, unless the inventory in it says it's
+    older: then the file was only written again. (The game's clock and this PC's can be a bit apart: under 2 minutes
+    the file's time counts, as trades go by this PC's clock too.)"""
+    oid = (inv.get("LastInventorySync") or {}).get("$oid") or ""
+    synced = int(oid[:8], 16) if re.fullmatch(r"[0-9a-f]{24}", oid) else mtime       # its first 8 digits are the time
+    return synced if synced < mtime - 120 else mtime
+
+
 def _lzma_alone(b):
     """DE's .lzma files: the old 'alone' format, which Python's lzma refuses as corrupt - decoded raw instead."""
     import lzma
@@ -4996,7 +5803,8 @@ def aleca_dat_parts(inv, catalogue):
 def import_aleca_dat(catalogue, path=None, last_mtime=None):
     """
     Read lastData.dat if it changed since last_mtime: saves the prime parts you have (MY_PARTS_FILE) and returns
-    {"mtime", "totals", "detail", "parts", "plat", "unknown"} for the relic list - or None if unchanged.
+    {"mtime", "synced" (inventory_time), "totals", "detail", "parts", "plat", "unknown"} for the relic list - or None if
+    unchanged.
     Raises OSError / ValueError if it can't be read.
     """
     path = path or ALECA_DAT_FILE
@@ -5011,18 +5819,163 @@ def import_aleca_dat(catalogue, path=None, last_mtime=None):
         logger.info("lastData.dat: %d relic paths not known, e.g. %s", len(unknown), unknown[0])
     parts = aleca_dat_parts(inv, catalogue)
     plat = inv.get("PremiumCredits")
-    _write_json(MY_PARTS_FILE, {"ts": mtime, "parts": parts, "plat": plat})
+    synced = inventory_time(inv, mtime)
+    _write_json(MY_PARTS_FILE, {"ts": synced, "parts": parts, "plat": plat})
     try:                                          # Sets, Mods, Arcanes, Rivens, Misc
         info = de_item_info()
-        save_my_items(inventory_items(inv, catalogue, info), mtime, inventory_rivens(inv, info))
+        save_my_items(inventory_items(inv, catalogue, info), synced, inventory_rivens(inv, info))
     except Exception:  # noqa: BLE001 - the relic list still counts
         logger.exception("inventory items not saved")
-    return {"mtime": mtime, "totals": totals, "detail": detail, "parts": parts, "plat": plat, "unknown": unknown}
+    return {"mtime": mtime, "synced": synced, "totals": totals, "detail": detail, "parts": parts, "plat": plat, "unknown": unknown}
 
 
-def my_parts():
-    """{prime part name: how many you have}, from the last lastData.dat read ({} if never)."""
-    return _read_json(MY_PARTS_FILE, {}).get("parts") or {}
+def my_parts(catalogue=None):
+    """{prime part name: how many you have}, from the last lastData.dat read ({} if never). With the item list, trades
+    since then are counted too."""
+    saved = _read_json(MY_PARTS_FILE, {})
+    parts = saved.get("parts") or {}
+    for sign, path, n, _rank in traded_since(saved.get("ts")) if catalogue else ():
+        item = trade_finder(catalogue)(path)[0]
+        if item and is_prime_part(item, False):
+            parts[name_of(item)] = max(0, parts.get(name_of(item), 0) + sign * n)
+    return parts
+
+
+# ---------- trades AlecaFrame's saved inventory doesn't have yet ----------
+# AlecaFrame reads your inventory from the game at loading screens, but lists a trade seconds after it's done. A trade
+# before the saved inventory is in it and a later one isn't (178 of 178 relics traded, checked Dec 2026). So the saved
+# lists stay as they are, and the trades after them are put on top each time they're read: none can count twice.
+
+AF_OTHER, AF_RIVEN = "/AF_Special/Other/", "/AF_Special/Riven/"      # AlecaFrame's own names in trades
+_finder = (None, None)                                               # the item list the last trade_finder was for
+
+
+def trade_finder(catalogue):
+    """find(path in a trade) -> (item in the list or None, a relic's refinement or None, rank or None)."""
+    global _finder
+    made_for, find = _finder
+    if made_for is catalogue:
+        return find
+    by_ref = {split_refinement(i["gameRef"])[0]: i for i in catalogue if i.get("gameRef")}
+    by_slug, by_name = {i["slug"]: i for i in catalogue}, {}
+    for i in catalogue:
+        by_name.setdefault(norm(name_of(i)), i)
+
+    def find(path):
+        base, state = split_refinement(path)
+        it = by_ref.get(base) or by_slug.get(VEILED_RIVENS.get(path))
+        if not it and base.endswith("Component"):         # trades say HelmetComponent, the inventory HelmetBlueprint
+            it = by_ref.get(base[:-len("Component")] + "Blueprint")
+        if it or not path.startswith(AF_OTHER):
+            return it, state, None
+        # one AlecaFrame had no path for: 'Axi K14 Relic [RADIANT]', 'Shotgun Chipflip' and a dot for each rank it has
+        text = path[len(AF_OTHER):]
+        full, empty = text.count("\ue08f"), text.count("\ue090")
+        said = re.search(r"RANK (\d+)", text)
+        name = re.sub(r"[\ue000-\uf8ff]", "", text).strip()
+        state = re.search(r"\[(INTACT|EXCEPTIONAL|FLAWLESS|RADIANT)\]$", name)
+        it = by_name.get(norm(name)) or by_name.get(norm(re.sub(r"\s*[\[(][^\])]*[\])]$", "", name)))
+        return it, state[1].capitalize() if state else None, full if full or empty else int(said[1]) if said else None
+
+    _finder = (catalogue, find)
+    return find
+
+
+def trade_relic(catalogue, path):
+    """Trade item path -> (relic name like 'Neo W1', refinement) if it's a relic, else None."""
+    it, state, _rank = trade_finder(catalogue)(path)
+    if not it or "relic" not in (it.get("tags") or []):
+        return None
+    return name_of(it).removesuffix(" Relic"), state or "Intact"
+
+
+def traded_since(ts):
+    """What changed hands after that moment, oldest first: [(-1 gave / 1 got, path, how many, rank or None)]."""
+    out = []
+    for t in (load_stats().get("trades") or []) if ts else []:
+        if t["ts"] > ts:
+            for side, sign in (("gave", -1), ("got", 1)):
+                ranks = t.get(f"{side}_ranks") or [None] * len(t[side])
+                out += [(sign, path, n, rank) for (path, n), rank in zip(t[side], ranks) if path != PLAT_PATH]
+    return out
+
+
+def add_trades_to_items(items, catalogue, traded):
+    """Put trades (traded_since) on top of Inventory rows {slug: row}, their sets included."""
+    find, changed = trade_finder(catalogue), set()
+    for sign, path, n, rank in traded:
+        it, _state, said = find(path)
+        if not it or "relic" in (it.get("tags") or []) or _is_set(it, False) or sign < 0 and it["slug"] not in items:
+            continue
+        r = items.setdefault(it["slug"], _item_row(it))
+        rank = said if rank is None else rank
+        if sign < 0:
+            _take_copies(r, n, rank)
+        else:                                             # (no rank said: an arcane. R0, so it isn't offered as a maxed one)
+            rank = rank if rank and r["max_rank"] else 0
+            r["have"] += n
+            r["ranks"][rank] = r["ranks"].get(rank, 0) + n
+        changed.add(it["slug"])
+    if not changed:
+        return
+    in_sets = {p["slug"] for r in items.values() for p in r.get("parts") or []}
+    if changed - in_sets:                                 # the first part you have of a set
+        qty, by_slug = _read_json(DE_ITEMS_FILE, {}).get("qty") or {}, {i["slug"]: i for i in catalogue}
+        for slug, parts in all_set_parts(catalogue).items():
+            if any(p["slug"] in changed - in_sets for p in parts):
+                _fill_set(items.setdefault(slug, _item_row(by_slug[slug])), parts, items, qty)
+    for r in items.values():
+        if any(p["slug"] in changed for p in r.get("parts") or []):
+            for p in r["parts"]:
+                p["have"] = (items.get(p["slug"]) or {}).get("have", 0)
+            _count_set(r)
+    for slug in changed:
+        if not items[slug]["have"] and not items[slug]["built"] and not items[slug].get("parts"):
+            del items[slug]
+
+
+def _take_copies(r, n, rank=None):
+    """n copies of an item left in a trade. Mods and arcanes: the ones that aren't in a build, of that rank. None left of
+    it: a lower one was ranked up first. AlecaFrame doesn't say an arcane's rank: one by itself is the best you have
+    spare, several are the lowest."""
+    n = min(n, r["have"])
+    if not r["max_rank"]:
+        r["have"] -= n
+        r["ranks"] = {0: r["have"]} if r["have"] else {}
+        return
+    ranks = {k: q for k, q in r["ranks"].items() if q}
+    for _ in range(n):
+        free, used = dict(ranks), r["equipped"]
+        for k in sorted(free, reverse=True):              # the ones in use are the best ones
+            take = min(used, free[k])
+            free[k], used = free[k] - take, used - take
+        free = [k for k, q in free.items() if q] or list(ranks)
+        if not free:
+            break
+        lower = [k for k in free if rank is not None and k <= rank]
+        k = max(lower) if lower else max(free) if n == 1 and rank is None else min(free)
+        gone = 1
+        if rank and k == 0 and r["tab"] == "Arcanes":     # made from R0 ones: 21 for an R5
+            gone = min((rank + 1) * (rank + 2) // 2, ranks[0])
+        ranks[k] -= gone
+        ranks = {k: q for k, q in ranks.items() if q}
+    r["ranks"], r["have"] = ranks, sum(ranks.values())
+    r["equipped"] = min(r["equipped"], r["have"])
+
+
+def _without_sold(rivens, traded):
+    """Your rivens without the ones traded away since ('/AF_Special/Riven/Kohm/Sati-argitio')."""
+    left = list(rivens)
+    for sign, path, _n, rank in traded:
+        if sign > 0 or not path.startswith(AF_RIVEN):
+            continue
+        weapon, _, name = path[len(AF_RIVEN):].partition("/")
+        weapon = _fold(weapon)
+        same = [r for r in left if name and r["name"].lower().endswith(" " + name.lower())
+                and (_fold(r["weapon"]) in weapon or weapon in _fold(r["weapon"]))]      # 'Kuva Bramma', 'Bramma'
+        if same:
+            left.remove(next((r for r in same if r.get("rank") == rank), same[0]))
+    return left
 
 
 # ---------- Sets, Mods, Arcanes, Rivens, Misc: everything tradable you have (from lastData.dat) ----------
@@ -5130,6 +6083,28 @@ def _fingerprint(u):
     return fp if isinstance(fp, dict) else {}
 
 
+def _item_row(it):
+    """An Inventory row for something you have none of."""
+    tags = set(it.get("tags") or [])
+    return {"slug": it["slug"], "name": name_of(it), "tab": _tab_of(it), "have": 0, "ranks": {}, "equipped": 0,
+            "built": 0, "mastered": None, "prime": "prime" in tags, "vaulted": it.get("vaulted"),
+            "ducats": it.get("ducats"), "max_rank": it.get("maxRank"), "item": it}
+
+
+def _fill_set(r, parts, items, qty):
+    """A set's row: its parts, how many it takes of each (qty from de_item_info) and how many you have."""
+    need_of = qty.get(r["item"].get("gameRef"), {})
+    r["parts"] = [{"slug": p["slug"], "name": name_of(p), "need": need_of.get(p.get("gameRef"), 1),
+                   "have": (items.get(p["slug"]) or {}).get("have", 0)} for p in sorted(parts, key=name_of)]
+    _count_set(r)
+
+
+def _count_set(r):
+    r["complete"] = min((p["have"] // p["need"] for p in r["parts"]), default=0)
+    r["have"] = r["complete"] + r["built"]                         # sets you could trade or have built
+    r["owned"] = bool(r["built"] or any(p["have"] for p in r["parts"]))
+
+
 def inventory_items(inv, catalogue, info=None):
     """
     What you have that warframe.market trades, from a lastData.dat inventory:
@@ -5144,14 +6119,9 @@ def inventory_items(inv, catalogue, info=None):
     out = {}
 
     def row(it):
-        r = out.get(it["slug"])
-        if r is None:
-            tags = set(it.get("tags") or [])
-            r = out[it["slug"]] = {"slug": it["slug"], "name": name_of(it), "tab": _tab_of(it), "have": 0,
-                                   "ranks": {}, "equipped": 0, "built": 0, "mastered": None,
-                                   "prime": "prime" in tags, "vaulted": it.get("vaulted"), "ducats": it.get("ducats"),
-                                   "max_rank": it.get("maxRank"), "item": it}
-        return r
+        if it["slug"] not in out:
+            out[it["slug"]] = _item_row(it)
+        return out[it["slug"]]
 
     equipped = _equipped_mods(inv)
     for u in inv.get("Upgrades") or []:                 # ranked mods / arcanes: one entry per copy
@@ -5186,16 +6156,9 @@ def inventory_items(inv, catalogue, info=None):
     for slug, parts in all_set_parts(catalogue).items():
         st = by_slug[slug]
         r = out.get(slug)
-        have = {p["slug"]: (out.get(p["slug"]) or {}).get("have", 0) for p in parts}
-        if r is None and not any(have.values()) and st.get("gameRef") not in xp:     # (levelled once: mastery)
-            continue
-        r = r or row(st)
-        need_of = (info.get("qty") or {}).get(st.get("gameRef"), {})
-        r["parts"] = [{"slug": p["slug"], "name": name_of(p), "need": need_of.get(p.get("gameRef"), 1),
-                       "have": have[p["slug"]]} for p in sorted(parts, key=name_of)]
-        r["complete"] = min((p["have"] // p["need"] for p in r["parts"]), default=0)
-        r["have"] = r["complete"] + r["built"]                     # sets you could trade or have built
-        r["owned"] = bool(r["built"] or any(have.values()))
+        if r is None and not any((out.get(p["slug"]) or {}).get("have") for p in parts) and st.get("gameRef") not in xp:
+            continue                                               # (levelled once: mastery)
+        _fill_set(r or row(st), parts, out, info.get("qty") or {})
     for r in out.values():
         ref = r["item"].get("gameRef")
         if r["tab"] == "Sets" and ref in xp:
@@ -5227,7 +6190,8 @@ def save_my_items(items, ts, rivens=()):
 
 
 def load_my_items(catalogue):
-    """The saved Inventory list joined back to the item list -> ({slug: row as inventory_items gives}, when)."""
+    """The saved Inventory list joined back to the item list -> ({slug: row as inventory_items gives}, when). Trades
+    since then are counted (add_trades_to_items)."""
     saved = _read_json(MY_ITEMS_FILE, {})
     by_slug = {i["slug"]: i for i in catalogue}
     out = {}
@@ -5235,13 +6199,13 @@ def load_my_items(catalogue):
         it = by_slug.get(slug)
         if not it:
             continue
-        tags = set(it.get("tags") or [])
-        row = {"slug": slug, "name": name_of(it), "tab": _tab_of(it), "have": 0, "ranks": {}, "equipped": 0,
-               "built": 0, "mastered": None, "prime": "prime" in tags, "vaulted": it.get("vaulted"),
-               "ducats": it.get("ducats"), "max_rank": it.get("maxRank"), "item": it}
+        row = _item_row(it)
         row.update(r)
         row["ranks"] = {int(k): n for k, n in (r.get("ranks") or {}).items()}     # JSON keys are strings
         out[slug] = row
+    traded = traded_since(saved.get("ts"))
+    if traded:
+        add_trades_to_items(out, catalogue, traded)
     return out, saved.get("ts")
 
 
@@ -5673,9 +6637,11 @@ def rivens_you_have():
     ("low", from fetch_riven_lows), dearest first. Without AlecaFrame's file only the ones you list are known:
     rows as parse_rivens gives them."""
     listed, lows = load_my_rivens().get("rivens") or [], load_riven_lows()
-    mine = [dict(r, price=None, low=lows.get(r["weapon"])) for r in _read_json(MY_ITEMS_FILE, {}).get("rivens") or []]
+    saved = _read_json(MY_ITEMS_FILE, {})
+    mine = [dict(r, price=None, low=lows.get(r["weapon"])) for r in saved.get("rivens") or []]
     if not mine:
         return listed
+    mine = _without_sold(mine, traded_since(saved.get("ts")))
     by_name = {}
     for r in mine:
         by_name.setdefault(r["name"].lower(), []).append(r)
@@ -5991,6 +6957,7 @@ def parse_trades(raw_trades):
     """
     AlecaFrame trades -> [{"ts", "user", "plat_in", "plat_out", "gave": [(path, count)], "got": [(path, count)]}].
     tx = what you gave, rx = what you received; platinum appears as /AF_Special/Platinum with its amount.
+    gave_ranks / got_ranks: the rank of each of those (None: it has none, or it's an arcane).
     user = who the trade was with (None in stats saved before Reliquary kept it - filled in on the next sync).
     """
     out = []
@@ -6001,8 +6968,10 @@ def parse_trades(raw_trades):
             continue
         gave = [(i.get("name", "?"), i.get("cnt") or 1) for i in t.get("tx") or []]
         got = [(i.get("name", "?"), i.get("cnt") or 1) for i in t.get("rx") or []]
+        rank = lambda i: i.get("rank") if isinstance(i.get("rank"), int) and i["rank"] >= 0 else None
         user = t.get("user")
-        out.append({"ts": ts, "user": user.strip() if isinstance(user, str) and user.strip() else None,
+        out.append({"gave_ranks": [rank(i) for i in t.get("tx") or []],
+                    "got_ranks": [rank(i) for i in t.get("rx") or []], "ts": ts, "user": user.strip() if isinstance(user, str) and user.strip() else None,
                     "plat_in": sum(c for n, c in got if n == PLAT_PATH),
                     "plat_out": sum(c for n, c in gave if n == PLAT_PATH), "gave": gave, "got": got})
     out.sort(key=lambda t: t["ts"])
@@ -6185,7 +7154,7 @@ def fetch_aleca_stats(token):
     """
     url = ALECA_STATS_URL.replace("{token}", urllib.parse.quote(token.strip(), safe=""))
     try:
-        raw = http_bytes(url)
+        raw = http_bytes(url, packed=True)
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             raise RuntimeError("AlecaFrame didn't accept the token for stats - make a new public link in "
@@ -6194,7 +7163,8 @@ def fetch_aleca_stats(token):
     stats = parse_stats(json.loads(raw))
     stats["fetched"] = time.time()
     with _file_lock:
-        own = load_stats().get("own_points") or []
+        before = load_stats()
+        own = before.get("own_points") or []
         if stats["points"]:
             latest = stats["points"][-1]
             snap = {**latest, "ts": stats["last_update"] or latest["ts"]}
@@ -6204,8 +7174,9 @@ def fetch_aleca_stats(token):
                 own.append(snap)   # only when something changed since the last snapshot
         stats["own_points"] = own[-OWN_POINTS_MAX:]
         _write_json(STATS_FILE, stats)
-    logger.info("AlecaFrame stats: %d data points, %d own snapshots, %d trades",
-                len(stats["points"]), len(stats["own_points"]), len(stats["trades"]))
+    if any(len(stats[k]) != len(before.get(k) or []) for k in ("points", "own_points", "trades")):
+        logger.info("AlecaFrame stats: %d data points, %d own snapshots, %d trades",
+                    len(stats["points"]), len(stats["own_points"]), len(stats["trades"]))
     return stats
 
 

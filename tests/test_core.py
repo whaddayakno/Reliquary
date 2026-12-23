@@ -513,7 +513,7 @@ def test_fetch_aleca_stats_saves_and_reports_bad_token(data_dir, web, monkeypatc
     assert web.calls[-1] == core.ALECA_STATS_URL.replace("{token}", "tok%2F1")
     assert core.load_stats()["points"] == st["points"] and st["fetched"]
 
-    def deny(url, timeout=30):
+    def deny(url, timeout=30, packed=False):
         raise urllib.error.HTTPError(url, 401, "no", None, None)
     monkeypatch.setattr(core, "http_bytes", deny)
     with pytest.raises(RuntimeError, match="public link"):
@@ -1081,7 +1081,7 @@ def test_count_trades_and_popularity_staleness():
 
 def test_autopost_background_mode():
     text = core.AUTOPOST_AHK
-    assert "BACKGROUND   := true" in text and "script version 9" in text
+    assert "BACKGROUND   := true" in text and "script version 10" in text
     # brings Warframe forward to send, then puts your window back; still waits for you to stop typing
     i_idle, i_bring, i_send, i_back = (text.index(x) for x in (
         "A_TimeIdlePhysical < 2000", "WinActivate GAME", "    SendNext()\n    if (back", "WinActivate back"))
@@ -1400,6 +1400,22 @@ def test_trade_settled_by_the_next_list_when_it_shows(tmp_path, monkeypatch):
     # the next list could be from before or after the trade: it shows Lith G1 (settled) but not Neo V9 yet
     core.record_relic_update({"Lith G1": 5}, [("Lith G1", "Intact", 5)], "AlecaFrame", now=1200)
     assert core.current_inventory()[0] == {"Lith G1": 5, "Neo V9": 2}
+
+
+def test_a_relic_list_from_alecaframes_file_has_every_trade_before_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "HISTORY_FILE", str(tmp_path / "h.json"))
+    relic_of = {"/R/LithG1": ("Lith G1", "Intact")}.get
+    file = lambda n, now: core.record_relic_update({"Lith G1": n}, [("Lith G1", "Intact", n)], "AlecaFrame file", now=now)
+    sold = [{"ts": 1100, "gave": [("/R/LithG1", 6)], "got": []}]
+    file(10, 1000)
+    assert core.add_trades_to_inventory(sold, relic_of, now=1110) and core.current_inventory()[0] == {"Lith G1": 4}
+    assert not core.add_trades_to_inventory(sold, relic_of, now=1120)
+    file(10, 1200)                                        # sold 6, and got 6 from a mission: the file is right
+    assert core.current_inventory()[0] == {"Lith G1": 10}
+    sold.append({"ts": 1250, "gave": [("/R/LithG1", 1)], "got": []})
+    file(9, 1300)                                         # the file is read before the trade is known: it's in there
+    assert not core.add_trades_to_inventory(sold, relic_of, now=1310)
+    assert core.current_inventory()[0] == {"Lith G1": 9}
 
 
 def test_web_address():
@@ -1969,6 +1985,99 @@ def test_my_items_saved_and_read_back(data_dir):
     assert back["kronen_prime_set"]["parts"] == items["kronen_prime_set"]["parts"]
 
 
+def _traded(ts, gave=(), got=(), gave_ranks=None, got_ranks=None):
+    return {"ts": ts, "gave": [list(x) for x in gave], "got": [list(x) for x in got],
+            "gave_ranks": gave_ranks or [None] * len(gave), "got_ranks": got_ranks or [None] * len(got)}
+
+
+def _my_items_with(*trades, now=100.0, rivens=()):
+    core.save_my_items(core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO), now, rivens)
+    core._write_json(core.STATS_FILE, {"trades": list(trades)})
+    return core.load_my_items(INV_CATALOGUE)[0]
+
+
+def test_trades_after_the_saved_inventory_are_counted_and_never_twice(data_dir):
+    sold = _traded(150, [("/R/KronenPrimeBlade", 2), ("/R/KronenPrimeHandle", 2)], [(core.PLAT_PATH, 60)])
+    for _ in range(2):                                    # however often it's looked at
+        items = _my_items_with(sold)
+        assert items["kronen_prime_blade"]["have"] == 2 and items["kronen_prime_handle"]["have"] == 3
+        k = items["kronen_prime_set"]
+        assert k["complete"] == 1 and k["have"] == 2 and [p["have"] for p in k["parts"]] == [2, 3]
+    items = _my_items_with(sold, now=150.0)               # the next inventory from AlecaFrame has it already
+    assert items["kronen_prime_blade"]["have"] == 4 and items["kronen_prime_set"]["complete"] == 2
+    items = _my_items_with(sold, _traded(160, [("/R/KronenPrimeBlade", 2)]), _traded(170, [("/F/Anasa", 5)]))
+    assert "kronen_prime_blade" not in items and items["kronen_prime_set"]["complete"] == 0      # sold out
+    assert items["kronen_prime_set"]["have"] == 1 and "ayatan_anasa_sculpture" not in items      # one is built
+    items = _my_items_with(_traded(150, [], [("/R/AeolakStock", 1), ("/P/AshPrime", 1)]))
+    assert items["aeolak_stock_blueprint"]["have"] == 1 and items["aeolak_set"]["complete"] == 1 # bought the missing part
+
+
+def test_a_bought_part_starts_its_set(data_dir):
+    core.save_my_items({}, 100.0)
+    core._write_json(core.DE_ITEMS_FILE, INV_INFO)
+    core._write_json(core.STATS_FILE, {"trades": [_traded(150, [], [("/R/KronenPrimeBlade", 2), ("/R/KronenPrimeHandle", 2)])]})
+    items = core.load_my_items(INV_CATALOGUE)[0]
+    assert items["kronen_prime_set"]["complete"] == 1 and items["kronen_prime_set"]["owned"]     # it takes 2 of each
+
+
+def test_traded_mods_and_arcanes_go_by_their_rank(data_dir):
+    ranks = lambda items, slug: items[slug]["ranks"]
+    # an R10 went, and the only R10 is in a build: an R0 one was ranked up for it
+    assert ranks(_my_items_with(_traded(150, [("/Mods/Serration", 1)], gave_ranks=[10])), "serration") == {10: 1, 0: 299}
+    got = _my_items_with(_traded(150, [], [("/Mods/Serration", 2)], got_ranks=[10]))
+    assert ranks(got, "serration") == {10: 3, 0: 300}
+    got = _my_items_with(_traded(150, [], [("/Mods/Serration", 2)], got_ranks=[10]), _traded(151, [("/Mods/Serration", 1)], gave_ranks=[10]))
+    assert ranks(got, "serration") == {10: 2, 0: 300}
+    # AlecaFrame doesn't say an arcane's rank: one by itself is the best one, several are R0
+    assert ranks(_my_items_with(_traded(150, [("/Arc/Energize", 1)])), "arcane_energize") == {0: 5}
+    assert ranks(_my_items_with(_traded(150, [("/Arc/Energize", 3)])), "arcane_energize") == {5: 1, 0: 2}
+    assert ranks(_my_items_with(_traded(150, [], [("/Arc/Energize", 1)])), "arcane_energize") == {5: 1, 0: 6}
+    r = {"tab": "Arcanes", "max_rank": 5, "have": 31, "ranks": {5: 1, 0: 30}, "equipped": 1}
+    core._take_copies(r, 1, 5)                            # known to be an R5: made from 21 R0
+    assert r["ranks"] == {5: 1, 0: 9} and r["have"] == 10
+
+
+def test_names_in_trades():
+    cat = INV_CATALOGUE + [
+        _cat("ash_prime_systems_blueprint", "Ash Prime Systems Blueprint", "/R/AshPrimeSystemsBlueprint", ["prime", "blueprint"]),
+        _cat("axi_a1_relic", "Axi A1 Relic", "/Lotus/Types/Game/Projections/T4VoidProjectionEBronze", ["relic"]),
+        _cat("melee_riven_mod_veiled", "Melee Riven Mod (Veiled)", "/x", ["mod"])]
+    find = core.trade_finder(cat)
+    slug = lambda path: (find(path)[0] or {}).get("slug")
+    assert slug("/R/AshPrimeSystemsComponent") == "ash_prime_systems_blueprint"       # what trades call it
+    assert slug("/Lotus/Upgrades/Mods/Randomized/RawMeleeRandomMod") == "melee_riven_mod_veiled"
+    assert core.trade_relic(cat, "/Lotus/Types/Game/Projections/T4VoidProjectionEPlatinum") == ("Axi A1", "Radiant")
+    assert core.trade_relic(cat, "/AF_Special/Other/Axi A1 Relic [RADIANT]") == ("Axi A1", "Radiant")
+    assert core.trade_relic(cat, "/AF_Special/Other/Axi A1 Relic") == ("Axi A1", "Intact")
+    assert core.trade_relic(cat, "/Mods/Serration") is None
+    assert slug("/AF_Special/Other/\ue09b Ash Prime Systems Blueprint") == "ash_prime_systems_blueprint"
+    dots = lambda full: "/AF_Special/Other/Arcane Energize " + "\ue08f" * full + "\ue090" * (5 - full)
+    assert [find(dots(n))[2] for n in (0, 1, 5)] == [0, 1, 5] and slug(dots(5)) == "arcane_energize"
+    assert find("/AF_Special/Other/Serration (UNCOMMON RANK 3)")[2] == 3
+    assert find("/AF_Special/Riven/Sobek/Crita-acrican")[0] is None and find("/nope")[0] is None
+
+
+def test_sold_rivens_and_parts_are_gone(data_dir):
+    rivens = [{"id": n, "weapon": w, "name": f"{w} {s}", "link": "", "rank": 8, "mr": 8, "pos": [], "neg": []}
+              for n, (w, s) in enumerate([("Kohm", "Sati-argitio"), ("Kohm", "Satinok"), ("Bramma", "Conci-deciton")])]
+    sold = _traded(150, [("/AF_Special/Riven/Kohm/Satinok", 1), ("/AF_Special/Riven/Kuva Bramma/Conci-deciton", 1),
+                         ("/AF_Special/Riven/Hek/Sati-argitio", 1), ("/R/KronenPrimeBlade", 1)])
+    _my_items_with(sold, rivens=rivens)
+    assert [r["name"] for r in core.rivens_you_have()] == ["Kohm Sati-argitio"]
+    core._write_json(core.MY_PARTS_FILE, {"ts": 100, "parts": {"Kronen Prime Blade": 4}})
+    assert core.my_parts(INV_CATALOGUE) == {"Kronen Prime Blade": 3} and core.my_parts() == {"Kronen Prime Blade": 4}
+    _my_items_with(sold, now=200.0, rivens=rivens)
+    assert len(core.rivens_you_have()) == 3               # (they're in a newer inventory: bought back)
+
+
+def test_when_an_inventory_is_from():
+    at = lambda secs: {"LastInventorySync": {"$oid": f"{secs:08x}" + "a" * 16}}
+    assert core.inventory_time(at(1_790_000_000), 1_790_000_001.5) == 1_790_000_001.5      # the file's time
+    assert core.inventory_time(at(1_790_000_000), 1_790_009_000) == 1_790_000_000          # only written again
+    assert core.inventory_time(at(1_790_000_300), 1_790_000_000) == 1_790_000_000          # this PC's clock is behind
+    assert core.inventory_time({}, 5) == 5
+
+
 MODS = "/Lotus/Upgrades/Mods/Randomized/"
 TOP = 0x3FFFFFFF                 # the best roll a stat can have
 
@@ -2270,6 +2379,13 @@ def test_steady_price_check_saves_price_history(data_dir, web):
     core.fetch_prices([{"slug": "akstiletto_prime_barrel"}], "pc", cache, by="steady")
     assert [avg for _, avg, _, _ in core.price_history("pc", "akstiletto_prime_barrel")] == [35, 42]
     assert cache["akstiletto_prime_barrel"]["steady"] == 42
+    os.remove(core.PRICE_HISTORY_DB)
+    part = {"slug": "akstiletto_prime_barrel", "tags": ["prime", "weapon", "component"]}
+    core.fetch_prices([part], "pc", {}, by="steady", split=True)         # checked from Prime Parts > Mine
+    assert len(core.price_history("pc", part["slug"])) == 2
+    os.remove(core.PRICE_HISTORY_DB)
+    core.fetch_prices([dict(part, tags=["mod"])], "pc", {}, by="steady", split=True)
+    assert core.price_history("pc", part["slug"]) == []                   # a mod's days mix its ranks: not saved
 
 
 # ---------- pictures ----------
@@ -2440,6 +2556,10 @@ def _book():
     ("WTB 10 r0 [Arcane Grace] 5p per Arcane 50 total", [("Arcane Grace R0", 5)]),
     ("WTB R5[Arcane Grace] 100p", []),                                             # 3 copies don't make an R5
     ("wtb r10 [Bite] 35p", [("Bite R10", 35)]),
+    ("wtb [Bite] (10/10) 35p?", [("Bite R10", 35)]),
+    ("wtb [Bite] (max) 35p", [("Bite R10", 35)]),
+    ("wtb [Bite] 10 / 10 35p", [("Bite R10", 35)]),
+    ("wtb [Bite] (r3) 35p", [("Bite R3", 35)]),
     ("WTB prime junk 1/1/2/3/6=15/25/45/65/100", [("Prime parts (any)", None)]),
     ("Wtb relic Limbo chassis 6:40  all relic limbo 4pl ea", [("Relics with Limbo Prime Chassis, Limbo", None)]),
     ("WTB[Khora][Wukong]relics 6:12  [Aya]x6=15", [("Relics with Khora", None)]),
@@ -2548,6 +2668,74 @@ def test_messages_by_the_games_letters():
     assert core.read_buyers(r, (0, 0, 600, 200), _book()) == ([], [])      # another tab: nobody, and no slow second try
 
 
+class TabReader:
+    """Chat with a box to type in that says which tab is open."""
+    rows = [(30, "[13:06] a2.somebody\x01 : WTB [Arcane Grace] 35\x02", 280)]
+
+    def __init__(self, tab):
+        self.says, self.looks = tab, 0
+
+    def read_tab(self, *area):
+        return self.says
+
+    def read_chat(self, *area):
+        self.looks += 1
+        return self.rows
+
+    def read(self, *area, passes):
+        self.looks += 1
+        return ["Bob: WTS [Axi A1 Relic]"]
+
+
+def test_chat_is_only_read_on_the_trade_tab(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(core.time, "monotonic", lambda: clock[0])
+    r = TabReader("trade")
+    look = lambda: bool(core.read_buyers(r, (0, 0, 600, 200), _book())[0])
+    assert look()
+    r.says = "other"                                       # clan chat: not even looked at
+    looks = r.looks
+    assert not look() and r.looks == looks and r.tab == "other"
+    assert core.read_trade(r, (0, 0, 600, 200), ["Axi A1"], [], chat=True) == ([], []) and r.looks == looks
+    assert core.read_trade(r, (0, 0, 600, 200), ["Axi A1"], [])[1]        # the trade window has no tabs
+    r.says = ""                                            # typing there: still that tab, for a while
+    assert not look()
+    clock[0] += core.TAB_KEEP + 1
+    assert look()
+    r.says = "trade"
+    assert look() and r.tab == "trade"
+    r.says = ""                                            # typing in trade chat
+    clock[0] += 1000
+    assert look() and r.tab == "trade"
+    r = TabReader("")                                      # it never said: read what's there
+    assert look()
+
+
+def test_chat_tab_at_another_size_from_windows_reader():
+    class Reader:
+        lines = []
+
+        def read(self, *area, passes):
+            return self.lines
+    r = Reader()
+
+    def look(*lines):
+        r.lines = list(lines)
+        return bool(core.read_buyers(r, (0, 0, 600, 200), _book())[0])
+    wtb = "[22:51] Somebody: WTB [Arcane Grace] 45p"
+    assert look(wtb, "V SEND MESSAGE TO TRAOING") and not look(wtb, "SEND MESSAGE TO CLAN")
+    assert not look(wtb)                                   # typing there
+    assert look(wtb, "SEND MESSAGE TO TRADING")
+    assert look(wtb, "[22:52] Other: SEND MESSAGE TO ME")  # someone's words, not the box
+
+
+def test_the_tab_is_looked_for_around_the_picked_area_too():
+    r, asked = core.ScreenReader(), []
+    r._ask = lambda *a: asked.append(a) or {"tab": "other"}
+    assert r.read_tab(24, 397, 1308, 500) == "other"
+    assert asked == [(24, 397 - core.TAB_AROUND, 1308, 500 + 2 * core.TAB_AROUND, "b")]
+
+
 def test_buyers_things_you_dont_have_and_rivens_in_a_build():
     book = _book()
     book.add_weapons(["Torid", "Kuva Bramma", "Braton Prime", "Akarius"])
@@ -2574,8 +2762,17 @@ def test_buyers_filters_and_one_line_of_wants():
     sobek = want("Sobek riven", "rivens", kind="riven")
     assert core.wants_text([torid, flow, sobek]) == "Torid, Sobek rivens, Primed Flow R10"
     none = [want(f"{w} riven", "rivens", 0, "riven") for w in ("A", "B", "C", "D", "E", "F")]
-    assert core.wants_text([torid] + none) == "Torid riven  (+6 you don't have)"
+    assert core.wants_text([torid] + none) == "Torid riven"                         # (the others: missing_text)
     assert core.wants_text(none) == "A, B, C, D rivens  (+2 more)"
+
+
+def test_buyers_names_what_you_dont_have_as_far_as_it_fits():
+    text = lambda room, *names: core.missing_text(names, lambda t: len(t) <= room)
+    assert text(40, "Hammer Shot") == ", Hammer Shot x0"
+    assert text(40, "Hammer Shot", "Bite") == ", Hammer Shot x0, Bite x0"
+    assert text(25, "Hammer Shot", "Bite", "Maul", "Flow") == ", Hammer Shot x0 +3"
+    assert text(14, "Hammer Shot", "Bite") == ", Hammer S… +1" and text(14, "Hammer Shot") == ", Hammer Shot…"
+    assert text(5, "Hammer Shot", "Bite") == " +2"                           # no room for a name
 
 
 @pytest.mark.parametrize("message, wants", [                                   # from three more screenshots
@@ -2674,6 +2871,43 @@ def test_a_link_split_over_two_rows():
         "WTS [Rage] >>PMO>>WTB>[Primed Flow]>PMO", "WTB [Bite]", "WTB prime junk - 6 parts per trade"]
 
 
+def test_a_name_with_no_in_front_isnt_wanted():
+    book = core.BuyerBook([], {})
+    book.own({}, {}, [{"weapon": w, "price": None} for w in ("Sobek", "Ocucor", "Torid")])
+    wants = lambda text: [w["name"] for w in core.buyer_wants(text, book)]
+    assert wants("WTB GOD rivens ! NO incarnons_NO Sobeks_NO Ocucors_NO Acceltra") == []
+    assert wants("WTB [Torid] riven, not [Sobek]") == ["Torid riven"]
+    for text in ("WTB Sobek riven no trash", "WTB [Sobek] riven NO Ocucor", "WTB casino [Sobek] riven",
+                 "WTB riven no trash_[Sobek] 50p", "WTB [Sobek] rivens no rolls"):
+        assert wants(text) == ["Sobek riven"], text
+
+
+def test_offer_marks():
+    mark = core.offer_mark
+    assert mark(60, 27.2, 27.2) == "great" and mark(30, 27.2, 27.2) == "" and mark(15, 27.2, 27.2) == "low"
+    assert mark(12, 4, 4) == "" and mark(1, 9, 9) == ""                      # a few plat on something cheap
+    assert mark(230, 200, 200) == "" and mark(260, 200, 200) == "great" and mark(140, 200, 200) == "low"
+    assert mark(5, 3, 3) == "" and mark(5, 3, 3, 6) == "great"               # 6 for 30p, worth 18p
+    assert mark(60, 40, 90) == "" and mark(60, None, None) == ""             # it depends on which one they mean
+    for text in ("WTB [A] and [B] offering 60pl for each", "WTB [A][B] 60p each", "WTB [A][B] 60p/ea", "WTB [A] [B] 60 a piece",
+                 "WTB [A][B] each 60p", "WTB [A][B] 60plat per"):
+        assert core.price_each(text, 60) and not core.price_unclear(text, 60, 2), text
+    for text in ("WTB [A][B] 60p", "WTB [A][B] 160p each", "WTB [A][B] 60p easy"):
+        assert not core.price_each(text, 60), text
+    unclear = core.price_unclear
+    assert not unclear("WTB [Lavos Prime] set 60p", 60, 1)
+    assert unclear("WTB [A][B] 60p", 60, 2) and not unclear("WTB [A][B] 60p each", 60, 2) and \
+        not unclear("WTB [A] 60p [B] 60p", 60, 2)
+    # one of two names not made out, or a part the reader takes for its set's: still a price for both
+    for text in ("WTB Valkyr prime chasis and valkyr prime system 60p", "WTB [Kullervo Prime Systems] And BP 60p For Both!!!",
+                 "WTB [A] r5 and [B] 60p", "WTB 10 R0 [A] 60p", "WTB [A] 60p both"):
+        assert unclear(text, 60, 1), text
+    for text in ("WTB [A] 10p and [B] 60p", "WTB [A] and [B] 60p ea", "WTB [Cobra & Crane Prime] 60p", "WTS [C] and [D] WTB [A] 60p",
+                 "WTB [A] full set for 60Plat", "WTB CALIBAN PRIME SET FOR 60P", "WTB R5 [A]60p"):
+        assert not unclear(text, 60, 1), text
+    assert unclear("WTB [A] x2 60p", 60, 1) and not unclear("WTB [A] x2 60p/each", 60, 1) and not unclear("WTB [AX-52] 60p", 60, 1)
+
+
 def test_buyers_wanting_a_frames_augment_mods():
     mk = lambda slug, name, *tags: {"slug": slug, "tags": list(tags), "i18n": {"en": {"name": name}}}
     aug = lambda slug, name, frame: mk(slug, name, "mod", "warframe", "augment", frame, "rare")
@@ -2765,8 +2999,13 @@ def test_ocr_helper_fits_windows_command_line():
 
 
 def test_whisper_file(data_dir):
-    core.save_whispers([(3, "/w Bob Hi!\nWTS\t[Bite]"), (1, "/w Ann Hi!")])
-    assert open(core.WHISPER_FILE, encoding="utf-8").read() == "3\t/w Bob Hi! WTS [Bite]\n1\t/w Ann Hi!\n"
+    at = time.mktime((2026, 12, 22, 13, 5, 9, 0, 0, -1))
+    core.save_whispers([(3, "/w Bob Hi!\nWTS\t[Bite]", at), (1, "/w Ann Hi!", at + 60)])
+    assert open(core.WHISPER_FILE, encoding="utf-8").read() == \
+        "3\t20261222130509\t/w Bob Hi! WTS [Bite]\n1\t20261222130609\t/w Ann Hi!\n"
+    core.save_whispers([])                                      # nobody on the list: the key must not post to trade chat
+    assert os.path.getsize(core.WHISPER_FILE) == 0
+    assert f"OLD_SEC := {core.BUY_OLD_SECS} " in core.AUTOPOST_AHK
     assert core.read_whispers_sent() == set()
     with open(core.WHISPER_SENT_FILE, "w", encoding="utf-8") as f:
         f.write("3\n")
@@ -2958,3 +3197,243 @@ def test_riven_prices_wait_when_asked_to_slow_down(data_dir, monkeypatch):
     with pytest.raises(RuntimeError, match="1 of 2 weapons are done"):
         core.fetch_riven_lows(more, "pc")
     assert core.load_riven_lows()["Gram"]["low"] == 9 and len(asked) == 4                # the rest: next time
+
+
+# ---------- learning the letters of trade chat ----------
+
+def _chat_row(text, font=None, smudge=(), read=None, off=()):
+    """A new row as RqRead gives it with `more`: drawn in the built-in letters (or font), smudge = letters that look half
+    like another one, read = what it was taken for, off = letters that fit badly without looking like another."""
+    import base64
+    font, drawn = dict(font or core._unpack_font(core.CHAT_FONT)), text.replace("\x01", " ")
+    for i in smudge:
+        if text[i].isalnum():
+            adv, dots = font[text[i]]
+            other = min((c for c in font if c.isalnum() and c != text[i]), key=lambda c: abs(font[c][0] - adv))
+            both = {k: (dots.get(k, 0) + font[other][1].get(k, 0)) // 2 for k in {*dots, *font[other][1]}}
+            font[chr(0xe000 + i)] = adv, both
+            drawn = drawn[:i] + chr(0xe000 + i) + drawn[i + 1:]
+    ink, pens = core._draw_letters(drawn, font)
+    text = read or text
+    return [10, text, pens[-1] // 4, text, pens, [500 if i in smudge else 215 if i in off else 20 for i in range(len(text))],
+            base64.b64encode(ink).decode()]
+
+
+NAMES = {"Arcane Grace", "Ash Prime", "Axi N1 Relic", "Axi N7 Relic", "Ambush Boltor"}
+NOON = time.mktime((2026, 12, 22, 13, 6, 30, 0, 0, -1))
+
+
+def test_chat_font_packs_and_unpacks():
+    font = core._unpack_font(core.CHAT_FONT)
+    assert len(font) > 90 and core._unpack_font(core._pack_font(font)) == font
+
+
+def test_chat_learns_only_from_what_it_can_be_sure_of(data_dir):
+    learner = core.ChatLearner(NAMES)
+    learner.saw([_chat_row("[13:06] Some_One: WTB [Arcane Grace] 35p"),          # the clock says 13:06 too
+                 _chat_row("[13:05] Some_One: WTB [Ambush Boltor]", read="[13:05] Some_One: WTB [Ambvsh Boltor]"),    # one letter off: can only be that one
+                 _chat_row("[13:05] Some_One: WTB [Axi N1 Relic] [Unknown Thing]"),     # N1 or N7? and no item at all
+                 _chat_row("[13:05] Some_One: WTB [Arcxxe Grace]")], NOON)
+    assert [(p["read"], p["right"]) for p in learner.pieces] == [
+        ("[Arcane Grace]", "[Arcane Grace]"), ("WT", "WT"), ("[13:06]", "[13:06]"), ("[Ambvsh Boltor]", "[Ambush Boltor]"),
+        ("WT", "WT"), ("WT", "WT"), ("WT", "WT")]
+    learner.save()
+    assert "Some_One" not in open(core.CHAT_FONT_FILE, encoding="utf-8").read()  # only the piece, never the name
+    assert not os.path.exists(core.CHAT_LINES_FILE)                              # nothing it wasn't sure about
+    assert core.ChatLearner(NAMES).counts == learner.counts
+
+
+def test_chat_other_tabs_are_left_alone(data_dir):
+    learner = core.ChatLearner(NAMES)
+    learner.saw([_chat_row("[13:06] Friend: see you at [Arcane Grace]", smudge=[12]), _chat_row("[13:06] Me: ok")], NOON)
+    assert not learner.pieces and not learner.new_lines
+
+
+def test_chat_lines_it_isnt_sure_about_are_kept_until_checked(data_dir):
+    learner = core.ChatLearner(NAMES)
+    other = _chat_row("[13:05] Other: WTS stuff")
+    read = "[13:05] S0me_One\x01 : WTB [Arcane Grace]"
+    for _ in range(2):                                                          # the same row again: once is enough
+        learner.saw([_chat_row(read, smudge=[9]), other, _chat_row("[13:05] Covered: WTB this and that",
+                                                                  smudge=range(8, 30)),
+                     _chat_row("[13:05] Covered:          ore than that", smudge=[27])], NOON)
+    learner.save()
+    line, = core.chat_lines_to_check()
+    assert core.chat_line_doubts(line) == ["S0me_One" + core.CHAT_PICTURE]
+    assert core.chat_line_text(line) == read.replace("\x01", core.CHAT_PICTURE)
+    assert core.chat_line_picture(line).startswith(b"P5 ")
+    core.check_chat_line(line["id"], core.chat_line_text(line).replace("S0me", "Some"))
+    assert core.chat_lines_to_check() == [] and len(learner.examples()[0]) >= 1
+    assert core._load_chat_lines()[0]["right"] == read.replace("S0me", "Some")
+    learner.new_lines = [{**line, "id": "2", "read": "x"}]
+    learner.save()
+    core.check_chat_line("2", None)                                             # can't tell: gone
+    assert core.chat_lines_to_check() == [] and len(core._load_chat_lines()) == 1
+    core.forget_chat_lines()
+    core.forget_chat_lines()
+    assert not os.path.exists(core.CHAT_LINES_FILE)
+
+
+def test_chat_letters_that_cant_be_another_arent_doubted(data_dir):
+    """Every W fits the built-in one badly (~210), but nothing else fits any better."""
+    learner = core.ChatLearner()
+    learner.saw([_chat_row("[13:05] Ann: WTB stuff", off=[13]), _chat_row("[13:05] Bob: WTB more")], NOON)
+    assert not learner.new_lines and learner.pieces[0]["right"] == "WT"
+
+
+def test_chat_rows_with_letters_blotted_out_arent_asked_about(data_dir):
+    learner = core.ChatLearner(NAMES)
+    other = _chat_row("[13:05] Other: WTS stuff")
+    row = lambda text: _chat_row(text, smudge=[text.index("0k")])
+    learner.saw([row("[13:05] Some_One\x01 : WTB [Arcane G\x01ace] 0k"), other], NOON)
+    assert not learner.new_lines and [p["right"] for p in learner.pieces] == ["WT", "WT"]
+    learner.saw([row("[13:05] Some_One\x01WTB>> [Arcane Grace] 0k"), other], NOON)
+    assert len(learner.new_lines) == 1                                          # the name's own picture is no blot
+
+
+def test_chat_box_edge_isnt_a_letter_to_ask_about(data_dir):
+    learner = core.ChatLearner(NAMES)
+    other = _chat_row("[13:05] Other: WTS stuff")
+    learner.saw([_chat_row(" l[13:05] Some_One: WTB 0k", smudge=[1]), other], NOON)
+    assert not learner.new_lines
+    learner = core.ChatLearner(NAMES)
+    learner.saw([_chat_row(" l[13:06] Some_One: WTB stuff"), _chat_row("' j[12:05] Other: WTS stuff")], NOON)
+    assert [p["right"] for p in learner.pieces if ":" in p["right"]] == ["[13:06]"]     # nor in the way of the time
+    for edge in (" l", "' j", ""):                                              # once is enough, whatever the edge looks like
+        row = edge + "[13:05] Some_One\x01: WTB 0k"
+        learner.saw([_chat_row(row, smudge=[row.index("0k")]), other], NOON)
+    line, = learner.new_lines
+    assert core.chat_line_doubts(line) == ["0k"]
+    old = {**line, "id": "old", "odd": [1]}
+    core._write_json(core.CHAT_LINES_FILE, {"lines": [old, line]})
+    assert core.chat_lines_to_check() == [line]
+
+
+def test_chat_lines_nobody_needs_to_check_arent_kept(data_dir):
+    learner = core.ChatLearner(NAMES)
+    other = _chat_row("[13:05] Other: WTS stuff")
+    def keeps(text, doubt):
+        learner.new_lines.clear()
+        learner.saw([_chat_row(text, smudge=[text.index(doubt)]), other], NOON)
+        return len(learner.new_lines)
+    assert not keeps("[13:05] Some0", "0")                              # chat opening: only part of the name is there
+    assert not keeps("[13:05] So\x01e0One\x01: WTB Bite", "0")          # something over the name
+    assert not keeps("[13:05] Some_One\x01: WTB [Bi\x01] -> 80 0k", "0k")     # something bright behind a word
+    assert not keeps("[13:05] Some_One\x01: WTB Bite", "05")            # only the time
+    assert keeps("[13:05] Some_One\x01: WTB \x01 0k", "0k")              # a picture of its own is fine
+    assert not keeps("[13:07] Some_One\x01: WTB \x01 0k", "0k")          # the same message again
+    assert keeps("[13:07] Some_Two\x01: WTB \x01 0k", "0k")
+
+
+def test_chat_message_partly_covered_later_is_kept_as_it_was():
+    look = lambda text, best, when="16:25": core.messages_in_chat([(10, f"[{when}] Some_One\x01 : {text}", 300)], best)[0][2]
+    best = {}
+    assert look("wtb hydroid prime syst", best) == "wtb hydroid prime syst"
+    assert look("wtb hydroid prime system 20\x02", best) == "wtb hydroid prime system 20p"     # more of it: better
+    assert look("wtb hydroid prime syste\x01p", best) == "wtb hydroid prime system 20p"        # the mouse on the m
+    assert look("wtb hyd", best) == "wtb hydroid prime system 20p"
+    assert look("wtb hyd", best, "16:28") == "wtb hyd"                                          # another message
+    assert look("WTS [Bite]", best) == "WTS [Bite]"                                             # nothing like it
+    for n in range(300):
+        look("wtb [Flow]", best, f"{n // 60:02}:{n % 60:02}")
+    assert len(best) == 200
+    rows = [(10, "[16:25] Some_One\x01 : wtb hyd", 300)]
+    assert core.messages_in_chat(rows)[0][2] == "wtb hyd"                                       # nothing remembered: as it is
+
+
+def test_chat_pieces_make_room_for_rare_letters(data_dir, monkeypatch):
+    monkeypatch.setattr(core, "LEARN_MAX", 3)
+    monkeypatch.setattr(core, "LEARN_PIECES", 5)
+    learner = core.ChatLearner(NAMES)
+    row = lambda n, name: _chat_row(f"[13:05] Buyer{'abcdefgh'[n]}: buying [{name}]")
+    chat = [_chat_row("[13:05] Other: WTS stuff"), _chat_row("[13:05] Another: WTS stuff")]
+    for x in chat:                                                              # (already read: only there to say it's trade chat)
+        del x[3:]
+    learner.pieces = [{"read": "[Arcane Grace]", "right": "[Arcane Grace]", "pens": [], "ink": "x"} for _ in range(5)]
+    for p in learner.pieces:
+        learner._count(p)
+    learner.saw([row(0, "Arcane Grace"), *chat], NOON)
+    assert learner.counts["G"] == 5                                             # plenty of those
+    learner.saw([row(1, "Ambush Boltor"), *chat], NOON)
+    assert len(learner.pieces) == 5 and learner.counts["B"] == 1 and learner.counts["G"] == 4
+
+
+def test_chat_lines_kept_by_the_first_version_are_left_out(data_dir):
+    line = {"id": "old", "read": "[13:05] Some_One\x01: 0k", "ink": "x"}
+    core._write_json(core.CHAT_LINES_FILE, {"lines": [line, {**line, "id": "new", "odd": [18]}, {**line, "id": "ok", "right": "x"}]})
+    assert [x["id"] for x in core._load_chat_lines()] == ["new", "ok"]
+
+
+def test_chat_lines_kept_dont_pile_up(data_dir):
+    learner = core.ChatLearner()
+    learner.new_lines = [{"id": str(n), "read": f"[13:05] Some_One\x01: {n}", "ink": "x", "pens": [], "odd": [18]} for n in range(core.CHAT_LINES_MAX + 20)]
+    learner.save()
+    assert [x["id"] for x in core.chat_lines_to_check()][::core.CHAT_LINES_MAX - 1] == ["20", str(core.CHAT_LINES_MAX + 19)]
+
+
+class LetterReader:
+    """Stands in for ScreenReader.check: misfits by the font in use; a learned `breaks` is taken for an h."""
+    def __init__(self, tests, breaks):
+        self.font, self.tests, self.breaks = core.CHAT_FONT, tests, breaks
+        self.base = core._unpack_font(core.CHAT_FONT)
+
+    def use_font(self, packed):
+        self.font = packed
+
+    def check(self, inks):
+        import base64
+        font, out = core._unpack_font(self.font), []
+        for ink in inks:
+            text, pens = self.tests.get(ink) or ("?", [])
+            said = text.replace(self.breaks, "h") if self.breaks and font[self.breaks] != self.base[self.breaks] else text
+            out.append((said, sum(core._misfit(base64.b64decode(ink), p, font[c]) for p, c in zip(pens, text))))
+        return out
+
+
+@pytest.mark.parametrize("breaks, learned", [("", "Ab"), ("b", "A")])
+def test_chat_font_keeps_only_letters_that_read_better(data_dir, breaks, learned):
+    import base64
+    base = core._unpack_font(core.CHAT_FONT)
+    game = dict(base)                                                           # in the game A and b are fainter than built in
+    for c in "Ab":
+        game[c] = base[c][0], {k: v * 7 // 10 for k, v in base[c][1].items()}
+    names = [f"Ambush {w}" for w in ("Boltor", "Braton", "Latron", "Lex", "Nikana", "Orthos", "Paris", "Soma", "Tigris", "Torid")]
+    learner = core.ChatLearner(names)
+    for n in range(4):
+        for name in names:
+            learner.saw([_chat_row(f"[13:0{n}] Some_One: WTB [{name}]", game), _chat_row("[13:05] Other: WTS stuff")], NOON)
+    learner.pieces = [p for p in learner.pieces if p["right"] in {f"[{n}]" for n in names}]     # (without WTB, WTS)
+    assert len(learner.pieces) == 40
+    pad = bytes(6 * 20)
+    reader = LetterReader({base64.b64encode(pad + core._unpack_ink(p["ink"])).decode(): (p["right"], [x + 24 for x in p["pens"]])
+                           for p in learner.pieces}, breaks)
+    assert learner.relearn(reader) and learner.learned == learned               # (the others fit well: left alone)
+    new = core._unpack_font(reader.font)
+    far = lambda font: sum(abs(game["A"][1].get(k, 0) - font["A"][1].get(k, 0)) for k in base["A"][1])
+    assert far(new) < far(base) * 2 / 3                                         # each quarter-pixel place has seen ~7 of the 30
+    assert (new["b"] == base["b"]) is bool(breaks) and new["8"] == base["8"]
+    assert core.ChatLearner(names).font == reader.font                          # and it's there the next time
+
+
+def test_chat_font_that_reads_no_better_isnt_used(data_dir):
+    learner = core.ChatLearner()
+    reader = LetterReader({}, "")
+    learner.make_font = lambda examples: ({**learner.base, "b": learner.base["d"]}, "b")
+    learner.examples = lambda: ([], [{"right": "[Bite]", "ink": core._pack_ink(bytes(200))}] * 10)
+    assert learner.relearn(reader) is False and learner.font is None and reader.font == core.CHAT_FONT
+
+
+def test_chat_font_learned_on_another_built_in_one_isnt_used(data_dir):
+    core._write_json(core.CHAT_FONT_FILE, {"base": 1, "font": "old", "learned": "b", "pieces": []})
+    assert core.ChatLearner().font is None
+    for damaged in ("AAAA", "x", 5):
+        core._write_json(core.CHAT_FONT_FILE, {"base": core.ChatLearner._base_id(), "font": damaged, "pieces": []})
+        assert core.ChatLearner().font is None
+    core._write_json(core.CHAT_FONT_FILE, ["odd"])
+    assert core.ChatLearner().pieces == []
+
+
+def test_chat_link_names():
+    item = lambda name: {"slug": name.lower().replace(" ", "_"), "i18n": {"en": {"name": name}}}
+    assert core.chat_link_names([item("Arcane Grace"), item("Ash Prime Set"), item("Ash Prime Systems Blueprint"),
+                                 item("Ash Prime Blueprint")]) == {"Arcane Grace", "Ash Prime", "Ash Prime Systems"}

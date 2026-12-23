@@ -38,7 +38,7 @@ the prices saved so far, and **Check prices** gets today's.
 | Page | What it's for |
 |---|---|
 | Relics | *Mine*: every relic you have, best part, average plat per crack. History… shows what changed each update. Share your list and compare with a friend's. *All*: what's in any relic and what it's worth, by relic, part or frame |
-| Prime Parts | *All*: every prime part worth at least your minimum, and which relics drop it. Click one for its price graph. *Mine*: the ones you have |
+| Prime Parts | *All*: every prime part worth at least your minimum, and which relics drop it. *Mine*: the ones you have. Click a part for its price graph |
 | Sets, Mods, Arcanes, Misc | Everything else tradable you have, with prices, spares and WTS messages |
 | Rivens | Your unveiled rivens: every stat graded F to S, filters by stat and by 2p / 2p1n / 3p / 3p1n, rerolls, and each weapon's trash price. Picture… makes one image of the ones you're selling |
 | Trade Chat | Builds trade chat messages to copy or post |
@@ -91,7 +91,10 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
 - **Vaulted status:** warframe.market's item catalogue (`vaulted` flag on relic items).
 - **Prime Resurgence:** Varzia's stock from the worldstate (`api.warframestat.us/pc/vaultTrader`), matched to
   relics by game path (the catalogue's `gameRef`). Saved for 6 h in `reliquary_resurgence.json`.
+- **Learning chat letters** (off by default, Settings): letters are refined only from item links and clock times that
+  can't be anything else; unsure lines wait in `reliquary_chat_lines.json` to be checked. Nothing leaves the PC.
 - **Trade Watch:** reads only the screen area you pick, while it's on (Windows.Media.Ocr).
+  In chat also a strip right above and under it, for the tabs and the box you type in.
 - **Stats history:** AlecaFrame `/api/stats/public?token=` (same public token): `generalDataPoints` with
   plat, credits, endo, ducats, aya, vitus (balances) and relicOpened, trades (per-point counts), about one a day.
 - **Owned relics:** AlecaFrame relic inventory API (`/api/stats/public/getRelicInventory?publicToken=`), a JSON string of base64-encoded binary, decoded in `decode_aleca_relics`.
@@ -102,7 +105,7 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
 `reliquary_price_cache.json`, `reliquary_drop_tables.json`, `reliquary_resurgence.json`, `reliquary_relic_history.json` (Relics' History),
 `reliquary_price_history.db` (price graphs), `reliquary_history_archive/` (relics.run days, if you ran the
 backfill), `reliquary_images/` (part and relic pictures), `reliquary_stats.json` (Stats and Trades), `Reliquary.log` (errors and tracebacks;
-"Open log" in the app).
+"Open log" in the app), `reliquary_chat_lines.json` and `reliquary_chat_font.json` (learning chat letters, if ticked).
 
 The app used to be called "Prime Prices" and used `wfm_*` file names. On first launch,
 `migrate_old_files()` renames those to the new names, so nothing is lost.

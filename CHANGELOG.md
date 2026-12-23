@@ -2,6 +2,29 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.43 (2026-12-22)
+- **Your inventory follows your trades:** what you sold goes and what you bought comes in with the next sync, instead
+  of at AlecaFrame's next update at a loading screen. Sets, prime parts, mods, arcanes and sold rivens, on every page.
+  Needs your AlecaFrame token and its saved inventory (Settings).
+- **Prime Parts, Mine shows the price graph too:** click a part you have for its picture, price history and the relics
+  that drop it, like on All. Check prices there saves the price history as well.
+- **Fixed: a relic trade could count twice** until your relics changed again.
+- **Trade Watch, Buyers, new look:** a line reads from left to right: who, what they want, how many you have, what they
+  offer, what it's worth, then the buttons. What you don't have is in gray with x0. Only the price that makes a line good
+  or bad is colored: green with ★ for 30% and 10p or more over Worth, red with "low" for that much under.
+- **Copy and + on each line:** Copy copies the whisper and says what price it asks, + puts the buyer on your list for F9.
+  There's a second pair for a higher price, when the buyer didn't name one. Double-click still copies. F9 now only goes
+  through the buyers you put on that list.
+- **Prices in whispers:** the % on top is at least 5p, so cheap things go up too. You can change that, 0 turns it off.
+- **Reads messages better:** "100p for each", "(10/10)", "(max)", "(r5)", and "NO Sobeks" no longer counts as wanting
+  one. A message the mouse or a menu covers later stays as it was read before.
+- **Buyers list:** Show buttons for each kind, lit for what you see. Empty lines close after a few seconds. A note says so
+  when the message you're answering is over 3 minutes old.
+- **Chat is only read on the Trade tab,** and pauses on any other.
+- **Learn from what it sees** (Settings, off at first): gets to know the game's letters from item names and times it's
+  certain of. Lines it isn't sure about are saved for you to check. All of it stays on your PC.
+- **Fixed: Trade Watch could keep getting wider by itself** in Relics in chat.
+
 ## 2.42 (2026-12-22)
 - **New layout:** every page is in a list on the left instead of a row of tabs. Items: Relics, Prime Parts, Sets,
   Mods, Arcanes, Rivens, Misc. In game: Trade Chat, Trade Watch, Relic Runs. History: Trades, Stats. All pages

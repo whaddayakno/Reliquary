@@ -122,9 +122,10 @@ def data_dir(tmp_path, monkeypatch):
                         ("AUTOPOST_LAST_FILE", "reliquary_autopost_last.txt"),
                         ("WHISPER_FILE", "reliquary_whispers.txt"), ("WHISPER_SENT_FILE", "reliquary_whispers_sent.txt"),
                         ("RESURGENCE_FILE", "reliquary_resurgence.json"),
+                        ("CHAT_LINES_FILE", "reliquary_chat_lines.json"), ("CHAT_FONT_FILE", "reliquary_chat_font.json"),
                         ("RELIC_DROPS_FILE", "reliquary_relic_drops.json"),
                         ("MY_PARTS_FILE", "reliquary_my_parts.json"), ("DE_RELICS_FILE", "reliquary_de_relics.json"),
-                        ("MY_ITEMS_FILE", "reliquary_my_items.json"), ("RIVEN_LOWS_FILE", "reliquary_riven_prices.json"), ("DE_ITEMS_FILE", "reliquary_de_items.json"),
+                        ("MY_ITEMS_FILE", "reliquary_my_items.json"), ("LISTINGS_FILE", "reliquary_my_listings.json"), ("RIVEN_LOWS_FILE", "reliquary_riven_prices.json"), ("DE_ITEMS_FILE", "reliquary_de_items.json"),
                         ("PRICE_HISTORY_DB", "reliquary_price_history.db"), ("IMAGE_DIR", "reliquary_images"),
                         ("_OLD_HISTORY_JSON", "reliquary_price_history.json"),
                         ("HISTORY_ARCHIVE_DIR", "reliquary_history_archive"),
@@ -226,7 +227,7 @@ class FakeWeb:
                              "buy": [{"platinum": p - 3}]}}
         raise AssertionError(f"unexpected URL {url}")
 
-    def http_bytes(self, url, timeout=30):
+    def http_bytes(self, url, timeout=30, packed=False):
         self.calls.append(url)
         if url.startswith(core.ALECA_DEFAULT_ENDPOINT.split("{")[0]):
             return self.aleca

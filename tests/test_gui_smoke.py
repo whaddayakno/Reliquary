@@ -78,7 +78,7 @@ def test_find_parts_flow(gui, tmp_path):
 
     app.parts.selection_set("akstiletto_prime_barrel")
     app._fill_relics()
-    assert [r["status"] for r in app.relics.rows.values()] == ["No", "Yes"]   # Vaulted: Lith G1 no, Axi A1 yes
+    assert [r["status"] for r in app.all_pane.relics.rows.values()] == ["No", "Yes"]   # Vaulted: Lith G1 no, Axi A1 yes
 
     app._sort(app.parts, "steady", True)        # lowest-first after toggling
     app.export()
@@ -284,7 +284,7 @@ def test_history_row_click_shows_parts_and_refreshes_prices(gui, web):
 def test_headings_line_up_with_their_columns(gui):
     app = gui.App()
     app.open_history()
-    trees = [app.parts, app.relics, app.mine, app.contents, app.lookup, app.lookup_parts, app.history,
+    trees = [app.parts, app.all_pane.relics, app.mine, app.contents, app.lookup, app.lookup_parts, app.history,
              app.hist_parts, app.trades, app.trade_parts, app.runs, app.run_alts, app.run_parts, app.prime_rows]
     for t in trees:
         names = ("name", "refs", "match", "outlook", "gave", "got", "what", "with", "host") + \
@@ -614,8 +614,6 @@ def test_relic_lookup_by_part_name_shows_matches(gui):
     app.start()
     run(app)
     assert app.lookup.rows["Axi A1"]["match"] == ""
-
-
 
 
 def _stats_now(days_ago_plat):
@@ -1479,8 +1477,8 @@ def test_right_click_copy_and_send_to_trade_chat(gui):
     assert chat_names() == ["Orphan Prime Stock", "Akstiletto Prime Barrel"]
     # a list without prices (a part's relics) still goes to Custom messages
     app.chat_custom.insert("1.0", "my old message")
-    app.relics.insert("", "end", iid="r0", values=("Axi A1", "Rare", "2%", "10%", "Yes"))
-    app._row_menu(app.relics, ev)
+    app.all_pane.relics.insert("", "end", iid="r0", values=("Axi A1", "Rare", "2%", "10%", "Yes"))
+    app._row_menu(app.all_pane.relics, ev)
     app.row_menu.pick("Send all 1 shown to Trade Chat…")             # asks first (fake: yes), then replaces
     assert app.v_chat_kind.get() == core.CUSTOM_KIND and app._chat_messages == ["[Axi A1 Relic]"]
     assert core.load_settings()["gui"]["chat_custom"] == app._chat_messages[0]
@@ -1845,15 +1843,15 @@ def test_trade_watch_chat_mode_keeps_every_relic_seen(gui, monkeypatch):
     picked = []
     monkeypatch.setattr(gui, "AreaPicker", lambda master, done, **k: picked.append(done))
     monkeypatch.setattr(app, "after", lambda ms, fn: fn() if ms == 300 else None)
-    looks = {}
-    for w in ("c_tags", "c_list", "b_clear"):                         # which options are on screen
-        monkeypatch.setattr(getattr(tw, w), "pack", lambda w=w, **k: looks.__setitem__(w, True), raising=False)
-        monkeypatch.setattr(getattr(tw, w), "pack_forget", lambda w=w: looks.__setitem__(w, False), raising=False)
+    looks, (_look, _area, tags, listed, _top, _shot, beep) = {}, tw.opt_boxes
+    monkeypatch.setattr(tw.b_clear, "pack", lambda **k: looks.__setitem__("clear", True), raising=False)
+    monkeypatch.setattr(tw.b_clear, "pack_forget", lambda: looks.__setitem__("clear", False), raising=False)
+    on = lambda: [b in tw.opts.items for b in (tags, listed, beep)] + [looks["clear"]]           # which options are on screen
     tw._show_mode()
-    assert looks == {"c_tags": True, "c_list": True, "b_clear": False}
+    assert on() == [True, True, False, False]
     tw.v_mode.set(gui.WATCH_MODES["chat"])
     tw._switch_mode()                                                 # no chat area yet: pick one
-    assert looks == {"c_tags": False, "c_list": False, "b_clear": True}   # chat has no labels, and always its list
+    assert on() == [False, False, False, True]                        # chat has no labels, and always its list
     assert app.cfg["watch_mode"] == "chat" and len(picked) == 1
     picked[-1]((10, 600, 500, 300))
     assert app.cfg["watch_area_chat"] == [10, 600, 500, 300] and app.cfg["watch_area"] == [0, 0, 100, 100]
@@ -2157,7 +2155,7 @@ def test_aleca_dat_on_updates_relics_parts_and_history(gui, monkeypatch, data_di
 
 
 def test_prime_parts_have_column(gui, monkeypatch):
-    monkeypatch.setattr(core, "my_parts", lambda: {"Akstiletto Prime Barrel": 5})
+    monkeypatch.setattr(core, "my_parts", lambda *a: {"Akstiletto Prime Barrel": 5})
     app = gui.App()
     open_page(app, "Prime Parts", mine=False)
     app.v_threshold.set("10")
@@ -2288,26 +2286,82 @@ def test_part_card_icons_and_price_graph(gui, monkeypatch):
     assert "orphan_prime_stock" not in app.parts.images                   # no picture known: no icon
     app.parts.selection_set("akstiletto_prime_barrel")
     app._fill_relics()
-    cv = app.card.cv
+    cv = app.all_pane.card.cv
     assert "Akstiletto Prime Barrel" in cv.texts() and "42p" in cv.texts()
     assert cv.count("image") == 2                                         # the weapon and the barrel icon
     assert "Price" in cv.texts() and "90d" in cv.texts()
     assert cv.count("line") >= 4                                          # grid lines + the price line
     # hover: the day under the mouse
-    pts, X, Y, px0, px1, py0, py1 = app.card._plot
-    app.card._hover(types.SimpleNamespace(x=X(pts[-1][0]), y=py0 + 5))
-    assert "42p avg" in cv.items[app.card._head][2]["text"] and cv.count("line", "hover") == 1
-    app.card._hover(None)
-    assert cv.items[app.card._head][2]["text"] == "Price" and cv.count("line", "hover") == 0
+    pts, X, Y, px0, px1, py0, py1 = app.all_pane.card._plot
+    app.all_pane.card._hover(types.SimpleNamespace(x=X(pts[-1][0]), y=py0 + 5))
+    assert "42p avg" in cv.items[app.all_pane.card._head][2]["text"] and cv.count("line", "hover") == 1
+    app.all_pane.card._hover(None)
+    assert cv.items[app.all_pane.card._head][2]["text"] == "Price" and cv.count("line", "hover") == 0
     # a part never checked: the card asks warframe.market for its history once
     calls = []
     monkeypatch.setattr(gui.threading, "Thread", lambda target, daemon: types.SimpleNamespace(
         start=lambda: calls.append(target)))
     app.rows[0] = dict(app.rows[0], slug="new_part", name="New Part")
-    app.card.show(app.rows[0])
+    app.all_pane.card.show(app.rows[0])
     assert len(calls) == 1 and "Getting price history…" in cv.texts()
-    app.card.draw()
+    app.all_pane.card.draw()
     assert len(calls) == 1                                                # asked once, not on every redraw
+
+
+def test_prime_parts_mine_has_the_card_and_relics_too(gui):
+    """d, Dec 22: the price history only showed under All."""
+    core.save_my_items({"akstiletto_prime_barrel": {"have": 3}, "soma_prime_barrel": {"have": 1}}, time.time())
+    app = gui.App()
+    app.cfg["aleca_dat"] = True
+    app.preload_in_background = lambda: None                             # (loaded below instead)
+    app.v_threshold.set(21)
+    open_page(app, "Prime Parts", mine=True)
+    pane, tree = app.mine_pane, app.inv_trees["Prime Parts"]
+    assert pane.card.row is None and "Click a part" in pane.relics._empty.cget("text")     # item list not loaded yet
+    app._preload()
+    run_queue(app)
+    app.start()                                                          # Check prices, on Mine
+    run(app)
+    assert tree.get_children("")[0] == "akstiletto_prime_barrel" == tree.selection()[0]    # the top one, like All
+    texts = pane.card.cv.texts()
+    assert "Akstiletto Prime Barrel" in texts and "42p" in texts and "2.0× your min   +20% in 2 wk" in texts
+    assert "90d" in texts and pane.card._plot                            # the check saved its price history
+    assert [r["relic"] for r in pane.relics.rows.values()] == ["Lith G1", "Axi A1"]
+    app.v_hide_vaulted.set(True)
+    app._hide_vaulted_changed()
+    assert [r["relic"] for r in pane.relics.rows.values()] == ["Lith G1"]
+    # another one clicked: it stays picked when the list is filled again
+    tree.selection_set("soma_prime_barrel")
+    app._fill_mine_relics()
+    assert pane.card.row["name"] == "Soma Prime Barrel"
+    app._fill_inv()
+    assert tree.selection() == ("soma_prime_barrel",) and pane.card.row["name"] == "Soma Prime Barrel"
+    # filtered out: the top one of what's left; nothing left: no card
+    app.v_inv_find.set("akst")
+    assert pane.card.row["name"] == "Akstiletto Prime Barrel"
+    app.v_inv_find.set("nothing like it")
+    assert pane.card.row is None and pane.relics.rows == {}
+    # several picked: the one clicked last
+    app.v_inv_find.set("")
+    tree.selection_set("akstiletto_prime_barrel", "soma_prime_barrel")
+    tree.focus = lambda: "soma_prime_barrel"
+    app._fill_mine_relics()
+    assert pane.card.row["name"] == "Soma Prime Barrel"
+
+
+def test_mine_card_matches_all(gui):
+    core.save_my_items({"akstiletto_prime_barrel": {"have": 3}}, time.time())
+    app = gui.App()
+    app.cfg["aleca_dat"] = True
+    open_page(app, "Prime Parts", mine=False)
+    app.v_threshold.set(40)
+    app.start()
+    run(app)
+    app.parts.selection_set("akstiletto_prime_barrel")
+    app._fill_relics()
+    open_page(app, "Prime Parts", mine=True)
+    assert app.mine_pane.card.row == app.all_pane.card.row
+    assert app.mine_pane.card.cv.texts() == app.all_pane.card.cv.texts()
 
 
 def test_main_blueprints_show_the_item(gui, monkeypatch):
@@ -2335,8 +2389,8 @@ def test_main_blueprints_show_the_item(gui, monkeypatch):
     started[0]()
     assert app.q.get_nowait() == ("art_ready",) and icon("Bo Prime Blueprint") is letters
     # the card: the item's own picture with a BP badge
-    app.card.show({"slug": "ash_prime_blueprint", "name": "Ash Prime Blueprint", "steady": 5})
-    assert "BP" in app.card.cv.texts() and app.card.cv.count("image") == 1
+    app.all_pane.card.show({"slug": "ash_prime_blueprint", "name": "Ash Prime Blueprint", "steady": 5})
+    assert "BP" in app.all_pane.card.cv.texts() and app.all_pane.card.cv.count("image") == 1
 
 
 def test_clicked_picture_downloads_before_the_lists(gui, monkeypatch):
@@ -2366,17 +2420,17 @@ def test_price_graph_thins_long_ranges(gui):
                                                                  for i in range(800)}})
     app = gui.App()
     row = {"slug": "akstiletto_prime_barrel", "name": "Akstiletto Prime Barrel", "steady": 42, "relics": []}
-    app.card.show(row)
-    assert "2y" in app.card.cv.texts() and "All" in app.card.cv.texts()   # the saved history reaches that far
-    assert len(app.card._points()) == 90 and not app.card._spans         # 90 days: every day
-    app.card._set_range(None)
-    pts = app.card._points()
+    app.all_pane.card.show(row)
+    assert "2y" in app.all_pane.card.cv.texts() and "All" in app.all_pane.card.cv.texts()   # the saved history reaches that far
+    assert len(app.all_pane.card._points()) == 90 and not app.all_pane.card._spans         # 90 days: every day
+    app.all_pane.card._set_range(None)
+    pts = app.all_pane.card._points()
     assert len(pts) <= gui.GRAPH_POINTS and sum(v for *_, v in pts) == 1600   # every sale still counted
-    first, last = pts[0][0], app.card._spans[pts[0][0]]
+    first, last = pts[0][0], app.all_pane.card._spans[pts[0][0]]
     assert last > first                                                   # a point covers a few days
-    pts, X, Y, px0, px1, py0, py1 = app.card._plot
-    app.card._hover(types.SimpleNamespace(x=X(first), y=py0 + 5))
-    assert " – " in app.card.cv.items[app.card._head][2]["text"]
+    pts, X, Y, px0, px1, py0, py1 = app.all_pane.card._plot
+    app.all_pane.card._hover(types.SimpleNamespace(x=X(first), y=py0 + 5))
+    assert " – " in app.all_pane.card.cv.items[app.all_pane.card._head][2]["text"]
 
 
 def test_trade_watch_buyers_lists_people_who_want_what_you_have(gui, monkeypatch):
@@ -2418,7 +2472,7 @@ def test_trade_watch_buyers_lists_people_who_want_what_you_have(gui, monkeypatch
     assert "WTB [Akstiletto Prime Barrel] 45p" in tw.lbl_buyer.cget("text")
     tw._copy_whisper()
     assert app._last_copied == "/w Syruplite Hi! WTS [Akstiletto Prime Barrel] 45p"
-    assert rows()["Syruplite"]["who"].endswith("✓")                      # so F9 doesn't whisper them again
+    assert rows()["Syruplite"]["who"].endswith("✓")                      # had theirs
 
     d = app._data                                                        # posts again, name read a bit differently
     lines = ["[22:55] Syrup1iteG: WTB [Akstiletto Prime Barrel] 50p"]
@@ -2433,67 +2487,6 @@ def test_trade_watch_buyers_lists_people_who_want_what_you_have(gui, monkeypatch
     tw._switch_mode()                                                    # same chat box: no new area to pick
     assert app.cfg["watch_mode"] == "chat" and app.watch_area_key() == "watch_area_chat"
     app.stop_trade_watch()
-
-
-def test_trade_watch_whispers_buyers_with_the_auto_post_key(gui, monkeypatch, data_dir, nothing_starts_for_real):
-    monkeypatch.setattr(core, "ScreenReader", FakeReader)
-    monkeypatch.setattr(FakeReader, "lines", [
-        "[22:51] BuyerO: WTB [Akstiletto Prime Barrel] 45p", "[22:52] RelicguyO: wtb [Axi A1 Relic] 6 for 300p",
-        "[22:53] CheapO: WTB [Akstiletto Prime Barrel] 5p", "[22:54] RivenguyO: WTB riven [Sobek] 900p"])
-    monkeypatch.setattr(gui, "WATCH_SECS", 3600)
-    monkeypatch.setattr(gui, "BOOK_SECS", 0)
-    monkeypatch.setattr(gui, "beep", lambda: None)
-    core.record_relic_update({"Axi A1": 2}, None, "AlecaFrame")
-    core._write_json(core.MY_ITEMS_FILE, {"ts": 1, "items": {"akstiletto_prime_barrel": {"have": 3, "ranks": {"0": 3}}}})
-    core._write_json(core.RIVENS_FILE, {"ts": time.time(), "rivens": [
-        {"name": "Sobek Crita-acrican", "link": "", "price": 100, "weapon": "Sobek", "type": "Shotgun"}]})
-    app = gui.App()
-    app._preload()
-    run_queue(app)
-    app.cfg.update(watch_mode="buyers", watch_area_chat=[10, 600, 500, 300], aleca_dat=True, threshold=40)
-    monkeypatch.setattr(gui.sys, "platform", "win32")
-    app.start_trade_watch()
-    monkeypatch.setattr(gui.sys, "platform", "linux")
-    tw = app.trade_watch
-    wait_for(app, "watch_read")
-    end = time.time() + 5
-    while "akstiletto_prime_barrel" not in tw.buy_prices and time.time() < end:
-        time.sleep(0.02)
-        run_queue(app)
-    to_send = lambda: [x.partition("\t")[2] for x in open(core.WHISPER_FILE, encoding="utf-8").read().splitlines()]
-    assert not os.path.exists(core.WHISPER_FILE)
-    gui.messagebox.answer = False
-    tw.v_whisper.set(True)
-    tw._whisper_mode()                                                   # changed my mind at the explanation
-    assert not tw.v_whisper.get() and not os.path.exists(core.WHISPER_FILE) and not app._autopost_live
-    gui.messagebox.answer = True
-    tw.v_whisper.set(True)
-    tw._whisper_mode()
-    assert app._autopost_live and "SendWhisper()" in open(core.AUTOPOST_FILE, encoding="utf-8-sig").read()
-    riven, relic, barrel = ("/w Rivenguy Hi! WTS Sobek riven 900p", "/w Relicguy Hi! WTS [Axi A1 Relic] 6 for 300p",
-                            "/w Buyer Hi! WTS [Akstiletto Prime Barrel] 45p")
-    assert to_send() == [riven, relic, barrel]                           # newest first; 5p isn't worth it
-
-    row = lambda who: next(i for i, (b, key) in tw.buy_rows.items() if b["who"] == who and key is None)
-    tw.buy_tree.sel = (row("Buyer"),)
-    tw._pick_buyer()
-    assert to_send() == [barrel, riven, relic]                           # the one you click goes first
-    first = open(core.WHISPER_FILE, encoding="utf-8").read().split("\t")[0]
-    with open(core.WHISPER_SENT_FILE, "w", encoding="utf-8") as f:       # F9: the script sent it
-        f.write(first + "\n")
-    tw._poll_whispers()
-    assert to_send() == [riven, relic]
-    assert {who for who, _key in tw.buy_sent} == {"Buyer"}
-    lines = ["[22:59] BuyerO: WTB [Akstiletto Prime Barrel] 45p"]        # posts again: they had theirs
-    tw.on_read((lines, core.buyers_in_chat(lines, tw._book(app._data)), "buyers"))
-    assert to_send() == [riven, relic]
-    tw.buy_tree.sel = (row("Cheap"),)
-    tw._pick_buyer()
-    tw.buy_tree.sel = (row("Buyer"),)
-    tw._pick_buyer()                                                     # clicked again: whisper them again
-    assert to_send()[0] == barrel and "/w Cheap Hi! WTS [Akstiletto Prime Barrel] 5p" in to_send()
-    app.stop_trade_watch()
-    assert not os.path.exists(core.WHISPER_FILE)                         # F9 sends the Trade Chat messages again
 
 
 def buyers_window(gui, monkeypatch, lines, rivens=(), **cfg):
@@ -2578,8 +2571,51 @@ def test_buyers_who_post_again_go_to_the_bottom(gui, monkeypatch):
     assert places() == ["", "Bob", "Cat", "Dee", "Ann"] and tree.rows[ann]["time"] == "13:09"
     look([("13:09", "Bob", B[2]), ("13:10", "Dee", D[2])])
     assert places() == ["", "", "Cat", "", "Ann", "Bob", "Dee"]
-    look([("13:11", "Cat", C[2])])                                           # more gaps than that: they're closed
-    assert places() == ["Ann", "Bob", "Dee", "Cat"]
+    look([("13:11", "Cat", C[2])])
+    assert places() == ["", "", "", "", "Ann", "Bob", "Dee", "Cat"]          # nothing moves up yet
+    app.stop_trade_watch()
+
+
+def test_buyers_move_up_into_empty_places_soon(gui, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(gui.time, "monotonic", lambda: now[0])
+    app, tw, look, places = buyers_window(gui, monkeypatch, [A, B, C, D])
+    tree = tw.buy_tree
+    cat = tree.get_children()[2]
+    now[0] += 500                                                            # full of buyers all that time
+    look([A, B, C, D])
+    tree.sel = (cat,)
+    tw._pick_buyer()
+    b2 = ("13:08", "Bob", B[2])
+    look([A, C, D, b2])
+    assert places() == ["Ann", "", "Cat", "Dee", "Bob"]
+    now[0] += 4
+    a2 = ("13:09", "Ann", A[2])
+    look([C, D, b2, a2])
+    now[0] += gui.BUY_CLOSE_SECS - 5
+    look([C, D, b2, a2])
+    assert places() == ["", "", "Cat", "Dee", "Bob", "Ann"]                  # not yet
+    now[0] += 1
+    look([C, D, b2, a2])
+    assert places() == ["Cat", "Dee", "Bob", "Ann"]                          # all at once, a few seconds after the first one
+    assert tree.get_children()[0] == cat and tree.selection() == (cat,) and tw.sel_buy["who"] == "Cat"
+    d2 = ("13:10", "Dee", D[2])
+    look([C, b2, a2, d2])
+    now[0] += gui.BUY_CLOSE_SECS + 20
+    tw._mouse_moved(types.SimpleNamespace(widget=tree))                      # you're about to click one
+    look([C, b2, a2, d2])
+    now[0] += gui.BUY_MOUSE_SECS - 1
+    tw._mouse_moved(types.SimpleNamespace(widget=tw.lbl_green))              # (elsewhere: doesn't count)
+    look([C, b2, a2, d2])
+    assert places() == ["Cat", "", "Bob", "Ann", "Dee"]
+    now[0] += 1
+    look([C, b2, a2, d2])
+    assert places() == ["Cat", "Bob", "Ann", "Dee"]
+    look([C, a2, d2, ("13:11", "Bob", B[2])])
+    assert places() == ["Cat", "", "Ann", "Dee", "Bob"]
+    monkeypatch.setattr(tw, "_room", lambda: 4)
+    look([C, a2, d2, ("13:11", "Bob", B[2])])
+    assert places() == ["Cat", "Ann", "Dee", "Bob"]                          # full: right away
     app.stop_trade_watch()
 
 
@@ -2610,10 +2646,11 @@ def test_buyers_one_line_each_with_what_you_have_first(gui, monkeypatch):
     tree = tw.buy_tree
     row = lambda who: next(tree.rows[i] for i in tree.get_children() if tree.rows[i]["who"].startswith(who))
     assert places() == ["Ann"]                                               # Bob wants what you don't have
-    assert row("Ann")["want"] == "Sobek, Verglas rivens  (+2 you don't have)"
-    assert (row("Ann")["offer"], row("Ann")["have"]) == ("20-60p", "2 of 4")
+    assert row("Ann")["want"] == "Sobek, Verglas rivens"                     # and behind it, in grey:
+    assert tw.buy_missing == {tree.get_children()[0]: ["Torid riven", "Magistar riven"]}
+    assert (row("Ann")["offer"], row("Ann")["have"]) == ("60p, 20p low", "1, 1")     # (you list them at 100p)
     kids = [tree.rows[i] for i in tree.get_children(tree.get_children()[0])]
-    assert [(k["want"], k["offer"]) for k in kids] == [("Sobek riven", "60p"), ("Verglas riven", "20p"),
+    assert [(k["want"], k["offer"]) for k in kids] == [("Sobek riven", "60p low"), ("Verglas riven", "20p low"),
                                                        ("Torid riven, Magistar riven", "")]
     tree.sel = (tree.get_children(tree.get_children()[0])[1],)               # one of them: a whisper about that
     tw._pick_buyer()
@@ -2653,13 +2690,72 @@ def test_buyers_filters_by_kind_word_and_buyer(gui, monkeypatch):
 def test_buyers_says_what_green_means(gui, monkeypatch):
     app, tw, look, places = buyers_window(gui, monkeypatch, [A, ("13:05", "Bob", "WTB [Akstiletto Prime Barrel] 150p")])
     tree = tw.buy_tree
-    green = lambda: {tree.rows[i]["who"] for i in tree.get_children() if "hit" in tree.item(i, "tags")}
+    green = lambda: {tree.rows[i]["who"] for i in tree.get_children() if {"hit", "great"} & set(tree.item(i, "tags"))}
     tw.show_prices({"akstiletto_prime_barrel": (45, None)})
-    assert green() == {"Ann", "Bob"} and "Green = worth a look" in tw.lbl_green.cget("text")
+    assert green() == {"Ann", "Bob"} and "Green = a good price" in tw.lbl_green.cget("text")
     assert "40p or more" in tw.lbl_green.cget("text")
     tw.show_prices({"akstiletto_prime_barrel": (8, 170)})                    # 150p for something of 8p: a maxed one
     assert green() == set()
     assert [tree.rows[i]["worth"] for i in tree.get_children()] == ["8p", "170p max"]
+    app.stop_trade_watch()
+
+
+def test_buyers_great_offers_and_lowballs(gui, monkeypatch):
+    """A great offer and a lowball stand out, but only when it's clear what the price is for."""
+    app, tw, look, places = buyers_window(gui, monkeypatch, [], rivens=("Sobek", "Verglas"))
+    mk = lambda slug, name, *tags, **k: {"slug": slug, "tags": list(tags), "i18n": {"en": {"name": name}}, **k}
+    cat = [mk("lavos_prime_set", "Lavos Prime Set", "set", "prime", "warframe", setRoot=True),
+           mk("lavos_prime_systems_blueprint", "Lavos Prime Systems Blueprint", "prime", "warframe", "blueprint"),
+           mk("saryn_prime_set", "Saryn Prime Set", "set", "prime", "warframe", setRoot=True),
+           mk("bite", "Bite", "mod", maxRank=5), mk("axi_a1_relic", "Axi A1 Relic", "relic")]
+    tw.book = core.BuyerBook(cat, {"Axi A1": {}})
+    rivens = [{"weapon": "Sobek", "price": 100}, {"weapon": "Verglas", "price": None, "low": {"low": 20}}]
+    tw.book.own({i["slug"]: {"name": core.name_of(i), "tab": core._tab_of(i), "have": 2, "complete": 1, "ranks": {0: 2},
+                             "max_rank": i.get("maxRank")} for i in cat[:4]}, {"Axi A1": 6}, rivens)
+    monkeypatch.setattr(tw, "_book", lambda data: tw.book)
+    tw.buy_prices.update({"lavos_prime_set": (27.2, None), "lavos_prime_systems_blueprint": (10, None),
+                          "saryn_prime_set": (60, None), "bite": (20, 50), "axi_a1_relic": (3, None)})
+    tree = tw.buy_tree
+
+    def shown(text):
+        """(the line's look, its Offers) for a message."""
+        tw._clear_chat()
+        look([("13:01", "Ann", text)], 60)
+        look([("13:01", "Ann", text)], 60)                                   # (no longer new)
+        i = tree.get_children()[0]
+        return (tree.item(i, "tags") or ("",))[0], tree.rows[i]["offer"]
+    assert shown("WTB [Lavos Prime] set 60p") == ("great", "60p ★")          # d's example
+    assert "1 great" in tw.lbl.cget("text")
+    assert shown("WTB [Lavos Prime] set 30p") == ("hit", "30p")
+    assert shown("WTB [Lavos Prime] set 22p") == ("", "22p")
+    assert shown("WTB [Lavos Prime] set 15p") == ("low", "15p low")
+    assert "great" not in tw.lbl.cget("text")
+    assert shown("WTB [Lavos Prime] set") == ("", "")                        # no price: neither
+    assert shown("WTB [Lavos Prime Systems] 60p") == ("great", "60p ★")
+    # one price behind two things: for each, or for both? 70p is a lot for one, but not for the two of them
+    assert shown("WTB [Lavos Prime Set][Saryn Prime Set] 80p") == ("hit", "80p?")
+    assert shown("WTB [Lavos Prime Set][Saryn Prime Set] 80p each") == ("great", "80p each ★")
+    assert shown("WTB [Lavos Prime] and [Saryn Prime] offering 80pl for each") == ("great", "80p each ★")
+    assert shown("WTB [Lavos Prime Set] [Saryn Prime Set] 130p total")[0] == "great"
+    assert shown("WTB [Lavos Prime Set] [Saryn Prime Set] 60p total")[0] == "low"          # (30p for Lavos isn't a hit here)
+    # one lowball between other offers: only that thing is marked
+    assert shown("WTB [Lavos Prime Set] 30p [Saryn Prime Set] 30p") == ("hit", "30p")
+    kids = tree.get_children(tree.get_children()[0])
+    assert [tuple(tree.item(k, "tags")) for k in kids] == [("hit",), ("low",)]
+    # mods: a price that's great for R0 can be meant for a maxed one
+    assert shown("WTB [Bite] 38p") == ("hit", "38p") and shown("WTB [Bite] R0 38p") == ("great", "38p ★")
+    # relics by the six, also what you don't have six of
+    assert shown("WTB [Axi A1 Relic] 6 for 36p")[0] == "great"
+    tw.book.relics["Axi A1"] = 4
+    tw.book._read = {}
+    assert shown("WTB [Axi A1 Relic] 6 for 36p")[0] == "hit"
+    # rivens: against what you list it at. One you don't list may be worth more than the trash price
+    assert shown("WTB [Sobek] riven 150p")[0] == "great" and shown("WTB [Sobek] riven 50p")[0] == "low"
+    assert shown("WTB [Verglas] riven 60p")[0] == "hit" and shown("WTB any [Verglas] riven 60p")[0] == "great"
+    assert shown("WTB [Verglas] riven 10p")[0] == "low"
+    assert shown("WTB unrolled [Verglas] riven 60p")[0] == "hit"             # yours isn't known to be
+    tw.book.rivens[core._fold("Verglas")][0]["rolls"] = 0
+    assert shown("WTB unrolled [Verglas] riven 60p")[0] == "great"
     app.stop_trade_watch()
 
 
@@ -2697,6 +2793,22 @@ def test_buyers_arcanes_to_rank_up_and_single_copies(gui, monkeypatch):
     tw._draw()
     i = next(i for i in tw.buy_tree.get_children() if tw.buy_tree.rows[i]["who"] == "Gus")
     assert row("Gus")["have"] == "none maxed" and "hit" not in tw.buy_tree.item(i, "tags")
+
+    # on the send key's list: the last one at the rank they want is sold, lower ones are left
+    tw.v_hide_single.set(False)
+    tw._filter_buyers()
+    monkeypatch.setattr(tw, "_warn_old", lambda secs: None)
+    tw.v_whisper.set(True)
+    to = lambda: [x.split("\t")[2].split()[1] for x in open(core.WHISPER_FILE, encoding="utf-8").read().splitlines()]
+    buyer = lambda who: next(b for b in tw.buys if b["who"] == who)
+    for who in ("Bob", "Cat", "Gus"):
+        tw._put_on_list(buyer(who), None)
+    assert to() == ["Bob", "Cat", "Gus"]                                     # (Gus: 'none maxed', but you picked them)
+    n, r = tw.book.have["arcane_fury"]
+    tw.book.have["arcane_fury"] = (n - 1, {**r, "have": 6, "ranks": {0: 6}})
+    tw._draw()
+    assert to() == ["Cat", "Gus"] and "1 Bob (skipped: none left at that rank)" in tw.lbl_list.cget("text")
+    tw.v_whisper.set(False)
     app.stop_trade_watch()
 
 
@@ -2743,9 +2855,21 @@ def test_buyers_says_when_it_cant_see_chat(gui, monkeypatch):
     app.stop_trade_watch()
 
 
+def test_buyers_says_its_paused_on_another_chat_tab(gui, monkeypatch):
+    app, tw, look, places = buyers_window(gui, monkeypatch, [A])
+    tw.reader.tab = "other"
+    look([])
+    assert tw.lbl.cget("text").startswith("Paused: chat is on another tab  ·  1 buyer") and places() == ["Ann"]
+    assert "Trade tab" in tw.lbl_seen.cget("text")
+    tw.reader.tab = "trade"
+    look([A])
+    assert tw.lbl.cget("text").startswith("1 buyer") and "Paused" not in tw.lbl_seen.cget("text")
+    app.stop_trade_watch()
+
+
 def test_trade_watch_doesnt_have_to_stay_on_top(gui, monkeypatch):
     app, tw, look, places = buyers_window(gui, monkeypatch, [A])
-    assert tw.v_top.get() and tw.c_top.cget("text") == "Always on top"
+    assert tw.v_top.get()
     did = []
     for name in ("attributes", "deiconify", "lift"):
         monkeypatch.setattr(tw, name, lambda *a, name=name: did.append((name, *a)), raising=False)
@@ -2778,17 +2902,335 @@ def test_an_error_doesnt_stop_the_app_updating(gui, monkeypatch):
     app.stop_trade_watch()
 
 
+def test_posted_at_goes_by_the_minute_chat_shows(gui):
+    at = lambda h, m, s: time.mktime((2026, 12, 22, h, m, s, 0, 0, -1))
+    now = at(14, 34, 10)
+    assert gui.posted_at("14:34", now) == gui.posted_at("", now) == gui.posted_at("14:36", now) == now
+    assert now - gui.posted_at("14:33", now) == 10                           # as late as it can have been
+    assert now - gui.posted_at("14:30", now) == 190
+    assert at(0, 2, 0) - gui.posted_at("23:57", at(0, 2, 0)) == 240          # over midnight
+
+
+def test_copying_a_whisper_for_an_old_message_warns(gui, monkeypatch):
+    now = [time.mktime((2026, 12, 22, 13, 5, 30, 0, 0, -1))]
+    app, tw, look, places = buyers_window(gui, monkeypatch, [])
+    monkeypatch.setattr(gui.time, "time", lambda: now[0])
+    notes = []
+    monkeypatch.setattr(gui.tk, "Label", lambda *a, **k: notes.append(k["text"]) or types.SimpleNamespace(pack=lambda: None))
+
+    def copy(who):
+        notes.clear()
+        tw.buy_tree.sel = (next(i for i, (b, key) in tw.buy_rows.items() if b["who"] == who and key is None),)
+        tw._pick_buyer()
+        app._last_copied = None
+        tw._copy_whisper()
+        assert app._last_copied.startswith(f"/w {who} ")                     # copied either way
+        return list(notes)
+    ann, bob = ("13:05", "Ann", A[2]), ("13:00", "Bob", A[2])
+    look([bob, ann])                                                         # Bob's was there before Trade Watch was
+    assert copy("Ann") == [] and copy("Bob") == ["Old message: posted 4 min ago"]
+    now[0] += 175
+    look([bob, ann])
+    assert copy("Ann") == []                                                 # seen coming in: known to the second
+    now[0] += 10
+    look([bob, ("", "Ann", A[2])])                                           # its time can't be read now
+    assert copy("Ann") == ["Old message: posted 3 min ago"] and tw.old_note
+    look([bob, ann, ("13:08", "Ann", A[2])])                                 # posts again
+    assert copy("Ann") == [] and tw.old_note is None
+    look([bob, ann])                                                         # the new one is covered: the old one doesn't count
+    assert copy("Ann") == []
+    now[0] += 7200
+    assert copy("Bob") == ["Old message: posted over an hour ago"]
+    app.stop_trade_watch()
+
+
+def test_the_send_key_whispers_the_buyers_you_put_on_your_list(gui, monkeypatch, nothing_starts_for_real):
+    now = [time.mktime((2026, 12, 22, 13, 5, 30, 0, 0, -1))]
+    barrel = "WTB [Akstiletto Prime Barrel]"
+    ann, cat = ("13:05", "Ann", barrel + " 45p"), ("13:05", "Cat", barrel)
+    bob, bob2 = ("13:05", "Bob", barrel + " 5p"), ("13:05", "Bob", "WTB [Axi A1 Relic] 1p")
+    app, tw, look, places = buyers_window(gui, monkeypatch, [])
+    monkeypatch.setattr(gui.time, "time", lambda: now[0])
+    notes = []
+    monkeypatch.setattr(tw, "_warn_old", lambda secs: notes.append(gui.posted_ago(secs)))
+    look([ann, bob, bob2, cat])
+    tree = tw.buy_tree
+    row = lambda who: next(i for i, (b, key) in tw.buy_rows.items() if b["who"] == who and key is None)
+    mark = lambda who: tree.rows[row(who)]["list"]
+    click = lambda iid, col="list": tw._click_list(types.SimpleNamespace(x=col, y=iid))
+    lines = lambda: [x.split("\t") for x in open(core.WHISPER_FILE, encoding="utf-8").read().splitlines()]
+    to = lambda: [x[2].split()[1] for x in lines()]
+
+    def f9():                                                                # the script sends the first one
+        with open(core.WHISPER_SENT_FILE, "a", encoding="utf-8") as f:
+            f.write(lines()[0][0] + "\n")
+        tw._poll_whispers()
+    assert [mark(w) for w in ("Ann", "Bob", "Cat")] == ["+"] * 3 and "empty" in tw.lbl_list.cget("text")
+
+    click(row("Bob"), "who")                                                 # only the + adds them
+    assert tw.buy_list == []
+    started = []
+    monkeypatch.setattr(tw, "after", lambda ms, fn: started.append(fn) if fn == tw._list_on else None)
+    click(row("Bob"))
+    assert mark("Bob") == 1 and started and not os.path.exists(core.WHISPER_FILE)
+    gui.messagebox.answer = False
+    tw._list_on()                                                            # changed my mind at the explanation
+    assert not tw.v_whisper.get() and not os.path.exists(core.WHISPER_FILE) and not app._autopost_live
+    gui.messagebox.answer = True
+    tw._list_on()
+    assert tw.v_whisper.get() and app._autopost_live and app.cfg["whisper_list_ok"]
+    assert "SendWhisper()" in open(core.AUTOPOST_FILE, encoding="utf-8-sig").read()
+    click(row("Ann"))
+    assert to() == ["Bob", "Ann"] and len(started) == 1                      # your order, green or not; never Cat
+    assert lines()[0][2] == "/w Bob Hi! WTS [Akstiletto Prime Barrel] 5p, [Axi A1 Relic] 1p" and lines()[0][1] == "20261222130530"
+    tree.sel = (row("Cat"),)
+    tw._pick_buyer()
+    assert to() == ["Bob", "Ann"]                                            # looking at someone doesn't add them
+
+    kid = next(i for i in tree.get_children(row("Bob")) if tree.rows[i]["want"].startswith("Axi"))
+    click(kid)                                                               # take one thing out of Bob's
+    assert lines()[0][2] == "/w Bob Hi! WTS [Akstiletto Prime Barrel] 5p" and tree.rows[kid]["list"] == "+"
+    click(row("Bob"))                                                        # and Bob off the list
+    assert to() == ["Ann"] and mark("Bob") == "+" and mark("Ann") == 1
+    click(row("Bob"))
+    assert to() == ["Ann", "Bob"]
+
+    now[0] += 200
+    look([cat], 900)                                                         # long gone from chat: they stay while listed
+    assert {"Ann", "Bob"} <= set(places()) and to() == ["Ann", "Bob"]
+    assert tw.lbl_list.cget("text") == "F9 list:  1 Ann (old: posted 3 min ago)  ·  2 Bob (old: posted 3 min ago)"
+    click(row("Cat"))                                                        # an old one: the note at the mouse
+    assert notes[-1] == "posted 3 min ago" and notes[0] == ""
+    look([("13:08", "Bob", barrel + " 50p")])                                # posts again: the new price, the same place
+    assert to() == ["Ann", "Bob", "Cat"] and "Barrel] 50p" in lines()[1][2] and "Bob (old" not in tw.lbl_list.cget("text")
+
+    slist = lambda who: tree.rows[row(who)]["slist"]
+    tw.show_prices({"akstiletto_prime_barrel": (40, None)})
+    assert (slist("Ann"), slist("Bob"), slist("Cat")) == ("", "", "+")       # Ann and Bob named a price
+    click(row("Cat"), "slist")                                               # the other +: the Scam price, same place
+    assert to() == ["Ann", "Bob", "Cat"] and (mark("Cat"), slist("Cat")) == ("+", 3)
+    assert "Barrel] 55p" in lines()[2][2] and "3 Cat at Scam price" in tw.lbl_list.cget("text")
+    assert "scam" not in lines()[2][2].lower() and mark("Bob") == 2
+    click(row("Cat"))
+    assert "Barrel] 40p" in lines()[2][2] and mark("Cat") == 3
+    had = dict(tw.book.have)
+    tw.book.have.clear()                                                     # sold: Bob still wants the relic, the others nothing
+    tw._draw()
+    assert to() == ["Bob"] and "Barrel" not in lines()[0][2] and "1 Ann (skipped: none left)" in tw.lbl_list.cget("text")
+    tw.book.have.update(had)
+    tw._draw()
+    assert to() == ["Ann", "Bob", "Cat"]
+
+    f9()
+    assert to() == ["Bob", "Cat"] and {who for who, _key in tw.buy_sent} == {"Ann"} and mark("Bob") == 1
+    tree.sel = (row("Bob"),)
+    tw._pick_buyer()
+    tw._copy_whisper()                                                       # copied by hand: F9 doesn't do it again
+    assert to() == ["Cat"]
+    f9()
+    assert lines() == [] and tw.v_whisper.get()                              # empty: the key sends nothing at all
+    click(row("Cat"))                                                        # once more, on purpose
+    assert to() == ["Cat"] and lines()[0][0] not in "123"
+    menu = lambda: (tw._buyer_menu(types.SimpleNamespace(x=0, y=row("Cat"), x_root=0, y_root=0)), tw.row_menu)[1]
+    menu().pick("Take off F9 list")
+    assert to() == []
+    menu().pick("Add to F9 list")
+    menu().pick("Empty F9 list")
+    assert to() == [] and mark("Cat") == "+"
+    click(row("Cat"))
+    tw._double_click(types.SimpleNamespace(x="list", y=row("Cat")))          # a second click on it copies nothing
+    assert to() == ["Cat"]
+    tw.v_whisper.set(False)
+    tw._whisper_mode()
+    assert not os.path.exists(core.WHISPER_FILE) and mark("Cat") == 1        # F9 sends the Trade Chat messages again
+
+
+def test_copy_buttons_on_each_line(gui, monkeypatch):
+    barrel = "[Akstiletto Prime Barrel]"
+    app, tw, look, places = buyers_window(gui, monkeypatch, [
+        A, ("13:05", "Bob", f"WTB {barrel} 45p"), ("13:06", "Cat", "WTB [Axi A1 Relic] 6 for 30p"),
+        ("13:07", "Dee", "WTB [Sobek] riven")], rivens=("Sobek",))
+    tree, later = tw.buy_tree, []
+    monkeypatch.setattr(tw, "_warn_old", lambda secs: None)
+    monkeypatch.setattr(tree, "bbox", lambda i, col: (400, 26, 72, 26), raising=False)
+    monkeypatch.setattr(app, "after", lambda ms, fn=None, *a: later.append(fn))
+    line = lambda who: next(i for i in tree.get_children() if tree.rows[i]["who"].startswith(who))
+    shown = lambda col: [tree.rows[line(who)][col] for who in ("Ann", "Bob", "Cat", "Dee")]
+    double = lambda who, col="want": tw._double_click(types.SimpleNamespace(x=col, y=line(who)))
+    text = lambda who, col: (tw._draw_buttons(), tw.row_btns[line(who), col].cget("text"))[1]
+
+    def press(who, col):
+        tw._draw_buttons()
+        assert (line(who), col) in tw.row_btns
+        tw._row_pressed(line(who))
+        tw._row_clicked(col)
+        assert "scam" not in app._last_copied.lower()                        # that word stays in the app
+        return app._last_copied
+    tw.v_high_least.set("0")                                                 # (the least: test_cheap_things_get_a_bigger_bump)
+    tw.show_prices({"akstiletto_prime_barrel": (None, None)})
+    assert shown("copy") == ["Copy", "Copy 45p", "Copy 6 for 30p", "Copy"]   # what the whisper will ask, if anything
+    assert shown("scam") == shown("slist") == [""] * 4                       # they named a price, or there's none to raise
+    tw._draw_buttons()
+    assert {cid for _i, cid in tw.row_btns} == {"copy", "list"} and len(tw.row_btns) == 8
+    tw.show_prices({"akstiletto_prime_barrel": (40, None)})
+    assert shown("copy")[0] == "Copy 40p" and shown("scam") == ["Copy 48p", "", "", ""]
+    assert tw.sel_buy is None and press("Ann", "scam") == f"/w Ann Hi! WTS {barrel} 48p" and tw.sel_buy is None    # one click
+    assert places()[0] == "Ann  ✓" and text("Ann", "scam") == "Copied ✓" and text("Ann", "copy") == "Copy 40p"
+    later[-1]()
+    assert text("Ann", "scam") == "Copy 48p"
+    assert press("Ann", "copy") == f"/w Ann Hi! WTS {barrel} 40p" and text("Ann", "copy") == "Copied ✓"
+    assert press("Bob", "copy") == f"/w Bob Hi! WTS {barrel} 45p" and text("Ann", "copy") == "Copy 40p"
+    assert press("Cat", "copy") == "/w Cat Hi! WTS [Axi A1 Relic] 6 for 30p"
+    tips = [tw._button_tip(line("Ann"), cid) for cid in ("copy", "list", "scam", "slist")]
+    assert ["40p" in t for t in tips] == [True, True, False, False] and ["48p" in t for t in tips] == [False, False, True, True]
+
+    tree.sel = (line("Ann"),)
+    tw._pick_buyer()
+    double("Ann")                                                            # double-click: the regular price too
+    assert app._last_copied == f"/w Ann Hi! WTS {barrel} 40p" and text("Ann", "copy") == "Copied ✓"
+    app._last_copied = ""
+    for cid in ("list", "scam", "slist"):                                    # just beside those buttons: nothing
+        double("Ann", cid)
+    assert app._last_copied == ""
+    tw._buyer_menu(types.SimpleNamespace(x=0, y=line("Ann"), x_root=0, y_root=0))
+    assert not [x for x in tw.row_menu.labels() if "scam" in x.lower()]
+    assert app._shown_cols(tree)[-5:] == ["copy", "list", "scam", "slist", "fill"]       # the two pairs, side by side
+
+    tw.v_least.set("0")
+    tw.v_boost.set("10")
+    tw.v_high_pct.set("100")
+    tw._whisper_options()
+    assert shown("copy")[:2] == ["Copy 44p", "Copy 45p"]                     # never on top of the price they named
+    assert shown("scam") == ["Copy 80p", "", "", ""] and app.cfg["whisper_high"] == 100
+    tw.v_high_pct.set("5")                                                   # never under the regular %
+    tw._whisper_options()
+    assert shown("scam")[0] == ""
+    tw.v_high_pct.set("50")
+    tw.v_say_price.set(False)                                                # no price in it
+    tw._whisper_options()
+    assert shown("copy") == ["Copy"] * 4 and shown("scam") == [""] * 4
+    app.stop_trade_watch()
+
+
+def test_scam_price_on_the_f9_list(gui, monkeypatch):
+    app, tw, look, places = buyers_window(gui, monkeypatch, [
+        A, ("13:05", "Bob", "WTB [Akstiletto Prime Barrel]"), ("13:06", "Cat", "WTB [Akstiletto Prime Barrel] 45p")])
+    tw.show_prices({"akstiletto_prime_barrel": (40, None)})
+    monkeypatch.setattr(tw, "after", lambda ms, fn: None)
+    row = lambda who: next(i for i in tw.buy_tree.get_children() if tw.buy_tree.rows[i]["who"].startswith(who))
+    click = lambda who, col="list": tw._click_list(types.SimpleNamespace(x=col, y=row(who)))
+    price = lambda n: tw._whisper_for(tw.buy_list[n]["b"], tw._listed_wants(tw.buy_list[n]), tw.buy_list[n]["high"]).split()[-1]
+    marks = lambda who: [tw.buy_tree.rows[row(who)][c] for c in ("list", "slist")]
+    monkeypatch.setattr(tw.buy_tree, "bbox", lambda i, col: (400, 26, 50, 26), raising=False)
+    tw._draw_buttons()
+    for col, now in (("list", [1, "+"]), ("list", ["+", "+"]), ("slist", ["+", 1]), ("slist", ["+", "+"])):
+        tw._row_pressed(row("Ann"))                                          # the buttons do what a click there does
+        tw._row_clicked(col)
+        tw._draw_buttons()
+        assert marks("Ann") == now
+        for cid, text in zip(("list", "slist"), now):
+            b = tw.row_btns[row("Ann"), cid]
+            assert (b.cget("text"), b.cget("style")) == (str(text), "RowOn.TButton" if text == 1 else "Row.TButton")
+    click("Ann")
+    click("Bob", "slist")
+    assert (marks("Ann"), marks("Bob")) == ([1, "+"], ["+", 2]) and (price(0), price(1)) == ("40p", "55p")
+    menu = lambda who: (tw._buyer_menu(types.SimpleNamespace(x=0, y=row(who), x_root=0, y_root=0)), tw.row_menu)[1]
+    assert all("Take off F9 list" in menu(who).labels() for who in ("Ann", "Bob"))
+    click("Ann", "slist")                                                    # the other button: the other price, same place
+    assert (marks("Ann"), marks("Bob")) == (["+", 1], ["+", 2]) and price(0) == "55p"
+    click("Ann")
+    assert marks("Ann") == [1, "+"] and price(0) == "40p"
+    click("Ann")                                                             # its number: off
+    assert marks("Ann") == ["+", "+"] and marks("Bob") == ["+", 1]
+    menu("Bob").pick("Take off F9 list")
+    click("Bob")                                                             # off and on again: regular
+    assert marks("Bob") == [1, "+"] and price(0) == "40p"
+    click("Cat", "slist")                                                    # named a price: no Scam price for this one
+    assert marks("Cat") == ["+", ""] and len(tw.buy_list) == 1
+    click("Cat")
+    assert marks("Cat") == [2, ""] and price(1) == "45p"
+
+    click("Bob", "slist")                                                    # at the Scam price, and then they name one
+    assert "1 Bob at Scam price" in tw.lbl_list.cget("text")
+    look([A, ("13:09", "Bob", "WTB [Akstiletto Prime Barrel] 30p")])
+    assert price(0) == "30p" and marks("Bob") == [1, ""] and "Scam" not in tw.lbl_list.cget("text")
+    app.stop_trade_watch()
+
+
+def test_cheap_things_get_a_bigger_bump(gui, monkeypatch):
+    app, tw, look, places = buyers_window(gui, monkeypatch, [A, ("13:05", "Bob", "WTB [Akstiletto Prime Barrel] 6p")])
+    row = lambda who: next(i for i in tw.buy_tree.get_children() if tw.buy_tree.rows[i]["who"].startswith(who))
+
+    def asks(worth):
+        """(regular, Scam) for something worth that."""
+        tw.show_prices({"akstiletto_prime_barrel": (worth, None)})
+        b, key = tw.buy_rows[row("Ann")]
+        return tw._my_price(tw._wants_on(b, key)[0]), tw.buy_tree.rows[row("Ann")]["scam"]
+    assert asks(8) == (8, "Copy 23p")                                             # no % set: just the price
+    tw.v_boost.set("20")
+    tw.v_high_pct.set("65")
+    tw._whisper_options()
+    assert (app.cfg["whisper_least"], app.cfg["whisper_high_least"]) == (gui.BUY_LEAST, gui.BUY_HIGH_LEAST) == (5, 15)
+    assert asks(8) == (13, "Copy 23p") and asks(100) == (120, "Copy 165p")             # the % or the least, whichever is more
+    tw.v_round.set("Nearest 5")
+    assert asks(8) == (15, "Copy 25p") and asks(18) == (25, "Copy 35p")
+    assert "6p" in tw._whisper_for(tw.buy_rows[row("Bob")][0], tw._wants_on(*tw.buy_rows[row("Bob")]))        # they named it
+    tw.v_least.set("0")
+    tw.v_high_least.set("")
+    tw._whisper_options()
+    assert asks(8) == (10, "Copy 15p") and (app.cfg["whisper_least"], app.cfg["whisper_high_least"]) == (0, 0)
+    tw.v_least.set("30")                                                     # the Scam price is never the lower one
+    assert asks(8)[0] == 40 and asks(8)[1] == ""
+    app.stop_trade_watch()
+
+
+def test_buyers_window_wide_and_narrow(gui, monkeypatch):
+    app, tw, look, places = buyers_window(gui, monkeypatch, [A])
+    monkeypatch.setattr(tw, "after", lambda ms, fn: None)
+    tw._put_on_list(*tw.buy_rows[tw.buy_tree.get_children()[0]])
+    assert not tw.wide and tw.lbl_list.cget("text").startswith("F9 list:  1 Ann")
+    tw._lay_out(gui.BUY_WIDE)                                                # room beside the table: also what they'll get
+    assert tw.wide and tw.lbl_list.cget("text").splitlines()[1].strip() == tw._whisper_for(
+        tw.buys[0], tw._listed_wants(tw.buy_list[0])).removeprefix("/w Ann ")
+    tw._lay_out(gui.BUY_WIDE - 1)
+    assert not tw.wide and "\n" not in tw.lbl_list.cget("text")
+
+    tree = tw.buy_tree                                                       # the numbers stay close to the names
+    monkeypatch.setattr(tree, "winfo_width", lambda: 1900, raising=False)
+    widths = {}
+    monkeypatch.setattr(tree, "column", lambda c, opt=None, width=None, **k: widths.__setitem__(c, width) if width else widths.get(c))
+    app._fit(tree)
+    assert {c: widths[c] for c in gui.BUY_MOST} == gui.BUY_MOST and widths["fill"] > 300
+    assert sum(widths.values()) == 1900 - tree._side - 2
+    app.stop_trade_watch()
+
+
+def test_scam_price_only_for_what_they_named_no_price_for(gui, monkeypatch):
+    post = ("13:01", "Ann", "WTB [Akstiletto Prime Barrel], rivens [Sobek] 105p")
+    app, tw, look, places = buyers_window(gui, monkeypatch, [post], rivens=("Sobek",))
+    tw.show_prices({"akstiletto_prime_barrel": (40, None)})
+    tree, row = tw.buy_tree, tw.buy_tree.get_children()[0]
+    cells = lambda col: [tree.rows[i][col] for i in (row, *tree.get_children(row))]
+    assert cells("offer") == ["–, 105p", "", "105p"] and cells("have") == ["3, 1", 3, 1]
+    assert cells("copy") == ["Copy 40-105p", "Copy 40p", "Copy 105p"]
+    assert cells("scam") == ["Copy 55-105p", "Copy 55p", ""]
+    tw._copy_line(*tw.buy_rows[row], scam=True)
+    assert app._last_copied == "/w Ann Hi! WTS [Akstiletto Prime Barrel] 55p, Sobek riven 105p"
+    app.stop_trade_watch()
+
+
 def test_whispers_in_your_own_words(gui, monkeypatch):
     app, tw, look, places = buyers_window(gui, monkeypatch, [A, ("13:05", "Bob", "WTB [Akstiletto Prime Barrel] 45p")])
     tw.show_prices({"akstiletto_prime_barrel": (40, None)})
     pick = lambda who: (setattr(tw.buy_tree, "sel", (next(i for i in tw.buy_tree.get_children() if
                                                           tw.buy_tree.rows[i]["who"].startswith(who)),)), tw._pick_buyer())
-    said = lambda: tw.lbl_whisper.cget("text")
+    said = lambda: tw.lbl_whisper.cget("text").removeprefix("Copy gives you:  ")
     pick("Ann")
     assert said() == "/w Ann Hi! WTS [Akstiletto Prime Barrel] 40p"
     tw.v_boost.set("25")
     tw._whisper_options()
     assert said() == "/w Ann Hi! WTS [Akstiletto Prime Barrel] 50p"
+    tw.v_least.set("0")
     tw.v_round.set("Nearest 10")
     tw.v_boost.set("12")                                                     # 44.8
     tw._whisper_options()
@@ -2940,7 +3382,7 @@ def test_a_new_minimum_during_a_check_counts_afterwards(gui, monkeypatch):
 
 
 def test_sync_without_a_token_uses_the_saved_inventory(gui, monkeypatch):
-    got = {"totals": {"Axi A1": 4}, "detail": [("Axi A1", "Intact", 4)], "parts": {}, "mtime": time.time()}
+    got = {"totals": {"Axi A1": 4}, "detail": [("Axi A1", "Intact", 4)], "parts": {}, "mtime": time.time(), "synced": time.time()}
     monkeypatch.setattr(core, "import_aleca_dat", lambda *a, **k: got)
     monkeypatch.setattr(core, "fetch_aleca_relics", lambda *a, **k: pytest.fail("no token: nothing to ask"))
     app = gui.App()
@@ -2957,6 +3399,34 @@ def test_sync_without_a_token_uses_the_saved_inventory(gui, monkeypatch):
     app.start()
     run(app)
     assert app.mine.rows["Axi A1"]["qty"] == 5 and len(gui.messagebox.shown) == shown_before
+
+
+def test_a_trade_is_counted_at_once_while_buyers_is_on(gui, monkeypatch):
+    barrel = "/Lotus/Types/Recipes/Weapons/WeaponParts/AkstilettoPrimeBarrel"
+    app, tw, look, places = buyers_window(gui, monkeypatch, [A, B])
+    have = lambda: [tw.buy_tree.rows[i]["have"] for i in tw.buy_tree.get_children()]
+    assert places() == ["Ann", "Bob"] and have() == [3, 3]
+    timers = []
+    monkeypatch.setattr(app, "after", lambda ms, fn=None, *a: timers.append(ms))
+    app._schedule_stats_sync()
+    app._sync_failed = True
+    app._schedule_stats_sync()                                               # offline: back to every 15 minutes
+    assert timers == [gui.TRADE_SYNC_SECS * 1000, 15 * 60_000]
+
+    def trade(n):
+        stats = {"points": [], "own_points": [], "last_update": None, "trades": app._stats["trades"] + [
+            {"ts": time.time(), "user": "x", "plat_in": 40, "plat_out": 0, "gave": [(barrel, n)], "got": [], "gave_ranks": [None],
+             "got_ranks": []}]}
+        core._write_json(core.STATS_FILE, stats)
+        app.q.put(("stats", stats))
+        run_queue(app)
+    trade(1)
+    look([B])                                                                # Ann's message isn't on screen any more
+    assert places() == ["Ann", "Bob"] and have() == [2, 2]
+    trade(2)
+    look([B])
+    assert not any(places()) and not tw._still_have({"kind": "item", "slug": "akstiletto_prime_barrel", "key": ""})
+    app.stop_trade_watch()
 
 
 def test_export_saves_what_the_page_lists(gui, monkeypatch, tmp_path):
@@ -3171,3 +3641,43 @@ def test_rivens_to_trade_chat_without_prices(gui, data_dir):
     app._row_menu(t, ev)
     app.row_menu.pick("Send 2 selected to Trade Chat, no prices…")
     assert text().startswith("WTS [Sobek Crita-acrican]") and "1000p" not in text()
+
+
+def test_learning_from_chat_follows_the_setting(gui, monkeypatch):
+    app, tw, look, _ = buyers_window(gui, monkeypatch, [])
+    fonts = []
+    tw.reader.use_font = fonts.append
+    tw._set_learner(app._data)
+    assert fonts == [] and app.cfg["chat_learn"] is False                       # off unless you tick it
+    d = gui.SettingsDialog(app)
+    d.v_learn.set(True)
+    monkeypatch.setattr(app, "check_aleca_dat", lambda force=False: None)
+    d.save()
+    tw._set_learner(app._data)
+    first = tw.reader.learner
+    tw._set_learner(app._data)
+    assert tw.reader.learner is first and fonts == [core.CHAT_FONT] and first.names
+    app.cfg["chat_learn"] = False
+    tw._set_learner(app._data)
+    assert tw.reader.learner is None and fonts == [core.CHAT_FONT] * 2
+    app.stop_trade_watch()
+
+
+def test_check_chat_lines_window(gui, monkeypatch):
+    app = gui.App()
+    ink = core._pack_ink(bytes(20 * 30))
+    core._write_json(core.CHAT_LINES_FILE, {"lines": [
+        {"id": str(n), "read": f"[13:06] Bob\x01 : WTB [Fl{c}w]", "pens": [], "odd": [21], "ink": ink} for n, c in enumerate("0oa")]})
+    s = gui.SettingsDialog(app)
+    assert s.b_lines.cget("text") == "Check lines (3)…"
+    d = gui.ChatLinesDialog(s)
+    assert d.v_text.get() == f"[13:06] Bob{core.CHAT_PICTURE} : WTB [Fl0w]"
+    assert "Not sure about: [Fl0w]" in d.lbl.cget("text")
+    d.v_text.set(d.v_text.get().replace("0w", "ow"))
+    d.right()
+    assert core._load_chat_lines()[0]["right"] == "[13:06] Bob\x01 : WTB [Flow]"
+    d.skip()
+    assert [x["id"] for x in core._load_chat_lines()] == ["0", "2"] and s.b_lines.cget("text") == "Check lines (1)…"
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    d.forget()
+    assert not os.path.exists(core.CHAT_LINES_FILE) and d.line is None and s.b_lines.cget("text") == "Check lines…"
