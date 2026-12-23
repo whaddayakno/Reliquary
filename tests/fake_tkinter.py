@@ -51,6 +51,15 @@ class Toplevel(_W):
         pass
 
 
+class Frame(_W):
+    def destroy(self):
+        pass
+
+
+class Wm:
+    """The window side of a widget: tkinter.Wm (a Frame that's also a window, wm manage)."""
+
+
 class Label(_W):
     pass
 
@@ -283,6 +292,13 @@ class Treeview(_W):
             return self.rows[iid][col]
         self.rows[iid][col] = value
 
+    def index(self, iid):
+        return self.get_children(self.parent[iid]).index(iid)
+
+    def next(self, iid):
+        sibs = self.get_children(self.parent[iid])
+        return (sibs + [""])[sibs.index(iid) + 1]
+
     def move(self, iid, parent, n):
         sibs = [i for i in self.get_children(parent) if i != iid]
         self.order.remove(iid)
@@ -352,7 +368,7 @@ class Menu(_W):
 def build_modules(save_path):
     """Return {module name: module} to drop into sys.modules."""
     tk = types.ModuleType("tkinter")
-    for name in ("Tk", "Toplevel", "Label", "Text", "StringVar", "IntVar", "BooleanVar", "TclError", "PhotoImage",
+    for name in ("Tk", "Toplevel", "Frame", "Wm", "Label", "Text", "StringVar", "IntVar", "BooleanVar", "TclError", "PhotoImage",
                  "Canvas", "Menu"):
         setattr(tk, name, globals()[name])
     tk.DoubleVar = IntVar

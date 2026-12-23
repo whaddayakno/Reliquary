@@ -2,10 +2,12 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import threading
 import time
 import urllib.error
+import zlib
 
 REAL_SLEEP = time.sleep  # captured before fixtures stub it out
 
@@ -532,14 +534,43 @@ def test_parse_stats_and_summaries():
     assert len(st["points"]) == 4 and st["points"][0]["vitus"] is None
     plat = core.stat_series(st["points"], "plat")
     assert [v for _t, v in plat] == [2400, 5000, 4000, 4200]
-    assert core.stat_summary(plat, "balance") == {"now": 4200, "start": 2400, "gained": 2600 + 200,
+    assert core.stat_summary(plat) == {"now": 4200, "start": 2400, "gained": 2600 + 200,
                                                   "used": 1000, "net": 1800}
     assert len(core.stat_series(st["points"], "vitus")) == 3          # early None skipped
-    trades = core.stat_summary(core.stat_series(st["points"], "trades"), "count")
-    assert trades["total"] == 33 and trades["points"] == 4
+    assert sum(n for _t, n in core.stat_counts(st["points"], "trades")) == 33
     later = core.stat_series(st["points"], "plat", since=st["points"][2]["ts"])
     assert [v for _t, v in later] == [4000, 4200]
-    assert core.stat_summary([], "balance") is None
+    assert core.stat_summary([]) is None
+
+
+def test_stat_counts_dont_add_up_the_snapshots_of_a_day():
+    day = 20_000 * core.STAT_DAY
+    pts = [{"ts": day + h * 3600, "relicOpened": n} for h, n in ((1, 0), (5, 3), (9, 3), (20, 8), (26, 2), (30, 5))]
+    assert core.stat_counts(pts, "relicOpened") == [(day + 5 * 3600, 3), (day + 20 * 3600, 5), (day + 26 * 3600, 2),
+                                                    (day + 30 * 3600, 3)]                 # 8 one day, 5 the next: not 21
+    v = core.stat_view(pts, "relicOpened", "count", 7, now=day + 31 * 3600)
+    assert (v["gained"], v["today"], v["best"], v["per_day"]) == (13, 5, (day, 8), 6.5)
+    assert len(v["bars"]) == 7 and [b[2] for b in v["bars"]][-2:] == [8, 5] and v["before"] is None
+
+
+def test_stat_view_of_something_you_have():
+    day = 20_000 * core.STAT_DAY
+    now = day + 10 * 3600
+    pts = [{"ts": day + d * core.STAT_DAY + 3600, "plat": v} for d, v in ((-20, 500), (-8, 900), (-7, 1000), (-3, 700), (0, 1100))]
+    v = core.stat_view(pts, "plat", "balance", 7, now)
+    assert v["series"][0] == (day - 6 * core.STAT_DAY, 1000)                              # what you had when it started
+    assert (v["gained"], v["used"], v["net"], v["now"], v["today"]) == (400, 300, 100, 1100, 400)
+    assert v["before"] == 500 and v["best"] == (day, 400)
+    assert sum(b[2] for b in v["bars"]) == 400 and v["bars"][3][3] == 300 and v["bars"][-1][:2] == (day, day + core.STAT_DAY)
+    # too long ago to know what you had at the start: that change isn't counted
+    late = core.stat_view([pts[0], *pts[3:]], "plat", "balance", 7, now)
+    assert late["series"][0][1] == 700 and late["net"] == 400
+    whole = core.stat_view(pts, "plat", "balance", None, now)
+    assert whole["net"] == 600 and whole["before"] is None and whole["step"] == core.STAT_DAY
+    assert core.stat_view(pts, "plat", "balance", 1, now)["step"] == 3600
+    assert core.stat_view(pts, "aya", "balance", 7, now) is None
+    long = core.stat_view([{"ts": day - 400 * core.STAT_DAY, "plat": 1}, pts[-1]], "plat", "balance", None, now)
+    assert long["step"] == 7 * core.STAT_DAY and long["bars"][-1][2] == 1099
 
 
 def test_fetch_aleca_stats_saves_and_reports_bad_token(data_dir, web, monkeypatch):
@@ -552,6 +583,156 @@ def test_fetch_aleca_stats_saves_and_reports_bad_token(data_dir, web, monkeypatc
     monkeypatch.setattr(core, "http_bytes", deny)
     with pytest.raises(RuntimeError, match="public link"):
         core.fetch_aleca_stats("x")
+
+
+def _trade(ts, plat, gave=(), got=(), ranks=None):
+    """Sold gave for plat; a negative plat: bought got."""
+    paid = [(core.PLAT_PATH, abs(plat))]
+    return {"ts": ts, "user": None, "plat_in": max(plat, 0), "plat_out": max(-plat, 0), "gave": list(gave) + (paid if plat < 0 else []),
+            "got": list(got) + (paid if plat > 0 else []), "gave_ranks": ranks, "got_ranks": None}
+
+
+def test_trades_left_today():
+    day = 20_000 * core.STAT_DAY
+    now = day + 3600
+    stats = lambda *per_day, **k: {"points": [{"ts": day - (len(per_day) - 1 - i) * core.STAT_DAY + 60, "trades": n}
+                                              for i, n in enumerate(per_day)], **k}
+    assert core.trades_left(stats(3, 5, mr=20), now) == {"used": 5, "limit": 20, "left": 15, "resets": day + core.STAT_DAY}
+    assert core.trades_left(stats(32, 5, mr=30), now)["left"] == 27                       # a founder: 2 more than the rank
+    assert core.trades_left(stats(3, 5), now)["limit"] is None                            # no rank known
+    assert core.trades_left(stats(12, 4, 12, 12, 12), now)["left"] == 0                   # ...but always stopping at 12 says it
+    assert core.trades_left(stats(3, 5, mr=20), now + core.STAT_DAY)["left"] == 20        # after the reset
+    from conftest import STATS_REPLY
+    assert core.parse_stats(STATS_REPLY)["mr"] == 20 and core.parse_stats({})["mr"] is None
+
+
+def test_plat_by_kind():
+    from conftest import mk_item
+    ref = "/Lotus/Types/Recipes/WarframeRecipes/"
+    items = [mk_item("ash_prime_set", "Ash Prime Set", ["prime", "set"], setRoot=True),
+             mk_item("ash_prime_chassis", "Ash Prime Chassis", ["prime", "blueprint"], gameRef=ref + "Chassis"),
+             mk_item("ash_prime_systems", "Ash Prime Systems", ["prime", "blueprint"], gameRef=ref + "Systems"),
+             mk_item("flow", "Primed Flow", ["mod"], gameRef="/Lotus/Upgrades/Mods/Flow", maxRank=10),
+             mk_item("axi_a1_relic", "Axi A1 Relic", ["relic"], gameRef="/Lotus/Types/Game/Projections/A")]
+
+    class Prices:
+        def at(self, it, ts, rank=0):
+            return {"flow": 30, "ash_prime_chassis": 10}.get(it["slug"]), False
+    rater = core.TradeRater(items, Prices())
+    chassis, systems, flow = (ref + "Chassis", 1), (ref + "Systems", 1), ("/Lotus/Upgrades/Mods/Flow", 1)
+    trades = [_trade(1, 100, [chassis, systems]),                                         # both parts: the set
+              _trade(2, 40, [chassis, flow]),                                             # shared 10 : 30
+              _trade(3, 350, [("/AF_Special/Riven/Strun/Crita-satitis", 1)]),
+              _trade(4, 20, [systems, ("/Lotus/Types/Items/FusionTreasures/X", 1)]),      # an Ayatan as a present
+              _trade(5, -18, got=[("/Lotus/Types/Game/Projections/A", 6)]),
+              _trade(6, 0, [chassis, systems], [("/Lotus/Types/Items/Fish", 1)]),         # given away for a fish: not a sale
+              _trade(7, 12, [("/Lotus/Types/Items/FusionTreasures/X", 3)])]
+    sold = core.plat_by_kind(trades, rater)
+    assert [(k["kind"], k["plat"]) for k in sold] == [("Rivens", 350), ("Sets", 100), ("Prime parts", 30), ("Mods", 30), ("Ayatans", 12)]
+    assert sold[0]["top"] == ("Strun", 350) and sold[2]["trades"] == 2
+    assert [(k["kind"], k["plat"]) for k in core.plat_by_kind(trades, rater, buying=True)] == [("Relics", 18)]
+
+
+def test_an_ayatan_with_something_else_is_a_present():
+    from conftest import mk_item
+    flow, ayatan = "/Lotus/Upgrades/Mods/Flow", "/Lotus/Types/Items/FusionTreasures/X"
+    items = [mk_item("flow", "Primed Flow", ["mod"], gameRef=flow, maxRank=10),
+             mk_item("anasa", "Ayatan Anasa Sculpture", ["ayatan_sculpture"], gameRef=ayatan)]
+
+    class Prices:
+        def at(self, it, ts, rank=0):
+            return {"flow": 100 if rank else 40, "anasa": 5}[it["slug"]], False
+    rate = core.TradeRater(items, Prices()).rate
+    d = rate([_trade(1, 100, [(ayatan, 4), (flow, 1)], ranks=[None, 10])])
+    assert (d["steady"], d["level"], d["presents"], [x[0]["slug"] for x in d["things"]]) == (100, "OK", True, ["flow"])
+    d = rate([_trade(1, 30, [(ayatan, 6)])])                                              # sold on their own
+    assert (d["steady"], d["presents"]) == (30, False)
+    d = rate([_trade(1, 100, [(flow, 1)], ranks=[10]), _trade(60, 30, [(ayatan, 6)])])    # both sold, to the same person
+    assert (d["price"], d["steady"], d["presents"]) == (130, 130, False)
+    d = rate([_trade(1, -100, got=[(flow, 1), (ayatan, 4)])])                             # you got them: they count
+    assert d["steady"] in (60, 120) and not d["presents"]
+
+
+def test_best_sellers():
+    from conftest import mk_item
+    ref, relic, ayatan = "/Lotus/Types/Recipes/", "/Lotus/Types/Game/Projections/A", ("/Lotus/Types/Items/FusionTreasures/X", 2)
+    items = [mk_item("ash_prime_set", "Ash Prime Set", ["prime", "set"], setRoot=True),
+             mk_item("ash_prime_chassis", "Ash Prime Chassis", ["prime", "blueprint"], gameRef=ref + "Chassis"),
+             mk_item("ash_prime_systems", "Ash Prime Systems", ["prime", "blueprint"], gameRef=ref + "Systems"),
+             mk_item("flow", "Primed Flow", ["mod"], gameRef="/Lotus/Upgrades/Mods/Flow", maxRank=10),
+             mk_item("axi_a1_relic", "Axi A1 Relic", ["relic"], gameRef=relic)]
+
+    class Prices:
+        def at(self, it, ts, rank=0):
+            return {"flow": 100 if rank else 25, "ash_prime_set": 80, "ash_prime_chassis": 20}.get(it["slug"]), False
+    rater, day = core.TradeRater(items, Prices()), 86400
+    chassis, systems, flow = (ref + "Chassis", 1), (ref + "Systems", 1), ("/Lotus/Upgrades/Mods/Flow", 1)
+    trades = [_trade(0, 100, [chassis, systems, ayatan]), _trade(4 * day, 80, [chassis, systems]),
+              _trade(5 * day, 30, [flow], ranks=[0]), _trade(6 * day, 110, [flow, ayatan], ranks=[10, None]),
+              _trade(7 * day, 20, [chassis]), _trade(8 * day, 300, [("/AF_Special/Riven/Strun/Crita-satitis", 1)]),
+              _trade(8 * day, 24, [(relic, 6)]), _trade(8 * day, 26, [flow], ranks=[0]),
+              _trade(9 * day, 0, [chassis, systems], [("/Lotus/Fish", 1)])]             # given away: not a sale
+    rows = core.best_sellers(trades, rater, now=10 * day)
+    assert [(r["name"], r["rank"], r["sold"], r["sales"], r["price"]) for r in rows] == [
+        ("Strun", None, 1, 1, 300), ("Primed Flow", 10, 1, 1, 110), ("Ash Prime Set", 0, 2, 2, 90), ("Primed Flow", 0, 2, 2, 28),
+        ("Axi A1 Relic", None, 6, 1, 24) if rows[4]["rank"] is None else ("Axi A1 Relic", 0, 6, 1, 24),
+        ("Ash Prime Chassis", 0, 1, 1, 20)]                                              # no Ayatans, no second Ash
+    by = {(r["name"], r["rank"]): r for r in rows}
+    ash = by["Ash Prime Set", 0]
+    assert (ash["vs"], ash["every"], ash["last"]) == (12, 5, 4 * day) and rows[0]["every"] is None and rows[0]["vs"] is None
+    assert rows[4]["each"] == 4 and by["Primed Flow", 10]["vs"] == 10
+    assert [r["name"] for r in core.best_sellers(trades, rater, 7.5 * day, 10 * day)] == ["Strun", "Primed Flow", "Axi A1 Relic"]
+    assert core.best_sellers([], rater) == []
+
+    # what you have of it
+    have = lambda items_, **k: {(r["name"], r["rank"]): (r["have"], r["say"]) for r in
+                                core.best_sellers_you_have(core.best_sellers(trades, rater, now=10 * day), items_, **k)}
+    parts = [{"slug": "ash_prime_chassis", "need": 1, "have": 3}, {"slug": "ash_prime_systems", "need": 1, "have": 1}]
+    mine = {"ash_prime_set": {"complete": 1, "parts": parts}, "ash_prime_chassis": {"have": 3},
+            "flow": {"have": 5, "ranks": {0: 5}, "in_use": {0: 1}, "equipped": 1}}
+    got = have(mine, relics={"Axi A1": 12}, rivens=[{"weapon": "Strun", "price": None, "link": "[Strun Crita-satitis]"}], typical=60)
+    assert got == {("Strun", None): (1, "List it"), ("Primed Flow", 10): (0, "You have it at r0"),
+                   ("Ash Prime Set", 0): (1, core.SELL_FIRST), ("Primed Flow", 0): (4, "List 3 at once"),
+                   ("Axi A1 Relic", rows[4]["rank"]): (12, "List 6 at once"), ("Ash Prime Chassis", 0): (3, "Worth more as a set")}
+    parts[1]["have"], mine["ash_prime_set"]["complete"] = 0, 0
+    got = have(mine, relics={}, listed={"flow"}, typical=60)
+    assert got["Ash Prime Set", 0] == (0, "You need 1 more part") and got["Primed Flow", 0] == (4, "Listed already")
+    assert got["Ash Prime Chassis", 0] == (3, "List with other parts") and got["Strun", None] == (0, "You are out of these")
+    assert set(have(None).values()) == {(None, "")}                                       # AlecaFrame's inventory isn't read
+
+
+def test_a_best_seller_goes_into_the_trade_chat_message():
+    row = {"path": "", "kind": "Mods", "item": {"slug": "flow", "i18n": {"en": {"name": "Primed Flow"}}}, "name": "Primed Flow",
+           "rank": 10, "each": 109.5}
+    assert core.sell_line(row) == "[Primed Flow] r10 110p" and core.sell_line(row, 95.2) == "[Primed Flow] r10 95p"
+    riven = {"path": core.AF_RIVEN + "Strun/x", "name": "Strun", "rivens": [{"link": "[Strun Crita]", "price": 300}]}
+    assert core.sell_line(riven) == "[Strun Crita] 300p" and core.sell_line({**riven, "rivens": []}) == ""
+    add = core.add_to_wts
+    assert add("", "[Ash Prime] 80p") == "WTS [Ash Prime] 80p"
+    assert add("WTS [Ash Prime] 80p\nhi\n", "[Primed Flow] r10 95p") == "WTS [Ash Prime] 80p [Primed Flow] r10 95p\nhi"
+    assert add("WTB [Ash Prime] 60p", "[Ash Prime] 80p") == "WTB [Ash Prime] 60p\nWTS [Ash Prime] 80p"    # buying isn't selling
+    assert add("WTS [Ash Prime] 75p", "[Ash Prime] 80p") is None
+    assert add("WTS [Primed Flow] 25p", "[Primed Flow] r10 95p").endswith("[Primed Flow] 25p [Primed Flow] r10 95p")
+    full = "WTS " + " ".join(f"[Some Long Item Name {i}] 10p" for i in range(5))
+    assert add(full, "[Ash Prime] 80p") == full + "\nWTS [Ash Prime] 80p"
+    five = "WTS " + " ".join(f"[S{i}] 9p" for i in range(5))
+    assert add(five, "[Strun Crita] 300p", 5) == five + "\nWTS [Strun Crita] 300p"
+
+
+def test_a_week_and_the_one_before():
+    monday = core.week_start(core.parse_ts("2026-12-23T08:00:00Z"))
+    assert monday == core.parse_ts("2026-12-21T00:00:00Z") == core.week_start(monday) and core.week_start(monday - 1) == monday - 7 * 86400
+    now = monday + 2 * 86400 + 3600                                                       # Wednesday
+    at = lambda d, h=1: monday + d * 86400 + h * 60
+    stats = {"points": [{"ts": at(d), "plat": p, "trades": n} for d, p, n in
+                        ((-9, 100, 0), (-7, 150, 2), (-5, 200, 1), (-2, 900, 9), (0, 950, 4), (2, 1000, 3))],
+             "trades": [_trade(at(-8), 5), _trade(at(-7), 50), _trade(at(-3), 700), _trade(at(0), 60), _trade(at(2), -10)]}
+    w = core.stat_week(stats, monday, now)
+    assert w["stats"]["plat"] == (100, 100) and w["stats"]["trades"] == (7, 3)            # last week up to Wednesday, not all of it
+    assert w["sold"] == (60, 50) and w["bought"] == (10, 0) and w["count"] == (2, 1)
+    assert [d[1:] for d in w["days"]] == [(60, 0), (0, 0), (0, 10)] + [(0, 0)] * 4
+    assert w["stats"]["aya"] == (None, None)
+    assert core.stat_week(stats, monday - 7 * 86400, now)["sold"] == (750, None)          # before that, there's no history
 
 
 # ---------------------------------------------------------------- trades + own snapshots
@@ -1116,11 +1297,11 @@ def test_count_trades_and_popularity_staleness():
 
 def test_autopost_background_mode():
     text = core.AUTOPOST_AHK
-    assert "BACKGROUND   := true" in text and "script version 12" in text
+    assert "BACKGROUND   := true" in text and "script version 13" in text
     text = text[text.index("\nAutoTick() {"):]
     # brings Warframe forward to send, then puts your window back; still waits for you to stop typing
     i_idle, i_bring, i_send, i_back = (text.index(x) for x in (
-        "A_TimeIdlePhysical < 2000", "WinActivate GAME", "    SendNext()\n    if (back", "WinActivate back"))
+        "A_TimeIdlePhysical < 2000", "WinActivate GAME", "SendNext()", "WinActivate back"))
     assert i_idle < i_bring < i_send < i_back
 
 
@@ -1129,8 +1310,19 @@ def test_autopost_never_types_into_another_window():
     assert f"NOW_SEC := {core.WHISPER_NOW_SECS} " in text and "SetTimer SendClicked, 200" in text
     send = text[text.index("\nSendChat(msg) {"):text.index("\nToggleAuto() {")]
     for keys in ('SendInput "{End}{BS 200}"', "if PASTE {", 'Send "{Enter}"'):       # looked just before each of them
-        assert send[:send.index(keys)].rstrip().endswith("if Lost(saved)\n        return false")
-    assert "if WinActive(GAME)\n            SendEvent \"v\"" in send
+        assert " ".join(send[:send.index(keys)].split()).endswith("if Lost(saved) return false")
+    assert re.search(r'if WinActive\(GAME\)\n +SendEvent "v"', send)
+
+
+def test_autopost_selects_the_text_box_and_checks_the_text_got_there():
+    text = core.AUTOPOST_AHK
+    assert 'BOX_FILE := A_ScriptDir "\\reliquary_chat_box.txt"' in text and os.path.basename(core.CHAT_BOX_FILE) == "reliquary_chat_box.txt"
+    send = text[text.index("\nSendChat(msg) {"):text.index("\nToggleAuto() {")]
+    order = [send.index(x) for x in ("ClickBox(x, y)", 'SendInput "{End}{BS 200}"', 'SendEvent "v"', "missed := BoxEmpty()",
+                                     "if missed {", 'Send "{Enter}"')]
+    assert order == sorted(order)
+    click = text[text.index("\nClickBox(x, y) {"):text.index("\nSendChat(msg) {")]
+    assert click.index("WinActive(GAME) && BoxEmpty()") < click.index("{Click Down}")        # never into the game itself
 
 
 def test_send_right_away_goes_back_to_the_window_you_clicked():
@@ -1363,6 +1555,42 @@ def test_download_and_install_update(tmp_path, monkeypatch):
         core.download_update({"exe_url": "https://example.invalid/Reliquary.exe", "exe_size": len(new), "exe_sha256": "0" * 64}, folder=str(tmp_path))
     assert sorted(f.name for f in tmp_path.iterdir()) == ["Reliquary.exe"]
     assert core.download_update({"exe_url": "https://example.invalid/Reliquary.exe", "exe_size": len(new), "exe_sha256": good}, folder=str(tmp_path))
+
+
+def _lnk(target, icon=None, nr=0):
+    """A Windows shortcut file (.lnk), with only what core._shortcut reads."""
+    word = lambda n, size=4: n.to_bytes(size, "little", signed=n < 0)
+    head = word(76) + bytes(16) + word(1 | 2 | 8 | 0x80 | (0x40 if icon else 0)) + bytes(32) + word(nr) + bytes(16)
+    ids = word(4, 2) + b"abcd"
+    info = word(28) + word(1) + word(0) + word(28) + word(0) + word(0) + target.encode() + b"\0"
+    text = lambda s: word(len(s), 2) + s.encode("utf-16-le")
+    return head + ids + word(len(info) + 4) + info + text("..\\x") + (text(icon) if icon else b"")
+
+
+def test_tool_icon_finds_the_right_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "_read_icon", lambda path, size, nr=0: (os.path.basename(path), nr))
+    icon = lambda p: core.tool_icon(str(p), 24)
+    for f in ("scan.pyw", "line.ahk", "Scanner.ico"):
+        (tmp_path / f).write_text("")
+    assert icon(tmp_path / "scout.exe") == ("scout.exe", 0)                 # a program has its own
+    assert icon(tmp_path / "scan.pyw") == ("Scanner.ico", 0)                # a script: the only one beside it...
+    (tmp_path / "LINE.ico").write_text("")
+    assert icon(tmp_path / "line.ahk") == ("LINE.ico", 0)                   # ...or the one with its name
+    assert icon(tmp_path / "scan.pyw") is None                              # two, and neither is its
+    assert icon(tmp_path / "gone" / "x.ahk") is None and icon(tmp_path / "gone.lnk") is None
+    short = tmp_path / "s.lnk"
+    short.write_bytes(_lnk(str(tmp_path / "line.ahk")))                     # a shortcut: what it starts
+    assert icon(short) == ("LINE.ico", 0)
+    short.write_bytes(_lnk("C:\\x.exe", icon=str(tmp_path / "set.dll"), nr=-5))    # with an icon of its own
+    assert icon(short) == ("set.dll", -5)
+    short.write_bytes(b"junk")
+    assert icon(short) is None
+
+
+def test_png(tmp_path):
+    data = core.png(2, 1, bytes((255, 0, 0, 255, 0, 0, 255, 0)))
+    assert data[:8] == b"\x89PNG\r\n\x1a\n" and data[16:26] == b"\0\0\0\2\0\0\0\1\x08\x06"
+    assert zlib.decompress(data[41:data.index(b"IEND") - 8]) == b"\0\xff\0\0\xff\0\0\xff\0"
 
 
 def test_install_update_when_last_old_exe_is_locked(tmp_path, monkeypatch):
@@ -2853,11 +3081,19 @@ def test_chat_tab_at_another_size_from_windows_reader():
     assert look(wtb, "[22:52] Other: SEND MESSAGE TO ME")  # someone's words, not the box
 
 
-def test_the_tab_is_looked_for_around_the_picked_area_too():
+def test_the_tab_is_looked_for_around_the_picked_area_too(data_dir):
     r, asked = core.ScreenReader(), []
     r._ask = lambda *a: asked.append(a) or {"tab": "other"}
     assert r.read_tab(24, 397, 1308, 500) == "other"
     assert asked == [(24, 397 - core.TAB_AROUND, 1308, 500 + 2 * core.TAB_AROUND, "b")]
+    assert not os.path.exists(core.CHAT_BOX_FILE)
+    r._ask = lambda *a: {"tab": "trade", "box": "50 540 1,2,4;9,3,6"}      # it saw the text box: on screen that's here
+    assert r.read_tab(24, 397, 1308, 500) == "trade"
+    with open(core.CHAT_BOX_FILE, encoding="utf-8") as f:
+        assert f.read() == f"74 {397 - core.TAB_AROUND + 540} 1,2,4;9,3,6"
+    r._ask = lambda *a: {"tab": "", "box": ""}                             # typing there: it stays where it was
+    os.remove(core.CHAT_BOX_FILE)
+    assert r.read_tab(24, 397, 1308, 500) == "" and not os.path.exists(core.CHAT_BOX_FILE)
 
 
 def test_buyers_things_you_dont_have_and_rivens_in_a_build():
@@ -3032,6 +3268,7 @@ def test_price_for_each_or_for_everything():
     for text in ("WTB [A] 10p and [B] 60p", "WTB [A] and [B] 60p ea", "WTB [Cobra & Crane Prime] 60p", "WTS [C] and [D] WTB [A] 60p",
                  "WTB [A] full set for 60Plat", "WTB CALIBAN PRIME SET FOR 60P", "WTB R5 [A]60p"):
         assert not unclear(text, 60, 1), text
+    assert unclear("WTB [A] 3 60p", 60, 1) and not unclear("WTB [A] rank 3 60p", 60, 1) and not unclear("WTB [A] r 3 60p", 60, 1)
     assert unclear("WTB [A] x2 60p", 60, 1) and not unclear("WTB [A] x2 60p/each", 60, 1) and not unclear("WTB [AX-52] 60p", 60, 1)
 
 
@@ -3254,10 +3491,12 @@ def test_a_price_for_several_isnt_the_price_for_one(message, deal):
 
 @pytest.mark.parametrize("message, deal, offer, says", [
     *((f"wtb [Rifle Riven Mod] {m}", "6 for 40p", None, "4 for 27p") for m in
-      ("6x40p", "6x 40p", "x6 40p", "6 for 40p", "6:40", "x6=40p")),
+      ("6x40p", "6x 40p", "x6 40p", "6 40p", "6 40", "6 for 40p", "6:40", "x6=40p")),
     ("wtb [Bite] r0 x3 5p total", "3 for 5p", None, "r0 3 for 5p"), ("wtb [Bite] 7 copies r0 for 20p", "7 for 20p", None, "4 for 11p"),
     ("wtb [Bite] 6x 7p each", "", 7, "7p"), ("wtb [Bite] x6 7p per", "", 7, "7p"),
     ("wtb [Arcane Energize] R5 40p", "", 40, "r5 40p"), ("wtb [Bite] 10/10 for 90p", "", 90, "r10 90p"),
+    ("wtb [Bite] r0 6 100p", "6 for 100p", None, "r0 4 for 67p"), ("wtb [Bite] 6 40p each", "", 40, "40p"),
+    ("wtb [Bite] 1 50p", "", 150, "150p"), ("wtb [Bite] 3 40p", "", 40, ""),
     ("wtb [Bite] x2 10p", "", 10, ""), ("wtb 18 [Bite] 50p", "", 50, "")])               # for one or for all? No price then
 def test_an_amount_with_a_price_is_a_total(message, deal, offer, says):
     want, = core.buyer_wants(message, _book(), missing=True)
@@ -3266,6 +3505,8 @@ def test_an_amount_with_a_price_is_a_total(message, deal, offer, says):
 
 
 def test_names_side_by_side_share_a_price_for_several():
+    relics, = core.buyer_wants("wtb any axi relics 6 40p", _book())
+    assert relics["deal"] == "6 for 40p"
     wants = core.buyer_wants("wtb [Rifle Riven Mod] [Shotgun Riven Mod] x6:42p", _book(), missing=True)
     assert [(w["deal"], w["offer"]) for w in wants] == [("6 for 42p", None)] * 2
     one, six = ({"key": "bite", "rank": None, "have": 9, "deal": d, "offer": o} for d, o in (("", 40), ("6 for 40p", None)))
@@ -3459,6 +3700,13 @@ def test_a_price_that_is_not_meant_is_no_trash_price():
         assert core.riven_real(fine) == fine
 
 
+def test_which_riven_buyers_take_any():
+    for text in "WTB [Torid] riven 200p", "wtb ANY roll of these rivens [Torid]150p", "WTB unrolled good [Torid]", "wtb [Heat Sword] riven":
+        assert core.riven_any(text, "Heat Sword"), text
+    for text in "WTB [Torid] riven cc cd", "WTB good [Torid] riven", "wtb Torid riven w/ multishot", "wtb rolled [Torid]":
+        assert not core.riven_any(text, "Torid"), text
+
+
 def _riven_file(day, weapons):
     return {"format": 1, "day": core._day_name(day), "weapons": weapons}
 
@@ -3496,7 +3744,10 @@ def test_riven_prices_come_from_the_daily_file(data_dir, monkeypatch):
     assert core.fetch_riven_lows(mine, "pc", "me", now=now + 60) == 0 and len(got) == 1 and len(asked) == 1
     core.fetch_riven_lows(mine, "pc", "me", now=now + 13 * 3600)
     assert core.load_riven_lows()["Boar"] == {"low": 30, "offline": True, "ts": 20000 * core.DAY, "day": 19999}
+    os.remove(core.RIVEN_LOWS_FILE)
     asked.clear()
+    assert core.fetch_riven_lows(mine, "pc", "me", now=now, look=False) == 3 and not asked           # only what the file has
+    assert "Lex" not in core.load_riven_lows()
     assert core.fetch_riven_lows(mine[:1], "pc", "me", now=now + 60, live=True) == 1 and asked == ["hek_market"]
     assert core.load_riven_lows()["Hek"]["low"] == 3
     core.fetch_riven_lows(mine[:1], "pc", "me", now=now + 120)                # pressed Check prices: the lookup stays
@@ -4086,3 +4337,58 @@ def test_a_set_without_parts_has_nothing_to_sell_as():
     assert core.item_values(row, cache)["sell_as"] == "parts"
     none = {**row, "parts": [{**p, "have": 0} for p in row["parts"]]}
     assert not core.item_values(none, cache).get("sell_as")
+
+
+def test_custom_messages_hide_and_show_prices():
+    """d, Dec 23: sets sent to Custom messages had prices that couldn't be taken off."""
+    items = [f"[Frame{i:02} Prime] {60 - i}p" for i in range(48)]
+    names = [i.rsplit(" ", 1)[0] for i in items]
+    priced = "\n".join(core.chat_messages(items, start="WTS"))
+    text, hidden = core.hide_prices(priced)                              # also for a list sent before this existed
+    assert text == "\n".join(core.chat_messages(names, start="WTS"))     # split again: fewer, fuller messages
+    assert len(text.splitlines()) < len(priced.splitlines())
+    assert core.custom_price_state(priced) == (True, False) and core.custom_price_state(text, hidden) == (False, True)
+    assert core.show_prices(text, hidden) == priced
+    # changed by hand in between: every item still gets its own price, and nothing gets too long
+    first, rest = text.split("\n", 1)
+    back = core.show_prices(first.replace(names[0] + " ", "") + "\n" + rest, hidden)
+    assert items[0] not in back and all(i in back for i in items[1:])
+    assert all(core.chat_length(m) <= core.CHAT_MAX_LEN for m in back.splitlines())
+    # hiding twice keeps the first ones
+    text2, hidden2 = core.hide_prices(text + " [New Prime] 5p", hidden)
+    assert hidden2 == {**hidden, "[New Prime]": ["5p"]} and "5p" not in text2
+
+
+def test_custom_messages_hide_prices_in_your_own_text():
+    own = "WTS [Sobek Cronican] 200p, pm me\n\nWTS [Primed Flow] r10 46p | [Ash Prime] bp - 20p each\nWTB all relics 5p\n  hi 30p"
+    text, hidden = core.hide_prices(own)
+    assert text == "WTS [Sobek Cronican], pm me\n\nWTS [Primed Flow] r10 | [Ash Prime] bp\nWTB all relics 5p\n  hi 30p"
+    assert hidden == {"[Sobek Cronican]": ["200p"], "[Primed Flow] r10": ["46p"], "[Ash Prime] bp": ["20p each"]}
+    assert core.show_prices(text, hidden) == own.replace(" - 20p", " 20p")
+    two = "WTS [A] 10p\nWTS [B] 20p"                                    # your own two messages stay two
+    assert core.hide_prices(two)[0] == "WTS [A]\nWTS [B]"
+    same, kept = core.hide_prices("[A] 10p [A] [A] 30p")                # the same item twice, one without a price
+    assert core.show_prices(same, kept) == "[A] 10p [A] [A] 30p"
+
+
+def test_custom_messages_rivens_stay_at_5_a_message():
+    items = [f"[Lex Critacan{i}] 1{i}00p" for i in range(9)]
+    for links in (core.RIVEN_MAX_LINKS, None):
+        text, hidden = core.hide_prices("\n".join(core.chat_messages(items, "WTS", max_links=5)), links=links)
+        assert [m.count("[") for m in text.splitlines()] == [5, 4]
+        assert core.show_prices(text, hidden, links).count("p") == 9
+
+
+def test_short_relic_messages():
+    """d, Dec 23, with a chat line that names each era once: 'a good way to fit a lot of relics in a small space'."""
+    link = lambda n: f"[{n} Relic]"
+    some = [link(n) for n in ("Meso K4", "Lith C8", "Axi A10", "Lith C3", "Axi A2", "Meso C4")]
+    assert core.short_relics(some) == "Lith C3,C8 Meso C4,K4 Axi A2,A10"
+    assert core.short_relics(["[Lith C3 Relic] 12p", "[Neo Z1 Relic]", "[Lith C4 Relic] 8p"]) == "Lith C3 12p, C4 8p Neo Z1"
+    many = [link(f"{era} {c}{n}") for n in range(1, 10) for c in "ABCDE" for era in ("Neo", "Lith", "Axi")]
+    msgs = core.chat_messages(many, "WTB relics", "6:15p", join=core.short_relics)
+    assert all(m.startswith("WTB relics Lith ") and m.endswith(" 6:15p") and core.chat_length(m) <= 180 for m in msgs)
+    assert len(msgs) * 4 < len(core.chat_messages(many, "WTB relics", "6:15p"))
+    found = [r for m in msgs for era, ns in re.findall(r"(Lith|Neo|Axi) (\S+)", m) for r in (f"{era} {n}" for n in ns.split(","))]
+    assert sorted(found) == sorted(n[1:-len(" Relic]")] for n in many)     # nothing lost, nothing twice
+    assert set(re.findall(r"[A-E]\d", msgs[0])) >= {"A1", "E2"}            # the first ones of the list go first

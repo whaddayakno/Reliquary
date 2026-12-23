@@ -89,10 +89,11 @@ GETTING AROUND
   - Help (bottom left) shows where to find what - it also opens the first time.
   - Relics > More > "Share my relics..." saves your list to send a friend; "Compare with a friend..." opens
     theirs and shows the relics you both have (with refinements and values), to plan runs together.
-  - "My tools" (optional) starts your own programs and scripts (AutoHotkey scripts, tools...) and opens
-    websites: "Add a program or script" or "Add a website" once, then pick it from the menu - or
-    "Start all" at the bottom. "Organize..." sets the order, renames them, and can pin any of them to the
-    list on the left.
+  - "My tools" (optional, in the list on the left) starts your own programs and scripts (AutoHotkey
+    scripts, tools...) and opens websites: "Add a program or script" or "Add a website" once, and it gets
+    its own button there. The menu under the buttons also has "Start all", and "Organize..." to set the
+    order, rename them, or take a button away (Pin / unpin; it stays in the menu). A button shows its
+    program's own icon, for a script the .ico file beside it. Right-click it to choose another.
 
 PRIME PARTS
   All = every prime part:
@@ -168,7 +169,8 @@ SETS, MODS, ARCANES, MISC
   parts', what the missing parts cost. Click the arrow in front of a set to see its parts.
   Spare = copies past the ones you keep: 1, or how many sit in builds. Worth and Spare worth count at most
   a week of sales: 300 Serrations at 3p that sell 1 a week are worth 3p.
-  Right-click > "Send ... to Trade Chat" makes WTS messages with prices for your spares.
+  Right-click > "Send ... to Trade Chat" makes WTS messages for your spares, with prices or without. "Add
+  prices" there takes them off or puts them back.
 
 RIVENS
   Your unveiled rivens with their stats at max rank (R8), each graded F to S for how good the roll is.
@@ -191,30 +193,33 @@ TRADE WATCH
   install) - only the area you pick, about once a second, and only while it's on. It never clicks or
   types anything in the game, and never starts by itself.
   1. In Warframe, open a trade (Borderless Fullscreen or Windowed, so Reliquary can stay on top).
-  2. Press "Trade Watch". The first time, drag a box around the other player's side of the trade
+  2. Open Trade Watch and press Start. The first time, drag a box around the other player's side of the trade
      window, where the relic names show. It's remembered; "Pick area…" changes it.
   3. Each relic gets a label right under its name in the trade window: best part and price, avg
      per crack (at the refinement shown, if it's readable), pay up to, and the outlook if there's
      one worth knowing. Green = worth your minimum. The labels ignore the mouse, so you click
-     through them. A small window has Stop, Pick area… and "List here too" for the same as a list.
+     through them. "List here too" shows the same as a list on the page.
   "Read:" at the bottom shows the text it saw - if a relic is missing, check its name is inside the
-  area. Press Stop (or "Trade Watch" again) to turn it off. Untick "Always on top" to let other windows
-  cover it; "Trade Watch" then brings it back to the front.
+  area. Press Stop to turn it off.
+  It's a page like the others. Tick "In its own window", top right, to take it out, e.g. for a second screen: reading and your
+  list go on, and it's remembered. "Back to Reliquary" in that window puts it back. Untick "Always on top" to let other
+  windows cover it; Trade Watch in the sidebar then brings it back to the front.
   The window and the labels are in your screenshots. Only while the window is over the area being read it isn't, because
   Reliquary has to see through it there; the window says so.
   Relics in chat: pick it next to "Look for" to price every relic named in the chat box instead.
   Buyers in chat (WTB): pick it next to "Look for" to watch trade chat for people buying something you have.
   Search trade chat for "wtb" in game, leave it open, and drag the box around the messages. It looks about
   once a second. One line per buyer: what they want that you have, the price they offer, what it's worth and
-  how many you have. Click the arrow in front for each thing by itself; what you don't have is gray, with x0 (+2 = two more).
+  how many you have. Click a line and what they wrote opens right under it, with the whisper you'd send and each thing by
+  itself; what you don't have is gray, with x0 (+2 = two more).
   An offer has the color of its rank, the same ranks as your trades: red = Bad, under Worth. Only bold = OK, at Worth.
-  Green = Good, 10% and 2p or more over it. Green with a star = Great, 25% and 5p or more over. The line above the list
+  Green = Good, 10% and 2p or more over it. Green with a star = Great, 25% and 5p or more over. The line under the list
   says so too. An orange time = posted over 3 minutes ago.
   The whisper offers everything they want that you have, cheap things too. "Copy 5 of 7" = the rest doesn't fit in one
   message, or you have none maxed; hold the mouse on it to see what.
   Worth is in whole plat. For several things it's the price of each, in the order of their names (+2 = two more).
   Worth is green when they name no price and it's worth your minimum ("Worth at least" on the Relics page).
-  Purple = something expensive you have, 50p or more (you set the amount above the list): the whole line if
+  Purple = something expensive you have, 50p or more (you set the amount under Options): the whole line if
   they name no price, only its name and Worth if they do.
   If they name no rank and you only have a maxed one, it's the price of a maxed one and the whisper says "maxed". If
   yours is only partly ranked, the whisper says its rank and no price: there's no price for those.
@@ -222,7 +227,9 @@ TRADE WATCH
   "100p each" = they want several things and say it's for each. "30p?" = not clear if it's for each or for everything.
   No color when it isn't clear what the price is for: one price behind several things (unless it's good even for all of
   them together), a mod that may be a maxed one,
-  or a riven you don't list (unless they want any). Click a buyer
+  or a riven with stats they name.
+  Rivens you don't list go by the weapon's trash price, and trade chat pays less for those: Bad = under 75% of it, OK = from
+  there, Good = the trash price or more, Great = 25% over it. Rivens you list go by what you ask. Click a buyer
   to see their message, and how far their offer is over or under Worth. It follows how people write: "khora neuro and bp" (a warframe means its Prime, the only one that
   trades; a weapon doesn't), "R5", "any riv", "relic Limbo
   chassis" (click it to see which of your relics fit), "[Hydroid Prime] mods" (his augment mods you have). You have = what you could sell: mods, arcanes and rivens
@@ -235,20 +242,24 @@ TRADE WATCH
   the list within a minute and F9 skips who wanted it ("Sync stats every" at 0 in Settings turns that off).
   The newest message is at the bottom, and a buyer who posts again moves there. Other lines keep their place;
   when one goes, the ones under it move up a few seconds later, but not while your mouse is moving over the list.
-  After a message has left chat, things you have stay 2 more minutes, things you don't have 20 seconds, a buyer
-  you clicked or whispered 10 minutes. When the list is full, whoever left chat longest ago goes first.
-  Show: a lit button = you see those, click it to change that. One for each kind (Relics, Prime parts, Sets, ...),
+  After a message has left chat, things you have stay 2 more minutes, things you don't have 20 seconds. A buyer you
+  clicked or whispered stays longer, but every line goes 5 minutes after it was posted, also if it's still in chat.
+  Only buyers on your list stay until they had their whisper. When the list is full, whoever left chat longest ago goes first.
+  Show: a lit button = you see those, click it to change that. One for each kind (Relics, Prime parts, Sets, ...), and under Options
   "Things I don't have" (everyone who's buying, in gray) and "Mods/arcanes I have 1 of" (off = you don't sell your only
   one, or your only maxed arcane; copies in a build count as yours too). "Lowballs" off hides who offers 25% or more
   under Worth, and the top line says how many there are. Someone who names no price stays, and so does one who offers
   enough for one of several things, or who you clicked, whispered or put on your list.
-  Only show and Never show are for words from an
+  Only show and Never show (Options) are for words from an
   item's name or a buyer's name. Right-click a line to hide that item, kind or buyer.
   To answer: press Copy on a buyer's line (or double-click the line) and paste the whisper in game. The button says what
   price it asks. Or press Send: it whispers that buyer straight away. Warframe comes to the front, the whisper is pasted in
   chat and sent, and after the last one the window you clicked is in front again. One click = one whisper; click a few and they go out one after the other. Anything typed in chat and not sent is cleared.
   Nothing is sent if Warframe isn't running or chat isn't in view (closed, a loading screen); the buyer is on your F9 list then.
-  To collect buyers first, untick "Send right away" (or right-click a line): the button is Add then and puts them on a list, 1 goes first, and each press of F9 (your Auto-post send key) in game
+  If chat is open but its text box isn't selected, the box is clicked first and the mouse goes back to where it was. If the
+  text still doesn't get in, nothing counts as sent and a note says so. (F9 and F10 do the same. It needs chat at the size it
+  has on a 1920x1080 screen, and Trade Watch must have seen the empty box once.)
+  To collect buyers first, untick "Send right away" under Options (or right-click a line): the button is Add then and puts them on a list, 1 goes first, and each press of F9 (your Auto-post send key) in game
   whispers the next one. Nobody else gets one, and it stops when the list is empty. Click a number to take that
   buyer off. Buyers on the list stay in the window until they had theirs, and what they get goes by their
   newest message. A check mark shows who had theirs. "F9 sends my list" goes on by itself when you add the
@@ -258,8 +269,8 @@ TRADE WATCH
   still copied or sent.
   F9 skips a buyer once you have nothing left of what they want, at the rank they want. The line under the
   list says so.
-  In a wide window the message, your whisper and your list are beside the table, and the list also says what each
-  buyer will be told. In a tall window they're under it, with the list beside your whisper. In a small one they're under it too.
+  Options has what you set once: what's in the list, your whisper, sending, the area that's read. In a wide window it opens
+  beside the list, in a tall one under it, in a small one in its place.
   Message = your whisper, {items} is where the items go. "Say the price" off leaves the prices out. +20 % asks a fifth
   more than Worth, "at least + 5 p" makes that 5p or more, for cheap things (8p: 13p instead of 10p), and Nearest 5
   or Nearest 10 rounds it. A price the buyer named stays as it is.
@@ -290,9 +301,16 @@ HISTORY  (Relics > History...)
   refinements "Refined". Needs your AlecaFrame token so trades are known.
 
 STATS
-  Your Platinum, Ducats, Endo, Credits, Aya and Vitus Essence over time (plus relics opened and
-  trades). Pick one and a period (24 hours, 7 / 30 / 90 days or all time). Gained = every increase added up,
-  Used = every decrease, Net = start to end. Hover over the graph for exact values.
+  A box for each of Platinum, Ducats, Endo, Credits, Aya, Vitus Essence, relics opened and trades: what you
+  have now and how it changed. Click a box to see its graph, and pick a period: 24 hours, 7 / 30 / 90 days or
+  all time. Amount = what you had over time. Gained / used = what came in and went out, per day. Above the graph:
+  Gained = every increase added up, Used = every decrease, Net = the two together, your best day, and the same
+  number of days before. Hover over the graph for exact values. A day runs from the game's daily reset to the next.
+  Platinum also has Where from: what you sold for plat (sets, mods, rivens...) and what you spent it on.
+  An Ayatan next to something else is a present: the plat goes to the other things.
+  Trades left: as many a day as your mastery rank, founders 2 more; new ones come at the daily reset.
+  Week (top right): one week from Monday's reset, with plat per day, what it came from, your biggest sales and
+  how it compares with the week before.
   AlecaFrame keeps about one point a day, so Reliquary also saves a snapshot every time it syncs:
   with every "Sync AlecaFrame" and automatically every 15 minutes while it's open (Settings), or every 30
   seconds while Trade Watch looks for buyers.
@@ -304,7 +322,8 @@ TRADES
   10% and at least 2p over = Good, 25% and at least 5p over = Great. Buying is the other way round: over
   it = Bad, and half price is as good as selling for double.
   All the parts of a set together count as the set. Several things are added up, and so is anything
-  that came with the plat, at its own price. AlecaFrame doesn't say an arcane's rank: it counts as
+  that came with the plat, at its own price. Only an Ayatan you gave along with something else doesn't
+  count: that's a present. AlecaFrame doesn't say an arcane's rank: it counts as
   unranked or maxed, whichever is nearer to what was paid. Trades with a riven get no rank: rivens have
   no Steady price. Show has All trades (the default), Sales, Buys and Relic trades.
   "Relic trades" are the ones where you got relics and nothing else (what you gave - plat, plus any
@@ -327,6 +346,9 @@ TRADES
   Cards / Table (top right): cards show each trade with its picture under the day it was on, and sort by
   newest, most plat, best or worst deals. The band above them has your plat and how many trades got
   each rank. The table has every number in columns.
+  Best sellers (top right): what you sold for plat, the most plat per trade first. Usually for = the middle
+  one of what a trade with it brought. You have = the ones you could sell now, not in a build, at that rank.
+  + puts it in a WTS message on Trade Chat, under Custom messages. What you gave away isn't a sale.
   Click a trade to see what it was compared with, or what's inside its relics. '?' = no price for it
   yet: press "Check prices", it prices the trades listed. warframe.market goes back 90 days.
 
@@ -340,6 +362,8 @@ TRADE CHAT
   message or press "Copy next", then paste in game with Ctrl+V. "Add prices" puts your
   Pay up to price after relics and the market price after sets / parts. Select items and press
   "Leave out selected" (or Delete) to drop them; "Put all back" undoes it.
+  "Short names" (relics) writes WTB Lith C3,C4,C8 Meso C4,K4: many more fit in one message, but they
+  aren't links in game. For one price for all of them, type e.g. 6:15p (15p for any 6) in "End with".
   Sellers = how many people sell the item on warframe.market (counted with the prices, kept for a
   day). "Most sellers first" (the default) puts common relics in the first messages and rare ones
   at the end; switch to "Highest price first" to order by price.
@@ -362,7 +386,8 @@ TRADE CHAT
   Under "More options": "Max links" caps how many links go in one message (0 = no limit), and
   "Between items" is what goes between them (e.g. | for "[A] 500p | [B] 200p"); empty = a space.
   "Custom messages" gives you a text box for your own messages: one per line, sent exactly as
-  typed (Copy and Auto-post work the same). Lines too long for trade chat are flagged.
+  typed (Copy and Auto-post work the same). Lines too long for trade chat are flagged. Untick "Add
+  prices" to take the prices after the [items] out of the text, and tick it to put them back.
   Auto-post (needs AutoHotkey v2, free): types the messages into Warframe's chat for you.
   Select the Trade tab in game first. F9 = send the next message, F10 = automatic (about every
   2 minutes while Warframe is focused, stops after 30 min), F7 = show the last message sent (Reliquary shows it under the

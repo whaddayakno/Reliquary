@@ -138,7 +138,7 @@ def data_dir(tmp_path, monkeypatch):
                         ("AUTOPOST_FILE", "reliquary_autopost.ahk"),
                         ("AUTOPOST_OWNER_FILE", "reliquary_autopost_owner.txt"),
                         ("AUTOPOST_LAST_FILE", "reliquary_autopost_last.txt"),
-                        ("WHISPER_FILE", "reliquary_whispers.txt"), ("WHISPER_SENT_FILE", "reliquary_whispers_sent.txt"),
+                        ("WHISPER_FILE", "reliquary_whispers.txt"), ("CHAT_BOX_FILE", "reliquary_chat_box.txt"), ("WHISPER_SENT_FILE", "reliquary_whispers_sent.txt"),
                         ("RESURGENCE_FILE", "reliquary_resurgence.json"),
                         ("CHAT_LINES_FILE", "reliquary_chat_lines.json"), ("CHAT_FONT_FILE", "reliquary_chat_font.json"),
                         ("RELIC_DROPS_FILE", "reliquary_relic_drops.json"),

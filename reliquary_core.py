@@ -62,7 +62,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-__version__ = "2.45.0"
+__version__ = "2.46.0"
 
 # Where the app looks for new releases (shows "Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -2062,6 +2062,104 @@ def site_name(url):
     return host[4:] if host.startswith("www.") else host
 
 
+def tool_icon(path, size):
+    """The picture of a My tools entry: its program's own icon as a PNG with see-through edges, or None. A script has
+    none of its own: that's the .ico beside it, with its name or the only one there."""
+    try:
+        if path.lower().endswith(".lnk"):
+            path, icon, nr = _shortcut(path)
+            if icon:
+                return _read_icon(icon, size, nr)
+        ext = os.path.splitext(path)[1].lower()
+        if ext in (".exe", ".dll", ".ico"):
+            return _read_icon(path, size)
+        folder, stem = os.path.dirname(path), os.path.splitext(os.path.basename(path))[0].lower()
+        icons = [f for f in os.listdir(folder) if f.lower().endswith(".ico")]
+        own = [f for f in icons if f.lower() == stem + ".ico"] or (icons if len(icons) == 1 else [])
+        return _read_icon(os.path.join(folder, own[0]), size) if own else None
+    except (OSError, ValueError) as e:
+        logger.info("no icon for %s: %s", path, e)
+        return None
+
+
+def _shortcut(path):
+    """What a .lnk says: (the file it starts, the file its own icon is in, which icon there), "" for what it doesn't say."""
+    with open(path, "rb") as f:
+        d = f.read(65536)
+    num = lambda at, n=4, signed=False: int.from_bytes(d[at:at + n], "little", signed=signed)
+    flags, at, target, icon = num(20), 76, "", ""
+    if flags & 1:
+        at += 2 + num(at, 2)                              # (the list of folders on the way there)
+    if flags & 2:
+        if num(at + 8) & 1:                               # on a drive of this PC
+            start = at + num(at + 16)
+            target = d[start:d.index(b"\0", start)].decode("mbcs" if sys.platform == "win32" else "latin-1")
+        at += num(at)
+    wide = 2 if flags & 0x80 else 1
+    for bit in (4, 8, 0x10, 0x20, 0x40):                  # its comment, relative path, folder, arguments, icon
+        if flags & bit:
+            end = at + 2 + num(at, 2) * wide
+            if bit == 0x40:
+                icon = os.path.expandvars(d[at + 2:end].decode("utf-16-le" if wide == 2 else "latin-1").strip("\0"))
+            at = end
+    return target, icon, num(56, signed=True)
+
+
+def _read_icon(path, size, nr=0):
+    """An icon file's or program's icon (its nr-th) as Windows draws it, as a PNG. None if it has none."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    import struct
+    from ctypes import byref, wintypes as wt
+    user, gdi = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
+    icon = wt.HICON()
+    user.PrivateExtractIconsW.argtypes = [wt.LPCWSTR, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+                                          ctypes.c_void_p, wt.UINT, wt.UINT]
+    user.PrivateExtractIconsW(path, nr, size, size, byref(icon), None, 1, 0)
+    if not icon:
+        return None
+    gdi.CreateCompatibleDC.argtypes, gdi.CreateCompatibleDC.restype = [wt.HDC], wt.HDC
+    gdi.CreateDIBSection.argtypes = [wt.HDC, ctypes.c_void_p, wt.UINT, ctypes.c_void_p, wt.HANDLE, wt.DWORD]
+    gdi.CreateDIBSection.restype = wt.HBITMAP
+    gdi.SelectObject.argtypes, gdi.SelectObject.restype = [wt.HDC, wt.HGDIOBJ], wt.HGDIOBJ
+    gdi.DeleteObject.argtypes, gdi.DeleteDC.argtypes = [wt.HGDIOBJ], [wt.HDC]
+    user.DrawIconEx.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, wt.HICON, ctypes.c_int, ctypes.c_int, wt.UINT,
+                                wt.HBRUSH, wt.UINT]
+    user.DestroyIcon.argtypes = [wt.HICON]
+    head = struct.pack("<IiiHHIIiiII", 40, size, -size, 1, 32, 0, 0, 0, 0, 0, 0)       # BITMAPINFOHEADER, top row first
+    dc, bits, n = gdi.CreateCompatibleDC(None), ctypes.c_void_p(), size * size * 4
+    bmp = gdi.CreateDIBSection(dc, head, 0, byref(bits), None, 0)
+    if not bmp:
+        gdi.DeleteDC(dc)
+        user.DestroyIcon(icon)
+        return None
+    old, drawn = gdi.SelectObject(dc, bmp), []
+    for back in (0, 255):                                 # on black and on white: the difference is how see-through it is
+        ctypes.memset(bits, back, n)
+        user.DrawIconEx(dc, 0, 0, icon, size, size, 0, None, 3)         # DI_NORMAL
+        gdi.GdiFlush()
+        drawn.append(ctypes.string_at(bits, n))
+    gdi.SelectObject(dc, old)
+    gdi.DeleteObject(bmp)
+    gdi.DeleteDC(dc)
+    user.DestroyIcon(icon)
+    out, (black, white) = bytearray(), drawn
+    for i in range(0, n, 4):
+        alpha = 255 - max(0, min(255, white[i + 1] - black[i + 1]))
+        out += bytes(min(255, black[i + k] * 255 // alpha) if alpha else 0 for k in (2, 1, 0)) + bytes((alpha,))
+    return png(size, size, out) if any(out[3::4]) else None
+
+
+def png(width, height, rgba):
+    """A PNG file of these pixels (4 bytes each: red, green, blue, how solid)."""
+    def part(kind, data):
+        return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+    rows = b"".join(b"\0" + bytes(rgba[y * width * 4:(y + 1) * width * 4]) for y in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + part(b"IHDR", width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes((8, 6, 0, 0, 0)))
+            + part(b"IDAT", zlib.compress(rows)) + part(b"IEND", b""))
+
+
 def current_inventory():
     """
     The relics you own right now: (totals {relic: qty}, refinements {relic: {refinement: qty}},
@@ -2450,11 +2548,11 @@ def vrc_host_message(lines):
 #     "ducats": ..., "aya": ..., "vitus": 1000 | None, "relicOpened": 74, "trades": 25, ...}, ...],
 #    "trades": [...], "lastUpdate": "...", ...}
 # Points are roughly one per day, recorded while AlecaFrame runs. Balances are what you had at that moment;
-# relicOpened / trades are counts for that point (25 trades in the last point vs 454 trades in the list).
+# relicOpened / trades are how many so far that day: they start over at the daily reset, midnight UTC (stat_counts).
 
 ALECA_STATS_URL = "https://stats.alecaframe.com/api/stats/public?token={token}"
 STATS_FILE = os.path.join(HERE, "reliquary_stats.json")
-STAT_FIELDS = [  # (key in AlecaFrame's data, label, "balance" = amount you have / "count" = per data point)
+STAT_FIELDS = [  # (key in AlecaFrame's data, label, "balance" = amount you have / "count" = how many that day)
     ("plat", "Platinum", "balance"),
     ("ducats", "Ducats", "balance"),
     ("endo", "Endo", "balance"),
@@ -2691,17 +2789,39 @@ def chat_separator(between):
     return f" {between} " if between else " "
 
 
-def chat_messages(links, start="WTB", end="", max_len=CHAT_MAX_LEN, sep=" ", max_links=0, fill=False):
+_RELIC_ITEM_RE = re.compile(r"\[(\w+) (\w+) Relic\](?: (.+))?")
+
+
+def short_relics(items):
+    """'[Lith C3 Relic]', '[Meso K4 Relic]', '[Lith C4 Relic]' -> 'Lith C3,C4 Meso K4': each era once, by name. With
+    prices: 'Lith C3 12p, C4 8p Meso K4 5p'."""
+    eras, rest = {}, []
+    for item in items:
+        m = _RELIC_ITEM_RE.fullmatch(item)
+        if m:
+            eras.setdefault(m[1], []).append((m[2], m[3]))
+        else:
+            rest.append(item)
+    out = []
+    for era in sorted(eras, key=lambda e: TIERS.index(e) if e in TIERS else len(TIERS)):
+        comma = ", " if any(p for _, p in eras[era]) else ","
+        out.append(f"{era} " + comma.join(f"{n} {p}" if p else n
+                                          for n, p in sorted(eras[era], key=lambda x: natural_key(x[0]))))
+    return " ".join(out + rest)
+
+
+def chat_messages(links, start="WTB", end="", max_len=CHAT_MAX_LEN, sep=" ", max_links=0, fill=False, join=None):
     """
     Pack links into as few messages as fit: 'WTB [a] [b] ... <end>', each at most max_len characters as the
     game counts them (chat_length: links cost extra) and, if max_links is set, at most that many links.
     sep goes between links (' | ' for rivens with prices).
     fill: when the list takes several messages, top up the last one with links from the start of the list
     (ones it doesn't have yet), so every post is full - 6 rivens at 5 a message: 1-5, then 6 + 1-4.
+    join: writes a message's links another way than side by side with sep (short_relics).
     """
     head = (start.strip() + " ") if start.strip() else ""
     tail = (" " + end.strip()) if end.strip() else ""
-    text = lambda group: head + sep.join(group) + tail
+    text = lambda group: head + (join or sep.join)(group) + tail
     fits = lambda group: chat_length(text(group)) <= max_len and not (max_links and len(group) > max_links)
     groups, cur = [], []
     for link in links:
@@ -2720,6 +2840,97 @@ def chat_messages(links, start="WTB", end="", max_len=CHAT_MAX_LEN, sep=" ", max
     return [text(g) for g in groups]
 
 
+# An item in a message you can edit, and its price if it has one: '[Ash Prime] 85p', '[Primed Flow] r10 - 46p each'
+_ITEM_PRICE_RE = re.compile(r"(\[[^\[\]]+\](?:\s+(?:bp|r\d+|x\d+|maxed|max)\b)*)"
+                            r"(?:\s*(?:[-:=]\s*)?(\d+(?:[.,]\d+)?\s?(?:plat|pl|p)\b(?:\s?(?:each|ea)\b)?))?", re.I)
+
+
+def _reword_items(text, say, links=None):
+    """
+    Custom messages with every item written as say(item, its price or None), the rest left as it is. A list that's
+    split the way chat_messages does it is split again, so no message gets too long or stays half empty. Lines you
+    split yourself stay lines, unless one gets too long. links: the most links a message of this list may have
+    (5 for rivens, 0 = no limit, None = not known: at most 5 if that's how it looks).
+    """
+    caps = (0, RIVEN_MAX_LINKS) if links == 0 else (RIVEN_MAX_LINKS, 0)
+    out, run = [], []
+
+    def pack(items, e, sep, cap, max_len=CHAT_MAX_LEN):
+        return chat_messages(items, e["head"], e["tail"], max_len, sep, cap)
+
+    def flush():
+        if not run:
+            return
+        sep = next((e["sep"] for e in run if e["sep"] is not None), " ")
+        was, now = ([i for e in run for i in e[k]] for k in ("was", "now"))
+        cap = next((c for c in caps if pack(was, run[0], sep, c) == [e["line"].strip() for e in run]), None)
+        if cap is not None:
+            out.extend(pack(now, run[0], sep, cap))
+        else:
+            for e in run:
+                long = chat_length(e["new"].strip()) > CHAT_MAX_LEN >= chat_length(e["line"].strip())
+                whole = pack(e["was"], e, e["sep"] or " ", 0, 10 ** 6) == [e["line"].strip()]
+                out.extend(pack(e["now"], e, e["sep"] or " ", caps[0]) if long and whole else [e["new"]])
+        run.clear()
+
+    for line in (text or "").splitlines():
+        found = list(_ITEM_PRICE_RE.finditer(line))
+        if not found:
+            flush()
+            out.append(line)
+            continue
+        now = [say(m[1], m[2]) for m in found]
+        gaps = [line[a.end():b.start()] for a, b in zip(found, found[1:])]
+        head, tail = line[:found[0].start()], line[found[-1].end():]
+        e = {"line": line, "was": [m[0] for m in found], "now": now, "head": head.strip(), "tail": tail.strip(),
+             "sep": gaps[0] if gaps else None,
+             "new": head + "".join(a + b for a, b in zip(now, gaps + [""])) + tail}
+        if run and ((e["head"], e["tail"]) != (run[0]["head"], run[0]["tail"])
+                    or len({x["sep"] for x in run + [e]} - {None}) > 1):
+            flush()
+        run.append(e)
+    flush()
+    return "\n".join(out)
+
+
+def _next_price(hidden):
+    """A function that gives the price kept for an item, or None. An item that's there twice has two, in order."""
+    left = {k: list(v) for k, v in (hidden or {}).items()}
+    return lambda item: left[item].pop(0) if left.get(item) else None
+
+
+def hide_prices(text, hidden=None, links=None):
+    """Custom messages without the prices after the items -> (text, {item: its prices}) for show_prices. hidden: the
+    ones hidden before; those of items still in the text are kept."""
+    kept, before = {}, _next_price(hidden)
+
+    def say(item, price):
+        old = before(item)
+        kept.setdefault(item, []).append(price or old)
+        return item
+
+    text = _reword_items(text, say, links)
+    return text, {k: v for k, v in kept.items() if any(v)}
+
+
+def show_prices(text, hidden, links=None):
+    """Custom messages with the prices hide_prices took out back in. A price that's in the text already stays."""
+    before = _next_price(hidden)
+
+    def say(item, price):
+        price = price or before(item)
+        return f"{item} {price}" if price else item
+
+    return _reword_items(text, say, links)
+
+
+def custom_price_state(text, hidden=None):
+    """(whether an item in the text has a price, whether there's a hidden one for an item without)."""
+    before, found = _next_price(hidden), [m.groups() for m in _ITEM_PRICE_RE.finditer(text or "")]
+    old = [before(item) for item, _ in found]
+    return any(p for _, p in found), any(o and not p for (_, p), o in zip(found, old))
+
+
 # ---------- auto-post to trade chat (AutoHotkey) ----------
 # Reliquary saves the Trade Chat messages to CHAT_FILE; an AutoHotkey v2 script (written next to the app by
 # write_autopost_script) types them into Warframe's chat one at a time, cycling through the list.
@@ -2730,7 +2941,8 @@ AUTOPOST_OWNER_FILE = os.path.join(HERE, "reliquary_autopost_owner.txt")
 AUTOPOST_LAST_FILE = os.path.join(HERE, "reliquary_autopost_last.txt")
 WHISPER_FILE = os.path.join(HERE, "reliquary_whispers.txt")            # there = the send key whispers your list (Trade Watch)
 WHISPER_SENT_FILE = os.path.join(HERE, "reliquary_whispers_sent.txt")
-AUTOPOST_VERSION = 12
+CHAT_BOX_FILE = os.path.join(HERE, "reliquary_chat_box.txt")     # where chat's text box is, for the auto-post script
+AUTOPOST_VERSION = 13
 
 
 def save_chat_messages(msgs):
@@ -2787,11 +2999,13 @@ LAST_FILE := A_ScriptDir "\reliquary_autopost_last.txt"   ; the last message sen
 WHISPER_FILE := A_ScriptDir "\reliquary_whispers.txt"     ; your list of buyers: number, when they posted, message (tabs between),
                                                           ; and for one whose Send you just clicked: click number|when
 WHISPER_SENT := A_ScriptDir "\reliquary_whispers_sent.txt" ; the numbers sent, for Reliquary to tick off (-3 = click 3 wasn't sent)
+BOX_FILE := A_ScriptDir "\reliquary_chat_box.txt"        ; where Trade Watch saw the text box of chat (BoxEmpty)
 OLD_SEC := __OLD_SEC__                    ; the tips say so when a buyer's message is older than this
 NOW_SEC := __NOW_SEC__                     ; a click on Send this long ago doesn't send anything anymore
-whispered := Map(), givenUp := Map(), busy := false
+whispered := Map(), givenUp := Map(), busy := false, missed := false, holdUntil := 0
 idx := 0, lastSig := "", lastSent := 0, lastMsg := "", lastTotal := 0, auto := false, autoUntil := 0, backTo := 0
 CoordMode "ToolTip", "Screen"
+CoordMode "Mouse", "Screen"
 SetKeyDelay 15, 25                ; games miss keys that are pressed for 0 ms: hold each one briefly
 InstallKeybdHook
 InstallMouseHook
@@ -2938,8 +3152,10 @@ SendClicked() {
                 GoBack()
             return
         }
+        if missed
+            break
     }
-    GiveUp("Warframe didn't come to the front")
+    GiveUp(missed ? "The whisper didn't get into chat's text box" : "Warframe didn't come to the front")
     GoBack()
 }
 
@@ -3000,9 +3216,55 @@ Lost(saved) {
     return true
 }
 
-; Open chat, paste msg, press Enter.
+; Is chat open with nothing typed in its text box? The box says SEND MESSAGE TO ... then, in gray. BOX_FILE has where that
+; was the last time Trade Watch saw it, and a few places in its letters, each with a dark one beside it: x,y,x of the dark one.
+; False when it can't tell: Trade Watch never saw the box, or chat was moved since.
+BoxEmpty(&x := 0, &y := 0) {
+    try {
+        part := StrSplit(Trim(FileRead(BOX_FILE), " `r`n"), " ")
+        x := Integer(part[1]), y := Integer(part[2]), spots := StrSplit(part[3], ";")
+    } catch
+        return false
+    w := 1, h := 1, there := 0
+    for i, spot in spots {
+        spots[i] := StrSplit(spot, ",")
+        w := Max(w, spots[i][1] + 1, spots[i][3] + 1), h := Max(h, spots[i][2] + 1)
+    }
+    screen := DllCall("GetDC", "Ptr", 0, "Ptr"), dc := DllCall("CreateCompatibleDC", "Ptr", screen, "Ptr")
+    bmp := DllCall("CreateCompatibleBitmap", "Ptr", screen, "Int", w, "Int", h, "Ptr")
+    old := DllCall("SelectObject", "Ptr", dc, "Ptr", bmp, "Ptr")
+    DllCall("BitBlt", "Ptr", dc, "Int", 0, "Int", 0, "Int", w, "Int", h, "Ptr", screen, "Int", x, "Int", y, "UInt", 0xCC0020)
+    for spot in spots
+        there += Light(dc, spot[1], spot[2]) - Light(dc, spot[3], spot[2]) >= 25
+    DllCall("SelectObject", "Ptr", dc, "Ptr", old), DllCall("DeleteObject", "Ptr", bmp)
+    DllCall("DeleteDC", "Ptr", dc), DllCall("ReleaseDC", "Ptr", 0, "Ptr", screen)
+    return there >= spots.Length * 0.75   ; (the mouse may lie over a few)
+}
+
+Light(dc, x, y) {
+    c := DllCall("GetPixel", "Ptr", dc, "Int", x, "Int", y, "UInt")
+    return Max(c & 255, c >> 8 & 255, c >> 16 & 255)
+}
+
+; Click in the text box, and put the mouse back where it was.
+ClickBox(x, y) {
+    MouseGetPos &wasX, &wasY
+    SendEvent "{Click " x + 60 " " y + 5 " 0}"          ; (0: only move there)
+    Sleep 60
+    if (WinActive(GAME) && BoxEmpty()) {  ; still there: never click into the game itself
+        SendEvent "{Click Down}"
+        Sleep 50
+        SendEvent "{Click Up}"
+        Sleep 100
+    }
+    DllCall("SetCursorPos", "Int", wasX, "Int", wasY)
+    Sleep 50
+}
+
+; Open chat, paste msg, press Enter. False: nothing was sent (missed: the text didn't get into the box).
 SendChat(msg) {
-    global busy
+    global busy, missed
+    missed := false
     if busy                               ; still sending the last one
         return false
     if !WinActive(GAME) {
@@ -3019,25 +3281,41 @@ SendChat(msg) {
         Tip("Couldn't use the clipboard - nothing sent.")
         return false
     }
-    Send OPEN_CHAT
-    Sleep OPEN_DELAY
-    if Lost(saved)
-        return false
-    SendInput "{End}{BS 200}"          ; clear anything left in the chat box, so only this message is sent
-    Sleep 100
-    if Lost(saved)
-        return false
-    if PASTE {
-        SendEvent "{Ctrl down}"        ; hold Ctrl, then press V - an instant Ctrl+V is often missed by games
-        Sleep 60
-        if WinActive(GAME)
-            SendEvent "v"
-        Sleep 60
-        SendEvent "{Ctrl up}"
-    } else {
-        SendEvent "{Text}" msg
+    if !BoxEmpty() {                   ; chat is closed, or it can't tell
+        Send OPEN_CHAT
+        Sleep OPEN_DELAY
     }
-    Sleep 400
+    Loop 2 {
+        if Lost(saved)
+            return false
+        if BoxEmpty(&x, &y)            ; chat is open: the key for it does nothing then, so select the box with a click
+            ClickBox(x, y)
+        if Lost(saved)
+            return false
+        SendInput "{End}{BS 200}"      ; clear anything left in the chat box, so only this message is sent
+        Sleep 100
+        if Lost(saved)
+            return false
+        if PASTE {
+            SendEvent "{Ctrl down}"    ; hold Ctrl, then press V - an instant Ctrl+V is often missed by games
+            Sleep 60
+            if WinActive(GAME)
+                SendEvent "v"
+            Sleep 60
+            SendEvent "{Ctrl up}"
+        } else {
+            SendEvent "{Text}" msg
+        }
+        Sleep 400
+        if !(missed := BoxEmpty())     ; still empty: the text went nowhere, so once more
+            break
+    }
+    if missed {
+        A_Clipboard := saved
+        busy := false
+        Tip("The message didn't get into chat's text box - nothing sent. Click in the box and try again.")
+        return false
+    }
     if Lost(saved)
         return false
     Send "{Enter}"
@@ -3066,7 +3344,7 @@ ToggleAuto() {
 }
 
 AutoTick() {
-    global auto
+    global auto, holdUntil
     if (A_TickCount > autoUntil) {
         auto := false
         SetTimer AutoTick, 0
@@ -3091,6 +3369,8 @@ AutoTick() {
         ToolTip("Auto-post paused - click into Warframe to continue   (__L_AUTO__ = stop)", 20, 60, 2)
         return
     }
+    if (A_TickCount < holdUntil)          ; the last one didn't get into chat: not again right away
+        return
     if (A_TimeIdlePhysical < 2000) {      ; you're typing or moving the mouse: don't paste into that
         ToolTip("Auto-post waiting for you to stop typing...   (__L_AUTO__ = stop)", 20, 60, 2)
         return
@@ -3104,7 +3384,8 @@ AutoTick() {
         }
         Sleep 500                        ; give the game a moment to take keyboard input
     }
-    SendNext()
+    if (!SendNext() && missed)
+        holdUntil := A_TickCount + 30000
     if (back && WinExist(back))
         WinActivate back                 ; back to where you were - Warframe in the background again
 }
@@ -3171,6 +3452,16 @@ def save_whispers(lines):
             f.writelines(f"{n}\t{stamp(posted)}\t{' '.join(text.split())}" + "".join(f"\t{c}|{stamp(at)}" for c, at in click) + "\n"
                          for n, text, posted, *click in lines)
         os.replace(tmp, WHISPER_FILE)
+
+
+def save_chat_box(box):
+    """Where chat's text box is on screen, for the auto-post script: "x y spots" (RqTab.Box). It clicks there before it
+    pastes, and looks there whether the text arrived."""
+    with _file_lock:
+        tmp = CHAT_BOX_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(box)
+        os.replace(tmp, CHAT_BOX_FILE)
 
 
 def read_whispers_sent(failed=False):
@@ -3513,7 +3804,7 @@ public static class RqTab {
     const int Tall = 11, First = 13;                     // letters before TRADING
     const int IconW = 22, IconH = 19;
     static int[] icon; static int[][] spots; static int[] iconAt;
-    static int[] pic; static int wide; static int[][] letters, probes; static int[] at;
+    static int[] pic; static int wide; static int[][] letters, probes; static int[] at; static bool seen;
     static RqTab() {
         var d = Convert.FromBase64String("__CHAT_BOX__");
         wide = d.Length * 2 / Tall; pic = new int[wide * Tall];
@@ -3588,8 +3879,16 @@ public static class RqTab {
         }
         return trade >= 4 ? "trade" : trade <= 2 && ink >= 3 ? "other" : "";
     }
+    // Where the last Look saw the gray text: x, y, and the bright and dark spots in it (probes) as x,y,dark x;... or "".
+    public static string Box() {
+        if (!seen) return "";
+        var s = new System.Text.StringBuilder();
+        foreach (var p in probes) s.Append(s.Length > 0 ? ";" : "").Append(p[0]).Append(',').Append(p[1]).Append(',').Append(p[2]);
+        return at[0] + " " + at[1] + " " + s;
+    }
     public static string Look(Bitmap shot) {
         int W = shot.Width, H = shot.Height;
+        seen = false;
         if (W < wide || H < Tall) return "";
         var d = shot.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         int S = d.Stride; var px = new byte[S * H];
@@ -3601,11 +3900,11 @@ public static class RqTab {
         }
         if (at != null && at[0] + wide <= W && at[1] + Tall <= H) {       // where it was the last time
             string tab = Tab(v, W, at[0], at[1]);
-            if (tab != "") return tab;
+            if (tab != "") { seen = true; return tab; }
         }
         for (int y = H - Tall; y >= 0; y--) for (int x = 0; x + wide <= W; x++) {
             string tab = Tab(v, W, x, y);
-            if (tab != "") { at = new[] { x, y }; return tab; }
+            if (tab != "") { at = new[] { x, y }; seen = true; return tab; }
         }
         if (iconAt != null && iconAt[0] + IconW <= W && iconAt[1] + IconH <= H) {
             string tab = Icon(v, W, iconAt[0], iconAt[1]);
@@ -3734,7 +4033,17 @@ public static class RqRead {
         var s = new System.Text.StringBuilder(); var pen = new System.Collections.Generic.List<int>(); var bad = new System.Collections.Generic.List<int>();
         while (at > 0 && by[at] != 0) { s.Insert(0, by[at]); pen.Insert(0, from[at]); bad.Insert(0, (int)((best[at] - best[from[at]]) * 100L / One)); at = from[at]; }
         pens = pen.ToArray(); off = bad.ToArray();
+        for (int i = 0; i < s.Length; i++) if (s[i] == 'I' || s[i] == 'l') s[i] = Tip(o, W, pens[i] / Ph, s[i]);
         return s.ToString();
+    }
+    // I or l? The same stroke, but l starts half a pixel higher: its two top rows hold 1.2-1.5 times the ink of one row
+    // further down, those of I 0.5-0.8 times. was: what it stays when that isn't clear (something lies over the letter).
+    static char Tip(byte[] o, int W, int from, char was) {
+        int stem = -1, most = 0;
+        for (int x = from; x < Math.Min(W, from + 4); x++) { int n = 0; for (int y = 3; y < 11; y++) n += o[x * Tall + y]; if (n > most) { most = n; stem = x; } }
+        if (most < 8 * 120) return was;
+        int top = (o[stem * Tall] + o[stem * Tall + 1]) * 800 / most;        // in 1/100 rows
+        return top > 40 && top < 95 ? 'I' : top > 105 && top < 170 ? 'l' : was;
     }
     // Where the rows are: the bottoms of the brackets (a line 15 or 16 px tall with ticks at both ends), then every 20 px.
     static int[] Rows(byte[] px, int S, int W, int H) {
@@ -3867,7 +4176,7 @@ while ($true) {
         $g.CopyFromScreen($x, $y, 0, 0, $shot.Size)
         if ($parts[4] -eq 'b') {
             $said = [RqTab]::Look($shot); $g.Dispose(); $shot.Dispose()
-            [Console]::Out.WriteLine('{"tab":"' + $said + '"}'); [Console]::Out.Flush()
+            [Console]::Out.WriteLine('{"tab":"' + $said + '","box":"' + [RqTab]::Box() + '"}'); [Console]::Out.Flush()
             continue
         }
         if ($parts.Count -gt 5) {
@@ -4121,6 +4430,7 @@ class ScreenReader:
         self.closed = False
         self.lock = threading.Lock()
         self.skip = []                          # [(x, y, w, h)] on screen that's painted over before it's read
+        self.box = None                         # where chat's text box is, as in CHAT_BOX_FILE
         self.learner = None                     # a ChatLearner: gets the new rows of chat, and gives the letters it learned
 
     def _start(self):
@@ -4209,8 +4519,18 @@ class ScreenReader:
     def read_tab(self, x, y, w, h):
         """Which chat tab is open: "trade", "other", or "" when it can't tell (chat is closed or has another size). By the
         box you type in, or, with something typed there, by the Trade tab's icon. The area needn't have either in it:
-        it looks a bit further up and down."""
-        return self._ask(x, y - TAB_AROUND, w, h + 2 * TAB_AROUND, "b").get("tab") or ""
+        it looks a bit further up and down. Where the box is goes to the auto-post script (CHAT_BOX_FILE)."""
+        said = self._ask(x, y - TAB_AROUND, w, h + 2 * TAB_AROUND, "b")
+        if said.get("box"):
+            bx, by, spots = said["box"].split(" ")
+            box = f"{int(x) + int(bx)} {int(y) - TAB_AROUND + int(by)} {spots}"
+            if box != self.box:
+                try:
+                    save_chat_box(box)
+                    self.box = box
+                except OSError as e:            # (the next look tries again)
+                    logger.warning("chat's text box not saved for the auto-poster: %s", e)
+        return said.get("tab") or ""
 
     def _ask(self, x, y, w, h, passes):
         x, y, w, h = int(x), int(y), max(1, int(w)), max(1, int(h))
@@ -4738,21 +5058,23 @@ _RANK = r"r(?:ank)?\s?(\d{1,2}|[Oo])(?:\s?/\s?\d+)?(?![\w])|(max(?:ed)?(?:\s+ran
 _RANK_BEFORE_RE = re.compile(rf"(?:{_RANK})\s*\[?$", re.I)
 _RANK_AFTER_RE = re.compile(rf"[\s\](]*(?:{_RANK}|((?:10\s?/\s?10|8\s?/\s?8|5\s?/\s?5|3\s?/\s?3)(?![\d/])))\)?", re.I)     # '(10/10)'
 _PRICE_RE = re.compile(r"(?:\b(?:for|at|max|only|each|offer(?:ing)?|paying|full|set|blueprint|bp|unrolled|trash|mods?|"
-                       r"r[i1l]v(?:en)?s?|x\s?\d+|\d+x)(?=[\W\d])|[\s=:~\-(@\]])*"
-                       r"(\d\s\d\d(?!\d)|\d[\dOo]{0,4})\s?(p(?:l(?:at)?s?|latinum)?\b)?(?:each\b|ea\b)?(?![\dA-Za-z/:]|,\d{3})", re.I)
+                       r"r[i1l]v(?:en)?s?|x\s?\d+|\d+x|[2-9](?=\s\d\d))(?=[\W\d])|[\s=:~\-(@\]])*"      # '3 40p': 40, not 340
+                       r"(1\s\d\d(?!\d)|\d[\dOo]{0,4})\s?(p(?:l(?:at)?s?|latinum)?\b)?(?:each\b|ea\b)?(?![\dA-Za-z/:]|,\d{3})", re.I)
 # not a price for several but for one: '6x 5p each', 'x6: 5p/ea' ('6:12p per stack' is for the six)
 _NOT_EACH = (r"(?!\s?(?:p(?:l(?:at)?s?|latinum)?)?\s?/?\s?(?:for\s+)?(?:each|ea|per|a\s?piece)(?![a-z])"
              r"(?!\s+(?:full\s+)?(?:sets?|stacks?|trades?|6)(?!\w)))")
 _PLAT = r"p(?:l(?:at)?s?|latinum)?(?![a-z])"
 _DEAL_RE = re.compile(r"(?:(?:x\s?6\s*(?:for|=|:)|\b6\s*x?\s*(?:for\b|[:=]))\s*(\d{1,3})(?![\d/])|"           # '6:12', 'x6 for 10'
-                      rf"(?:\bx\s?6\s+|\b6\s?x\s*)(\d{{1,3}})(?=\s?{_PLAT})){_NOT_EACH}", re.I)               # '6x40p', 'x6 40p'
+                      rf"(?:\bx\s?6\s+|\b6\s?x\s*|\b6\s+(?=\d\d))(\d{{1,3}})(?=\s?{_PLAT})){_NOT_EACH}", re.I)   # '6x40p', 'x6 40p', '6 40p'
 # right after a name, a price for several: 'Full 6x:30p', '6 for 30plat', '6/20', '7 copies r0 for 20p', 'x3 5p total'. Six is a
-# full trade, so '6x40p' and 'x6 40p' are for all six; 'x2 10p' can be for each (price_unclear)
+# full trade, so '6x40p', 'x6 40p' and '6 40p' are for all six; 'x2 10p' and '2 40p' can be for each (price_unclear). The reader
+# only puts a gap in a price after a 1 ('1 50p' is 150p)
 _SEVERAL_RES = [re.compile(r"[\s\])]*(?:(?:relics?|veiled|rivens?|mods?|full|trade)(?![a-z])[\s:]*)*" + amount +
                            rf"\s*(\d[\dOo]{{0,3}})(?![\dOo/:]){_NOT_EACH}" + after, re.I) for amount, after in (
     (r"(?:[x*\u00d7]\s?)?([2-9]|[1-9]\d)\s?(?:x|copies|pcs|pieces)?(?:\s*r\d+)?\s*for\b", ""),
     (r"(?:[x*\u00d7]\s?)?([2-9]|1\d)\s?(?:x|copies|pcs|pieces)?\s*[:=]", ""),
     (r"(6)\s?/(?=\s?(?:[7-9]|\d\d))", ""),
+    (r"(6)\s+(?=\d\d)", ""),
     (r"(?:[x*\u00d7]\s?(?=6(?!\d))|(?=6\s?[x*\u00d7]))(6)\s?[x*\u00d7]?", rf"(?:(?<=\d[\dOo])|(?=\s?{_PLAT}))"),
     (r"(?:[x*\u00d7]\s?(?=\d)|(?=\d+\s?(?:[x*\u00d7]|copies|pcs|pieces)))([2-9]|[1-9]\d)(?!\d)\s?(?:[x*\u00d7]|copies|pcs|pieces)?(?:\s*r\d+)?",
      rf"\s?(?:{_PLAT})?\s*(?:in\s+)?(?:for\s+)?(?:total|all|both|(?:al)?together|everything)(?![a-z])"))]
@@ -5320,7 +5642,7 @@ def _amount_unsure(text, start, end, offer):
     after = [text[end:]] + ([text[end + rank.end():]] if rank else [])
     return bool(re.search(r"(?:^\W*(?:x\s?)?(?:[2-9]|\d\d)\s?x?|(?<![\w-])(?:x\s?(?:[2-9]|\d\d)|(?:[2-9]|\d\d)\s?x))"
                           r"(?:\s+(?:r\s?\d+|rank\s?\d+|maxed|unranked))?\s*[\[(]?$", text[:start], re.I)
-                or any(re.match(r"[\s\])]*(?:x\s?(?:[2-9]|\d\d)(?![\d-])|(?:[2-9]|\d\d)\s?(?:x(?![a-z-])|(?:copies|pcs|pieces)(?![a-z])))",
+                or any(re.match(r"[\s\])]*(?:x\s?(?:[2-9]|\d\d)(?![\d-])|(?:[2-9]|\d\d)\s?(?:x(?![a-z-])|(?:copies|pcs|pieces)(?![a-z]))|[2-9]\s+\d\d)",
                                 t, re.I) for t in after))
 
 
@@ -5349,6 +5671,30 @@ def deal_share(deal, have):
         return deal
     plat = max(1, int(int(m[2]) * have / int(m[1]) + 0.5))
     return f"{have} for {plat}p" if have > 1 else f"{plat}p"
+
+
+RIVEN_OK = 0.75          # trade chat pays less for rivens than warframe.market: an offer is OK from this much of the trash price, and
+                         # Good from the trash price itself (d, Dec 23). In 135 offers in chat on Dec 22 the middle one was 60% of it,
+                         # 1 in 4 was 70% or more, 1 in 10 was 77%
+_RIVEN_ROLL_WORDS = re.compile(r"(?<![a-z])(?:cc|cd|ms|sc|dmg|damage|crit\w*|multi\w*|heat|cold|elec\w*|tox|toxin|slash|status|"
+                               r"speed|range|recoil|neg\w*|god\w*|good|great|decent|nice|rolled)(?![a-z])|(?<![a-z])w/", re.I)
+
+
+def riven_any(text, weapon=""):
+    """Would any riven of the weapon do, going by a buyer's message? Not when they name stats or want a good one."""
+    if re.search(r"(?<![a-z])(?:any|trash|unroll)", text, re.I):
+        return True
+    return not _RIVEN_ROLL_WORDS.search(re.sub(re.escape(weapon), " ", text, flags=re.I) if weapon else text)
+
+
+def riven_rank(offer, low, high):
+    """offer_rank for a riven by its weapon's trash price. high: that price, None if yours may not be what they want. low: from
+    where it's OK."""
+    if offer < low:
+        return "Bad"
+    if high is None:
+        return ""
+    return "OK" if offer < high else "Great" if rate_price(offer, high) == "Great" else "Good"
 
 
 def offer_rank(offer, low, high, n=1):
@@ -5381,7 +5727,8 @@ def price_unclear(text, offer, names):
                 re.match(r"\s?p?[a-z]*\W*(?:for\s+)?(?:both|all|total|everything|together)(?![a-z])", text[m.end():], re.I):
             return True
     return names > 1 and len(at) < names or bool(re.search(r"(?<![a-z])wtb\W*(?:[2-9]|\d\d)\s+(?!p(?:l|\W))[a-z\[]", text, re.I)) or \
-        bool(re.search(r"(?<![\w-])(?:x\s?(?:[2-9]|\d\d)(?![\w-])|(?:[2-9]|\d\d)\s?x(?![a-z_-]))", text, re.I))
+        bool(re.search(r"(?<![\w-])(?:x\s?(?:[2-9]|\d\d)(?![\w-])|(?:[2-9]|\d\d)\s?x(?![a-z_-])|"
+                       rf"(?<!r\s)(?<!rank\s)[2-9]\s+{offer}(?!\d))", text, re.I))
 
 
 def _rank_wanted(text, start, end):
@@ -5916,7 +6263,7 @@ LEARN_MIN, LEARN_MAX = 8, 40                              # examples of a letter
 LEARN_PIECES = 600                                        # pieces kept; past that, one nobody needs makes room for one with a rare letter
 LEARN_TRUST = 8                                           # the built-in letter counts as this many examples
 LEARN_BAD = 60                                            # only letters whose usual misfit is over this: the others are fine
-LEARN_NEVER = "Il"                                        # as good as the same in the game: a learned I took the l of names
+LEARN_NEVER = "Il"                                        # nearly the same (RqRead.Tip tells them apart): a learned I took the l of names
 LEARN_EVERY, LEARN_NEW = 300, 20                          # seconds between tries at a better font, new pieces it takes
 _TALL, _PH = 20, 4                                        # RqRead.Tall, RqRead.Ph
 _CHAT_END = re.compile(r"(?:\s{4,}\S{1,2}|\s+['\"`~_,.|=+*\-\x01])*\s*$")          # as in RqRead.Said
@@ -7549,10 +7896,11 @@ def riven_low(reply, me=""):
     return (riven_real(sorted((on or off).values()))[0], not on) if on or off else (None, False)
 
 
-def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None, status=None, ask=None, live=False):
+def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None, status=None, ask=None, live=False,
+                     look=True):
     """The trash price of every weapon in `rivens`: from the daily file, and what's not in it looked up on warframe.market
     (one request each). Lookups under RIVEN_LOWS_AGE old are kept if they're newer than the file and you asked for them.
-    live: you ask for these, look them all up now. me: your warframe.market name, so your own listings don't count. When warframe.market says to slow down it
+    live: you ask for these, look them all up now. look=False: only the file. me: your warframe.market name, so your own listings don't count. When warframe.market says to slow down it
     waits as long as asked (status(text) says so), twice at most, then carries on where it was.
     ask(count): as in scan.
     Keeps what it has, returns how many got a price now. Raises Stopped / RuntimeError."""
@@ -7567,7 +7915,7 @@ def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None
     yours = lambda weapon: (lows.get(weapon) or {}).get("asked") and age(weapon) >= (day + 1) * DAY
     todo = {r["weapon"]: r.get("path") for r in rivens if (old(r["weapon"]) if day is None else
             (old(r["weapon"]) or not yours(r["weapon"])) and (lows.get(r["weapon"]) or {}).get("day") != day)}
-    if not todo:
+    if not todo or not look and day is None:
         return 0
     market = (get("/riven/weapons", platform) or {}).get("data") or []
     by_ref = {w.get("gameRef"): w["slug"] for w in market if w.get("slug")}
@@ -7591,6 +7939,8 @@ def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None
                 filed += 1
         _write_json(RIVEN_LOWS_FILE, {"platform": platform, "weapons": lows})
         logger.info("riven prices: %d weapons from the file of %s, %d to look up", filed, _day_name(day), len(todo))
+    if not look:
+        return filed
     if ask and todo:
         ask(len(todo))
     done = waits = 0
@@ -7966,7 +8316,7 @@ class TradeRater:
             self.sets[slug] = by_slug[slug], {p["slug"]: need.get(p.get("gameRef"), 1) for p in parts}
             self.set_of.update({p["slug"]: slug for p in parts})
 
-    def _things(self, trades, side):
+    def things(self, trades, side):
         """What was on one side: ([(item, how many, rank or None: not said)], [paths without a market price])."""
         things, other, parts = [], [], {}
         for t in trades:
@@ -7995,11 +8345,20 @@ class TradeRater:
                             x[1], left = x[1] - took, left - took
         return [x for x in things if x[1]], other
 
+    def without_presents(self, t, side="gave"):
+        """The trade without the Ayatans that came as a present: the ones next to something else. On their own they're what was
+        traded."""
+        ayatan = [path != PLAT_PATH and trade_kind(self.find(path)[0], path) == "Ayatans" for path, _n in t[side]]
+        if not any(ayatan) or all(a or path == PLAT_PATH for a, (path, _n) in zip(ayatan, t[side])):
+            return t
+        kept = lambda what: what and [x for x, a in zip(what, ayatan) if not a]
+        return {**t, side: kept(t[side]), f"{side}_ranks": kept(t.get(f"{side}_ranks"))}
+
     def items(self, trades):
         """[(item, rank)] whose prices a rating of these trades needs."""
         out = {}
         for side in ("gave", "got"):
-            for it, _n, rank in self._things(trades, side)[0]:
+            for it, _n, rank in self.things(trades, side)[0]:
                 for r in (0, it["maxRank"]) if rank is None else (rank,):
                     out[it["slug"], r] = it, r
         return list(out.values())
@@ -8032,13 +8391,16 @@ class TradeRater:
         """
         One trade, or several with the same person as one deal: {"level" (None: no rank), "buying", "price" (plat, plus
         what came with it), "steady" (what it was worth that day), "thin", "things": _worth's rows, "why": "" or
-        'riven', 'other' (something without a market price), 'price' (not known, checking may help)}.
+        'riven', 'other' (something without a market price), 'price' (not known, checking may help), "presents": whether
+        Ayatans came with a sale (without_presents), they aren't counted}.
         A sale: what you gave against the plat and anything else you got. A buy: the other way round. No plat: like a
         sale. None when there's nothing on one side.
         """
         ts, plat = trades[-1]["ts"], sum(t["plat_in"] - t["plat_out"] for t in trades)
-        buying = plat < 0
-        (main, odd), (extra, odd2) = (self._things(trades, side) for side in (("got", "gave") if buying else ("gave", "got")))
+        buying, whole = plat < 0, trades
+        if not buying:
+            trades = [self.without_presents(t) for t in trades]
+        (main, odd), (extra, odd2) = (self.things(trades, side) for side in (("got", "gave") if buying else ("gave", "got")))
         if not main and not odd or not plat and not extra and not odd2:
             return None
         extra = self._worth(extra, ts)
@@ -8049,7 +8411,8 @@ class TradeRater:
         why = ("riven" if any(p.startswith(AF_RIVEN) for p in odd + odd2) else "other" if odd or odd2
                else "price" if price is None or steady is None else "")
         return {"level": None if why else rate_price(price, steady, buying), "buying": buying, "price": price,
-                "steady": steady, "thin": any(x[4] for x in main + extra), "things": main, "extra": extra, "why": why}
+                "steady": steady, "thin": any(x[4] for x in main + extra), "things": main, "extra": extra, "why": why,
+                "presents": any(a is not b for a, b in zip(whole, trades))}
 
 
 # Relic buys are rated mainly by the best part's price vs what you paid per relic (plus a third from the
@@ -8149,7 +8512,10 @@ def parse_stats(data):
         last = parse_ts(last) if last else None
     except ValueError:
         last = None
-    return {"points": points, "trades": parse_trades((data or {}).get("trades")), "last_update": last}
+    # your mastery rank, for how many trades a day you have (trades_left)
+    mr = next((p["mr"] for p in reversed((data or {}).get("generalDataPoints") or [])
+               if isinstance(p, dict) and isinstance(p.get("mr"), int)), None)
+    return {"points": points, "trades": parse_trades((data or {}).get("trades")), "last_update": last, "mr": mr}
 
 
 OWN_POINTS_MAX = 5000  # Reliquary's own snapshots kept (15-min syncs: ~7 weeks of continuous play)
@@ -8208,19 +8574,328 @@ def stat_series(points, key, since=None):
             if p.get(key) is not None and (since is None or p["ts"] >= since)]
 
 
-def stat_summary(series, kind):
+STAT_DAY = 86400        # AlecaFrame's counts start over at the game's daily reset, midnight UTC: a Stats day runs from reset to reset
+STAT_NEAR = 2 * STAT_DAY         # what you had at the start of a period: the last value before it, if it's no older than this
+
+
+def stat_counts(points, key):
     """
-    balance: {"now", "start", "gained" (all increases added up), "used" (all decreases), "net"}
-    count:   {"total", "per_point" (average), "points"}
+    [(ts, how many more)] for a count. AlecaFrame's number is how many so far that day, and it's in every snapshot of the
+    day (3, 5, 8...), so only what was added since the one before it counts.
     """
+    out, day, had = [], None, 0
+    for ts, v in stat_series(points, key):
+        if ts // STAT_DAY != day:
+            day, had = ts // STAT_DAY, 0
+        if v > had:
+            out.append((ts, v - had))
+            had = v
+    return out
+
+
+def stat_summary(series):
+    """{"now", "start", "gained" (all increases added up), "used" (all decreases), "net"} for something you have."""
     if not series:
         return None
     vals = [v for _t, v in series]
-    if kind == "count":
-        return {"total": sum(vals), "per_point": sum(vals) / len(vals), "points": len(vals)}
     deltas = [b - a for a, b in zip(vals, vals[1:])]
     return {"now": vals[-1], "start": vals[0], "gained": sum(d for d in deltas if d > 0),
             "used": -sum(d for d in deltas if d < 0), "net": vals[-1] - vals[0]}
+
+
+def stat_since(days, now):
+    """Where a period starts: 1 = the last 24 hours, else today and the days before it. None = everything."""
+    return None if not days else now - STAT_DAY if days == 1 else (now // STAT_DAY - days + 1) * STAT_DAY
+
+
+def _stat_changes(points, key, kind):
+    """[(ts, + or - how many)], oldest first."""
+    if kind == "count":
+        return stat_counts(points, key)
+    s = stat_series(points, key)
+    return [(b[0], b[1] - a[1]) for a, b in zip(s, s[1:]) if b[1] != a[1]]
+
+
+def stat_view(points, key, kind, days=None, now=None):
+    """
+    One stat over a period (stat_since), for the Stats page; None without data in it:
+      "series" [(ts, value)], from what you had when the period started; "changes" [(ts, + or -)]
+      "bars" [(start, end, up, down)]: per hour for 24 hours, else per day, week or month, empty ones too; "step" their seconds
+      "gained", "used", "net" ("gained" = the total of a count), "now", "today", "per_day"
+      "best" (start of the day, how many) with the most, "before" the same as "net" for as long before the period, None when
+      the history doesn't go back that far
+    """
+    now = time.time() if now is None else now
+    since, whole = stat_since(days, now), stat_series(points, key)
+    series = [x for x in whole if since is None or x[0] >= since]
+    if not series:
+        return None
+    changes = _stat_changes(points, key, kind)
+    if since is not None and kind != "count":
+        first = next((x for x in reversed(whole) if x[0] < since), None)
+        if first and since - first[0] <= STAT_NEAR:
+            series.insert(0, (since, first[1]))
+        else:                                            # not known what you had: the first change isn't this period's
+            changes = [c for c in changes if c[0] > series[0][0]]
+    inside = [c for c in changes if since is None or c[0] >= since]
+    start = series[0][0] // STAT_DAY * STAT_DAY if since is None else since // 3600 * 3600 if days == 1 else since
+    end = (now // 3600 + 1) * 3600 if days == 1 else (max(now, series[-1][0]) // STAT_DAY + 1) * STAT_DAY
+    span = (end - start) / STAT_DAY
+    step = 3600 if days == 1 else STAT_DAY * (1 if span <= 120 else 7 if span <= 800 else 30)
+    n = max(1, math.ceil((end - start) / step))
+    ups, downs, by_day = [0] * n, [0] * n, {}
+    for ts, d in inside:
+        i = min(n - 1, max(0, n - 1 - int((end - ts) // step)))          # the last bar is a whole one
+        (ups if d > 0 else downs)[i] += abs(d)
+        by_day[ts // STAT_DAY] = by_day.get(ts // STAT_DAY, 0) + d
+    best = max(by_day, key=by_day.get, default=None)
+    gained, used = sum(ups), sum(downs)
+    before = None
+    if since is not None:
+        earlier = since - days * STAT_DAY
+        if whole[0][0] <= earlier + STAT_DAY:
+            before = sum(d for ts, d in _stat_changes(points, key, kind) if earlier <= ts < since)
+    covered = max(1, (now // STAT_DAY + 1) - max(start, whole[0][0]) // STAT_DAY) if days != 1 else 1
+    return {"series": series, "changes": inside, "step": step, "now": series[-1][1], "gained": gained, "used": used,
+            "bars": [(end - (n - i) * step, end - (n - 1 - i) * step, ups[i], downs[i]) for i in range(n)],
+            "net": gained - used, "today": by_day.get(now // STAT_DAY, 0), "per_day": (gained - used) / covered,
+            "best": (best * STAT_DAY, by_day[best]) if best is not None and by_day[best] > 0 else None, "before": before}
+
+
+TRADE_LIMIT_DAYS = 60    # how far back trades_left looks for your busiest day
+
+
+def trades_left(stats, now=None):
+    """
+    {"used", "limit", "left", "resets" (ts)} for today's trades; limit and left are None when the limit isn't known.
+    You get as many a day as your mastery rank, and founders 2 more (AlecaFrame doesn't say who is one). So a busier day than
+    your rank allows tells the real limit. Without a rank: the most in a day, if that was reached on 3 days or more.
+    """
+    now = time.time() if now is None else now
+    today, days = now // STAT_DAY, {}
+    for ts, n in stat_counts(merged_points(stats), "trades"):
+        days[ts // STAT_DAY] = days.get(ts // STAT_DAY, 0) + n
+    used = days.get(today, 0)
+    recent = [n for d, n in days.items() if d > today - TRADE_LIMIT_DAYS]
+    most, mr = max(recent, default=0), stats.get("mr")
+    limit = max(mr, most) if mr else most if most and recent.count(most) >= 3 else None
+    return {"used": used, "limit": limit, "left": None if limit is None else max(0, limit - used), "resets": (today + 1) * STAT_DAY}
+
+
+def trade_kind(item, path=""):
+    """What kind of thing was traded, for plat_by_kind. item: from the item list, or None for one it doesn't have."""
+    tags, ref = set((item or {}).get("tags") or ()), (item or {}).get("gameRef") or path
+    if path.startswith(AF_RIVEN) or any("riven" in t for t in tags) or "/Randomized/" in ref:
+        return "Rivens"
+    if item and _is_set(item, False):
+        return "Sets"
+    if "relic" in tags or "/Projections/" in ref:
+        return "Relics"
+    if "arcane_enhancement" in tags or "/CosmeticEnhancers/" in ref:
+        return "Arcanes"
+    if "mod" in tags or "/Upgrades/Mods/" in ref:
+        return "Mods"
+    if "/FusionTreasures/" in ref:
+        return "Ayatans"
+    return "Prime parts" if item and is_prime_part(item, True) or "Prime" in ref and not item else "Other"
+
+
+def plat_shares(t, rater, buying=False, worth=False):
+    """
+    [{"item" (None: not in the list), "path", "name", "kind", "n", "rank" (None: not said), "plat", "worth" (each, that day)}]:
+    the things you sold (or bought) in one trade and the plat each brought in. All the parts of a set are the set. Different
+    things share the plat by what they were worth that day, or by how many there are if that isn't known. worth: look that up
+    for a trade of one thing too. An Ayatan next to something else is a present that came with it: it isn't in the list.
+    """
+    side, plat = ("got", t["plat_out"]) if buying else ("gave", t["plat_in"])
+    t = rater.without_presents(t, side)
+    found, odd = rater.things([t], side)
+    several = len(found) + len(odd) > 1
+    out = [{"item": it, "path": "", "name": name_of(it), "kind": trade_kind(it), "n": n, "rank": rank, "worth": price}
+           for it, n, rank, price, _thin in (rater._worth(found, t["ts"], None if odd else plat) if several or worth else
+                                             [(*x, None, False) for x in found])]
+    for path in odd:
+        it, name = rater.find(path)[0], path[len(AF_RIVEN):].split("/")[0] if path.startswith(AF_RIVEN) else ""
+        out.append({"item": it, "path": path, "name": name_of(it) if it else name or item_label(path), "kind": trade_kind(it, path),
+                    "n": sum(n for p, n in t[side] if p == path), "rank": None, "worth": None})
+    out = out or [{"item": None, "path": "", "name": "", "kind": "Other", "n": 1, "rank": None, "worth": None}]
+    priced = all(x["worth"] for x in out)
+    shares = [x["n"] * (x["worth"] if priced else 1) for x in out]
+    for x, share in zip(out, shares):
+        x["plat"] = plat * share / sum(shares)
+    return out
+
+
+def plat_by_kind(trades, rater, buying=False):
+    """
+    [{"kind", "plat", "trades" (how many had it), "top": (name, plat) that brought in the most}], most plat first: what you
+    sold (or bought) for plat (plat_shares).
+    """
+    out = {}
+    for t in trades:
+        if not t["plat_out" if buying else "plat_in"]:
+            continue
+        for x in plat_shares(t, rater, buying):
+            k = out.setdefault(x["kind"], {"plat": 0, "trades": set(), "names": {}})
+            k["plat"] += x["plat"]
+            k["trades"].add(id(t))
+            k["names"][x["name"]] = k["names"].get(x["name"], 0) + x["plat"]
+    return sorted(({"kind": kind, "plat": round(k["plat"]), "trades": len(k["trades"]),
+                    "top": max(((n, round(v)) for n, v in k["names"].items()), key=lambda x: x[1])}
+                   for kind, k in out.items()), key=lambda k: -k["plat"])
+
+
+def best_sellers(trades, rater, since=None, now=None):
+    """
+    What you sold for plat, a row per item (and rank), the most plat per trade first: {"key", "item", "path", "name" (a riven's
+    weapon), "kind", "rank" (None: not known), "sold" (copies), "sales" (trades), "price" (plat a trade usually brings),
+    "each" (for one copy), "vs" (% over warframe.market's price then, None: not known), "every" (days between sales, None
+    after one), "last"}.
+    """
+    now = time.time() if now is None else now
+    sales = [t for t in trades if t["plat_in"] and (since is None or t["ts"] >= since)]
+    if not sales:
+        return []
+    days = max(1, (now - max(since or 0, trades[0]["ts"])) / DAY)
+    rows = {}
+    for t in sales:
+        swapped = any(p != PLAT_PATH for p, _n in t["got"])           # not only plat: the price isn't all of it
+        for x in plat_shares(t, rater, worth=True):
+            if not x["name"]:
+                continue
+            key = f"{x['item']['slug'] if x['item'] else x['kind'] + x['name']}|{'' if x['rank'] is None else x['rank']}"
+            r = rows.setdefault(key, {**{k: x[k] for k in ("item", "path", "name", "kind", "rank")}, "key": key, "sold": 0,
+                                      "trades": [], "eaches": [], "got": 0, "worth": 0})
+            r["sold"] += x["n"]
+            r["trades"].append(x["plat"])
+            r["eaches"].append(x["plat"] / x["n"])
+            r["last"] = t["ts"]
+            if x["worth"] and not swapped:
+                r["got"], r["worth"] = r["got"] + x["plat"], r["worth"] + x["worth"] * x["n"]
+    out = []
+    for r in rows.values():
+        got, worth, brought, eaches = (r.pop(k) for k in ("got", "worth", "trades", "eaches"))
+        out.append({**r, "sales": len(brought), "price": round(statistics.median(brought)),
+                    "each": round(statistics.median(eaches), 1), "every": days / len(brought) if len(brought) > 1 else None,
+                    "vs": round((got / worth - 1) * 100) if worth else None})
+    return sorted(out, key=lambda r: (-r["price"], -r["sales"], r["name"]))
+
+
+SELL_FIRST = "List it first"
+SELL_AT_ONCE = 6         # a trade holds six things
+
+
+def best_sellers_you_have(rows, items, relics=None, rivens=(), listed=(), typical=0):
+    """
+    Adds to every best_sellers row "have" (how many you could sell now, at that rank and not in a build; None when it isn't
+    known what you have) and "say", what to do with it. items: load_my_items', None when not known. relics: {name: how many}.
+    rivens: rivens_you_have's. listed: slugs you have up on warframe.market. typical: what a trade of yours usually brings.
+    """
+    in_sets = {}                                         # part: its set, when you have all of one and it's worth more whole
+    for r in rows:
+        if r["kind"] == "Sets" and items:
+            mine = items.get(r["item"]["slug"]) or {}
+            if mine.get("complete"):
+                in_sets.update({p["slug"]: r for p in mine.get("parts") or []})
+    first = True
+    for r in rows:
+        slug = r["item"]["slug"] if r["item"] else ""
+        mine, r["have"], r["rivens"] = (items or {}).get(slug) or {}, None, []
+        if r["path"].startswith(AF_RIVEN):
+            weapon = _fold(r["name"])
+            r["rivens"] = [x for x in rivens if _fold(x["weapon"]) == weapon]
+            r["have"] = len(r["rivens"]) if items is not None or r["rivens"] else None
+        elif r["kind"] == "Relics":
+            r["have"] = None if relics is None else relics.get(r["name"].removesuffix(" Relic"), 0)
+        elif items is not None and slug:
+            free = free_copies(mine) if r["item"].get("maxRank") else {}
+            r["have"] = (mine.get("complete", 0) if r["kind"] == "Sets" else mine.get("have", 0) if not r["item"].get("maxRank")
+                         else sum(free.values()) if r["rank"] is None else free.get(r["rank"], 0))
+        have, low = r["have"], r["each"] < typical * 0.6
+        if have is None:
+            r["say"] = ""
+        elif not have:
+            short = sum(max(0, p["need"] - p["have"]) for p in mine.get("parts") or []) if r["kind"] == "Sets" else 0
+            total = sum(p["need"] for p in mine.get("parts") or [])
+            other = sorted(free_copies(mine)) if r["item"] and r["item"].get("maxRank") else []
+            r["say"] = (f"You need {short} more part{'s' if short > 1 else ''}" if 0 < short < total
+                        else f"You have {'it' if len(other) == 1 else 'some'} at r{other[-1]}" if other else "You are out of these")
+        elif slug in listed or r["rivens"] and all(x.get("price") for x in r["rivens"]):
+            r["say"] = "Listed already"
+        elif slug in in_sets and in_sets[slug]["price"] > r["price"]:
+            r["say"] = "Worth more as a set"
+        elif low and r["kind"] == "Prime parts":
+            r["say"] = "List with other parts"
+        elif low and have > 1:
+            r["say"] = f"List {min(have, SELL_AT_ONCE, max(2, math.ceil(typical / max(r['each'], 1))))} at once"
+        else:
+            r["say"], first = SELL_FIRST if first and r["sales"] > 1 else "List it", first and r["sales"] < 2
+    return rows
+
+
+def sell_line(r, price=None):
+    """A best_sellers row as an item of a WTS message: '[Ash Prime] 85p', '[Primed Flow] r10 40p'. price: today's, else what
+    you usually get for one. "" when it can't be said."""
+    if r["path"].startswith(AF_RIVEN):
+        return riven_link(r["rivens"][0]) if r.get("rivens") else ""
+    if not r["item"]:                                    # not on warframe.market: no telling how it links
+        return ""
+    link = chat_link(r["item"], "Prime sets" if r["kind"] == "Sets" else "")
+    price = int(round(price or r["each"]))
+    return link + (f" r{r['rank']}" if r["rank"] else "") + (f" {price}p" if price else "")
+
+
+def add_to_wts(text, line, links=0):
+    """Custom messages with one more item: after the last WTS message if there's room, else as a new one. None when the item
+    is in there already. links: the most links in one message (rivens: 5), 0 or None = no limit."""
+    item, lines = _ITEM_PRICE_RE.match(line)[1], (text or "").rstrip().splitlines()
+    wts = [i for i, x in enumerate(lines) if re.match(r"\s*WTS\b", x, re.I)]
+    if any(m[1].lower() == item.lower() for i in wts for m in _ITEM_PRICE_RE.finditer(lines[i])):
+        return None
+    if wts and chat_length(longer := f"{lines[wts[-1]].rstrip()} {line}") <= CHAT_MAX_LEN \
+            and not (links and len(_LINK_RE.findall(longer)) > links):
+        lines[wts[-1]] = longer
+    else:
+        lines.append(f"WTS {line}")
+    return "\n".join(lines)
+
+
+def week_start(ts):
+    """The start of the game's week ts is in: Monday's daily reset, midnight UTC."""
+    day = int(ts // STAT_DAY)
+    return (day - (day + 3) % 7) * STAT_DAY              # (day 0, Jan 1 1970, was a Thursday)
+
+
+def stat_between(points, key, kind, start, end):
+    """How a stat changed from start to end: + or -, or the total of a count. None when there's nothing known for that time."""
+    s = stat_series(points, key)
+    if not any(start <= ts < end for ts, _v in s) or s[0][0] >= start + STAT_DAY:
+        return None
+    if kind == "count":
+        return sum(n for ts, n in stat_counts(points, key) if start <= ts < end)
+    return sum(b[1] - a[1] for a, b in zip(s, s[1:]) if start <= b[0] < end and a[0] >= start - STAT_NEAR)
+
+
+def stat_week(stats, start, now=None):
+    """
+    The week from `start` (week_start): {"stats": {key: (change, the week before)}, "sold" / "bought" / "count": (plat or
+    trades, the week before), "days": 7 x (start, plat sold for, plat bought for), "trades"}. A week that isn't over is
+    compared with the week before up to the same moment.
+    """
+    now = time.time() if now is None else now
+    week, points, trades = 7 * STAT_DAY, merged_points(stats), stats.get("trades") or []
+    end = min(start + week, max(now, start) + 1)
+    inside = lambda a, b: [t for t in trades if a <= t["ts"] < b]
+    here, before = inside(start, end), inside(start - week, end - week)
+    known = bool(trades) and trades[0]["ts"] < start - week + STAT_DAY
+    pair = lambda f: (f(here), f(before) if known else None)
+    return {"stats": {k: (stat_between(points, k, kind, start, end), stat_between(points, k, kind, start - week, end - week))
+                      for k, _l, kind in STAT_FIELDS},
+            "sold": pair(lambda ts: sum(t["plat_in"] for t in ts)), "bought": pair(lambda ts: sum(t["plat_out"] for t in ts)),
+            "count": pair(len), "trades": here,
+            "days": [(d, sum(t["plat_in"] for t in here if d <= t["ts"] < d + STAT_DAY),
+                      sum(t["plat_out"] for t in here if d <= t["ts"] < d + STAT_DAY))
+                     for d in (start + i * STAT_DAY for i in range(7))]}
 
 
 def owned_part_names(owned, contents):

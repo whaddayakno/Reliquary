@@ -30,6 +30,7 @@ reliquary_autopost_owner.txt
 reliquary_autopost_last.txt
 reliquary_whispers.txt
 reliquary_whispers_sent.txt
+reliquary_chat_box.txt
 reliquary_chat_lines.json
 reliquary_chat_font.json
 reliquary_resurgence.json

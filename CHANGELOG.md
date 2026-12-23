@@ -2,11 +2,43 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
-## 2.46 (not released yet)
+## 2.46 (2026-12-23)
 - **Rivens, trash prices in a second** (PC): every weapon's comes in one small file, made once a day, instead of one weapon every
   6 seconds. It's yesterday's usual lowest price. Right-click > Look up trash price now asks warframe.market for the ones you
   select. What you list your own at still comes straight from your profile. The listings are collected by LLukas22/wf-riven-data
-  (CC BY-NC-SA 4.0).
+  (CC BY-NC-SA 4.0). Joke prices, like 1p for a Torid, don't count.
+- **Trade Watch ranks riven buyers:** an offer for a riven you don't list is Bad under 75% of the weapon's trash price, OK from
+  there, Good from the trash price and Great from 25% over it. Lowballs hides the far too low ones.
+- **Trade Watch is a page now,** like the others. Tick In its own window to take it out, e.g. for a second screen; that's
+  remembered. Simpler too: what you set once is under Options, so the list gets the room.
+- **Trade Watch, Buyers:** click a line and what they wrote opens right under it, with the whisper you'd send.
+- **Trade Watch clears old buyers:** every line goes 5 minutes after it was posted, also for buyers you already answered. Only
+  buyers on your F9 list stay until they had their whisper.
+- **Fixed: names with I and l** (capital i, small L) in Trade Watch: they look almost the same in chat, and one could be read as the
+  other, so the whisper went to the wrong name. They're told apart by their height now.
+- **Fixed: "6 40p" in Trade Watch** was read as 640p. It's 40p for all six now, like "6x40p".
+- **Fixed: messages that never got into chat** when chat was open without its text box selected. The box is clicked first now, and
+  a message that didn't get in no longer counts as sent.
+- **Trade Chat, prices off in Custom messages:** what you send there from Sets, Mods, Arcanes, Rivens or Misc has an Add prices
+  tick now. Untick it for the names only, which needs fewer messages; tick it to put the prices back. Right-click on those pages
+  also has "Send ... no prices".
+- **Trade Chat, short relic names:** tick Short names to write relics as Lith C3,C4,C8 Meso C4,K4. Many more fit in one message,
+  but they aren't links in game.
+- **Stats has a new look:** every stat has its own box with what you have, the change and a small graph. Click one to see it
+  big. Amount shows what you had over time, Gained / used what came in and went out per day. The period, best day, average
+  per day and the same number of days before are above the graph, and the page opens the way you left it.
+- **Stats, where your plat came from:** Platinum has Where from: sets, prime parts, mods, arcanes, rivens, relics and Ayatans,
+  and the same for what you spent. An Ayatan you throw in with something else counts as a present, not as sold. The ranks
+  of your sales on Trades don't count it either.
+- **Trades, Best sellers** (top right): what brings you the most plat per trade, how often it sells, how many you have now and what's
+  worth listing first. + adds it to your Trade Chat message.
+- **Stats, trades left today:** how many of your daily trades are left and when you get new ones.
+- **Stats, Week:** one week at a glance, from Monday's reset: plat earned and spent per day, what it came from, your biggest
+  sales, and everything next to the week before. ◀ goes back to older weeks.
+- **Fixed: Stats counted relics opened and trades many times over.** AlecaFrame's number is the day's total so far, and every
+  sync of that day was added up.
+- **My tools stand out:** they have their own group in the list on the left, each with its program's own
+  icon. Right-click one to choose another icon. What you add shows there straight away; Add / organize, under them, has the rest.
 
 ## 2.45 (2026-12-23)
 - **Checking prices takes seconds instead of minutes** (PC): all of today's prices come in one file, made once a day from
