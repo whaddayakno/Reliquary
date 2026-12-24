@@ -9627,6 +9627,7 @@ def load_item_effects(max_age=7 * DAY):
                     items[u["uniqueName"]] = [u.get("name") or "", texts]
         if items:
             _write_json(EFFECTS_FILE, {"ts": time.time(), "items": items, "cards": cards})
+            _effects["at"] = None                    # (two saves within a tick of Windows' clock have the same time)
             return True
     except Exception as e:  # noqa: BLE001 - the ones on this PC still show, or none
         logger.info("item effects unavailable: %s", e)
