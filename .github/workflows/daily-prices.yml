@@ -59,12 +59,38 @@ jobs:
         run: |
           pip install --quiet --only-binary=:all: pyarrow==27.0.0
           gh release download prices --pattern riven-prices.json || echo "None yet, making the first one"
+          gh release download prices --pattern riven-history.json.gz || echo "None yet, making the first one"
           code=0
-          python tools/riven_prices.py riven-prices.json || code=$?
+          python tools/riven_prices.py riven-history.json.gz riven-prices.json || code=$?
           if [ "$code" = 3 ]; then exit 0; fi
           if [ "$code" != 0 ] && [ "$SCHEDULE" != "" ] && [ "$SCHEDULE" != "42 15 * * *" ]; then
             echo "::warning::Not there yet, a later run tries again"
             exit 0
           fi
           if [ "$code" != 0 ]; then exit "$code"; fi
-          gh release upload prices riven-prices.json --clobber
+          gh release upload prices riven-history.json.gz riven-prices.json --clobber
+
+  riven-sales:              # what sells: on its own too
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Add yesterday's likely riven sales and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          pip install --quiet --only-binary=:all: pyarrow==27.0.0
+          gh release download prices --pattern riven-sales.json.gz || echo "None yet, making the first one"
+          code=0
+          python tools/riven_sales.py riven-sales.json.gz || code=$?
+          if [ "$code" = 3 ]; then exit 0; fi
+          if [ "$code" != 0 ] && [ "$SCHEDULE" != "" ] && [ "$SCHEDULE" != "42 15 * * *" ]; then
+            echo "::warning::Not there yet, a later run tries again"
+            exit 0
+          fi
+          if [ "$code" != 0 ]; then exit "$code"; fi
+          gh release upload prices riven-sales.json.gz --clobber

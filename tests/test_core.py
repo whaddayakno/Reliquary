@@ -1,3 +1,4 @@
+import gzip
 import hashlib
 import io
 import json
@@ -3799,17 +3800,32 @@ def test_the_job_makes_the_riven_file(data_dir, monkeypatch, tmp_path):
 
     def row(price, look=1, owner="a", status="ingame", slug="hek", **more):
         return {"scraped_at": look, "platform": "pc", "source": "price_asc", "weapon_slug": slug, "buyout_price": price, "visible": True,
-                "closed": False, "private": False, "owner_status": status, "owner_id": owner, **more}
+                "closed": False, "private": False, "owner_status": status, "owner_id": owner, "re_rolls": 0, **more}
     rows = [row(10), row(12, owner="b"), row(11), row(1, owner="c", status="offline"),        # the first look: 10, then 12
             row(14, 2), row(15, 2, "b"), row(90, 3), row(2, 3, closed=True), row(3, 3, source="price_desc"), row(None, 3),
             row(7, slug="lex", status="offline"), row(8, 2, slug="lex", status="offline", owner="b"), row(5, slug="../x")]
     assert tool.lowest(rows) == {"hek": [14, 12], "lex": [7, None, 1]}
     torid = [row(p, look, who, slug="torid") for look in (1, 2, 3) for who, p in (("a", 1), ("b", 300), ("c", 310))]
     assert tool.lowest(torid) == {"torid": [300, 310]}
+    # what the app gets: per place the middle one of the looks that had one, and only unrolled ones
+    assert tool.asks(rows) == {"hek": ([12, 14], False), "lex": ([7], True)}
+    assert tool.asks(torid + [row(5, 1, "d", slug="torid", re_rolls=3)]) == {"torid": ([300, 310], False)}
+    many = [row(p, look, str(p), slug="soma") for look in (1, 2) for p in (12, 17, 20, 25, 26, 30, 40, 50)]
+    assert len(tool.asks(many)["soma"][0]) == core.RIVEN_ASKS + 1
+    weekly = """[\n  {\n    itemType: 'Shotgun Riven Mod',\n    compatibility: 'HEK',\n    rerolled: false,\n    avg: 37.5,\n    pop: 4,\n    median: %s\n  },
+  {\n    itemType: 'Melee Riven Mod',\n    compatibility: 'ACK & BRUNT',\n    rerolled: false,\n    median: 20\n  },
+  {\n    itemType: 'Melee Riven Mod',\n    compatibility: null,\n    rerolled: false,\n    median: 7\n  },
+  {\n    itemType: 'Shotgun Riven Mod',\n    compatibility: 'HEK',\n    rerolled: true,\n    median: 100,\n  }\n]"""
     monkeypatch.setattr(tool, "LEAST", 2)
+    assert tool.weekly_sold((weekly % 10.5).encode()) == {"hek": 11, "ack_and_brunt": 20}
+    with pytest.raises(ValueError):
+        tool.weekly_sold(b"[]")
     monkeypatch.setattr(core, "setup_logging", lambda: None)
     monkeypatch.setattr(tool, "read_rows", lambda raw: rows)
-    there = {"2026-12-21"}
+    monkeypatch.setattr(tool, "FIRST_DAY", dt.date(2026, 12, 19))
+    monkeypatch.setattr(tool, "FIRST_WEEK", dt.date(2026, 12, 7))
+    there = {"2026-12-19", "2026-12-21"}
+    weeks = {"W50": 8, "W51": OSError("down")}
 
     def http_bytes(url, timeout=30):
         if "/api/" in url:
@@ -3817,19 +3833,102 @@ def test_the_job_makes_the_riven_file(data_dir, monkeypatch, tmp_path):
             if day not in there:
                 raise urllib.error.HTTPError(url, 404, "no", {}, None)
             return json.dumps([{"type": "file", "path": f"auctions/date={day}/a.parquet"}]).encode()
+        if "eeklyRivens" in url:
+            got = next((v for k, v in weeks.items() if k in url), 9)
+            if isinstance(got, Exception):
+                raise got
+            return (weekly % got).encode()
         return b""
     monkeypatch.setattr(core, "http_bytes", http_bytes)
-    path = str(tmp_path / "riven-prices.json")
-    today = dt.date(2026, 12, 23)
-    assert tool.main(path, today) == 0 and json.load(open(path))["day"] == "2026-12-21"
-    assert tool.main(path, today) == 1                                          # yesterday isn't there yet
-    there.add("2026-12-22")
-    assert tool.main(path, today) == 0 and tool.main(path, today) == 3
+    path, old = str(tmp_path / "riven-history.json.gz"), str(tmp_path / "riven-prices.json")
+    today, day = dt.date(2026, 12, 23), lambda d: tool.number(dt.date(2026, 12, d))
+    saved = lambda: core.riven_file_check(open(path, "rb").read())
+    old_day = lambda: json.load(open(old))["day"]
+    assert tool.main(path, old, today) == 1                                          # yesterday isn't there yet, the rest is
+    assert saved()[0] == day(21) and old_day() == "2026-12-21" and saved()[1]["hek"]["trash"] == [(day(19), 12), (day(21), 12)]
+    assert saved()[1]["hek"]["sold"] == [(day(7), 8), (day(21), 9)]                   # one week's source was down
+    assert tool.main(path, old, today) == 1
+    there.update({"2026-12-20", "2026-12-22"})
+    weeks["W51"] = 7
+    assert tool.main(path, old, today) == 0 and tool.main(path, old, today) == 3
+    assert [d for d, _ in saved()[1]["hek"]["trash"]] == [day(19), day(20), day(21), day(22)] and old_day() == "2026-12-22"
+    assert saved()[1]["hek"]["sold"] == [(day(7), 8), (day(14), 7), (day(21), 9)] and saved()[1]["lex"]["offline"]
     monkeypatch.setattr(tool, "read_rows", lambda raw: rows[:1])
     there.add("2026-12-23")
-    with pytest.raises(SystemExit):                                             # cut off: the old one stays
-        tool.main(path, dt.date(2026, 12, 24))
-    assert json.load(open(path))["day"] == "2026-12-22"
+    before = open(path, "rb").read()
+    with pytest.raises(SystemExit):                                             # cut off: the old ones stay
+        tool.main(path, old, dt.date(2026, 12, 24))
+    assert open(path, "rb").read() == before and old_day() == "2026-12-22"
+
+
+def _sales_file(day, weapons, stats=("Crit Damage", "Multishot", "Fire Rate", "Zoom", "Viral"), fmt=2):
+    return gzip.compress(json.dumps({"format": fmt, "day": day, "stats": stats, "weapons": weapons}).encode())
+
+
+@pytest.mark.parametrize("raw", [b"", b"no", gzip.compress(b"{"), gzip.compress(b"[]"), _sales_file(0, {}), _sales_file(5, {}, None),
+                                 _sales_file(5, {"hek": [[5, 9, 0, "acritak"]]}, fmt=1), _sales_file(5, {"hek": [[5, 0, 0, [0], []]]}),
+                                 _sales_file(5, {"hek": [[5, 9, 0, [0]]]}), _sales_file(5, {"hek": [[5, 9, 0, [0], None]]}),
+                                 _sales_file(5, {"hek": [[5, 9, 0, [5], []]]}), _sales_file(5, {"hek": None})])
+def test_broken_riven_sales_files_are_refused(raw):
+    with pytest.raises(ValueError):
+        core.riven_sales_check(raw)
+
+
+def test_what_counts_as_a_likely_riven_sale():
+    import datetime as dt
+    tool = _load_tool("riven_sales")
+    at = lambda hours: dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc) + dt.timedelta(hours=hours)
+    gone, seen, rolls = [], [], {}
+    stats = ["Crit Damage", "Reload Speed"], ["Zoom"]
+
+    def listing(i, riven, owner, listed, left, reason="verified", price=30, rolls_=0, known=True):
+        seen.append({"auction_id": i, "riven_id": riven, "owner_name": owner, "re_rolls": rolls_,
+                     "created": at(listed), "scraped_at": at(left - 1)})
+        gone.append({"auction_id": i, "riven_id": riven, "weapon_slug": "hek", "reason": reason, "last_price": price,
+                     "direct_sell": True, "owner_name": owner, "detected_at": at(left)})
+        if known:
+            rolls[i] = stats
+    listing("sold", "r1", "a", 1, 10, rolls_=3)
+    listing("out of sight", "r2", "b", 1, 10, reason="expired")
+    listing("joke", "r3", "c", 1, 10, price=1)
+    listing("odd stats", "r5", "g", 1, 10, known=False)
+    listing("moved", "r4", "d", 1, 10)
+    listing("moved again", "r4", "d", 11, 30, price=25)                     # the same riven later: only this one counts
+    listing("resold", "r1", "e", 12, 40, price=90)                          # someone else has it now: both count
+    for n in range(4):
+        listing(f"clear{n}", f"c{n}", "f", 1, 10 + n)                       # four at once: taken down
+    got = tool.likely(gone, seen, rolls)
+    day = tool.number(dt.date(2026, 12, 1))
+    assert got == {day: {"hek": [[day, 30, 3, *stats]]}, day + 1: {"hek": [[day + 1, 90, 0, *stats], [day + 1, 25, 0, *stats]]}}
+
+
+def test_a_likely_sale_cant_cost_more_than_the_dearest_real_one(monkeypatch):
+    import datetime as dt
+    tool = _load_tool("riven_sales")
+    monday = tool.number(dt.date(2026, 12, 7))
+    weeks = {monday: {("ack_and_brunt", True): 500, ("ack_and_brunt", False): 40}, monday + 7: {("ack_and_brunt", True): 900}}
+    ok = lambda day, plat, rolls: tool.possible("ack_and_brunt", [day, plat, rolls, [], []], weeks)
+    assert ok(monday - 1, 500, 2) and not ok(monday - 1, 501, 2) and not ok(monday - 7, 41, 0)
+    assert ok(monday, 900, 1) and not ok(monday, 30, 0)                      # that week nobody bought an unrolled one
+    assert ok(monday + 9, 900, 1) and not ok(monday + 9, 901, 1)             # that week's file isn't out: any week's
+    assert tool.possible("x", [monday, 9999, 1, [], []], {})
+    # the file: the days as they come, packed as the app reads them
+    monkeypatch.setattr(tool, "LEAST", 1)
+    raw = tool.pack({monday: {"ack_and_brunt": [[monday, 800, 3, ["Crit Damage", "Range"], ["Zoom"]], [monday, 950, 3, ["Range", "Heat"], []]]}}, monday, weeks)
+    assert core.riven_sales_check(raw) == (monday, {"ack_and_brunt": [(monday, 800, 3, ("Crit Damage", "Range"), ("Zoom",))]})
+
+
+def test_broken_riven_history_files_are_refused():
+    pack = lambda data: gzip.compress(json.dumps(data).encode())
+    good = {"format": 2, "day": 2, "days": [1, 2], "weeks": [1], "weapons": {"hek": {"asks": [9], "trash": [None, 9], "sold": [7]}}}
+    assert core.riven_file_check(pack(good)) == (2, {"hek": {"asks": [9], "offline": False, "trash": [(2, 9)], "sold": [(1, 7)]}})
+    for bad in ({"format": 1}, {"day": "x"}, {"days": None}, {"weapons": {"hek": 9}}, {"weapons": {"hek": {"asks": [9], "trash": [9], "sold": [7]}}},
+                {"weapons": {"hek": {"asks": [0], "trash": [9, 9], "sold": [7]}}}):
+        with pytest.raises(ValueError):
+            core.riven_file_check(pack({**good, **bad}))
+    with pytest.raises(ValueError):
+        core.riven_file_check(b"no")
+    assert core.riven_trash([9, 12, 14, 90]) == 12 and core.riven_trash([9, 12]) == 9 and core.riven_trash([]) is None
 
 
 # ---------- prices from relics.run's file of the day ----------

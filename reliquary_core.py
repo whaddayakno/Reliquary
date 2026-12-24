@@ -7881,6 +7881,82 @@ def riven_real(prices):
     return meant if len(meant) > 1 and meant[0] >= 25 else prices
 
 
+# ---------- the files tools/riven_prices.py and tools/riven_sales.py make (the app doesn't use them yet)
+
+RIVEN_ASKS = 3                                 # how many of the cheapest make it (the job has to make the old days again)
+# a stat of a riven: warframe.market's name for it (its /v2/riven/attributes, 2026-12-23)
+_WFM_STATS = {
+    "Damage": "base_damage_/_melee_damage", "Multishot": "multishot", "Crit Chance": "critical_chance", "Crit Damage": "critical_damage",
+    "Status Chance": "status_chance", "Status Duration": "status_duration", "Status Damage": "status_damage",
+    "Fire Rate": "fire_rate_/_attack_speed", "Attack Speed": "fire_rate_/_attack_speed", "Reload Speed": "reload_speed",
+    "Magazine": "magazine_capacity", "Ammo Max": "ammo_maximum", "Projectile Speed": "projectile_speed", "Punch Through": "punch_through",
+    "Recoil": "recoil", "Zoom": "zoom", "Weak Point Damage": "weak_point_damage", "Weak Point Crit Chance": "weak_point_critical_chance",
+    "Ammo Efficiency": "ammo_efficiency", "Holstered Reload/s": "magazine_reloaded_s_when_holstered", "Impact": "impact_damage",
+    "Puncture": "puncture_damage", "Slash": "slash_damage", "Heat": "heat_damage", "Cold": "cold_damage", "Electricity": "electric_damage",
+    "Toxin": "toxin_damage", "Gas": "gas", "Corrosive": "corrosive", "Viral": "viral", "Radiation": "radiation", "Blast": "blast",
+    "Magnetic": "magnetic", "Corpus": "damage_vs_corpus", "Grineer": "damage_vs_grineer", "Infested": "damage_vs_infested",
+    "Orokin": "damage_to_orokin", "Techrot": "damage_to_techrot", "Scaldra": "damage_to_scaldra", "Range": "range",
+    "Combo Duration": "combo_duration", "Slide Crit Chance": "critical_chance_on_slide_attack", "Finisher Damage": "finisher_damage",
+    "Heavy Attack Efficiency": "channeling_efficiency", "Initial Combo": "channeling_damage",
+    "Chance to Gain Combo": "chance_to_gain_combo_count", "Extra Combo Chance": "chance_to_gain_extra_combo_count",
+    "Heavy Attack Damage": "melee_damage_on_heavy_attack", "Heavy Wind Up Speed": "heavy_attack_wind_up_speed", "Parry Angle": "parry_angle",
+    "Slam Damage": "slam_attack_damage"}
+
+
+def riven_trash(asks):
+    """The trash price from what unrolled rivens of a weapon are offered at (one per seller, cheapest first): the middle one of
+    the first RIVEN_ASKS. None without any."""
+    asks = asks[:RIVEN_ASKS]
+    return asks[(len(asks) - 1) // 2] if asks else None
+
+
+def riven_file_check(raw):
+    """(day since 1970, {slug: {"asks", "offline", "trash": [(day, plat)], "sold": [(day, plat)]}}) of a riven-history.json.gz.
+    asks: the cheapest unrolled ones that day, one more than the trash price needs, as one may be yours. Raises ValueError."""
+    try:
+        data = json.loads(gzip.decompress(raw))
+    except (OSError, EOFError, zlib.error) as e:
+        raise ValueError(f"riven prices: {e}") from e
+    if not isinstance(data, dict) or data.get("format") != 2 or not isinstance(data.get("weapons"), dict):
+        raise ValueError("riven prices: not a file this version knows")
+    plat = lambda v: type(v) is int and v > 0
+    days, weeks, day = data.get("days"), data.get("weeks"), data.get("day")
+    if not all(isinstance(x, list) and all(map(plat, x)) for x in (days, weeks)) or not plat(day):
+        raise ValueError("riven prices: no days")
+    out = {}
+    for slug, row in data["weapons"].items():
+        row = row if isinstance(row, dict) else {}
+        asks, trash, sold = (row.get(k) for k in ("asks", "trash", "sold"))
+        if not all(isinstance(x, list) for x in (asks, trash, sold)) or not all(map(plat, asks)) or \
+                len(trash) != len(days) or len(sold) != len(weeks) or not all(v is None or plat(v) for v in trash + sold):
+            raise ValueError("riven prices: an odd row")
+        out[slug] = {"asks": asks, "offline": bool(row.get("offline")),
+                     "trash": [x for x in zip(days, trash) if x[1]], "sold": [x for x in zip(weeks, sold) if x[1]]}
+    return day, out
+
+
+def riven_sales_check(raw):
+    """(day since 1970, {slug: [(day it was gone, plat asked, rerolls, positives, negatives)], newest first}) of a
+    riven-sales.json.gz. Raises ValueError."""
+    try:
+        data = json.loads(gzip.decompress(raw))
+    except (OSError, EOFError, zlib.error) as e:
+        raise ValueError(f"riven sales: {e}") from e
+    if not isinstance(data, dict) or data.get("format") != 2 or not isinstance(data.get("weapons"), dict) or \
+            type(data.get("day")) is not int or data["day"] < 1 or not isinstance(data.get("stats"), list) or \
+            not all(isinstance(s, str) for s in data["stats"]):
+        raise ValueError("riven sales: not a file this version knows")
+    names, out = data["stats"], {}
+    stats = lambda x: isinstance(x, list) and all(type(n) is int and 0 <= n < len(names) for n in x)
+    for slug, rows in data["weapons"].items():
+        if not isinstance(rows, list) or not all(
+                isinstance(r, list) and len(r) == 5 and all(type(v) is int for v in r[:3]) and r[0] > 0 and r[1] > 0 and
+                r[2] >= 0 and stats(r[3]) and stats(r[4]) for r in rows):
+            raise ValueError("riven sales: an odd row")
+        out[slug] = [(*r[:3], tuple(names[n] for n in r[3]), tuple(names[n] for n in r[4])) for r in rows]
+    return data["day"], out
+
+
 def riven_low(reply, me=""):
     """(lowest buyout of anyone but `me`, only offline sellers?) in a riven auction search. Someone online counts first: an old
     listing of a player who's gone isn't a price you can get. Without prices that aren't meant (riven_real).
