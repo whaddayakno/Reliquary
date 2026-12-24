@@ -5,11 +5,13 @@ name: daily-prices
 
 on:
   schedule:
-    - cron: "35 2 * * *"    # relics.run has the new day at 02:22 UTC
-    - cron: "55 2 * * *"    # again, in case it was late or GitHub skipped one; does nothing when it's done
-    - cron: "15 3 * * *"    # (the app wants it by 03:30: STEADY_ROLLOVER_UTC)
-    - cron: "55 3 * * *"    # the riven listings are there between 02:15 and 03:35 UTC
-    - cron: "35 5 * * *"
+    - cron: "37 2 * * *"    # relics.run has the new day at 02:22 UTC
+    - cron: "57 2 * * *"    # again, in case it was late or GitHub skipped one; does nothing when it's done
+    - cron: "17 3 * * *"    # (the app wants it by 03:30: STEADY_ROLLOVER_UTC)
+    - cron: "52 3 * * *"    # the riven listings are there between 02:15 and 03:35 UTC
+    - cron: "38 5 * * *"
+    - cron: "42 9 * * *"    # GitHub starts these late or not at all now and then: two more later in the day
+    - cron: "42 15 * * *"
   workflow_dispatch:
 
 permissions:
@@ -35,7 +37,7 @@ jobs:
           code=0
           python tools/daily_prices.py daily-prices.json.gz || code=$?
           if [ "$code" = 3 ]; then exit 0; fi
-          if [ "$code" != 0 ] && [ "$SCHEDULE" != "" ] && [ "$SCHEDULE" != "35 5 * * *" ]; then
+          if [ "$code" != 0 ] && [ "$SCHEDULE" != "" ] && [ "$SCHEDULE" != "42 15 * * *" ]; then
             echo "::warning::Not there yet, a later run tries again"
             exit 0
           fi
@@ -60,7 +62,7 @@ jobs:
           code=0
           python tools/riven_prices.py riven-prices.json || code=$?
           if [ "$code" = 3 ]; then exit 0; fi
-          if [ "$code" != 0 ] && [ "$SCHEDULE" != "" ] && [ "$SCHEDULE" != "35 5 * * *" ]; then
+          if [ "$code" != 0 ] && [ "$SCHEDULE" != "" ] && [ "$SCHEDULE" != "42 15 * * *" ]; then
             echo "::warning::Not there yet, a later run tries again"
             exit 0
           fi
