@@ -8,7 +8,7 @@ build/
 dist/
 *.spec
 Reliquary.exe
-*.old.exe
+*.old*.exe
 Reliquary.new.exe*
 Reliquary-*.zip
 
@@ -19,11 +19,19 @@ reliquary_price_cache.json
 reliquary_drop_tables.json
 reliquary_relic_history.json
 reliquary_stats.json
+reliquary_log_trades.json
 reliquary_popularity.json
 reliquary_my_rivens.json
 reliquary_riven_prices.json
 reliquary_riven_daily.json
+reliquary_riven_sheet.json
+reliquary_riven_history.json.gz
+reliquary_my_riven_rolls.json
+reliquary_riven_builds.json
+reliquary_riven_sales.json.gz
 reliquary_my_listings.json
+reliquary_listing_on.txt
+reliquary_sends_as.txt
 reliquary_chat_messages.txt
 reliquary_autopost.ahk
 reliquary_autopost_owner.txt
@@ -34,8 +42,15 @@ reliquary_chat_box.txt
 reliquary_chat_lines.json
 reliquary_chat_font.json
 reliquary_resurgence.json
+reliquary_prime_dates.json
+reliquary_projections.json
+reliquary_my_worth.json
+reliquary_baro.json
+reliquary_listing_sellers.json
+reliquary_riven_weapons.json
 reliquary_price_history.json
-reliquary_price_history.db
+reliquary_price_history.db*
+reliquary_price_weeks.db*
 reliquary_daily_prices.db*
 reliquary_history_archive/
 reliquary_images/
@@ -50,10 +65,14 @@ wfm_relics_cache.json
 PrimePrices.log*
 tools/icon_preview.png
 reliquary_my_parts.json
+reliquary_my_kuva.json
 reliquary_de_relics.json
 reliquary_my_items.json
 reliquary_de_items.json
+reliquary_item_effects.json
 reliquary_relic_drops.json
 
 # Notes for Claude on this PC, not for GitHub
 /CLAUDE.md
+/notes/
+/.claude/

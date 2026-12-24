@@ -1,6 +1,7 @@
 """
 Fill Reliquary's price history with every day relics.run has (warframe.market's daily statistics, PC, back
-to Sep 2021), so the price graph reaches back years instead of 90 days.
+to Sep 2021), so the price graph reaches back years instead of 90 days. Mods, arcanes and the rest get one day a
+week (reliquary_price_weeks.db), which "Good to sell now" reads too.
 
   python tools/backfill_history.py            # download what's missing (resumes where it stopped)
   python tools/backfill_history.py --archive  # only re-read the files already downloaded, no network

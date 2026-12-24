@@ -9,6 +9,7 @@ class _W:
     def __init__(self, *a, **k):
         self._opts = dict(k)
         self._binds = {}
+        self.master = a[0] if a else None
 
     def __getattr__(self, name):
         if name.startswith("__"):
@@ -16,7 +17,8 @@ class _W:
         return lambda *a, **k: None
 
     def bind(self, ev, fn, add=None):
-        self._binds[ev] = fn
+        was = self._binds.get(ev) if add else None        # add="+": the ones before it stay
+        self._binds[ev] = (lambda e: (was(e), fn(e))[1]) if was else fn
 
     def pack(self, *a, **k):  # real method so subclasses can call super().pack()
         self._pack = k
@@ -183,6 +185,11 @@ class PhotoImage:
     def __init__(self, *a, **k):
         self.opts = k
 
+    def width(self):
+        return 128
+
+    height = width
+
     def subsample(self, *a):
         return self
 
@@ -242,7 +249,7 @@ class Treeview(_W):
         super().__init__()
         # (columns that start with ~ are always empty: the app's space between columns)
         self.cols, self.rows, self.order, self.sel, self.tags = [c for c in k["columns"] if c[0] != "~"], {}, [], (), {}
-        self.row_tags, self.parent, self.opened = {}, {}, {}
+        self.row_tags, self.parents, self.opened = {}, {}, {}
         self.headings, self.columns, self.images = {}, {}, {}
 
     def tag_configure(self, tag, **k):
@@ -261,8 +268,8 @@ class Treeview(_W):
         assert parent == "" or parent in self.rows, f"no parent row {parent}"
         self.rows[iid] = dict(zip(self.cols, values))
         self.row_tags[iid] = tuple(tags)
-        sibs = [i for i in self.order if self.parent[i] == parent] if index != "end" else []
-        self.parent[iid], self.opened[iid] = parent, open
+        sibs = [i for i in self.order if self.parents[i] == parent] if index != "end" else []
+        self.parents[iid], self.opened[iid] = parent, open
         self.order.insert(self.order.index(sibs[index]) if index != "end" and index < len(sibs) else len(self.order), iid)
         if image is not None:
             self.images[iid] = image
@@ -273,11 +280,15 @@ class Treeview(_W):
             self.delete(*self.get_children(i))           # like Tk: rows underneath go too
             self.rows.pop(i)
             self.row_tags.pop(i, None)
-            self.parent.pop(i, None)
+            self.parents.pop(i, None)
             self.order.remove(i)
+            self.sel = tuple(s for s in self.sel if s != i)
+
+    def parent(self, iid):
+        return self.parents[iid]
 
     def get_children(self, parent=""):
-        return [i for i in self.order if self.parent.get(i, "") == parent]
+        return [i for i in self.order if self.parents.get(i, "") == parent]
 
     def identify_row(self, y):          # tests pass the row id itself as e.y
         return y if y in self.rows else ""
@@ -293,10 +304,10 @@ class Treeview(_W):
         self.rows[iid][col] = value
 
     def index(self, iid):
-        return self.get_children(self.parent[iid]).index(iid)
+        return self.get_children(self.parents[iid]).index(iid)
 
     def next(self, iid):
-        sibs = self.get_children(self.parent[iid])
+        sibs = self.get_children(self.parents[iid])
         return (sibs + [""])[sibs.index(iid) + 1]
 
     def move(self, iid, parent, n):
@@ -386,7 +397,7 @@ def build_modules(save_path):
     mb = types.ModuleType("tkinter.messagebox")
     mb.shown = []
     mb.showerror = mb.showinfo = mb.showwarning = lambda *a, **k: mb.shown.append(a)
-    mb.askyesno = lambda *a, **k: True
+    mb.askyesno = mb.askyesnocancel = lambda *a, **k: True
     mb.answer = True  # what askokcancel answers (tests can change it)
     mb.askokcancel = lambda *a, **k: (mb.shown.append(a), mb.answer)[1]
 

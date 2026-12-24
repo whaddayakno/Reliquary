@@ -1,20 +1,25 @@
+import csv
 import gzip
 import hashlib
 import io
 import json
 import os
 import re
+import string
 import sys
 import threading
 import time
+import types
 import urllib.error
+import urllib.parse
 import zlib
 
 REAL_SLEEP = time.sleep  # captured before fixtures stub it out
 
 import pytest
-from conftest import CATALOGUE, DROP_TABLES, aleca_body, aleca_record
+from conftest import CATALOGUE, DROP_TABLES, aleca_body, aleca_record, mk_item
 
+import reliquary_cards as cards
 import reliquary_core as core
 
 
@@ -220,6 +225,8 @@ def test_relic_report_best_part_and_expected_value(data_dir, web):
     assert a1["ev_radiant"] == pytest.approx(13.4, abs=0.05)
     forma = next(p for p in a1["parts"] if p["name"] == "Forma Blueprint")
     assert forma["tradable"] is False
+    # d, Dec 24: "the default sort on relics should be rarity. gold at top, commons at bottom"; the best one is still the dearest
+    assert [p["rarity"] for p in a1["parts"]] == sorted((p["rarity"] for p in a1["parts"]), key=core.RARITIES.index)
 
     assert rows["Lith G1"]["qualifies"] is True and rows["Lith G1"]["best"] == "Akstiletto Prime Barrel"
     assert rows["Neo Z9"]["known"] is False
@@ -698,7 +705,7 @@ def test_best_sellers():
     parts[1]["have"], mine["ash_prime_set"]["complete"] = 0, 0
     got = have(mine, relics={}, listed={"flow"}, typical=60)
     assert got["Ash Prime Set", 0] == (0, "You need 1 more part") and got["Primed Flow", 0] == (4, "Listed already")
-    assert got["Ash Prime Chassis", 0] == (3, "List with other parts") and got["Strun", None] == (0, "You are out of these")
+    assert got["Ash Prime Chassis", 0] == (3, "List with other parts") and got["Strun", None] == (0, "You're out of these")
     assert set(have(None).values()) == {(None, "")}                                       # AlecaFrame's inventory isn't read
 
 
@@ -996,7 +1003,7 @@ def test_fetch_my_rivens(web, data_dir):
     assert [(r["name"], r["type"]) for r in rivens] == [
         ("Kuva Bramma Vexi-critacan", "Rifle"), ("Sobek Cronican", "Shotgun"), ("Lato Acri-tox", "Pistol")]
     assert core.load_my_rivens()["user"] == "tenno." and len(core.load_my_rivens()["rivens"]) == 3
-    with pytest.raises(RuntimeError, match="check the name"):
+    with pytest.raises(RuntimeError, match="Check the name"):
         core.fetch_my_rivens("nobody", "pc")
 
 
@@ -1365,9 +1372,9 @@ def test_plan_run():
     p = plan({"Radiant": 2, "Flawless": 3, "Intact": 30})          # Flawless first: cheaper to refine
     assert (p["status"], p["refine"], p["traces"]) == ("refine", 18, 3 * 50 + 15 * 100)
     p = plan({"Radiant": 4})                                     # 4 of 20 cycles: you wouldn't run it
-    assert (p["status"], p["text"]) == ("short", "Not enough - 4 relics for 20+ cycles")
+    assert (p["status"], p["text"]) == ("short", "Not enough: 4 relics for 20+ cycles")
     p = plan({"Radiant": 4, "Intact": 6})                       # refining still isn't enough
-    assert (p["status"], p["text"]) == ("short", "Not enough - 10 relics for 20+ cycles (4 Radiant + 6 to refine)")
+    assert (p["status"], p["text"]) == ("short", "Not enough: 10 relics for 20+ cycles (4 Radiant + 6 to refine)")
     assert core.plan_run({**run, "refinement": None}, {"Intact": 3})["status"] == "short"
     assert plan({})["status"] == "none"
     assert core.plan_run({**run, "refinement": "Flawless"}, {"Radiant": 9})["status"] == "higher"  # no refining down
@@ -1420,7 +1427,7 @@ def test_parse_runs_either_refinement():
     a, b = core.parse_runs("Neo h5 2b2r|Axi n14 2b2f/r 2 cycles", [])
     assert (a["relic"], a["refinements"], b["relic"], b["refinements"]) == (
         "Neo H5", ["Radiant"], "Axi N14", ["Flawless", "Radiant"])
-    assert core.plan_run(b, {"Flawless": 1, "Radiant": 1})["text"] == "Ready - 2 Flawless/Radiant"
+    assert core.plan_run(b, {"Flawless": 1, "Radiant": 1})["text"] == "Ready: 2 Flawless/Radiant"
     plan = core.plan_run(b, {"Intact": 3})                  # lower ones refine to the cheapest it takes
     assert (plan["status"], plan["refine"], plan["traces"]) == ("refine", 2, 100)
 
@@ -1491,7 +1498,7 @@ def test_autopost_custom_keys(data_dir):
     assert core.key_label("^+F9") == "Ctrl+Shift+F9" and core.key_label("Numpad1") == "Numpad1"
     assert core.check_autopost_keys(core.autopost_keys({"next": "^F9"})) is None
     assert "used twice" in core.check_autopost_keys({"next": "F9", "auto": "f9"})
-    assert "stop you typing" in core.check_autopost_keys({"next": "q"})   # a bare letter would block typing
+    assert "stop you from typing" in core.check_autopost_keys({"next": "q"})   # a bare letter would block typing
     assert "isn't a key" in core.check_autopost_keys({"next": "F9:: Run calc"})
 
 
@@ -1644,14 +1651,14 @@ def test_parse_runs_part_note_after_pipe_is_not_a_run():
 
 
 def test_parse_runs_traces_farms():
-    runs = core.parse_runs("MaBriO hosts: @Traces Lith 4b4 Intact 1/4 | 8 Daily TennoBaum\n"
+    runs = core.parse_runs("Someone hosts: @Traces Lith 4b4 Intact 1/4 | 8 Daily TennoBaum\n"
                            "@relicbot Traces Axi\nMira hosts: Axi A1 4b4 rad", ["Hydroid"])
     assert [(r["host"], r["relic"], r["traces"], r["method"], r["refinement"], r["slots"]) for r in runs] == [
-        ("MaBriO", None, "Lith", "4b4", "Intact", "1/4"),       # '| 8 Daily TennoBaum' is just their note
+        ("Someone", None, "Lith", "4b4", "Intact", "1/4"),       # '| 8 Daily TennoBaum' is just their note
         ("", None, "Axi", None, None, None),
         ("Mira", "Axi A1", None, "4b4", "Radiant", None)]
     plan = core.plan_run(runs[0], {"Intact": 12, "Radiant": 2})
-    assert (plan["status"], plan["text"]) == ("ready", "Ready - 12 Intact")
+    assert (plan["status"], plan["text"]) == ("ready", "Ready: 12 Intact")
 
 
 def test_trades_count_before_the_relic_list_catches_up(tmp_path, monkeypatch):
@@ -2119,6 +2126,36 @@ def test_import_aleca_dat_only_when_it_changed(data_dir, web, monkeypatch):
         core.read_aleca_dat(str(path))
 
 
+def test_kuva_is_noted_when_it_changed_and_once_a_day(data_dir, monkeypatch):
+    kuva = lambda n: {"MiscItems": [{"ItemType": "/Lotus/Types/Items/MiscItems/Ferrite", "ItemCount": 9},
+                                    {"ItemType": core.KUVA_PATH, "ItemCount": n}]}
+    assert core.aleca_dat_kuva(kuva(45_000)) == 45_000 and core.aleca_dat_kuva(DAT_INVENTORY) is None
+    day = 20_000 * core.STAT_DAY
+    had = lambda: [(p["ts"] - day, p["kuva"]) for p in core.load_kuva()]
+    core.note_kuva(None, day)                                               # never had any: nothing to show
+    assert had() == []
+    for ts, n in ((10, 5000), (20, 5000), (30, 5600), (25, 1), (core.STAT_DAY + 5, 5600), (core.STAT_DAY + 9, None)):
+        core.note_kuva(n, day + ts)
+    assert had() == [(10, 5000), (30, 5600), (core.STAT_DAY + 5, 5600), (core.STAT_DAY + 9, 0)]
+    stats = {**core.load_stats(), "points": [{"ts": day + 10, "plat": 7}]}
+    assert core.stat_series(core.merged_points(stats), "kuva")[-1] == (day + core.STAT_DAY + 9, 0)      # beside AlecaFrame's own points
+    assert core.stat_series(core.merged_points(stats), "plat") == [(day + 10, 7)]
+    monkeypatch.setattr(core, "KUVA_POINTS_MAX", 4)                         # too many: old days keep their last one
+    core.note_kuva(800, day + 2 * core.STAT_DAY)
+    assert had() == [(30, 5600), (core.STAT_DAY + 5, 5600), (core.STAT_DAY + 9, 0), (2 * core.STAT_DAY, 800)]
+
+
+def test_the_saved_inventory_brings_your_kuva_into_stats(data_dir, web, monkeypatch):
+    path = data_dir / "lastData.dat"
+    path.write_text(json.dumps({"MiscItems": [*DAT_INVENTORY["MiscItems"], {"ItemType": core.KUVA_PATH, "ItemCount": 12_345}]}), encoding="utf-8")
+    monkeypatch.setattr(core, "aes_cbc_decrypt", lambda data, key, iv: data)
+    monkeypatch.setattr(core, "de_relic_names", lambda: DE_NAMES)
+    core.import_aleca_dat(CATALOGUE, path=str(path))
+    assert [p["kuva"] for p in core.load_stats()["kuva"]] == [12_345]
+    assert [p["kuva"] for p in core.fetch_aleca_stats("tok")["kuva"]] == [12_345]         # a sync with AlecaFrame's stats keeps it
+    assert "kuva" not in core._read_json(core.STATS_FILE, {})
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows' own crypto")
 def test_aes_cbc_decrypt_reads_what_aes_cbc_wrote():
     import ctypes
@@ -2233,7 +2270,7 @@ def test_mod_history_is_priced_per_rank():
 def test_items_to_price_refetches_old_mixed_prices_once():
     items = core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO)
     now = time.time()
-    fresh = {"ts_steady": now, "steady": 5, "steady_day": now}
+    fresh = {"ts_steady": now, "steady": 5, "steady_day": now, "fmt_steady": core.STEADY_FORMAT}
     cache = {slug: dict(fresh) for slug in items}
     cache.update({p: dict(fresh) for p in ("kronen_prime_blade", "kronen_prime_handle", "aeolak_barrel_blueprint",
                                            "aeolak_stock_blueprint")})
@@ -2255,20 +2292,20 @@ def test_split_by_worth():
     assert [i["slug"] for i in rest] == ["cheap", "unsold"] and oldest == pytest.approx(4 * 86400)
 
 
-def test_item_values_count_at_most_a_week_of_sales():
+def test_item_values_count_every_copy():
     items = core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO)
     cache = {"serration": {"steady": 3, "n_steady": 1, "max": {"steady": 30, "n_steady": 60}},
              "kronen_prime_set": {"steady": 50, "n_steady": 10},
              "kronen_prime_blade": {"steady": 10}, "kronen_prime_handle": {"steady": 20}}
     v = core.item_values(items["serration"], cache)
-    assert v["spare"] == 300 and v["worth"] == 33 and v["spare_worth"] == 3       # the R10 in use is kept
+    assert v["spare"] == 300 and v["total"] == 930 and v["spare_worth"] == 900       # the R10 in use is kept
     k = core.item_values(items["kronen_prime_set"], cache, listed={"kronen_prime_set"})
     assert k["parts_total"] == 60 and k["sell_as"] == "parts" and k["missing"] == 0
     assert k["spare"] == 2 and k["spare_worth"] == 100 and k["listed"] and k["ppd"] == 0.25
     assert core.wts_line(items["serration"], v) == "[Serration] 3p"               # the R10 is in use: R0 spares
     two = dict(items["serration"], equipped=0, ranks={10: 2}, have=2)
     assert core.wts_line(two, core.item_values(two, cache)) == "[Serration] r10 30p"
-    assert core.rank_text({0: 300, 10: 1}, 10) == "300× R0, R10"
+    assert core.rank_text({0: 300, 10: 1}, 10) == "300× R0, 1× R10"
 
 
 def test_my_items_saved_and_read_back(data_dir):
@@ -2444,10 +2481,14 @@ def _auction(price, status="ingame", **k):
 
 def test_riven_trash_price(data_dir, monkeypatch):
     reply = lambda *a: {"payload": {"auctions": list(a)}}
-    assert core.riven_low(reply(_auction(1, "offline"), _auction(None), _auction(9), _auction(12))) == (9, False)
-    assert core.riven_low(reply(_auction(5, "offline"), _auction(3, closed=True))) == (5, True)
-    assert core.riven_low(reply(_auction(2, owner={"status": "ingame", "ingame_name": "Me"}), _auction(9)), "me") == (9, False)
-    assert core.riven_low(reply()) == (None, False)
+    who = lambda price, name, status="ingame", **k: _auction(price, owner={"status": status, "ingame_name": name}, **k)
+    asks = lambda *a, me="": core.riven_asks(reply(*a), me)
+    assert asks(who(1, "a", "offline"), who(None, "b"), who(12, "c"), who(9, "b"), who(20, "b")) == ([9, 12], False)
+    assert asks(who(5, "a", "offline"), who(3, "b", closed=True)) == ([5], True)
+    assert asks(who(2, "Me"), who(9, "b"), me="me") == ([9], False) and asks() == ([], False)
+    assert asks(who(4, "a", item={"re_rolls": 7}), who(9, "b", item={"re_rolls": 0})) == ([9], False)            # only unrolled ones
+    # d, Dec 23: the cheapest one is too low for a trash price, the middle one of the 3 cheapest is closer
+    assert [core.riven_trash(x) for x in ([], [9], [9, 30], [9, 20, 30], [9, 20, 30, 40], [9, 20, 30, 40, 50, 60])] == [None, 9, 9, 20, 20, 20]
     asked = []
     monkeypatch.setattr(core, "RIVEN_LOWS_DELAY", 0)
     monkeypatch.setattr(core, "get", lambda path, platform: {"data": [{"slug": "hek_market", "gameRef": "/W/QuadShotgunBase"}]})
@@ -2492,7 +2533,7 @@ def test_de_item_info_failure_is_remembered(data_dir, monkeypatch):
     assert len(calls) == 1                                                         # not again for an hour
 
 
-def test_read_trade_chat_has_no_cap_and_drops_half_read_names():
+def test_relics_in_chat_have_no_cap_and_half_read_names_are_dropped():
     known = [f"Axi A{n}" for n in range(1, 13)] + ["Neo K7"]
     words = []
     for n in range(1, 13):                                   # 12 relics over 3 chat lines
@@ -2509,7 +2550,7 @@ def test_read_trade_chat_has_no_cap_and_drops_half_read_names():
             return [] if area[3] < 60 else lines
 
     memory = []
-    _, found = core.read_trade(Reader(), (0, 0, 800, 300), known, memory, chat=True)
+    found = core.look_at_chat(Reader(), (0, 0, 800, 300), core.BuyerBook([], dict.fromkeys(known, [])), memory)[2]
     assert sorted(f["relic"] for f in found) == sorted(f"Axi A{n}" for n in range(1, 13))
     # 'Neo Relic' gets a close look (nothing there: left out), so do A1 / A2 (A10-A12 exist: a lost digit?)
     assert Reader.calls[0] == "main" and 1 <= Reader.calls.count("close") <= core.CLOSE_PER_LOOK
@@ -2570,10 +2611,10 @@ def test_read_trade_one_for_i_or_l_is_a_guess_not_a_read():
     # chat: clean reads only - a guess added there would stay
     main[:] = [line(0, "12"), {**line(0, "L2", x=400)}]
     Reader.close = []
-    _, found = core.read_trade(Reader(), (0, 0, 800, 300), known, [], chat=True)
+    found = core.look_at_chat(Reader(), (0, 0, 800, 300), core.BuyerBook([], dict.fromkeys(known, [])))[2]
     assert [f["relic"] for f in found] == ["Neo L2"]
     Reader.close = [line(0, "L2")]                                     # ...or the close look reads it cleanly
-    _, found = core.read_trade(Reader(), (0, 0, 800, 300), known, [], chat=True)
+    found = core.look_at_chat(Reader(), (0, 0, 800, 300), core.BuyerBook([], dict.fromkeys(known, [])))[2]
     assert [f["relic"] for f in found] == ["Neo L2", "Neo L2"]
 
 
@@ -2981,10 +3022,10 @@ def test_read_buyers_combines_passes_and_split_rows():
                     line(1, "[22:51] LostG: WTB [Arcane Energize]", 0, 130),
                     line(1, "[22:52] ThirdO: wtb [Bite] 9Op", 0, 161)]
     r = Reader()
-    _, found = core.read_buyers(r, (0, 0, 800, 300), _book())
+    found = core.look_at_chat(r, (0, 0, 800, 300), _book())[1]
     assert [(f["who"], f["name"], f["offer"]) for f in found] == [
         ("Buyer", "Arcane Grace", 45), ("Lost", "Arcane Energize", None), ("Third", "Bite", 90)]
-    core.read_buyers(r, (0, 0, 800, 300), _book())
+    core.look_at_chat(r, (0, 0, 800, 300), _book())
     assert r.passes[0] == core.CHAT_PASSES and r.passes[1] == core._scaled(core.CHAT_PASSES, core.TEXT_H / 16)
 
 
@@ -3013,12 +3054,217 @@ def test_messages_by_the_games_letters():
         def read(self, *area, passes):
             raise AssertionError("no need for Windows' reader")
     r = Reader()
-    lines, found = core.read_buyers(r, (0, 0, 600, 200), _book())
+    lines, found, _relics = core.look_at_chat(r, (0, 0, 600, 200), _book())
     assert lines[0] == "[13:06] a2.somebody: WTB [Arcane Grace] 35p"
     mine = [(f["who"], f["name"], f["offer"]) for f in found if f["have"]]
     assert ("-Some_One-", "Akarius riven", 150) in mine and ("XxNobodyxX_", "Flow", None) in mine
     assert not any(who == "XxNobodyxX_" and "riven" in name for who, name, _ in mine)      # that's the one above's
-    assert core.read_buyers(r, (0, 0, 600, 200), _book()) == ([], [])      # another tab: nobody, and no slow second try
+    assert core.look_at_chat(r, (0, 0, 600, 200), _book()) == ([], [], [])      # another tab: nobody, and no slow second try
+
+
+def test_one_look_at_chat_gives_buyers_and_every_relic_named():
+    book = core.BuyerBook([], {"Axi A1": [], "Lith G1": [], "Neo K7": []})
+    book.own({}, {"Axi A1": 2}, [])
+    rows = [(40, "[13:06] a2.somebody\x01 : WTS [Lith G1 Relic] [Radiant] 5\x02 [Neo", 590),
+            (60, "K7 Relic]", 90),                                                # a name over two rows
+            (80, "[13:07] Axi A1\x01 : hello", 200),                              # (a player's name isn't a relic)
+            (100, "[13:07] Buyer\x01 : WTB [Axi A1 Relic] 10\x02", 300)]
+    r = types.SimpleNamespace(read_chat=lambda *a: rows)
+    lines, buyers, relics = core.look_at_chat(r, (10, 20, 600, 200), book)
+    assert len(lines) == 3 and [(b["who"], b["key"], b["offer"]) for b in buyers if b["have"]] == [("Buyer", "Axi A1", 10)]
+    assert [(f["relic"], f["ref"]) for f in relics] == [("Lith G1", "Radiant"), ("Neo K7", None), ("Axi A1", None)]
+    x, y, w, h = r.chat_at                                                        # just where its rows are
+    assert (x, y) == (10, 26) and x + w == 604 and y + h == 114
+    rows.clear()
+    assert core.look_at_chat(r, (10, 20, 600, 200), book) == ([], [], []) and r.chat_at is None
+
+
+def test_a_relic_named_in_chat_over_the_trade_isnt_in_the_trade():
+    r, asked = core.ScreenReader(), []
+    r.skip = [(0, 0, 50, 50)]
+    r._tell = lambda line: asked.append(line) or {"lines": []}
+    core.read_trade(r, (100, 100, 400, 300), ["Axi A1"], [], chat_at=(20, 300, 300, 200))
+    assert asked[-1].endswith(" -80,200,300,200")                                 # painted over, like our own labels
+    core.read_trade(r, (100, 100, 400, 300), ["Axi A1"], [])
+    assert "," not in asked[-1].split(core.OCR_PASSES)[1] and r.cover == []
+
+
+class NamesReader:
+    """Reads relic names by their shapes, like ScreenReader.read_names."""
+
+    def __init__(self, *names):
+        self.names, self.windows, self.skip = names, 0, []
+
+    def read_names(self, x, y, w, h, known):
+        out = []
+        for i, name in enumerate(self.names):
+            name, _, ref = name.partition("/")
+            box = (x + 200 * i, y + 50, 60, 14)
+            out.append({"relic": None if name.endswith("?") else name, "ref": ref or None, "box": box, "name_box": (*box[:2], 100, 14),
+                        "tier": name.split()[0], "maybe": None, "raw": name})
+        return out
+
+    def read(self, *area, passes):
+        self.windows += 1
+        return []
+
+
+def test_trade_names_by_the_games_letters_need_no_windows_reader():
+    known, memory = ["Lith S1", "Lith S15", "Lith G4", "Axi A1"], []
+    r = NamesReader("Lith S15/Radiant", "Lith G4")
+    look = lambda: [(f["relic"], f["ref"]) for f in core.read_trade(r, (0, 0, 900, 300), known, memory, limit=None)[1]]
+    assert look() == [("Lith S15", "Radiant"), ("Lith G4", None)] and r.windows == 0
+    assert core.read_trade(r, (0, 0, 900, 300), known, memory)[0] == ["Lith S15 Relic [Radiant]", "Lith G4 Relic"]
+    r.names, r.skip = ("Lith S15", "Lith G4"), [(0, 66, 120, 40)]          # our label lies over [RADIANT] now
+    assert look() == [("Lith S15", "Radiant"), ("Lith G4", None)]
+    r.names, r.skip = ("Lith S1", "Lith G4"), []                           # another relic there: not a digit lost
+    assert look() == [("Lith S1", None), ("Lith G4", None)] and r.windows == 0
+    r.names = ("Lith S1", "Lith ?")                                        # not clear in this look: what it was
+    assert look() == [("Lith S1", None), ("Lith G4", None)] and r.windows == 0
+    r.names = ()                                                           # the window is closed: the slow reader seldom looks
+    assert [look() for _ in range(core.NAMES_BLIND)] == [[]] * core.NAMES_BLIND and r.windows == 1
+    r = NamesReader()                                                      # it never worked here: every time
+    look(), look()
+    assert r.windows == 2
+
+
+def test_prime_parts_in_a_trade_are_read_by_the_games_letters():
+    catalogue = [{"slug": s, "tags": t, "i18n": {"en": {"name": n}}} for s, t, n in [
+        ("rhino_prime_set", ["prime", "set"], "Rhino Prime Set"), ("rhino_prime_blueprint", ["prime"], "Rhino Prime Blueprint"),
+        ("rhino_prime_systems", ["prime"], "Rhino Prime Systems Blueprint"), ("primed_flow", ["prime", "mod"], "Primed Flow"),
+        ("ash_prime_blueprint", ["prime"], "Ash Prime Blueprint")]]
+    parts = core.part_names(catalogue)
+    assert parts == {"Rhino Prime Blueprint": "rhino_prime_blueprint", "Rhino Prime Systems Blueprint": "rhino_prime_systems",
+                     "Ash Prime Blueprint": "ash_prime_blueprint"}
+    r, told = core.ScreenReader(), []
+    names = [["Rhino Prime Systems Blueprint", 300, 82, 180, 35, 480, ""], ["Rhino Prime Blueprint", 40, 103, 170, 14, 210, ""],
+             ["Rhino Prime ?", 302, 83, 90, 14, 392, ""], ["Axi A1", 560, 103, 50, 14, 640, ""]]        # (the same one twice: the surest is first)
+    r._tell = lambda line: told.append(line) or {"names": names}
+    memory, area = [], (100, 200, 800, 300)
+    look = lambda: core.read_trade(r, area, {"Axi A1": []}, memory, limit=None, parts=parts)[1]
+    found = look()
+    assert told[0] == "names Axi A1;Ash Prime Blueprint;Rhino Prime Blueprint;Rhino Prime Systems Blueprint"
+    assert {(f["relic"], f.get("slug")) for f in found} == {
+        ("Rhino Prime Blueprint", "rhino_prime_blueprint"), ("Rhino Prime Systems Blueprint", "rhino_prime_systems"), ("Axi A1", None)}
+    sets = core.set_parts(catalogue)
+    assert core.full_sets(found, sets) == {"rhino_prime_set": ["rhino_prime_blueprint", "rhino_prime_systems"]}
+    names[0][0], names[2:3] = "Rhino Prime ?", []                          # not clear in this look: what it was, without Windows' reader
+    assert {(f["relic"], f.get("slug")) for f in look()} == {(f["relic"], f.get("slug")) for f in found}
+    names[1][2] += 400                                                     # on the other side of the trade: no full set
+    assert not core.full_sets(look(), sets)
+    assert not core.full_sets([f for f in found if f["relic"] != "Rhino Prime Blueprint"], sets)
+
+
+def test_no_labels_while_the_game_asks_to_accept_the_trade():
+    r, known, memory = NamesReader("Lith S15", "Lith G4"), ["Lith S15", "Lith G4", "Axi A1"], []
+    look = lambda: [(f["relic"], bool(f["box"])) for f in core.read_trade(r, (0, 0, 900, 300), known, memory, limit=None)[1]]
+    trade = look()
+    assert trade == [("Lith S15", True), ("Lith G4", True)]
+    r.names, r.asking = ("Lith G4",), True
+    assert look() == look() == [("Lith S15", False), ("Lith G4", False)]      # the trade is still what it was, without labels
+    r.names, r.asking = ("Lith S15", "Lith G4"), False                        # Cancel
+    assert look() == trade
+    slot = lambda x, y: {"box": (x, y, 60, 14), "name_box": (x, y, 100, 14)}
+    assert core._in_a_text([slot(100, 50), slot(102, 75)])                    # lines of a text, in any language
+    assert not core._in_a_text([slot(100, 50), slot(300, 50), slot(100, 268)])
+
+
+def test_relic_screens_arent_taken_for_chat(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(core.time, "monotonic", lambda: clock[0])
+    r = NamesReader("Axi A1")
+    r.read = lambda *a, passes: setattr(r, "windows", r.windows + 1) or list(chat)
+    chat = ["Axi A1 Relic"]
+    core.read_trade(r, (0, 0, 900, 300), ["Axi A1"], [])
+    look = lambda: core.look_at_chat(r, (0, 0, 600, 200), core.BuyerBook([], {"Axi A1": []}))
+    assert [look() for _ in range(10)] == [([], [], [])] * 10 and r.windows == 1
+    chat = ["[22:51] Somebody: WTS [Axi A1 Relic]"]                        # chat after all, of a size only Windows' reader reads
+    assert sum(bool(look()[2]) for _ in range(10)) == 1
+    clock[0] += core.NAMES_KEEP + 1
+    assert look()[2]
+
+
+def test_chat_thats_closed_when_trade_watch_starts():
+    """The window says chat was read exactly before (watch_exact), so the reader starts with that and nothing else."""
+    r = core.ScreenReader()
+    r.exact = True
+    r._tell = lambda line: {"tab": "", "chat": []}
+    assert core.look_at_chat(r, (0, 0, 600, 200), _book()) == ([], [], []) and r.blind == 1
+
+
+def test_read_names_teaches_a_new_helper_the_relics():
+    r, asked, knows = core.ScreenReader(), [], []
+
+    def tell(line):
+        asked.append(line)
+        if line.startswith("names "):
+            knows.append(line)
+            return {"ok": True}
+        return {"names": [["Lith G4", 300, 90, 58, 14, 402, ""], ["Neo ?", 10, 91, 40, 14, 120, "Radiant"]] if knows else None}
+    r._tell = tell
+    found = r.read_names(100, 200, 500, 300, {"Lith G4": [], "Axi A1": []})
+    assert asked == ["names Axi A1;Lith G4", "100 200 500 300 r"]
+    assert [(f["relic"], f["tier"], f["ref"], f["box"], f["name_box"]) for f in found] == [
+        (None, "Neo", "Radiant", (110, 291, 40, 14), (110, 291, 110, 14)), ("Lith G4", "Lith", None, (400, 290, 58, 14), (400, 290, 102, 14))]
+    r.read_names(100, 200, 500, 300, {"Lith G4": [], "Axi A1": []})
+    assert len(asked) == 3                                                 # told once
+    knows.clear()                                                          # the helper was started again
+    assert len(r.read_names(100, 200, 500, 300, {"Lith G4": [], "Axi A1": []})) == 2 and len(knows) == 1
+
+
+def _ranked_items():
+    item = lambda slug, name, tag, top: {"slug": slug, "gameRef": f"/Lotus/{slug}", "tags": [tag], "maxRank": top, "i18n": {"en": {"name": name}}}
+    return [item("hit_and_run", "Hit And Run", "mod", 3), item("blood_rush", "Blood Rush", "mod", 10), item("arcane_grace", "Arcane Grace", "arcane_enhancement", 5),
+            item("rifle_riven_mod_(veiled)", "Rifle Riven Mod", "mod", 8), item("rhino_prime_set", "Rhino Prime Set", "set", None)]
+
+
+def test_mods_and_arcanes_to_look_for_in_a_trade(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "EFFECTS_FILE", str(tmp_path / "effects.json"))
+    assert core.ranked_names(_ranked_items()) == {
+        "Hit And Run*3": ("Hit And Run", "hit_and_run", 3, "Mod"), "Blood Rush*10": ("Blood Rush", "blood_rush", 10, "Mod"),
+        "Arcane Grace*5a": ("Arcane Grace", "arcane_grace", 5, "Arcane")}
+    was = core.effects_at()
+    core._write_json(core.EFFECTS_FILE, {"ts": 1, "items": {"/Lotus/hit_and_run": ["Hit and Run", ["x"]], "/Lotus/blood_rush": ["Blood Rush", ["x"]]},
+                                         "cards": {"/Lotus/blood_rush": ["Rare", "Madurai", 4, 10, "MELEE", "", None]}})
+    assert core.effects_at() != was                                          # the game's own spelling, and what they drain at R0
+    assert core.ranked_names(_ranked_items()) == {
+        "Hit and Run*3": ("Hit And Run", "hit_and_run", 3, "Mod"), "Blood Rush*10/4": ("Blood Rush", "blood_rush", 10, "Mod"),
+        "Arcane Grace*5a": ("Arcane Grace", "arcane_grace", 5, "Arcane")}
+
+
+def test_read_names_finds_mods_and_arcanes_with_their_rank():
+    r, asked = core.ScreenReader(), []
+    ranked = {"Hit and Run*3": ("Hit And Run", "hit_and_run", 3, "Mod"), "Arcane Grace*5a": ("Arcane Grace", "arcane_grace", 5, "Arcane")}
+    r._tell = lambda line: asked.append(line) or ({"ok": True} if line.startswith("names ") else {"names": [
+        ["Rhino Prime Blueprint", 700, 410, 90, 30, 790, ""], ["Hit and Run", 500, 780, 76, 51, 576, "3"],
+        ["Arcane Grace", 420, 398, 120, 49, 540, "-1"], ["Hit and Run", 100, 318, 76, 51, 176, "0"]]})
+    parts = {"Rhino Prime Blueprint": "rhino_prime_blueprint"}
+    lines, found = core.read_trade(r, (0, 0, 1900, 1000), ["Axi A1"], [], None, parts=parts, ranked=ranked)
+    assert asked[0] == "names Axi A1;Rhino Prime Blueprint;Arcane Grace*5a;Hit and Run*3"
+    assert [(f["relic"], f["slug"], f.get("rank"), f.get("top")) for f in found] == [                  # one side of the trade after the other
+        ("Hit And Run", "hit_and_run", 0, 3), ("Arcane Grace", "arcane_grace", None, 5), ("Rhino Prime Blueprint", "rhino_prime_blueprint", None, None),
+        ("Hit And Run", "hit_and_run", 3, 3)]
+    assert lines == ["Hit And Run R0", "Arcane Grace R?", "Rhino Prime Blueprint", "Hit And Run R3"]
+    assert core._same_side(found[0], found[2]) and not core._same_side(found[0], found[3]) and not core.full_sets(found, {})
+
+
+def test_a_mod_is_worth_the_price_at_its_rank():
+    cache = {"blood_rush": {"steady": 8, "n_steady": 90, "max": {"steady": 45, "n_steady": 2}}}
+    rush, grace = core.part_report(["blood_rush", "arcane_grace"], _ranked_items(), {}, cache, "sell", {"blood_rush": 4})
+    assert [core.rank_price(rush, k) for k in (0, 3, 10, None)] == [(8, False), (None, False), (45, True), (None, False)]
+    assert (rush["qty"], rush["max_rank"]) == (4, 10) and core.rank_price(grace, 5)[0] is None
+
+
+def test_name_font_has_every_letter_of_a_relic_or_part_name():
+    import base64
+    import zlib
+    d, i, letters = zlib.decompress(base64.b64decode(core.NAME_FONT), -15), 0, ""
+    while i < len(d):
+        letters += chr(d[i])
+        i += 6 + (d[i + 4] * d[i + 5] + 7) // 8
+    assert i == len(d) and set("LithMesoNeoAxiRequiemVanguardRelic[RADIANTFLAWLESSEXCEPTIONALINTACT]&'()-" + string.ascii_letters + string.digits) <= set(letters)
+    source = core._helper_parts()[1]
+    assert core.NAME_FONT in base64.b64decode(source).decode()
 
 
 class TabReader:
@@ -3044,12 +3290,12 @@ def test_chat_is_only_read_on_the_trade_tab(monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(core.time, "monotonic", lambda: clock[0])
     r = TabReader("trade")
-    look = lambda: bool(core.read_buyers(r, (0, 0, 600, 200), _book())[0])
+    look = lambda: bool(core.look_at_chat(r, (0, 0, 600, 200), _book())[0])
     assert look()
     r.says = "other"                                       # clan chat: not even looked at
     looks = r.looks
     assert not look() and r.looks == looks and r.tab == "other"
-    assert core.read_trade(r, (0, 0, 600, 200), ["Axi A1"], [], chat=True) == ([], []) and r.looks == looks
+    assert r.chat_at == (0, 0, 600, 200)                   # (it's open, though: what lies under it isn't the trade)
     assert core.read_trade(r, (0, 0, 600, 200), ["Axi A1"], [])[1]        # the trade window has no tabs
     r.says = ""                                            # typing there: still that tab, for a while
     assert not look()
@@ -3060,8 +3306,35 @@ def test_chat_is_only_read_on_the_trade_tab(monkeypatch):
     r.says = ""                                            # typing in trade chat
     clock[0] += 1000
     assert look() and r.tab == "trade"
+    r.says, r.looks = "private", 0                         # a player's: the relics in it, but no buyers
+    r.rows = [(30, "[13:06] a2.somebody\x01 : [Axi A1 Relic] if u want those, wtb [Arcane Grace]", 280)]
+    book = core.BuyerBook([], {"Axi A1": []})
+    lines, buyers, relics = core.look_at_chat(r, (0, 0, 600, 200), book)
+    assert len(lines) == 1 and buyers is None and [f["relic"] for f in relics] == ["Axi A1"]
+    r.says = ""                                            # typing an answer: still theirs
+    assert core.look_at_chat(r, (0, 0, 600, 200), book)[1] is None
     r = TabReader("")                                      # it never said: read what's there
     assert look()
+
+
+def test_prime_parts_in_a_private_message():
+    mk = lambda slug, name, ducats, *tags: {"slug": slug, "ducats": ducats, "tags": list(tags), "i18n": {"en": {"name": name}}}
+    cat = [mk("ash_prime_set", "Ash Prime Set", None, "warframe", "prime", "set"),
+           mk("ash_prime_systems_blueprint", "Ash Prime Systems Blueprint", 100, "warframe", "prime", "blueprint"),
+           mk("cernos_prime_grip", "Cernos Prime Grip", 45, "weapon", "prime", "component"),
+           mk("primed_flow", "Primed Flow", None, "mod")]
+    book = core.BuyerBook(cat, {"Axi A1": []})
+    named = lambda text: [f["slug"] for f in core._parts_in([("13:06", "Somebody", text)], book)]
+    assert named("[Ash Prime Systems] if u want those") == ["ash_prime_systems_blueprint"]
+    assert named("wts [Cernos Prime Grip] 5p, wtb [Primed Flow]") == ["cernos_prime_grip"]           # bought or sold, no mods
+    assert named("or [Ash Prime] for 60p") == named("the ash prime set?") == ["ash_prime_set"]
+    assert named("thanks ash, brb") == [] and named("[Axi A1 Relic] is all") == []
+
+    cache = {"ash_prime_systems_blueprint": {"steady": 31.0, "n_steady": 50, "steady_ts": time.time()}}
+    part, whole = core.part_report(["ash_prime_systems_blueprint", "ash_prime_set", "gone"], cat, {}, cache, "steady",
+                                   {"ash_prime_systems_blueprint": 2})
+    assert (part["relic"], part["price"], part["qty"], part["ducats"], part["set"]) == ("Ash Prime Systems Blueprint", 31.0, 2, 100, False)
+    assert whole["set"] and whole["price"] is None and whole["known"]
 
 
 def test_chat_tab_at_another_size_from_windows_reader():
@@ -3074,7 +3347,7 @@ def test_chat_tab_at_another_size_from_windows_reader():
 
     def look(*lines):
         r.lines = list(lines)
-        return bool(core.read_buyers(r, (0, 0, 600, 200), _book())[0])
+        return bool(core.look_at_chat(r, (0, 0, 600, 200), _book())[0])
     wtb = "[22:51] Somebody: WTB [Arcane Grace] 45p"
     assert look(wtb, "V SEND MESSAGE TO TRAOING") and not look(wtb, "SEND MESSAGE TO CLAN")
     assert not look(wtb)                                   # typing there
@@ -3190,7 +3463,7 @@ def test_buyers_wanting_an_r5_match_arcanes_you_can_rank_up():
     assert book.copies("arcane_energize", 0)[:2] == (43, 0)
     assert book.rank_note("arcane_energize", 5) == "none at R5 yet, rank one up first (43\u00d7 R0 make 2)"
     assert book.copies("arcane_grace", 5)[:2] == (0, 0) and book.copies("arcane_grace", 1)[:2] == (0, 1)
-    assert book.rank_note("arcane_grace", "max") == "none at R5 yet, and 3\u00d7 R0 is too few to make one"
+    assert book.rank_note("arcane_grace", "max") == "none at R5 yet, and 3\u00d7 R0 isn't enough to make one"
     assert book.rank_note("arcane_grace", 0) == book.rank_note("arcane_grace", None) == ""
     row = {"name": "Arcane Grace", "tab": "Arcanes", "equipped": 0, "max_rank": 5}
     for ranks, rank, want in (({4: 1, 0: 6}, 5, (0, 1)), ({4: 1, 0: 5}, 5, (0, 0)), ({4: 1, 0: 27}, 5, (0, 2)), ({0: 20}, 5, (0, 0)),
@@ -3205,7 +3478,7 @@ def test_buyers_wanting_an_r5_match_arcanes_you_can_rank_up():
         assert book.only_copy("arcane_grace", rank) is only, (ranks, rank)
     book.own({"bite": {"name": "Bite", "tab": "Mods", "equipped": 0, "max_rank": 10, "ranks": {0: 2, 3: 1}, "have": 3}}, {}, [])
     assert book.copies("bite", "max")[:2] == (0, 3)       # a mod only takes Endo
-    assert book.rank_note("bite", "max") == "none at R10 yet, rank one up first (2\u00d7 R0, R3)"
+    assert book.rank_note("bite", "max") == "none at R10 yet, rank one up first (2\u00d7 R0, 1\u00d7 R3)"
 
 
 def test_a_weapons_name_cut_short_before_riven():
@@ -3241,6 +3514,58 @@ def test_a_name_with_no_in_front_isnt_wanted():
     for text in ("WTB Sobek riven no trash", "WTB [Sobek] riven NO Ocucor", "WTB casino [Sobek] riven",
                  "WTB riven no trash_[Sobek] 50p", "WTB [Sobek] rivens no rolls"):
         assert wants(text) == ["Sobek riven"], text
+
+
+@pytest.mark.parametrize("message, wants", [
+    ("[Kullervo Prime] no [Khora Prime][Akbolto Prime]", ["Kullervo Prime Set"]),
+    ("[Kullervo Prime] not Khora Prime, Akbolto Prime or Boar Prime", ["Kullervo Prime Set"]),
+    ("[Kullervo Prime] but no [Something Else][Khora Prime][What Is This][Akbolto Prime]", ["Kullervo Prime Set"]),
+    ("[Kullervo Prime] no [Khora], also [Akbolto Prime]", ["Kullervo Prime Set", "Akbolto Prime Set"]),
+    ("[Kullervo Prime] no [Khora], [Akbolto Prime] 60p", ["Kullervo Prime Set", "Akbolto Prime Set"]),
+    ("[Kullervo Prime] no [Khora] WTB [Akbolto Prime]", ["Kullervo Prime Set", "Akbolto Prime Set"]),
+    ("[Kullervo Prime] no lowballs, [Khora Prime] 60p", ["Kullervo Prime Set", "Khora Prime Set"]),
+    ("[Kullervo Prime] dont need bp or neuro", ["Kullervo Prime Set"]),
+    ("no [Axi A1 Relic][Axi A1 Relic]", [])])
+def test_no_goes_for_the_whole_list(message, wants):
+    assert [w["name"] for w in core.buyer_wants(f"WTB {message}", _book(), missing=True)] == wants
+
+
+def test_a_message_full_of_brackets_doesnt_keep_it_busy():
+    """It read '[]' two ways, so each one more took twice as long: with 40 the app stood still for good."""
+    began = time.perf_counter()
+    for text in ("[]" * 40 + "x [Bite] 10p", "[ ]" * 40 + "x [Bite] 10p", "(sets) and " * 40 + "x [Bite] 10p", "[" * 200 + "x [Bite] 10p"):
+        core.buyer_wants("WTB rivens no [Bite]" + text, _book())
+    assert time.perf_counter() - began < 5
+    between = lambda t: bool(core._NO_ON.fullmatch(t))
+    assert all(map(between, ("", " ", "][", "] [Something Else] [", ", ", " and ", " Prime, ", "] or [", "[]", " rivens (any), ")))
+    assert not any(map(between, ("x", " also ", " 60p, ", "] WTB [", "[] x", "primed", " android ")))
+
+
+def test_rev_is_revenant():
+    mk = lambda name, *tags: {"slug": name.lower().replace(" ", "_"), "tags": list(tags), "i18n": {"en": {"name": name}}}
+    book = core.BuyerBook([mk(f"{x} Prime {part}", "prime", "warframe", part.lower()) for x in ("Volt", "Revenant")
+                           for part in ("Set", "Blueprint")] + [mk("Reverb", "mod")], {})
+    wants = lambda text: [w["name"] for w in core.buyer_wants(text, book, missing=True)]
+    assert wants("Wtb Volt BP, Rev BP") == ["Volt Prime Blueprint", "Revenant Prime Blueprint"]
+    assert wants("Wtb [Volt Prime] + BP, Rev BP")[-1] == "Revenant Prime Blueprint"
+    assert wants("WTB rev prime set") == ["Revenant Prime Set"] and wants("WTB [Reverb]") == ["Reverb"]
+    assert wants("WTB stuff, rev your engines") == []
+
+
+def test_no_in_a_message_about_relics():
+    mk = lambda name, *tags: {"slug": name.lower().replace(" ", "_"), "tags": list(tags), "i18n": {"en": {"name": name}}}
+    cat = [mk(f"{x} Prime Set", "prime", "set", "warframe") for x in ("Gauss", "Xaku", "Lavos")]
+    cat += [{**mk(f"Axi {x}1 Relic", "relic"), "vaulted": x != "N"} for x in "GXKN"]
+    held = {"G": "Gauss", "X": "Xaku", "K": "Khora", "N": "Nova"}
+    book = core.BuyerBook(cat, {f"Axi {x}1": {"Intact": {f"{f} Prime Blueprint": 11}} for x, f in held.items()})
+    wants = lambda text: [(w["name"], w["deal"], w["detail"]) for w in core.buyer_wants(f"WTB {text}", book, missing=True)]
+    lines = ["VAULT relics 6:12 but no [Gauss][Xaku][Lavos] per rad +1p each", "vaulted relics 6:12 no Gauss, Xaku",
+             "any vault relics except [Gauss Prime] and [Xaku Prime] 6:12"]
+    assert all(wants(text) == [] for text in lines)                          # none of their relics: not the sets instead
+    book.own({}, {f"Axi {x}1": 8 for x in held}, [])
+    for text in lines:
+        assert wants(text) == [("Any vaulted relics", "6 for 12p", "Axi K1 x8")], text
+    assert wants("any relics no [Gauss], also [Khora] relics") == [("Relics with Khora", "", "Axi K1 x8")]
 
 
 def test_offer_ranks():
@@ -3598,21 +3923,53 @@ def _picture_rivens():
     return rivens
 
 
-def test_riven_picture_drawing():
+def _picture_parts(n, title="WTS\trivens\n/w me", prices=True):
+    """A picture of n rivens: what's on the cards, the plan, and the instructions as lists."""
     rivens = [r for r in _picture_rivens() if "pos" in r]
-    lines = [x.split("\t") for x in core.riven_picture(rivens, "WTS\trivens\n/w me").split("\n")]
-    size, width, height, _back = lines[0]
-    assert size == "size" and int(width) == 2 * 24 + 3 * 400 + 2 * 16                  # 3 across
-    words = [x[8] for x in lines if x[0] == "text"]
-    assert "WTS rivens /w me" in words and "Sobek" in words and words.count("1000p") == 1
-    assert "Multishot" in words and any("51 rerolls" in w for w in words)
-    for x in lines[1:]:                                                            # nothing outside the picture
+    drawn = core.riven_picture_cards((rivens * n)[:n], prices)
+    plan, words = cards.picture(drawn, letters, title, "Stats at rank 8.")
+    return drawn, plan, [line.split("\t") for line in words.split("\n")]
+
+
+@pytest.mark.parametrize("n, across", [(1, 1), (3, 3), (4, 4), (5, 3), (10, 4), (30, 6)])
+def test_riven_picture_has_the_cards(n, across):
+    # d, Dec 24: "I wanted this to show the actual riven cards you made"
+    drawn, plan, lines = _picture_parts(n)
+    width, height = plan["size"]
+    assert len({x for _p, x, _y in plan["cards"]}) == across and len(plan["cards"]) == n
+    for x in lines:                                                                # nothing outside the picture
         assert len(x) == {"box": 7, "text": 9}[x[0]]
-        assert int(x[1]) + int(x[3]) <= int(width) and int(x[2]) + int(x[4]) <= int(height)
-    grades = sum(len(r["pos"]) + len(r["neg"]) for r in rivens)
-    assert len([x for x in lines if x[0] == "box" and x[3] == "42"]) == grades         # a grade behind every stat
-    assert "1000p" not in core.riven_picture(rivens, prices=False)
-    assert core.riven_picture(rivens[:1]).startswith("size\t448\t")                    # one riven: one card wide
+        assert 0 <= int(x[1]) and int(x[1]) + int(x[3]) <= width and 0 <= int(x[2]) and int(x[2]) + int(x[4]) <= height
+    spots = [(x, y, x + p["size"][0], y + p["size"][1]) for p, x, y in plan["cards"]]
+    assert all(a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1] for k, a in enumerate(spots) for b in spots[k + 1:])
+    said = [x[8] for x in lines if x[0] == "text"]
+    assert "WTS rivens /w me" in said and said[-1] == "Stats at rank 8."
+    assert said.count("1,000p") == sum(bool(c["price"]) for c in drawn) > 0 and "51" in said
+    assert len([x for x in lines if x[0] == "box"]) == sum(len(c["body"]) for c in drawn)                  # a grade per stat
+
+
+def test_riven_picture_under_the_cards():
+    drawn, _plan, lines = _picture_parts(3, prices=False)
+    said = [x[8] for x in lines if x[0] == "text"]
+    assert not any(c["price"] for c in drawn) and "1,000p" not in said and any("Rank " in w for w in said)
+    card, = core.riven_picture_cards([{**next(r for r in _picture_rivens() if "pos" in r), "rolls": 0, "rank": 3, "price": 20}])
+    assert (card["price"], card["note"]) == ("20p", "Unrolled  \u00b7  Rank 3")
+
+
+def test_riven_picture_without_its_words():
+    _drawn, plan, _lines = _picture_parts(2)
+    asked, kept = [], {}
+    whole = cards.picture_sheet(plan, lambda scene, size: asked.append(size), kept)
+    assert (whole.w, whole.h) == plan["size"] and len(asked) == 2 and kept
+    file = whole.bmp()
+    number = lambda at: int.from_bytes(file[at:at + 4], "little")
+    assert file[:2] == b"BM" and number(2) == len(file) == 54 + whole.h * -(-whole.w * 3 // 4) * 4 and (number(18), number(22)) == plan["size"]
+    pixel = lambda x, y: file[54 + (whole.h - 1 - y) * -(-whole.w * 3 // 4) * 4 + x * 3:][:3]
+    assert pixel(0, 0) == bytes((0x1c, 0x15, 0x12))                                 # blue, green, red of the back
+    card, x, y = plan["cards"][1]
+    alone = cards.sheet(card, None, cards.PICTURE_BACK)
+    assert [whole.planes[k][(y + 90) * whole.w + x + 100] for k in range(3)] == [alone.planes[k][90 * alone.w + 100] for k in range(3)]
+    assert cards.picture_sheet(plan, lambda scene, size: None, kept).planes == whole.planes                       # with the kept frames too
 
 
 def test_rivens_as_text():
@@ -3622,7 +3979,7 @@ def test_rivens_as_text():
     assert "1000p" not in core.rivens_as_text(_picture_rivens(), prices=False)
 
 
-def test_powershell_says_what_went_wrong(monkeypatch):
+def test_powershell_says_what_went_wrong(monkeypatch, tmp_path):
     import subprocess
     asked = {}
 
@@ -3631,8 +3988,9 @@ def test_powershell_says_what_went_wrong(monkeypatch):
         return subprocess.CompletedProcess(args, 0, stdout=asked["say"], stderr="")
     monkeypatch.setattr(subprocess, "run", run)
     asked["say"] = "ok\n"
-    core.save_riven_picture([r for r in _picture_rivens() if "pos" in r], "x.png", preview="y.png")
-    assert len(asked["stdin"].splitlines()) == 4 and len(" ".join(asked["args"])) < 32000   # C#, drawing, two files
+    core.save_picture(b"BM", "text", str(tmp_path / "x.png"), str(tmp_path / "y.png"), 770)
+    assert len(asked["stdin"].splitlines()) == 5 and len(" ".join(asked["args"])) < 32000   # C#, words, cards, two files
+    assert not list(tmp_path.iterdir())                                                     # the cards' own file is gone
     asked["say"] = "error: no font\n"
     with pytest.raises(RuntimeError, match="^no font$"):
         core.copy_picture("x.png")
@@ -3680,7 +4038,7 @@ def test_riven_searches_stay_under_ten_a_minute(data_dir, monkeypatch):
         return {"payload": {"auctions": [_auction(9)]}}
     monkeypatch.setattr(core, "get_v1", get_v1)
     rivens = [{"weapon": w} for w in ("Hek", "Lex", "Boar")]
-    core._write_json(core.RIVEN_LOWS_FILE, {"platform": "pc", "weapons": {"Hek": {"low": 3, "offline": False, "ts": 5}}})
+    core._write_json(core.RIVEN_LOWS_FILE, {"platform": "pc", "kind": core.RIVEN_LOWS_KIND, "weapons": {"Hek": {"low": 3, "offline": False, "ts": 5}}})
     with pytest.raises(core.Stopped):
         core.fetch_riven_lows(rivens, "pc", stop=stop, progress=lambda d, t: stop.set() if d == 2 else None)
     assert [w for w, t in asked] == ["lex", "boar"]                       # never checked goes before checked long ago
@@ -3694,8 +4052,8 @@ def test_a_price_that_is_not_meant_is_no_trash_price():
     """d, Dec 23: Torid was "1p trash", so an offer of 200p looked great. Someone had two at 1p, "PMO"; the rest start at 280p."""
     seller = lambda price, who, status="ingame": _auction(price, owner={"status": status, "ingame_name": who})
     reply = lambda *a: {"payload": {"auctions": list(a)}}
-    assert core.riven_low(reply(seller(1, "a"), seller(1, "a"), seller(280, "b"), seller(299, "c"))) == (280, False)
-    assert core.riven_low(reply(*(seller(p, str(p), "offline") for p in (1, 280, 299)))) == (280, True)
+    assert core.riven_asks(reply(seller(1, "a"), seller(1, "a"), seller(280, "b"), seller(299, "c"))) == ([280, 299], False)
+    assert core.riven_asks(reply(*(seller(p, str(p), "offline") for p in (1, 280, 299)))) == ([280, 299], True)
     assert core.riven_real([1, 1, 280, 299]) == [280, 299] and core.riven_real([1, 2, 3, 4, 280, 299]) == [280, 299]
     for fine in [1, 9, 10], [5, 40, 50], [200, 300, 310], [1, 280], [30], []:       # cheap ones, and too few to tell
         assert core.riven_real(fine) == fine
@@ -3708,8 +4066,13 @@ def test_which_riven_buyers_take_any():
         assert not core.riven_any(text, "Torid"), text
 
 
-def _riven_file(day, weapons):
-    return {"format": 1, "day": core._day_name(day), "weapons": weapons}
+def _riven_file(day, weapons, **more):
+    """riven-history.json.gz with one day. weapons: {slug: its asks} or {slug: (asks, offline)}."""
+    import gzip
+    both = lambda v: v if isinstance(v, tuple) else (v, False)
+    return gzip.compress(json.dumps({"format": 2, "day": day, "days": [day], "weeks": [day - 1], "weapons": {
+        s: {"asks": both(v)[0], "offline": int(both(v)[1]), "trash": [core.riven_trash(both(v)[0])], "sold": [None]}
+        for s, v in weapons.items()}, **more}).encode())
 
 
 def test_riven_prices_come_from_the_daily_file(data_dir, monkeypatch):
@@ -3719,11 +4082,11 @@ def test_riven_prices_come_from_the_daily_file(data_dir, monkeypatch):
     monkeypatch.setattr(core, "get", lambda *a: {"data": [
         {"slug": "hek_market", "gameRef": "/Hek", "i18n": {"en": {"name": "Hek"}}}, {"slug": "sobek", "i18n": {"en": {"name": "Sobek"}}}]})
     now = 20000 * core.DAY + 6 * 3600
-    file, got, asked = {"data": _riven_file(19999, {"hek_market": [9, 12], "sobek": [500, 700], "boar": [30, 40, 1]})}, [], []
+    file, got, asked = {"data": _riven_file(19999, {"hek_market": [5, 9, 12], "sobek": [500, 700], "boar": ([30, 40], True)})}, [], []
 
     def http_bytes(url, timeout=30):
         got.append(url)
-        return json.dumps(file["data"]).encode()
+        return file["data"]
 
     def get_v1(path, platform, **k):
         asked.append(path.split("=")[-1])
@@ -3731,7 +4094,7 @@ def test_riven_prices_come_from_the_daily_file(data_dir, monkeypatch):
     monkeypatch.setattr(core, "http_bytes", http_bytes)
     monkeypatch.setattr(core, "get_v1", get_v1)
     core._write_json(core.RIVENS_FILE, {"rivens": [{"weapon": "Sobek", "name": "Sobek Crita-acrican", "price": 500}]})
-    core._write_json(core.RIVEN_LOWS_FILE, {"platform": "pc", "weapons": {
+    core._write_json(core.RIVEN_LOWS_FILE, {"platform": "pc", "kind": core.RIVEN_LOWS_KIND, "weapons": {
         "Boar": {"low": 25, "offline": False, "ts": now - 3600, "asked": True},
         "Hek": {"low": 1, "offline": False, "ts": now - 3600}}})
     mine = [{"weapon": "Hek", "path": "/Hek"}, {"weapon": "Sobek"}, {"weapon": "Boar"}, {"weapon": "Lex"}]
@@ -3744,7 +4107,8 @@ def test_riven_prices_come_from_the_daily_file(data_dir, monkeypatch):
     assert lows["Lex"]["low"] == 3 and asked == ["lex"] and asks == [1]       # not in the file: looked up
     assert core.fetch_riven_lows(mine, "pc", "me", now=now + 60) == 0 and len(got) == 1 and len(asked) == 1
     core.fetch_riven_lows(mine, "pc", "me", now=now + 13 * 3600)
-    assert core.load_riven_lows()["Boar"] == {"low": 30, "offline": True, "ts": 20000 * core.DAY, "day": 19999}
+    assert core.load_riven_lows()["Boar"] == {"low": 30, "cheap": 30, "offline": True, "sold": None, "slug": "boar",
+                                              "ts": 20000 * core.DAY, "day": 19999}
     os.remove(core.RIVEN_LOWS_FILE)
     asked.clear()
     assert core.fetch_riven_lows(mine, "pc", "me", now=now, look=False) == 3 and not asked           # only what the file has
@@ -3753,6 +4117,22 @@ def test_riven_prices_come_from_the_daily_file(data_dir, monkeypatch):
     assert core.load_riven_lows()["Hek"]["low"] == 3
     core.fetch_riven_lows(mine[:1], "pc", "me", now=now + 120)                # pressed Check prices: the lookup stays
     assert core.load_riven_lows()["Hek"]["low"] == 3 and len(asked) == 1
+    core._write_json(core.RIVEN_LOWS_FILE, {"platform": "pc", "weapons": {"Hek": {"low": 1, "ts": now, "day": 19999}}})
+    core.fetch_riven_lows(mine[:1], "pc", "me", now=now + 180)                # from an older version, the cheapest: not kept
+    assert core.load_riven_lows()["Hek"]["low"] == 9
+
+
+def test_riven_past_prices_and_sales(data_dir):
+    import gzip
+    raw = gzip.compress(json.dumps({"format": 2, "day": 20000, "days": [19998, 19999, 20000], "weeks": [19960, 19993, 20000], "weapons": {
+        "hek": {"asks": [9, 12], "trash": [7, None, 9], "sold": [30, 14, None]}, "lex": {"asks": [], "trash": [None] * 3, "sold": [5, None, None]}}}).encode())
+    assert core.riven_history("hek") == {"trash": [], "sold": []}                 # no file yet
+    with open(core.RIVEN_DAY_FILE, "wb") as f:
+        f.write(raw)
+    assert core.riven_history("hek") == {"trash": [(19998, 7), (20000, 9)], "sold": [(19960, 30), (19993, 14)]}
+    day, weapons = core.riven_saved_day()
+    assert core.riven_sold(weapons["hek"], day) == 14 and core.riven_sold(weapons["lex"], day) is None      # too long ago
+    assert core.riven_history("boar") == {"trash": [], "sold": []} and core.riven_sold(None, day) is None
 
 
 def test_riven_file_missing_broken_or_old(data_dir, monkeypatch):
@@ -3768,14 +4148,19 @@ def test_riven_file_missing_broken_or_old(data_dir, monkeypatch):
     monkeypatch.setattr(core, "http_bytes", http_bytes)
     assert core.riven_day("pc", now) == (None, {}) and core.riven_day("pc", now + 60) == (None, {}) and len(got) == 1
     assert core.riven_day("ps4", now + 9999) == (None, {}) and len(got) == 1
-    for n, bad in enumerate(({"format": 2}, _riven_file(1, {"hek": [0, 5]}), _riven_file(1, {"hek": ["9", 5]}), [],
-                             _riven_file(1, {"hek": 9}), {"format": 1, "weapons": {}}, {"format": 1, "day": "x", "weapons": {}})):
+    import gzip
+    pack = lambda data: gzip.compress(json.dumps(data).encode())
+    good = _riven_file(19997, {"hek": [9]})
+    for n, bad in enumerate((pack({"format": 1}), _riven_file(1, {"hek": [0, 5]}), _riven_file(1, {"hek": ["9", 5]}), pack([]), good[:-9],
+                             _riven_file(1, {"hek": [9]}, days=[1, 2]), pack({"format": 2, "day": 1, "days": [1], "weeks": [], "weapons": {"hek": 9}}), pack({"format": 2, "day": "x", "days": [1], "weeks": [], "weapons": {}}),
+                             _riven_file(1, {}, weeks=None))):
         with pytest.raises(ValueError):
-            core.riven_day_check(bad)
-        reply["raw"] = json.dumps(bad).encode()
+            core.riven_file_check(bad)
+        reply["raw"] = bad
         assert core.riven_day("pc", now + (n + 1) * 2000) == (None, {})
-    reply["raw"] = json.dumps(_riven_file(19997, {"hek": [9, None]})).encode()     # the job was late: good enough
-    assert core.riven_day("pc", now + 20000) == (19997, {"hek": (9, None, False)})
+    reply["raw"] = good                                                            # the job was late: good enough
+    hek = {"hek": {"asks": [9], "offline": False, "trash": [(19997, 9)], "sold": []}}
+    assert core.riven_day("pc", now + 20000) == (19997, hek)
     n = len(got)
     core.riven_day("pc", now + 20060)
     assert len(got) == n                                                          # asked for a newer one every half hour
@@ -3859,76 +4244,6 @@ def test_the_job_makes_the_riven_file(data_dir, monkeypatch, tmp_path):
     with pytest.raises(SystemExit):                                             # cut off: the old ones stay
         tool.main(path, old, dt.date(2026, 12, 24))
     assert open(path, "rb").read() == before and old_day() == "2026-12-22"
-
-
-def _sales_file(day, weapons, stats=("Crit Damage", "Multishot", "Fire Rate", "Zoom", "Viral"), fmt=2):
-    return gzip.compress(json.dumps({"format": fmt, "day": day, "stats": stats, "weapons": weapons}).encode())
-
-
-@pytest.mark.parametrize("raw", [b"", b"no", gzip.compress(b"{"), gzip.compress(b"[]"), _sales_file(0, {}), _sales_file(5, {}, None),
-                                 _sales_file(5, {"hek": [[5, 9, 0, "acritak"]]}, fmt=1), _sales_file(5, {"hek": [[5, 0, 0, [0], []]]}),
-                                 _sales_file(5, {"hek": [[5, 9, 0, [0]]]}), _sales_file(5, {"hek": [[5, 9, 0, [0], None]]}),
-                                 _sales_file(5, {"hek": [[5, 9, 0, [5], []]]}), _sales_file(5, {"hek": None})])
-def test_broken_riven_sales_files_are_refused(raw):
-    with pytest.raises(ValueError):
-        core.riven_sales_check(raw)
-
-
-def test_what_counts_as_a_likely_riven_sale():
-    import datetime as dt
-    tool = _load_tool("riven_sales")
-    at = lambda hours: dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc) + dt.timedelta(hours=hours)
-    gone, seen, rolls = [], [], {}
-    stats = ["Crit Damage", "Reload Speed"], ["Zoom"]
-
-    def listing(i, riven, owner, listed, left, reason="verified", price=30, rolls_=0, known=True):
-        seen.append({"auction_id": i, "riven_id": riven, "owner_name": owner, "re_rolls": rolls_,
-                     "created": at(listed), "scraped_at": at(left - 1)})
-        gone.append({"auction_id": i, "riven_id": riven, "weapon_slug": "hek", "reason": reason, "last_price": price,
-                     "direct_sell": True, "owner_name": owner, "detected_at": at(left)})
-        if known:
-            rolls[i] = stats
-    listing("sold", "r1", "a", 1, 10, rolls_=3)
-    listing("out of sight", "r2", "b", 1, 10, reason="expired")
-    listing("joke", "r3", "c", 1, 10, price=1)
-    listing("odd stats", "r5", "g", 1, 10, known=False)
-    listing("moved", "r4", "d", 1, 10)
-    listing("moved again", "r4", "d", 11, 30, price=25)                     # the same riven later: only this one counts
-    listing("resold", "r1", "e", 12, 40, price=90)                          # someone else has it now: both count
-    for n in range(4):
-        listing(f"clear{n}", f"c{n}", "f", 1, 10 + n)                       # four at once: taken down
-    got = tool.likely(gone, seen, rolls)
-    day = tool.number(dt.date(2026, 12, 1))
-    assert got == {day: {"hek": [[day, 30, 3, *stats]]}, day + 1: {"hek": [[day + 1, 90, 0, *stats], [day + 1, 25, 0, *stats]]}}
-
-
-def test_a_likely_sale_cant_cost_more_than_the_dearest_real_one(monkeypatch):
-    import datetime as dt
-    tool = _load_tool("riven_sales")
-    monday = tool.number(dt.date(2026, 12, 7))
-    weeks = {monday: {("ack_and_brunt", True): 500, ("ack_and_brunt", False): 40}, monday + 7: {("ack_and_brunt", True): 900}}
-    ok = lambda day, plat, rolls: tool.possible("ack_and_brunt", [day, plat, rolls, [], []], weeks)
-    assert ok(monday - 1, 500, 2) and not ok(monday - 1, 501, 2) and not ok(monday - 7, 41, 0)
-    assert ok(monday, 900, 1) and not ok(monday, 30, 0)                      # that week nobody bought an unrolled one
-    assert ok(monday + 9, 900, 1) and not ok(monday + 9, 901, 1)             # that week's file isn't out: any week's
-    assert tool.possible("x", [monday, 9999, 1, [], []], {})
-    # the file: the days as they come, packed as the app reads them
-    monkeypatch.setattr(tool, "LEAST", 1)
-    raw = tool.pack({monday: {"ack_and_brunt": [[monday, 800, 3, ["Crit Damage", "Range"], ["Zoom"]], [monday, 950, 3, ["Range", "Heat"], []]]}}, monday, weeks)
-    assert core.riven_sales_check(raw) == (monday, {"ack_and_brunt": [(monday, 800, 3, ("Crit Damage", "Range"), ("Zoom",))]})
-
-
-def test_broken_riven_history_files_are_refused():
-    pack = lambda data: gzip.compress(json.dumps(data).encode())
-    good = {"format": 2, "day": 2, "days": [1, 2], "weeks": [1], "weapons": {"hek": {"asks": [9], "trash": [None, 9], "sold": [7]}}}
-    assert core.riven_file_check(pack(good)) == (2, {"hek": {"asks": [9], "offline": False, "trash": [(2, 9)], "sold": [(1, 7)]}})
-    for bad in ({"format": 1}, {"day": "x"}, {"days": None}, {"weapons": {"hek": 9}}, {"weapons": {"hek": {"asks": [9], "trash": [9], "sold": [7]}}},
-                {"weapons": {"hek": {"asks": [0], "trash": [9, 9], "sold": [7]}}}):
-        with pytest.raises(ValueError):
-            core.riven_file_check(pack({**good, **bad}))
-    with pytest.raises(ValueError):
-        core.riven_file_check(b"no")
-    assert core.riven_trash([9, 12, 14, 90]) == 12 and core.riven_trash([9, 12]) == 9 and core.riven_trash([]) is None
 
 
 # ---------- prices from relics.run's file of the day ----------
@@ -4058,7 +4373,12 @@ def test_everyone_can_get_the_packed_file(data_dir, monkeypatch, tmp_path):
     assert core.daily_statistics(items, "pc") == {} and len(asked) == 5          # broken: one by one
     monkeypatch.setattr(core, "_daily_failed", {"ts": 0.0})
     got["file"] = packed
-    assert core.daily_statistics(items, "pc") == want and len(asked) == 5        # the same as from relics.run
+    got_now = core.daily_statistics(items, "pc")
+    assert {r.pop("file_day") for r in got_now.values()} == {19999} and {r.pop("file_day") for r in want.values()} == {None}
+    assert got_now == want and len(asked) == 5                                   # the same as from relics.run
+    assert core.daily_newest("pc") == 19999 and core.daily_newest("ps4") is None
+    entry = {"ts_steady": NOW, "steady": 5, "file_day": 19998}
+    assert not core.steady_fresh(entry, NOW) and core.steady_fresh({**entry, "file_day": 19999}, NOW)   # (checked today, from the day before's)
     for late, left in (1, 0), (2, 0), (3, 3):                                    # the job didn't run: a few days that's
         monkeypatch.setattr(core.time, "time", lambda: NOW + late * core.DAY)    # good enough, then one by one
         assert core.live_checks(items, "pc") == left and len(asked) == 5         # the app never asks relics.run
@@ -4491,3 +4811,1902 @@ def test_short_relic_messages():
     found = [r for m in msgs for era, ns in re.findall(r"(Lith|Neo|Axi) (\S+)", m) for r in (f"{era} {n}" for n in ns.split(","))]
     assert sorted(found) == sorted(n[1:-len(" Relic]")] for n in many)     # nothing lost, nothing twice
     assert set(re.findall(r"[A-E]\d", msgs[0])) >= {"A1", "E2"}            # the first ones of the list go first
+
+
+# ---------- the sheet of good rolls (made-up rows, not the real sheet's) ----------
+def roll_sheet_text(rows, least=0):
+    """A sheet in the public one's shape: the abbreviations on top, then a row per kind of roll."""
+    out = [["ABBREVIATIONS", "", "", "", "", "", "By Someone", "", "", "", ""], ["Multishot", "MS"] + [""] * 9,
+           ["Name", "Positives (P)", "", "", "", "", "Negatives", "", "NOTES", "", ""]]
+    out += [[w, *pos, *[""] * (5 - len(pos)), neg, "", note, "", ""] for w, pos, neg, note in rows]
+    out += [[f"[Filler {n}]", "MS", "CD", "DMG", "", "", "Z", "", "", "", ""] for n in range(least)]
+    text = io.StringIO()
+    csv.writer(text, quoting=csv.QUOTE_ALL).writerows(out)
+    return text.getvalue()
+
+
+ROLL_ROWS = [("[Sobek]", ["MS", "CD > FR", "NONE / DMG > TOX"], "Z > REC / AMMO(inc)", "first note"),
+             ("", [], "", "goes on"), ("", ["TOX", "DMG", "MS*"], "", "* second"),
+             ("[Hek]", ["AS", "RNG", "CD > ELEC(infl)"], "FIN / EFF", ""),
+             ("[Vinquibus] (Rifle)", ["MS", "CD", "CC"], "Z", ""), ("[Vinquibus] (Melee)", ["CC", "CD", "DMG"], "EFF", ""),
+             ("[Latron]", ["MS / CD / CC / DMG"], "Z", "any three"), ("[Penta]", ["ANY", "NONE", "MC"], "ANY", "")]
+
+
+def roll_sheet():
+    return {"weapons": core.parse_riven_sheet(roll_sheet_text(ROLL_ROWS, core.RIVEN_SHEET_LEAST))}
+
+
+def second_sheet_tabs(least=200):
+    """The second sheet's tabs by name, in its shape: a cell with every roll, "or" between them."""
+    head = ["WEAPON", "POSITIVE STATS:", "", "", "NEGATIVE STATS:", "", "Notes:"]
+    rows = {"INFO": [["good rolls", ""], ["put together by: Someone Else", ""]],
+            "primary": [head, ["sobek", "CD/MS/DMG/ CORRO/WeakDMG or TOX DTC/DTG/DTO", "", "", "ZOOM/REC", "", "(NOTE: two\nlines)"],
+                        ["vinquibus", "CC CD DMG", "", "", "ZOOM", "", ""], ["", "NOTE: something else", "", "", "", "", ""]]
+            + [[f"filler {n}", "CD MS", "", "", "ZOOM", "", ""] for n in range(least)],
+            "melee": [head, ["vinquibus", "CC/CD/IC", "", "", "EFF / SLIDE", "", ""], ["odd", "NEWSTAT", "", "", "", "", ""]]}
+    out = {}
+    for tab in ("INFO", *core.RIVEN_SHEET2_TABS):
+        text = io.StringIO()
+        csv.writer(text, quoting=csv.QUOTE_ALL).writerows(rows.get(tab, [head]))
+        out[tab] = text.getvalue()
+    return out
+
+
+def sheets_on_google(tabs, first=None):
+    """http_bytes for both sheets."""
+    return lambda url, **k: (tabs[url.rpartition("=")[2]] if url.startswith(core.RIVEN_SHEET2_URL)
+                             else first or roll_sheet_text(ROLL_ROWS, 200)).encode()
+
+
+def test_the_second_riven_sheet_is_kept_beside_the_first(monkeypatch, tmp_path):
+    # d, Dec 24: "Show both" (the ratings stay on the first)
+    monkeypatch.setattr(core, "RIVEN_SHEET_FILE", str(tmp_path / "sheet.json"))
+    rate = lambda: core.riven_rating({"weapon": "Sobek", "type": "Shotgun", "pos": [{"stat": "Toxin"}, {"stat": "Corpus"}],
+                                      "neg": [{"stat": "Zoom"}]}, core.riven_rolls())["rank"]
+    monkeypatch.setattr(core, "http_bytes", sheets_on_google({}))                            # (no second one: the first still comes)
+    core.update_riven_sheet()
+    before = rate()
+    assert core.second_rolls("Sobek", core.load_riven_sheet()) == []
+    monkeypatch.setattr(core, "http_bytes", sheets_on_google(second_sheet_tabs()))
+    assert core.update_riven_sheet() == 206
+    sheet = core.load_riven_sheet()
+    assert sheet["second"]["by"] == "Someone Else" and sheet["second"]["ts"] == sheet["ts"] and rate() == before
+    names = lambda roll: [[s for s, _extra in slot[0]] for slot in roll["pos"]]
+    pool, toxin = core.second_rolls("Kuva Sobek", sheet)
+    assert names(pool) == [["Crit Damage", "Multishot", "Damage"], ["Corrosive", "Weak Point Damage"]] and pool["two"] is None
+    assert names(toxin) == [["Toxin"], ["Corpus", "Grineer", "Orokin"]] and toxin["two"] == 1
+    assert not pool["neg"] and [s for s, _extra in toxin["neg"][0]] == ["Zoom", "Recoil"]        # once, under the last one
+    melee, = core.second_rolls("Vinquibus (Melee)", sheet)
+    assert melee["any"] and [s for s, _extra in melee["neg"][0]] == ["Heavy Attack Efficiency", "Slide Crit Chance"]
+    assert names(core.second_rolls("Vinquibus", sheet)[0]) == [["Crit Chance"], ["Crit Damage"], ["Damage"]]
+    assert core.second_rolls("Torid", sheet) == [] == core.second_rolls("Sobek", {"second": {"weapons": {"sobek": 5}}})
+    # the second one changed, or lost most of itself: what was saved of it stays
+    for tabs in (second_sheet_tabs(5), {**second_sheet_tabs(), "melee": "<html>"}):
+        monkeypatch.setattr(core, "http_bytes", sheets_on_google(tabs))
+        core.update_riven_sheet()
+        assert core.load_riven_sheet()["second"] == sheet["second"] and core.load_riven_sheet()["ts"] >= sheet["ts"]
+
+
+def test_riven_sheet_is_read():
+    w = roll_sheet()["weapons"]
+    assert [r["neg"] for r in w["Sobek"]] == ["Z > REC / AMMO(inc)"] * 2              # empty: like the row above
+    assert w["Sobek"][0]["note"] == "first note goes on" and w["Sobek"][1]["note"] == "* second"
+    assert "Vinquibus" in w and "Vinquibus (Melee)" in w
+    assert core.sheet_cell("CD > ELEC(infl) / EFF", melee=True) == [
+        [("Crit Damage", "")], [("Electricity", "infl"), ("Heavy Attack Efficiency", "")]]
+    assert core.sheet_cell("EFF") == [[("Ammo Efficiency", "")]]
+
+
+@pytest.mark.parametrize("text", [
+    "<!DOCTYPE html><html>sign in</html>", roll_sheet_text(ROLL_ROWS),                       # no table; far too few weapons
+    roll_sheet_text(ROLL_ROWS, 200).replace("Positives (P)", "Stats"),
+    roll_sheet_text(ROLL_ROWS + [("[X]", ["NEWSTAT"], "", "")] * 200, 200)])                # abbreviations nobody knows
+def test_riven_sheet_that_changed_is_refused(text, monkeypatch, tmp_path):
+    monkeypatch.setattr(core, "RIVEN_SHEET_FILE", str(tmp_path / "sheet.json"))
+    core._write_json(core.RIVEN_SHEET_FILE, {"ts": 1, "weapons": {"Sobek": []}})
+    monkeypatch.setattr(core, "http_bytes", lambda url, **k: text.encode())
+    with pytest.raises(ValueError):
+        core.update_riven_sheet()
+    assert core.load_riven_sheet()["ts"] == 1                                                # the saved one stays
+
+
+def test_riven_sheet_one_odd_row_is_left_out(monkeypatch, tmp_path):
+    monkeypatch.setattr(core, "RIVEN_SHEET_FILE", str(tmp_path / "sheet.json"))
+    text = roll_sheet_text(ROLL_ROWS + [("[Odd]", ["NEWSTAT"], "", "")], 200)
+    monkeypatch.setattr(core, "http_bytes", lambda url, **k: text.encode())
+    assert core.update_riven_sheet() == 200 + 6
+    saved = core.load_riven_sheet()
+    assert "Odd" not in saved["weapons"] and saved["by"] == "By Someone"
+
+
+@pytest.mark.parametrize("weapon, kind, pos, neg, rank", [
+    ("Sobek", "Shotgun", "Multishot, Crit Damage, Damage", "Zoom", "God"),
+    ("Sobek", "Shotgun", "Crit Damage, Multishot", "", "Top"),                               # the third may stay empty
+    ("Sobek", "Shotgun", "Multishot, Toxin, Damage", "", "Top"),                             # the other row
+    ("Kuva Sobek", "Shotgun", "Multishot, Crit Damage", "Zoom", "Top"),                      # a variant
+    ("Sobek", "Shotgun", "Multishot, Crit Damage, Cold", "Zoom", "Good"),
+    ("Sobek", "Shotgun", "Multishot, Crit Damage", "Corpus", "Good"),                        # not on the harmless list
+    ("Hek", "Melee", "Attack Speed, Crit Damage", "Heavy Attack Efficiency", "Decent"),
+    ("Hek", "Melee", "Attack Speed, Range", "", "Good"),
+    ("Sobek", "Shotgun", "Cold, Heat, Punch Through", "Corpus", "Unclear"),                  # not on the sheet isn't bad
+    ("Sobek", "Shotgun", "Multishot, Punch Through", "", "Unclear"),
+    ("Sobek", "Shotgun", "Multishot, Zoom", "", "Trash?"),
+    ("Sobek", "Shotgun", "Zoom, Status Duration, Cold", "", "Trash?"),
+    ("Hek", "Melee", "Crit Chance, Cold", "Attack Speed", "Trash?"),                         # cuts what it's about
+    ("Sobek", "Shotgun", "Toxin, Cold", "Multishot", "Unclear"),                             # ...but not in every roll
+    ("Latron", "Rifle", "Crit Chance, Damage, Multishot", "Zoom", "Top"),
+    ("Latron", "Rifle", "Crit Chance, Damage, Cold", "Zoom", "Good"),
+    ("Penta", "Rifle", "Magazine, Cold", "", "Unclear"),                                     # 'anything' says nothing
+    ("Vinquibus (Melee)", "Melee", "Crit Chance, Crit Damage, Damage", "", "Top"),
+    ("Nobody's Gun", "Rifle", "Multishot, Crit Damage", "", "")])
+def test_rate_riven(weapon, kind, pos, neg, rank):
+    got = core.rate_riven(weapon, kind, pos.split(", "), neg.split(", ") if neg else [], roll_sheet())
+    assert (got["rank"], bool(got["why"])) == (rank, True)
+
+
+# ---------------------------------------------------------------- likely sales of single rivens
+
+def _sales_file(day, weapons, stats=("Crit Damage", "Multishot", "Fire Rate", "Zoom", "Viral"), fmt=2):
+    return gzip.compress(json.dumps({"format": fmt, "day": day, "stats": stats, "weapons": weapons}).encode())
+
+
+@pytest.mark.parametrize("raw", [b"", b"no", gzip.compress(b"{"), gzip.compress(b"[]"), _sales_file(0, {}), _sales_file(5, {}, None),
+                                 _sales_file(5, {"hek": [[5, 9, 0, "acritak"]]}, fmt=1), _sales_file(5, {"hek": [[5, 0, 0, [0], []]]}),
+                                 _sales_file(5, {"hek": [[5, 9, 0, [0]]]}), _sales_file(5, {"hek": [[5, 9, 0, [0], None]]}),
+                                 _sales_file(5, {"hek": [[5, 9, 0, [5], []]]}), _sales_file(5, {"hek": None})])
+def test_broken_riven_sales_files_are_refused(raw):
+    with pytest.raises(ValueError):
+        core.riven_sales_check(raw)
+
+
+def test_what_buyers_pay_for(data_dir):
+    # d, Dec 24: "I also definitely want to use the most expensive riven sales ... its immensely helpful to know what sells"
+    assert core.riven_paid("Hek", "Shotgun") is None                                              # no file yet
+    dear = [[20800 + n, 300 + n, 9, [0, 1, 4 if n < 3 else 2], [3]] for n in range(6)]
+    plain = [[20790, 20, 0, [2, 3], []]] * 9
+    with open(core.RIVEN_SALES_FILE, "wb") as f:
+        f.write(_sales_file(20809, {"hek": dear + plain, "dark_split_sword_(dual_swords)": plain[:3]}))
+    got = core.riven_paid("Hek", "Shotgun")
+    assert (got["usual"], got["of"], got["since"]) == (20, 6, 20790)
+    assert got["stats"] == [("Crit Damage", 6), ("Multishot", 6), ("Fire Rate", 3), ("Viral", 3)]
+    assert [x["price"] for x in got["tops"]] == [305, 304, 303, 302, 301, 300]
+    assert got["tops"][0] == {"price": 305, "pos": ("Crit Damage", "Multishot", "Fire Rate"), "neg": ("Zoom",), "rerolls": 9, "day": 20805}
+    # nobody pays more than usual: no stats to name. A melee's fire rate is its attack speed
+    got = core.riven_paid("Dark Split-Sword (Dual Swords)", "Melee")
+    assert got["of"] == 0 and got["stats"] == [] and got["tops"][0]["pos"] == ("Attack Speed", "Zoom")
+    assert core.riven_paid("Torid", "Rifle") is None
+
+
+def test_the_riven_sales_file_is_only_fetched_when_there_can_be_a_newer_one(data_dir, monkeypatch):
+    got, now = [], 20810 * core.DAY + 9 * 3600
+    monkeypatch.setattr(core, "RIVEN_SALES_URL", "https://example.test/riven-sales.json.gz")
+    files = [_sales_file(20808, {"hek": [[20808, 9, 0, [0, 1], []]]}), b"broken", _sales_file(20809, {})]
+    monkeypatch.setattr(core, "http_bytes", lambda url, timeout=30: got.append(url) or files[len(got) - 1])
+    core.fetch_riven_sales("ps4", now)
+    assert not got
+    core.fetch_riven_sales("pc", now)
+    core.fetch_riven_sales("pc", now + 60)                                                       # yesterday isn't in it yet: later
+    assert len(got) == 1 and core.riven_sales_saved()[0] == 20808
+    core.fetch_riven_sales("pc", now + core.DAILY_RETRY + 1)                                     # a broken one: the old one stays
+    assert len(got) == 2 and core.riven_sales_saved()[0] == 20808
+    core.fetch_riven_sales("pc", now + 2 * core.DAILY_RETRY + 2)
+    core.fetch_riven_sales("pc", now + 4 * core.DAILY_RETRY)
+    assert len(got) == 3 and core.riven_sales_saved()[0] == 20809
+
+
+def test_what_counts_as_a_likely_riven_sale():
+    import datetime as dt
+    tool = _load_tool("riven_sales")
+    at = lambda hours: dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc) + dt.timedelta(hours=hours)
+    gone, seen, rolls = [], [], {}
+    stats = ["Crit Damage", "Reload Speed"], ["Zoom"]
+
+    def listing(i, riven, owner, listed, left, reason="verified", price=30, rolls_=0, known=True):
+        seen.append({"auction_id": i, "riven_id": riven, "owner_name": owner, "re_rolls": rolls_,
+                     "created": at(listed), "scraped_at": at(left - 1)})
+        gone.append({"auction_id": i, "riven_id": riven, "weapon_slug": "hek", "reason": reason, "last_price": price,
+                     "direct_sell": True, "owner_name": owner, "detected_at": at(left)})
+        if known:
+            rolls[i] = stats
+    listing("sold", "r1", "a", 1, 10, rolls_=3)
+    listing("out of sight", "r2", "b", 1, 10, reason="expired")
+    listing("joke", "r3", "c", 1, 10, price=1)
+    listing("odd stats", "r5", "g", 1, 10, known=False)
+    listing("moved", "r4", "d", 1, 10)
+    listing("moved again", "r4", "d", 11, 30, price=25)                     # the same riven later: only this one counts
+    listing("resold", "r1", "e", 12, 40, price=90)                          # someone else has it now: both count
+    for n in range(4):
+        listing(f"clear{n}", f"c{n}", "f", 1, 10 + n)                       # four at once: taken down
+    got = tool.likely(gone, seen, rolls)
+    day = tool.number(dt.date(2026, 12, 1))
+    assert got == {day: {"hek": [[day, 30, 3, *stats]]}, day + 1: {"hek": [[day + 1, 90, 0, *stats], [day + 1, 25, 0, *stats]]}}
+
+
+def test_a_likely_sale_cant_cost_more_than_the_dearest_real_one(monkeypatch):
+    import datetime as dt
+    tool = _load_tool("riven_sales")
+    monday = tool.number(dt.date(2026, 12, 7))
+    weeks = {monday: {("ack_and_brunt", True): 500, ("ack_and_brunt", False): 40}, monday + 7: {("ack_and_brunt", True): 900}}
+    ok = lambda day, plat, rolls: tool.possible("ack_and_brunt", [day, plat, rolls, [], []], weeks)
+    assert ok(monday - 1, 500, 2) and not ok(monday - 1, 501, 2) and not ok(monday - 7, 41, 0)
+    assert ok(monday, 900, 1) and not ok(monday, 30, 0)                      # that week nobody bought an unrolled one
+    assert ok(monday + 9, 900, 1) and not ok(monday + 9, 901, 1)             # that week's file isn't out: any week's
+    assert tool.possible("x", [monday, 9999, 1, [], []], {})
+    # the file: the days as they come, packed as the app reads them
+    monkeypatch.setattr(tool, "LEAST", 1)
+    raw = tool.pack({monday: {"ack_and_brunt": [[monday, 800, 3, ["Crit Damage", "Range"], ["Zoom"]], [monday, 950, 3, ["Range", "Heat"], []]]}}, monday, weeks)
+    assert core.riven_sales_check(raw) == (monday, {"ack_and_brunt": [(monday, 800, 3, ("Crit Damage", "Range"), ("Zoom",))]})
+
+
+def test_item_history_puts_the_saved_and_the_daily_days_together(data_dir):
+    mod = {**_cat("serration", "Serration", "/Mods/Serration", ["mod"], maxRank=10), "id": "id-serr"}
+    core.record_price_history("pc", {"serration#0": {19000: (3.0, 3, 5, 1, 9), 20000: (9.0, 9, 1, 9, 9)}, "serration": {19001: (99, 99, 9, 9, 9)}})
+    db = core._daily_db()
+    with db:
+        for day, rank, avg, sold in ((20000, 0, 2.5, 7), (20001, 0, 2.6, 8), (20001, 10, 46, 2), (20001, 5, 20, 90)):
+            db.execute("INSERT INTO sales (item, day, n, mod_rank, moving_avg, median, volume) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       ("id-serr", day, rank, rank, avg, avg, sold))
+    db.close()
+    d = core.DAY
+    assert core.item_history("pc", mod) == [(19000 * d, 3.0, 3, 5), (20000 * d, 2.5, 2.5, 7), (20001 * d, 2.6, 2.6, 8)]
+    assert core.item_history("pc", mod, 10) == [(20001 * d, 46, 46, 2)]
+    assert core.item_history("ps4", mod) == []                                      # the daily file is PC only
+
+
+def test_parts_history_adds_a_sets_parts_up(data_dir):
+    a, b = (_cat(s, s, "/" + s, ["prime", "component"]) for s in ("x_prime_blade", "x_prime_handle"))
+    core.record_price_history("pc", {"x_prime_blade": {100: (10, 10, 1, 1, 1), 102: (12, 12, 1, 1, 1), 140: (20, 20, 1, 1, 1)},
+                                     "x_prime_handle": {101: (5, 5, 1, 1, 1)}})
+    d = core.DAY                                                                    # day 140: the handle's price is too old by then
+    assert core.parts_history("pc", [(a, 1), (b, 2)]) == [(101 * d, 20), (102 * d, 22)]
+    assert core.parts_history("pc", [(a, 1), (_cat("y", "Y", "/y", ["prime", "component"]), 1)]) == [] == core.parts_history("pc", [])
+
+
+def test_checking_sets_keeps_their_days(data_dir, web, monkeypatch):
+    kept = {}
+    monkeypatch.setattr(core, "record_price_history", lambda platform, days: kept.update(days))
+    reply = {"payload": {"statistics_closed": {"90days": [_day(1, 50, 3, 3.0)]}}}
+    monkeypatch.setattr(core, "_fetch_statistics", lambda items, platform, handle, save, *a: [handle(i, reply) for i in items])
+    core.fetch_prices([_cat("ash_prime_set", "Ash Prime Set", "/P/AshPrime", ["set", "prime"]),
+                       _cat("serration", "Serration", "/Mods/Serration", ["mod"], maxRank=10)], "pc", {}, by="steady", split=True)
+    assert list(kept) == ["ash_prime_set"]                                          # (a mod's are saved per rank, not here)
+
+
+def test_webp_pictures_are_saved_as_png(data_dir, monkeypatch):
+    # many mods only have a WebP picture, which Tk can't show: their cards said "Mod" instead
+    got = []
+    monkeypatch.setattr(core, "http_bytes", lambda url, timeout=30: got.append(url) or b"RIFF1234WEBPVP8 ")
+    monkeypatch.setattr(core, "webp_to_png", lambda path: core.png(1, 1, bytes(4)))
+    monkeypatch.setitem(core._art, "no_webp", False)
+    path = core.fetch_image("items/mod.webp")
+    assert path == core.image_file("items/mod.webp") and path.endswith(".webp.png") and open(path, "rb").read()[:4] == b"\x89PNG"
+    assert core.fetch_image("items/mod.webp") == path and len(got) == 1
+
+    def broken(path):
+        raise OSError("bad picture")
+    monkeypatch.setattr(core, "webp_to_png", broken)
+    assert core.fetch_image("items/bad.webp") is None and not core._art["no_webp"]
+    assert not [f for f in os.listdir(core.IMAGE_DIR) if f.endswith(".tmp")]
+
+    def bug(path):                                                                   # (d's PC: a missing import, found before d ran it)
+        raise NameError("ctypes")
+    monkeypatch.setattr(core, "webp_to_png", bug)
+    assert core.fetch_image("items/bad.webp") is None and not core._art["no_webp"]
+    assert bytes(core._guid("cacaf262-9370-4615-a13b-9f5539da4c0a"))[:4] == bytes.fromhex("62f2caca")
+
+    def cannot(path):
+        raise core.NoWebP("no codec")
+    monkeypatch.setattr(core, "webp_to_png", cannot)
+    assert core.fetch_image("items/a.webp") is None and len(got) == 4
+    assert core.fetch_image("items/b.webp") is None and len(got) == 4                # not one download more
+
+
+def test_a_joke_sale_doesnt_make_the_price_or_the_trend():
+    # Ammo Drum R5 showed -99% (one at 99,999p two weeks before), Pressure Point 124p (its median is 2p)
+    rows = [_day(20, 3, 2, 2.0), _day(12, 2, 2, 2.0), _day(9, 1, 3, 2.1), _day(2, 1, 500, 124.6)]
+    s = core.summarize_stats({"statistics_closed": {"90days": rows}})
+    assert s["steady"] < 10 and s["n_steady"] == 1 and core.price_trend(s) is None
+    busy = [_day(d, 9, 60, 60.0) for d in range(20, 0, -1)]
+    assert core.summarize_stats({"statistics_closed": {"90days": busy}})["steady"] == 60
+    assert core.price_trend({"trend": -99, "n_steady": 50}) is None and core.price_trend({"trend": 12, "n_steady": 5}) == 12
+    assert core.price_trend(None) is None
+
+
+def test_rolls_of_your_own(monkeypatch, tmp_path):
+    # d, Dec 23: "Could you add a way to add specific riven rolls to the rating"
+    monkeypatch.setattr(core, "RIVEN_SHEET_FILE", str(tmp_path / "sheet.json"))
+    monkeypatch.setattr(core, "RIVEN_MY_ROLLS_FILE", str(tmp_path / "mine.json"))
+    assert core.riven_rolls() == {} and core.load_my_rolls() == {}
+    rate = lambda weapon, pos, neg="": core.rate_riven(weapon, "Shotgun", pos.split(", "), neg.split(", ") if neg else [], core.riven_rolls())
+    slot = {"pos": ["Heat", "Cold", "Zoom"], "neg": ["Recoil"], "rank": "God", "note": "odd but fun"}
+    core.save_my_rolls("Boar", [slot])
+    # without the sheet: only your roll says something
+    assert rate("Boar", "Cold, Zoom, Heat", "Recoil")["rank"] == "God" and rate("Boar", "Cold, Zoom, Heat")["rank"] == "God"
+    assert rate("Boar", "Cold, Zoom, Heat", "Impact")["rank"] == "Top"                       # a negative you didn't call harmless
+    assert rate("Boar", "Heat, Cold, Damage")["rank"] == "Decent" and rate("Boar", "Damage, Slash")["rank"] == ""
+    assert rate("Hek", "Heat, Cold, Zoom")["rank"] == ""
+    # with it: yours comes first in the list and decides, also when it's lower; an update leaves it alone
+    monkeypatch.setattr(core, "http_bytes", lambda url, **k: roll_sheet_text(ROLL_ROWS, 200).encode())
+    core.save_my_rolls("Sobek", [{"pos": ["Multishot", "Crit Damage", "Damage"], "neg": ["Anything"], "rank": "Good", "note": ""},
+                                 {"pos": ["Recoil", "Zoom"], "neg": [], "rank": "Top", "note": ""},
+                                 {"pos": ["Slash", "Impact", "Anything"], "neg": [], "rank": "Top", "note": ""}])
+    core.update_riven_sheet()
+    assert core.load_my_rolls()["Boar"] == [slot] and len(core.load_my_rolls()["Sobek"]) == 3
+    got = rate("Sobek", "Multishot, Crit Damage, Damage", "Zoom")
+    assert got["rank"] == "Good" and got["roll"] == 0 and [r.get("mine") for r in got["rolls"]] == ["Good", "Top", "Top", None, None]
+    assert rate("Sobek", "Zoom, Recoil")["rank"] == "Top" and rate("Sobek", "Slash, Impact, Heat")["roll"] == 2
+    assert rate("Sobek", "Toxin, Damage, Multishot", "Zoom")["roll"] == 4                    # the sheet's second
+    core.save_my_rolls("Sobek", [])
+    assert "Sobek" not in core.load_my_rolls() and rate("Sobek", "Multishot, Crit Damage, Damage", "Zoom")["rank"] == "God"
+    # a file that can't be read is never written over
+    (tmp_path / "mine.json").write_text("{half")
+    with pytest.raises(OSError):
+        core.save_my_rolls("Boar", [])
+    assert (tmp_path / "mine.json").read_text() == "{half" and core.load_my_rolls() == {}
+
+
+def test_god_is_rare_and_needs_a_negative():
+    rate = lambda *a: core.rate_riven(*a, roll_sheet())["rank"]
+    assert rate("Sobek", "Shotgun", ["Multishot", "Crit Damage", "Damage"], []) == "Top"
+    assert rate("Sobek", "Shotgun", ["Multishot", "Fire Rate", "Damage"], ["Zoom"]) == "Top"          # Crit Damage is better there
+    assert rate("Latron", "Rifle", ["Multishot", "Crit Damage", "Damage"], ["Zoom"]) == "Top"         # any three of a list
+
+
+def test_stats_a_riven_can_have():
+    gun, melee = core.riven_stat_names("Rifle"), core.riven_stat_names("Melee")
+    assert "Multishot" in gun and "Range" not in gun and "Corpus" in gun and "Damage" in gun
+    assert "Range" in melee and "Multishot" not in melee and "Corpus" in melee and "Damage" in melee and "Fire Rate" not in melee
+
+
+def test_harmless_negatives_when_the_sheet_has_none():
+    slots = [[[(s, "")]] for s in ("Heat", "Cold", "Gas")]
+    roll = {"pos": slots, "neg": [], "note": "", "any": False}
+    rank = lambda rolls, neg: core._rate_by_sheet(rolls, ["Heat", "Cold", "Gas"], [neg])["rank"]
+    assert rank([roll], "Puncture") == rank([roll], "Zoom") == "God" and rank([roll], "Recoil") == "Good"
+    assert rank([roll, {**roll, "pos": [*slots[:2], [[("Puncture", "")]]]}], "Puncture") == "Good"          # a roll here wants it
+    assert rank([{**roll, "neg": [[("Recoil", "")]]}], "Puncture") == "Good"                                # the sheet's list goes first
+
+
+def test_rated_by_the_build_it_fits_best(monkeypatch, tmp_path):
+    for const in ("RIVEN_SHEET_FILE", "RIVEN_MY_ROLLS_FILE", "RIVEN_BUILDS_FILE"):
+        monkeypatch.setattr(core, const, str(tmp_path / const))
+    roll = lambda pos, gain: {"pos": pos.split(", "), "gain": gain}                          # (made up)
+    core._write_json(core.RIVEN_BUILDS_FILE, {"weapons": {"Sobek": [
+        {"name": "one", "rolls": [roll("Heat, Cold, Slash", 100), roll("Heat, Cold, Gas", 84), roll("Heat, Cold, Blast", 65), roll("Heat, Cold", 20)]},
+        {"name": "two", "rolls": [roll("Heat, Gas, Cold", 298), roll("Heat, Gas, Range", 300)]}]}})
+    rate = lambda pos, neg="Zoom": core.rate_riven("Sobek", "Shotgun", pos.split(", "), [neg] if neg else [], core.riven_rolls())
+    assert rate("Slash, Heat, Cold")["rank"] == "God" and rate("Slash, Heat, Cold", "")["rank"] == "Top"      # God takes a negative
+    assert rate("Heat, Cold, Slash", "Blast")["rank"] == "Top"                                              # a negative on what it uses
+    assert rate("Heat, Cold, Slash", "Puncture")["rank"] == "God" and rate("Heat, Cold, Slash", "Slash")["rank"] == "Top"
+    assert rate("Heat, Cold, Slash", "Recoil")["rank"] == "Top"                                             # (depends on the weapon)
+    assert core._rate_by_builds(core.riven_builds("Sobek", ["Heat", "Cold", "Slash"], core.riven_rolls()), ["Heat", "Cold", "Slash"],
+                                ["Recoil"], {"Recoil"})[0] == "God"                                         # the sheet says it's harmless here
+    got = rate("Heat, Cold, Gas")                                                                            # 92% in one, nearly all in two
+    assert got["rank"] == "God" and got["builds"][0]["name"] == "two" and "the build two" in got["why"]
+    assert rate("Heat, Cold, Blast")["rank"] == "Good" and rate("Heat, Cold", "")["rank"] == "Decent"
+    assert rate("Zoom, Cold, Impact", "")["rank"] == "" and "for its builds" in rate("Zoom, Cold, Impact", "")["why"]
+    core.save_my_rolls("Sobek", [{"pos": ["Heat", "Cold", "Slash"], "neg": ["Anything"], "rank": "Good", "note": ""}])
+    assert rate("Heat, Cold, Slash")["rank"] == "Good"                                                       # yours decides
+    assert core.rate_riven("Hek", "Shotgun", ["Heat", "Cold"], [], core.riven_rolls())["builds"] == []
+    core._write_json(core.RIVEN_BUILDS_FILE, {"weapons": {"Sobek": [{"name": "x"}]}})
+    assert core.load_riven_builds() == {}
+
+
+# ---------- signing in to warframe.market, and listing things there ----------
+
+def signed_in(market, keep=False):
+    return core.market_sign_in(market.EMAIL, market.PASSWORD, keep=keep)
+
+
+def test_the_password_goes_to_warframe_market_once_and_nowhere_else(market, data_dir, caplog):
+    import logging
+    import pickle
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(core.MarketError, match="Wrong email or password"):
+        core.market_sign_in(market.EMAIL, "not this one", keep=True)
+    assert core._test_credentials == {}
+    account = signed_in(market)
+    sent = [b for _m, _p, b in market.asked if b]
+    assert [b["password"] for b in sent] == ["not this one", market.PASSWORD] and len({b["device_id"] for b in sent}) == 1
+    assert account.name == "tenno." and not account.saved and core._test_credentials == {} and core.market_saved_account() is None
+    core.market_list_item(account, {"id": "id-soma"}, 5, 1, {})
+    kept = "".join(f.read_text("utf-8", "replace") for f in data_dir.rglob("*") if f.is_file()) + caplog.text + repr(account) + str(vars(core).get("_cfg"))
+    for secret in (market.PASSWORD, "not this one", market.TOKEN, market.EMAIL):
+        assert secret not in kept
+    with pytest.raises(TypeError):
+        pickle.dumps(account)
+
+
+def test_staying_signed_in_uses_credential_manager_and_signing_out_empties_it(market, data_dir, monkeypatch):
+    import base64
+    account = signed_in(market, keep=True)
+    assert account.saved and core._test_credentials == {core.WFM_CREDENTIAL: ("tenno.", market.TOKEN.encode())}
+    again = core.market_saved_account()
+    assert (again.name, again.saved) == ("tenno.", True) and core.market_orders(again) == []
+    assert core.market_sign_out(again) and market.ended and core.market_saved_account() is None and again._token == ""
+    signed_in(market, keep=True)
+    signed_in(market)                                            # without the tick: the one from before goes too
+    assert core.market_saved_account() is None
+    # one that has run out isn't used
+    old = "h." + base64.urlsafe_b64encode(b'{"exp": 1000}').decode().rstrip("=") + ".s"
+    core.credential_save(core.WFM_CREDENTIAL, "tenno.", old.encode())
+    assert core.market_saved_account() is None and core._test_credentials == {}
+
+    # Windows won't keep it: signed in all the same, until the app closes
+    def no(*a):
+        raise OSError("no")
+    monkeypatch.setattr(core, "credential_save", no)
+    assert not signed_in(market, keep=True).saved
+
+
+def test_sign_out_says_when_warframe_market_did_not_hear_it(market):
+    import urllib.error
+    account = signed_in(market, keep=True)
+    market.fail["POST", "/v2/auth/signout"] = urllib.error.URLError("offline")
+    assert core.market_sign_out(account) is False and core.market_saved_account() is None
+
+
+@pytest.mark.parametrize("heard", [True, False])
+def test_sign_out_still_ends_it_there_when_windows_keeps_it(market, monkeypatch, heard):
+    import urllib.error
+    account = signed_in(market, keep=True)
+    if not heard:
+        market.fail["POST", "/v2/auth/signout"] = urllib.error.URLError("offline")
+
+    def no(*a):
+        raise OSError("Windows said no")
+    monkeypatch.setattr(core, "market_forget", no)
+    with pytest.raises(core.MarketError) as e:
+        core.market_sign_out(account)
+    assert "Windows said no" in str(e.value) and ("doesn't work anymore" in str(e.value)) is heard
+    assert market.ended is heard and account._token == ""
+
+
+def test_your_account_is_never_sent_along_to_another_address(monkeypatch):
+    """A real server that points elsewhere: the request, with the sign-in in it, stops there."""
+    import http.server
+    import urllib.error
+    import urllib.request
+    import conftest
+    got = []
+
+    class Elsewhere(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))       # (left unread, Windows can cut the answer off)
+            got.append((self.path, self.headers.get("Authorization")))
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/other")
+            self.end_headers()
+        do_GET = do_POST
+
+        def log_message(self, *a):
+            pass
+    server = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/first", data=b"{}", headers={"Authorization": "JWT made-up"})
+        with pytest.raises(urllib.error.HTTPError) as e:
+            conftest.OPEN_HERE(req, 5)
+        assert e.value.code == 302 and got == [("/first", "JWT made-up")]
+    finally:
+        server.shutdown()
+        server.server_close()
+    for url in ("http://api.warframe.market/v2/me", "https://api.warframe.market.example.com/v2/me"):
+        with pytest.raises(core.MarketError):
+            core._market_send("GET", url, None, "JWT made-up", "pc")
+
+
+def test_listing_an_item(market):
+    account = signed_in(market)
+    mod = {"id": "id-mod", "maxRank": 10, "bulkTradable": True}
+    core.market_list_item(account, mod, "46", "2", {"rank": 10}, visible=False)
+    assert market.bodies("POST", "/v2/order") == [
+        {"itemId": "id-mod", "type": "sell", "platinum": 46, "quantity": 2, "visible": False, "rank": 10, "perTrade": 1}]
+    for price, n, kind, says in ((0, 1, {"rank": 0}, "price needs to be from 1"), ("4.5", 1, {"rank": 0}, "whole number"), (5, 0, {"rank": 0}, "number needs"),
+                                 (5, 1, {}, "which kind"), (5, 1, {"rank": 11}, "which kind"), (900_001, 1, {"rank": 0}, "price needs")):
+        with pytest.raises(core.MarketError, match=says) as e:
+            core.market_list_item(account, mod, price, n, kind)
+        assert e.value.kind == "local"
+    assert len(market.bodies("POST", "/v2/order")) == 1
+    orders = core.market_orders(account)
+    assert core.market_order_of(orders, mod, {"rank": 0}) is None
+    order = core.market_order_of(orders, mod, {"rank": 10})
+    core.market_change_order(account, order, 50, 1, True)
+    assert market.orders == [{**order, "platinum": 50, "quantity": 1, "visible": True}]
+    with pytest.raises(core.MarketError, match="6 at a time"):
+        core.market_change_order(account, {**order, "perTrade": 6}, 50, 7, True)
+    core.market_remove_order(account, order)
+    assert market.orders == []
+    assert core.market_kinds({"subtypes": ["blueprint", "crafted"], "maxCyanStars": 2}) == {"subtype": ["blueprint", "crafted"], "cyanStars": [0, 1, 2]}
+
+
+def test_a_change_is_sent_once_whatever_happens(market):
+    import urllib.error
+    account = signed_in(market)
+    item, path = {"id": "id-soma"}, ("POST", "/v2/order")
+    for problem, kind, up in (("lost", "unsure", 1), (urllib.error.URLError("offline"), "offline", 1), (ConnectionResetError(), "unsure", 1),
+                              (urllib.error.HTTPError("", 502, "", {}, io.BytesIO(b"")), "unsure", 1),
+                              (urllib.error.HTTPError("", 429, "", {}, io.BytesIO(b"")), "refused", 1)):
+        market.asked.clear()
+        market.fail[path] = problem
+        with pytest.raises(core.MarketError) as e:
+            core.market_list_item(account, item, 5, 1, {})
+        assert (e.value.kind, len(market.asked), len(market.orders)) == (kind, 1, up)
+    market.ended = True
+    with pytest.raises(core.MarketError) as e:
+        core.market_list_item(account, item, 5, 1, {})
+    assert e.value.kind == "login" and len(market.orders) == 1
+
+
+RIVEN = {"weapon": "Dark Split-Sword (Dual Swords)", "path": "/Lotus/DarkSword", "name": "Dark Split-Sword (Dual Swords) Crita-hexatis", "type": "Melee", "rank": 8,
+         "rolls": 4, "mr": 12, "polarity": "Madurai", "equipped": False,
+         "pos": [{"stat": "Crit Chance", "text": "+151.2% Crit Chance", "grade": "A"}, {"stat": "Grineer", "text": "x1.45 Grineer", "grade": "B"}],
+         "neg": [{"stat": "Attack Speed", "text": "-40.5% Attack Speed", "grade": "B"}]}
+RIVEN_WEAPONS = [{"slug": "dark_split_sword_(dual_swords)", "gameRef": "/Lotus/DarkSword", "i18n": {"en": {"name": "Dark Split-Sword"}}},
+                 {"slug": "sobek", "gameRef": "/Lotus/Sobek", "rivenType": "shotgun", "i18n": {"en": {"name": "Sobek"}}}]
+
+
+def test_listing_a_riven_as_a_direct_sale(market, caplog):
+    import logging
+    caplog.set_level(logging.DEBUG)
+    account = signed_in(market)
+    riven = core.market_riven(RIVEN, RIVEN_WEAPONS)
+    assert riven == {"type": "riven", "weapon_url_name": "dark_split_sword_(dual_swords)", "name": "crita-hexatis", "mastery_level": 12, "re_rolls": 4,
+                     "polarity": "madurai", "mod_rank": 8, "attributes": [
+                         {"url_name": "critical_chance", "positive": True, "value": 151.2}, {"url_name": "damage_vs_grineer", "positive": True, "value": 1.45},
+                         {"url_name": "fire_rate_/_attack_speed", "positive": False, "value": -40.5}]}
+    # an unranked one has a ninth of it, as the game shows it
+    assert [a["value"] for a in core.market_riven({**RIVEN, "rank": 0}, RIVEN_WEAPONS)["attributes"]] == [16.8, 1.05, -4.5]
+    assert [core.riven_at(x, 0) for x in RIVEN["pos"] + RIVEN["neg"]] == ["+16.8% Crit Chance", "x1.05 Grineer", "-4.5% Attack Speed"]
+    assert core.market_riven_of(core.market_rivens(account), riven) is None
+    listing, direct = core.market_list_riven(account, riven, 500)
+    sent = market.bodies("POST", "/v1/auctions/create")[0]
+    assert direct and sent["starting_price"] == sent["buyout_price"] == 500 and sent["item"] == riven and not sent["private"]
+    assert core.market_riven_of(core.market_rivens(account), riven)["id"] == listing["id"]
+    assert core.market_riven_of(core.market_rivens(account), {**riven, "re_rolls": 5}) is None
+    assert "/profile/(you)/auctions" in caplog.text and account.name not in caplog.text
+    market.direct = False
+    assert core.market_list_riven(account, riven, 500)[1] is False
+
+
+def test_your_rivens_are_looked_up_at_your_profiles_own_address(market, caplog):
+    """d, 8:29 PM on Dec 23: "warframe.market said no (HTTP 301)". With the name, the site sends you on to name-1234, which isn't followed."""
+    import logging
+    caplog.set_level(logging.DEBUG)
+    mine = lambda: [p for _m, p, _b in market.asked if "/profile/" in p]
+    account = signed_in(market, keep=True)
+    assert core.market_rivens(account) == core.market_rivens(account) == [] and account.slug == "tenno-1234"
+    assert mine() == ["/v1/profile/tenno-1234/auctions"] * 2 and [p for _m, p, _b in market.asked].count("/v2/me") == 1       # asked once
+    assert core.market_rivens(core.market_saved_account()) == []                           # signed in since before this
+    # if it doesn't say the address, it's read from where the site points: your sign-in goes there itself, or nowhere
+    market.asked.clear()
+    market.says_slug = False
+    account = signed_in(market)
+    assert core.market_rivens(account) == [] and mine() == ["/v1/profile/tenno./auctions", "/v1/profile/tenno-1234/auctions"]
+    assert "HTTP 301, moved to /v1/profile/(you)/auctions" in caplog.text and "tenno" not in caplog.text
+    market.asked.clear()
+    for elsewhere in ("https://example.com/v1/profile/tenno-1234/auctions", "http://api.warframe.market/v1/profile/tenno-1234/auctions", "/login"):
+        market.fail["GET", "/v1/profile/tenno./auctions"] = urllib.error.HTTPError("", 301, "", {"Location": elsewhere}, io.BytesIO(b""))
+        with pytest.raises(core.MarketError, match="moved the address Reliquary uses to show your riven listings"):
+            core.market_rivens(signed_in(market))
+    assert set(mine()) == {"/v1/profile/tenno./auctions"}
+
+
+def test_a_listing_that_is_sent_elsewhere_stops_there(market, caplog):
+    import logging
+    caplog.set_level(logging.DEBUG)
+    account, riven = signed_in(market), core.market_riven(RIVEN, RIVEN_WEAPONS)
+    says = lambda code, reply=b"", headers=None: urllib.error.HTTPError("", code, "", headers or {}, io.BytesIO(reply))
+    market.fail["POST", "/v1/auctions/create"] = says(301, headers={"Location": "https://api.warframe.market/v1/auctions/new?for=tenno."})
+    with pytest.raises(core.MarketError, match="moved the address Reliquary uses to list this riven .HTTP 301.. Nothing was changed there") as e:
+        core.market_list_riven(account, riven, 500)
+    assert (e.value.kind, e.value.code) == ("refused", 301) and len(market.bodies("POST", "/v1/auctions/create")) == 1 and market.auctions == []
+    assert "moved to /v1/auctions/new" in caplog.text and "tenno" not in caplog.text
+    # what's wrong is in the log by field, but nothing you typed
+    market.fail["POST", "/v1/auctions/create"] = says(400, b'{"error": {"item": {"name": ["app.form.invalid"]}, "note": ["a b@example.com"]}}')
+    with pytest.raises(core.MarketError, match="wouldn't list this riven: invalid"):
+        core.market_list_riven(account, riven, 500)
+    assert "POST /v1/auctions/create -> HTTP 400 (item.name app.form.invalid)" in caplog.text and "example.com" not in caplog.text
+
+
+def test_a_sign_in_page_that_is_gone_is_not_your_passwords_fault(market):
+    for code, says in ((301, "moved the address Reliquary uses to sign you in"), (403, "wouldn't sign you in .HTTP 403."), (404, "wouldn't sign you in"),
+                       (429, "too many requests"), (401, "Wrong email or password")):
+        market.fail["POST", "/v1/auth/signin"] = urllib.error.HTTPError("", code, "", {}, io.BytesIO(b""))
+        with pytest.raises(core.MarketError, match=says):
+            signed_in(market)
+
+
+def test_a_riven_that_is_not_fully_known_is_not_listed():
+    for change, lacks in (({"polarity": ""}, "polarity"), ({"mr": None}, "mastery"), ({"name": "Dark Split-Sword (Dual Swords)"}, "its name"),
+                          ({"weapon": "Made Up", "path": "x", "name": "Made Up Crita-hexatis"}, "its weapon"),
+                          ({"neg": [{"stat": "New Stat", "text": "New Stat", "grade": "B"}]}, "the stat New Stat"),
+                          ({"neg": [{"stat": "Zoom", "text": "Zoom", "grade": "B"}]}, "the stat Zoom")):
+        with pytest.raises(core.MarketError, match=lacks) as e:
+            core.market_riven({**RIVEN, **change}, RIVEN_WEAPONS)
+        assert e.value.kind == "local"
+
+
+def test_every_riven_stat_has_warframe_markets_name():
+    names = {x[2].partition(" ")[2] for x in core._RIVEN_STATS.values()}
+    assert names - set(core._WFM_STATS) == set() and "Attack Speed" in core._WFM_STATS
+    assert set(core._WFM_STATS) - names == {"Attack Speed"}
+
+
+def test_what_warframe_market_says_is_wrong():
+    assert core._market_why({"error": {"request": ["app.errors.unauthorized"]}}) == "you're not signed in anymore"
+    assert core._market_why({"error": {"platinum": ["app.order.exceededOrderLimit"], "x": "too_small"}}) == "exceeded order limit, too small"
+    assert core._market_why(None) == core._market_why({"error": None}) == core._market_why([1]) == ""
+
+
+def test_a_release_without_the_file_shows_no_sign_in(data_dir):
+    assert not core.listing_on()
+    (data_dir / "reliquary_listing_on.txt").write_text("")
+    assert core.listing_on()
+    ignored = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".gitignore"), encoding="utf-8").read().split()
+    assert "reliquary_listing_on.txt" in ignored
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' Credential Manager")
+def test_credential_manager_for_real():
+    """With a name of its own, gone again afterwards: the app's sign-in isn't touched."""
+    import conftest
+    save, load, delete = conftest.CREDENTIALS
+    name = f"Reliquary test {os.getpid()}"
+    try:
+        assert load(name) is None
+        save(name, "tenno.", b"made-up." * 100)
+        assert load(name) == ("tenno.", b"made-up." * 100)
+        save(name, "tenno 2", b"x")
+        assert load(name) == ("tenno 2", b"x")
+        with pytest.raises(OSError):
+            save(name, "tenno.", b"x" * 5000)                    # more than Windows keeps
+    finally:
+        delete(name)
+    assert load(name) is None
+    delete(name)
+
+
+# ---------- trades from Warframe's own log ----------
+
+def _log_trade(at, gave, got, user="Somebody\ue000", done=True):
+    """A trade the way the game writes it, at so many seconds after its start."""
+    side = lambda things: "".join(f"\r{x}\r\n" for x in things)
+    text = (f"{at:.3f} Script [Info]: Dialog.lua: Dialog::CreateOkCancel(description=Are you sure you want to accept this trade? "
+            f"You are offering:\r\n{side(gave)}\r\r\n\r\r\nand will receive from {user} the following:\r\n"
+            f"{side(got)[:-2]}, title= leftItem=/Menu/Confirm_Item_Ok, rightItem=/Menu/Confirm_Item_Cancel)\r\n"
+            f"{at + 3:.3f} Script [Info]: Dialog.lua: Dialog::SendResult(4)\r\n")
+    return text + (f"{at + 4:.3f} Script [Info]: Dialog.lua: Dialog::CreateOk(description=The trade was successful!, title= "
+                   "leftItem=/Menu/Confirm_Item_Ok)\r\n" if done else "")
+
+
+LOG_BEGAN = 1798000000                                              # 2026-12-23 04:26:40 UTC
+
+
+def _log_head(utc="Wed Dec 23 04:26:40 2026", me="Tenno"):
+    return (f"0.000 Sys [Diag]: Build Label\r\n0.000 Sys [Diag]: Current time: Tue Dec 22 23:26:40 2026 [UTC: {utc}]\r\n"
+            f"5.000 Sys [Info]: Logged in {me}.\r\n")
+
+
+def _write_log(text, mode="wb"):
+    os.makedirs(os.path.dirname(core.GAME_LOG), exist_ok=True)
+    with open(core.GAME_LOG, mode) as f:
+        f.write(text.encode("utf-8"))
+
+
+def _aleca(at, plat, gave, user="Som*****", ranks=None):
+    return {"ts": LOG_BEGAN + at, "user": user, "plat_in": plat, "plat_out": 0, "gave": gave, "gave_ranks": ranks or [None] * len(gave),
+            "got": [[core.PLAT_PATH, plat]], "got_ranks": [None]}
+
+
+def test_game_log_reads_trades_as_they_are_written(data_dir):
+    log = core.GameLog()
+    with pytest.raises(FileNotFoundError):
+        log.read()
+    first = _log_trade(100, ["Axi A1 Relic [RADIANT] x 3", "Ash Prime Systems Blueprint"], ["Platinum x 1,250"])
+    text = _log_head() + first
+    _write_log(text[:-60])                                          # the game writes it in pieces: the last line isn't whole yet
+    assert log.read() == [] and log.read() == []
+    _write_log(text[-60:], "ab")
+    assert log.read() == [{"ts": LOG_BEGAN + 100, "user": "Som*****", "account": "Tenno",
+                           "gave": [("Axi A1 Relic [RADIANT]", 3), ("Ash Prime Systems Blueprint", 1)], "got": [("Platinum", 1250)]}]
+    assert log.read() == []
+    _write_log(_log_trade(200, ["Lith G1 Relic"], ["Platinum x 5"], done=False), "ab")                 # called off
+    _write_log(_log_trade(300, ["Platinum x 20"], ["Lith G1 Relic", "Lith G1 Relic"]), "ab")
+    _write_log(_log_trade(400, ["Lith G1 Relic"], []), "ab")                                        # a present
+    got = log.read()
+    assert [(t["ts"] - LOG_BEGAN, t["gave"], t["got"]) for t in got] == [
+        (300, [("Platinum", 20)], [("Lith G1 Relic", 1)] * 2), (400, [("Lith G1 Relic", 1)], [])]
+    assert log.unread == 0
+    _write_log(_log_head("Wed Dec 23 06:26:40 2026") + _log_trade(50, ["Lith G1 Relic"], ["Platinum x 7"]))     # the game was started again
+    assert [t["ts"] for t in log.read()] == [LOG_BEGAN + 7200 + 50]
+
+
+def test_game_log_says_when_a_trade_cant_be_read(data_dir):
+    done = "9.000 Script [Info]: Dialog.lua: Dialog::CreateOk(description=The trade was successful!, title= x)\r\n"
+    _write_log(_log_head() + _log_trade(3, ["A"], ["Platinum x 5"]).replace("and will receive from", "and gets from") + done)
+    log = core.GameLog()
+    assert log.read() == [] and log.unread == 2
+    broken = _log_trade(20, ["A", "B"], ["Platinum x 5"]).replace("\rB", "20.100 Net [Info]: something else\r\n\rB")
+    _write_log(broken, "ab")
+    assert log.read() == [] and log.unread == 3                     # another line in the middle: rather nothing than half of it
+    _write_log("3.000 Sys [Info]: no clock\r\n" + _log_trade(20, ["A"], ["Platinum x 5"]))
+    log = core.GameLog()
+    assert log.read() == [] and log.unread == 1
+
+
+def test_log_trade_names_things_like_alecaframe():
+    cat = CATALOGUE + [mk_item("arcane_energize", "Arcane Energize", ["arcane_enhancement"], maxRank=5, gameRef="/Lotus/Upgrades/CosmeticEnhancers/Energize"),
+                       mk_item("rifle_riven_mod_veiled", "Rifle Riven Mod (Veiled)", ["mod"], gameRef="/Lotus/x")]
+    dots = "Arcane Energize " + "\ue08f" * 5
+    t = core.log_trade({"ts": 1.0, "user": "Som*****", "account": "Tenno", "got": [("Platinum", 90)], "gave": [
+        ("Axi A1 Relic [RADIANT]", 2), ("Axi A1 Relic", 1), (dots, 1), (dots, 1), ("Arcane Energize " + "\ue090" * 5, 1),
+        ("Kuva Bramma Conci-deciton (RIVEN RANK 8)", 1), ("Kohm Satinok", 1), ("Rifle Riven Mod (RIVEN RANK 0)", 1),
+        ("Something New", 1)]}, cat)
+    relic = "/Lotus/Types/Game/Projections/T4VoidProjectionE"
+    assert list(zip(t["gave"], t["gave_ranks"])) == [
+        ([relic + "Platinum", 2], None), ([relic + "Bronze", 1], None), (["/Lotus/Upgrades/CosmeticEnhancers/Energize", 2], 5),
+        (["/Lotus/Upgrades/CosmeticEnhancers/Energize", 1], 0), (["/AF_Special/Riven/Kuva Bramma/Conci-deciton", 1], 8),
+        (["/AF_Special/Riven/Kohm/Satinok", 1], None), (["/Lotus/Upgrades/Mods/Randomized/RawRifleRandomMod", 1], 0),
+        (["/AF_Special/Other/Something New", 1], None)]
+    assert (t["plat_in"], t["plat_out"], t["got"]) == (90, 0, [[core.PLAT_PATH, 90]])
+    assert core.trade_relic(cat, relic + "Platinum") == ("Axi A1", "Radiant")
+
+
+def test_a_trade_in_the_log_and_from_alecaframe_counts_once(data_dir):
+    arcane, part = "/Lotus/Upgrades/CosmeticEnhancers/Energize", "/part"
+    logged = [{**_aleca(at, plat, gave, ranks=ranks), "account": who} for at, plat, gave, ranks, who in (
+        (100, 40, [[part, 1]], None, "Tenno"), (130, 40, [[part, 1]], None, "Tenno"), (500, 90, [[arcane, 1]], [5], "Tenno"),
+        (900, 12, [[part, 1]], None, "Tenno"), (950, 15, [[part, 1]], None, "Other"))]
+    assert core.save_log_trades(logged) == logged and core.save_log_trades(logged) == []
+    assert len(core.load_stats()["trades"]) == 5                    # no AlecaFrame: all of them
+    aleca = [_aleca(100.14, 40, [["/partComponent", 1]]), _aleca(500.14, 90, [[arcane, 1]]), _aleca(700, 12, [["/x", 1]], user="Els*****")]
+    got = core.with_log_trades(aleca, logged)
+    assert [(t["ts"] - LOG_BEGAN, t["plat_in"]) for t in got] == [(100, 40), (130, 40), (500, 90), (700, 12), (900, 12)]
+    assert got[0]["gave"] == [["/partComponent", 1]]                 # AlecaFrame's own path where it has the trade
+    assert got[2]["gave_ranks"] == [5]                               # with the rank it left out
+    assert all(t.get("account") != "Other" for t in got)             # AlecaFrame's are one account's, so not the other one's
+    late = core.with_log_trades(aleca + [_aleca(130.2, 40, [["/partComponent", 1]]), _aleca(4500, 12, [[part, 1]])], logged)
+    assert [t["ts"] - LOG_BEGAN for t in late] == [100, 130, 500, 700, 900]      # (4500: the same deal by a clock that's off)
+
+
+def test_alecaframes_own_trades_are_saved_without_the_logs(web, data_dir, monkeypatch):
+    core.save_log_trades([{**_aleca(100, 40, [["/part", 1]]), "account": "Tenno"}])
+    got = core.fetch_aleca_stats("tok")
+    assert len(got["trades"]) == len(core.load_stats()["trades"]) == len(core._saved_stats()["trades"]) + 1
+
+
+def test_a_trade_only_in_the_log_uses_up_todays_and_lowers_the_stock(data_dir):
+    core.save_log_trades([{**_aleca(100, 40, [["/part", 2]]), "account": "Tenno"}])
+    stats = core.load_stats()
+    assert core.trades_left({**stats, "mr": 10}, now=LOG_BEGAN + 200)["left"] == 9
+    assert core.traded_since(LOG_BEGAN) == [(-1, "/part", 2, None)] and core.traded_since(LOG_BEGAN + 101) == []
+
+
+def test_log_missed_counts_trades_the_log_should_have_had(data_dir):
+    _write_log(_log_head() + _log_trade(100, ["A"], ["Platinum x 40"]) + "5000.000 Sys [Info]: x\r\n")
+    log = core.GameLog()
+    core.save_log_trades([core.log_trade(t, CATALOGUE) for t in log.read()])
+    save = lambda *trades: core._write_json(core.STATS_FILE, {"points": [], "trades": list(trades)})
+    save(_aleca(-50, 9, [["/x", 1]]), _aleca(100.1, 40, [["/x", 1]]), _aleca(4990, 9, [["/x", 1]]))
+    assert core.log_missed(log) == 0                                # before it, in it, and too new to be sure
+    save(_aleca(100.1, 40, [["/x", 1]]), _aleca(2000, 9, [["/x", 1]]))
+    assert core.log_missed(log) == 1
+
+
+# ---------- what the app says it is ----------
+
+def test_the_sites_see_the_name_and_contact_of_your_own_file(data_dir, market, monkeypatch):
+    usual, file, sites = f"reliquary/{core.__version__}", data_dir / "reliquary_sends_as.txt", ("https://api.warframe.market/v2/items", "https://warframe.market/static/x.png")
+    ours = ("https://api.github.com/repos/a/b/releases/latest", "https://github.com/a/b/releases/download/prices/x.gz",
+            "https://release-assets.githubusercontent.com/x")
+    says = lambda: {core.user_agent(u) for u in sites}
+    assert says() == {usual}                                             # no file: as always
+    file.write_text("# a note: with a colon\nName: Made Up Tool\nContact:\n", "utf-8-sig")
+    assert says() == {f"Made-Up-Tool/{core.__version__}"}
+    file.write_text("name: MadeUp\r\ncontact: made.up@example.com\r\n", "utf-8")
+    mine = f"MadeUp/{core.__version__} (made.up@example.com)"
+    assert says() == {mine}
+    others = (core.DROPTABLES_URL, core.DE_EXPORT_FILE, "https://docs.google.com/x", "https://stats.alecaframe.com/x", "http://api.warframe.market/v2/items",
+              "https://warframe.market.example.com/x", "https://notwarframe.market/x")
+    assert {core.user_agent(u) for u in others} == {f"MadeUp/{core.__version__}"}                # only warframe.market asks for a contact, and only over https
+    assert {core.user_agent(u) for u in ours} == {usual}                 # GitHub never gets the other name
+    file.write_text("Name: \nContact: made.up@example.com\n", "utf-8")
+    assert says() == {usual}                                             # no contact with the usual name
+    file.write_text("Name: Mäde\x00Up\nContact: a (b)\\ c\u2028X-Odd: 1\n", "utf-8")
+    assert says() == {f"M-de-Up/{core.__version__} (a b cX-Odd: 1)"}       # nothing that breaks a header
+
+    file.write_text("Name: MadeUp\nContact: made.up@example.com\n", "utf-8")
+    signing_in, real = [], core._open_here
+    monkeypatch.setattr(core, "_open_here", lambda req, *a, **k: signing_in.append(req.get_header("User-agent")) or real(req, *a, **k))
+    signed_in(market)
+    assert signing_in == [mine]                                          # with your account too
+    sent = []
+
+    def answer(req, timeout, follow=True):
+        sent.append((urllib.parse.urlsplit(req.full_url).hostname, req.get_header("User-agent")))
+        return io.BytesIO(b"{}")
+    monkeypatch.setattr(core, "open_url", answer)
+    core.http_json(sites[0])
+    core.http_bytes(core.DROPTABLES_URL)
+    core.http_json(ours[0])
+    assert sent == [("api.warframe.market", mine), ("www.warframe.com", f"MadeUp/{core.__version__}"), ("api.github.com", usual)]
+
+
+def test_your_own_name_for_the_app_stays_off_github():
+    ignored = open(os.path.join(os.path.dirname(core.__file__), ".gitignore"), encoding="utf-8").read().split()
+    assert "reliquary_sends_as.txt" in ignored
+
+
+def test_spares_say_their_rank():
+    # d, Dec 23: "when I'm sorting my max rank price and it says I have 3 spare I thought that meant 3 max rank"
+    row = {**core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO)["serration"], "equipped": 0, "in_use": {}}
+    say = lambda ranks, **k: core.spare_text(core.item_values({**row, "ranks": ranks, "have": sum(ranks.values()), **k}, {}))
+    assert say({0: 3, 3: 1}) == "3 R0" and say({0: 3}) == "2 R0"                    # the best one is yours to keep
+    assert say({0: 30, 10: 1}, equipped=1, in_use={10: 1}) == "30 R0"
+    assert say({0: 2, 10: 2}) == "2 R0 + 1 R10" and say({5: 1, 10: 1}) == "1 R5"
+    v = core.item_values({**row, "ranks": {0: 2, 10: 2}, "have": 4}, {"serration": {"steady": 3, "max": {"steady": 30}}})
+    assert v["spare"] == 3 and v["spare_worth"] == 36
+
+
+def test_arcanes_have_no_spares_before_a_maxed_one(data_dir):
+    # d, Dec 23: "I dont have a max rank 5 arcane reaper, so the 3 I have aren't spares yet"
+    row = {**core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO)["arcane_energize"], "equipped": 0, "in_use": {}}
+    cache = {"arcane_energize": {"steady": 10, "max": {"steady": 200}}}
+
+    def look(ranks, **k):
+        r = {**row, "ranks": ranks, "have": sum(ranks.values()), **k}
+        v = core.item_values(r, cache)
+        return v["spare"], v["spare_worth"] or 0, core.spare_text(v) if v["spare"] else core.to_max_text(r, v)
+    assert row["max_rank"] == 5
+    assert look({0: 3, 3: 1}) == (0, 0, "8 more for R5")                            # an R3 is made of 10
+    assert look({0: 30}) == (0, 0, "enough to make an R5") and look({0: 1}) == (0, 0, "20 more for R5")
+    assert look({0: 4}, equipped=1, in_use={0: 1}) == (0, 0, "17 more for R5")
+    assert look({0: 3, 5: 1}) == (3, 30, "3 R0") and look({0: 3, 5: 1}, equipped=1, in_use={5: 1}) == (3, 30, "3 R0")
+    assert look({5: 2}) == (1, 200, "1 R5") and look({}) == (0, 0, "")
+    mod = core.item_values({**row, "tab": "Mods", "ranks": {0: 3}, "have": 3}, cache)
+    assert mod["spare"] == 2 and mod["to_max"] is None                              # mods take endo, not copies
+
+
+# ---------- good to sell now ----------
+
+def _weekly(price, weeks=52):
+    """A past that never moved: {weeks ago: price}."""
+    return {k: price for k in range(2, weeks + 2)}
+
+
+def test_a_price_is_compared_with_the_items_own_past():
+    # d, Dec 23: "I'd also like to know what's good to sell now"
+    s = core.sell_signal(_weekly(20), 30)
+    assert (s["kind"], s["good"], s["over"], s["usual"], s["pct"], s["why"]) == ("high", True, 10, 20, 50, "highest in a year")
+    assert core.sell_signal(_weekly(20), 30, first=400)["why"] == "all-time high"           # it's younger than what's saved
+    s = core.sell_signal({**_weekly(20, 200), 150: 40}, 30, first=1500)
+    assert s["why"] == "highest in 2 years"                                                 # it was higher 150 weeks ago
+    s = core.sell_signal({**_weekly(20), 5: 31, 6: 31, 7: 31}, 30)
+    assert s["good"] and s["why"] == "near its 1-year high"                                 # it was 31p a month ago
+    s = core.sell_signal({**_weekly(20), 5: 60, 6: 60, 7: 60}, 30)
+    assert not s["good"] and s["kind"] == "" and s["why"] == "50% over usual"               # half of what it went for: wait
+    assert core.sell_signal({**_weekly(20), 5: 900}, 30)["good"]                            # one joke week doesn't count
+    s = core.sell_signal(_weekly(20), 15)
+    assert (s["kind"], s["good"], s["why"]) == ("low", False, "25% under usual")
+    assert core.sell_signal(_weekly(20), 20)["why"] == "its usual price"
+    assert core.sell_signal(_weekly(20, 5), 30) is None and core.sell_signal(_weekly(20), None) is None
+
+
+def test_a_reason_never_says_highest_when_it_was_dearer_since():
+    # d's Auger Strike, Dec 23: "highest in a year" at 27p, 12 days after it went for 34p. The last two weeks weren't looked at
+    old = [(ago, 20) for ago in range(31, 800)]
+    say = lambda price, recent, **k: core.sell_signal(_weekly(20), price, seen=old + recent, **k)
+    s = say(27.2, [(12, 34.3), (1, 27.9), (30, 19)])
+    assert s["good"] and not s["top"] and s["why"] == "down from 34p" and core.sell_text(s) == "down from 34p (+7p)"
+    s = say(27.2, [(12, 28.4), (1, 27)])
+    assert not s["top"] and s["why"] == "near its 2-year high" and say(27.2, [(12, 28.4)], first=799)["why"] == "near its all-time high"
+    s = say(27.2, [(12, 27.4), (1, 26)])                                                    # 27p is 27p: what the card and the graph show
+    assert s["top"] and s["why"] == "highest in 2 years" and say(27.2, [(12, 27)], first=799)["why"] == "all-time high"
+    s = core.sell_signal(_weekly(20), 27.2, seen=old + [(45, 40), (12, 26)])
+    assert s["top"] and s["why"] == "36% over usual"                                        # 40p, but not in the last weeks
+    # a set that has come down from its top got cheaper no more often than any other thing
+    assert not say(27.2, [(12, 34)], a_set=True)["good"] and say(27.2, [(12, 27)], a_set=True)["good"]
+
+
+def test_the_days_of_the_last_two_weeks_count_for_the_reason(data_dir):
+    items, last = _sell_items(), _tuesday()
+    core._save_weeks({"hornet#0": {last - 7 * k: (20, 20, 50) for k in range(2, 200)}})
+    _sell_file([("id-hornet", last - d, p, 40, {"mod_rank": 0}) for d, p in ((0, 30), (1, 31), (5, 38), (9, 30))], last)
+    s = core.sell_signals("pc", [("x", items["hornet"], 0, 30, 1)])["x"]
+    assert s["good"] and s["why"] == "down from 38p"
+
+
+def test_how_a_sell_reason_reads():
+    high = core.sell_signal(_weekly(20), 29.6)
+    assert core.sell_text(high) == "highest in a year (+10p)" and core.sell_text({**high, "rank": 10}, 10) == "R10: highest in a year (+10p)"
+    assert core.sell_text({**high, "price": 30}) == "30p, highest in a year (+10p)"         # a relic: what it goes for
+    low = core.sell_signal(_weekly(20), 15)
+    assert core.sell_text(low) == "" and core.sell_text(low, always=True) == "25% under usual" and core.sell_text(None) == ""
+    assert [core.span_text(d) for d in (40, 90, 364, 365, 800)] == ["40 days", "3 months", "12 months", "a year", "2 years"]
+
+
+def _sell_file(rows, last):
+    """The daily file with rows of (item id, day, price, sales, {column: value}), and `last` as its newest day."""
+    db = core._daily_db()
+    with db:
+        for n, (item, day, price, sold, more) in enumerate(rows):
+            row = {"moving_avg": price, "median": price, "volume": sold, **more}
+            db.execute(f"INSERT INTO sales (item, day, n, {', '.join(row)}) VALUES (?, ?, ?{', ?' * len(row)})", (item, day, n, *row.values()))
+        db.execute("INSERT OR REPLACE INTO days (day, items) VALUES (?, ?)", (last, 1))
+    db.close()
+
+
+def _tuesday():
+    """The newest Tuesday but one, so what's saved is never too old."""
+    today = int(time.time() // core.DAY) - 1
+    return today - (today - core.WEEK_DAY) % 7
+
+
+def _sell_items():
+    return {s: {**_cat(s, n, "/" + s, tags, **more), "id": "id-" + s} for s, n, tags, more in (
+        ("hornet", "Hornet Strike", ["mod"], {"maxRank": 10}), ("ash_set", "Ash Prime Set", ["prime", "set"], {}),
+        ("lith_a1_relic", "Lith A1 Relic", ["relic"], {}))}
+
+
+def test_good_to_sell_reads_the_rank_you_can_sell(data_dir):
+    items, last = _sell_items(), _tuesday()
+    core._save_weeks({"hornet#0": {last - 7 * k: (20, 20, 50) for k in range(200)},
+                      "hornet#10": {last - 7 * k: (90, 90, 50) for k in range(200)}})
+    now = [("id-hornet", last - d, 30, 40, {"mod_rank": 0}) for d in range(7)] + [("id-hornet", last - d, 90, 1, {"mod_rank": 10}) for d in range(7)]
+    _sell_file(now, last)
+    ask = lambda rank, price: core.sell_signals("pc", [("x", items["hornet"], rank, price, 1)]).get("x")
+    assert ask(0, 30)["good"] and ask(0, 30)["why"] == "highest in 3 years"
+    assert ask(10, 120) is None                                                             # 7 sales a week: too few to say
+    assert ask(0, 9) is None                                                                # not worth a trade
+    assert core.sell_signals("ps4", [("x", items["hornet"], 0, 30, 1)]) == {}               # this file is PC only
+    both = {("hornet", 0): ask(0, 30), ("hornet", 10): {**ask(0, 30), "over": 25}, ("b", 0): {"good": False, "top": False, "over": 99}, ("b", 10): {"good": True, "top": False, "over": 1}}
+    assert {k: s["rank"] for k, s in core.best_sells(both).items()} == {"hornet": 10, "b": 10}
+
+
+def test_only_spares_are_good_to_sell(data_dir):
+    items = core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO)
+    now = {"steady": 20, "n_steady": 9, "ts_steady": time.time(), "split": True}
+    cache = {"serration": {**now, "max": {"steady": 90, "n_steady": 9}, "max_rank": 10}, "aeolak_set": now, "kronen_prime_set": now,
+             "arcane_energize": {**now, "steady": 9, "max": {"steady": 90, "n_steady": 9}, "max_rank": 5}}
+    got = {key: (rank, price, n) for key, _it, rank, price, n in core.sell_wanted(items.values(), cache)}
+    # the one Serration at R10 is in a build, the Aeolak isn't a full set, the arcanes go for under 10p
+    assert got == {("serration", 0): (0, 20, 300), ("kronen_prime_set", 0): (0, 20, 2)}
+
+
+def test_something_new_thats_getting_cheaper_is_good_to_sell(data_dir):
+    items, last = _sell_items(), _tuesday()
+    core._save_weeks({"other#0": {last - 7 * k: (5, 5, 5) for k in range(100)}})            # so what's saved goes back further
+    _sell_file([("id-ash_set", last - d, 60 + 2 * d, 30, {}) for d in range(20)], last)
+    ask = lambda price: core.sell_signals("pc", [("x", items["ash_set"], 0, price, 1)]).get("x")
+    assert (ask(60)["kind"], ask(60)["good"], ask(60)["why"]) == ("new", True, "new and falling")
+    assert ask(90) is None                                                                  # not falling, and too new for a usual price
+
+
+def test_relics_go_by_what_intact_ones_sold_for(data_dir):
+    items, last = _sell_items(), _tuesday()
+    core.record_price_history("pc", {"lith_a1_relic": {last - d: (8, 8, 9, 1, 9) for d in range(14, 700)}})
+    intact = [("id-lith_a1_relic", last - d, 16, 5, {"subtype": "intact"}) for d in range(10)]
+    ask = lambda copies=6: core.sell_signals("pc", [(("Lith A1",), items["lith_a1_relic"], 0, None, copies)]).get(("Lith A1",))
+    # (one Radiant at 179p used to make every Intact one look dear)
+    _sell_file(intact + [("id-lith_a1_relic", last, 179, 30, {"subtype": "radiant"})], last)
+    assert ask()["good"] and ask()["price"] == 16 and ask()["over"] == 8 and core.sell_text(ask()).startswith("16p, highest in ")
+    db = core._daily_db()
+    with db:
+        db.execute("DELETE FROM sales WHERE day < ?", (last - 1,))                          # all on two days: one person buying a pile
+    db.close()
+    assert ask() is None
+
+
+def test_one_day_a_week_is_kept_for_good(data_dir):
+    items, last = _sell_items(), _tuesday()
+    rows = [("id-hornet", last - d, 30, 4, {"mod_rank": 0}) for d in range(15)] + \
+           [("id-lith_a1_relic", last - d, 7, 4, {"subtype": "intact"}) for d in range(15)]
+    _sell_file(rows, last)
+    core.keep_weeks(items.values())
+    assert sorted(core.price_weeks("hornet#0")) == [last - 14, last - 7, last]
+    assert core.price_weeks("lith_a1_relic") == {} and len(core.price_history("pc", "lith_a1_relic")) == 15      # relics: every day
+    # once per file: nothing is read again until there's a newer one
+    _sell_file([("id-hornet", last - 21, 99, 4, {"mod_rank": 0})], last)
+    core.keep_weeks(items.values())
+    assert last - 21 not in core.price_weeks("hornet#0")
+
+
+def test_mods_have_a_graph_further_back_than_90_days(data_dir):
+    items, last = _sell_items(), _tuesday()
+    core._save_weeks({"hornet#0": {last - 700: (11, 12, 5), last: (99, 99, 1)}})
+    _sell_file([("id-hornet", last, 30, 4, {"mod_rank": 0})], last)
+    assert core.item_history("pc", items["hornet"]) == [((last - 700) * core.DAY, 11, 12, 5), (last * core.DAY, 30, 30, 4)]
+
+
+def test_the_archive_also_has_mods_and_sets_that_arent_prime(data_dir):
+    items = {**_sell_items(), "braton": {**_cat("braton_vandal_set", "Braton Vandal Set", "/b", ["set"]), "id": "id-b"}}
+    others = core.archive_others(items.values())
+    assert {it["slug"] for it in others.values()} == {"hornet", "braton_vandal_set"}        # prime sets and relics are kept day by day
+    row = lambda price, **k: {**_stat_day(19004, price, price, 10, **k)}
+    core.import_archive_week({"Hornet Strike": [row(20, mod_rank=0), row(50, mod_rank=10), row(1, mod_rank=0, order_type="sell")],
+                              "Braton Vandal Set": [row(70)], "Ash Prime Set": [row(5)]}, others)
+    assert {k: [p[0] for p in core.price_weeks(k).values()] for k in ("hornet#0", "hornet#10", "braton_vandal_set", "ash_set")} == \
+        {"hornet#0": [20], "hornet#10": [50], "braton_vandal_set": [70], "ash_set": []}
+
+
+def test_a_riven_is_good_to_sell_when_its_weapon_really_sells_for_more():
+    sold = [(20000 + 7 * k, 20) for k in range(30)]
+    dear = sold + [(20210, 40), (20217, 44)]
+    s = core.riven_sell({"sold": dear}, 45, today=20220)
+    assert s["good"] and s["over"] == 22 and "highest in" in s["why"]
+    assert not core.riven_sell({"sold": dear}, 20, today=20220)["good"]                     # the trash price didn't follow
+    assert core.riven_sell({"sold": dear}, 45, today=20300) is None                         # old figures
+    assert core.riven_sell({"sold": dear[-9:]}, 45, today=20220) is None and core.riven_sell({"sold": dear}, None, today=20220) is None
+
+
+# ---------- what a mod or arcane does (d, Dec 23: "I should be able to click on the picture of a mod/arcane to see what it does") ----------
+
+EFFECTS = {"ExportUpgrades": [
+    {"uniqueName": "/Mods/Overkill", "name": "Overkill", "levelStats": [
+        {"stats": [f"+{30 * n}% Weak Point Damage", f"+{10 * n}% <DT_POISON_COLOR>Toxin"]} for n in range(1, 7)]},
+    {"uniqueName": "/Mods/Beginner/Maglev", "name": "Maglev", "levelStats": [{"stats": ["+1% Slide"]}, {"stats": ["+2% Slide"]}]},
+    {"uniqueName": "/Mods/MaglevTwo", "name": "Maglev", "levelStats": [{"stats": ["+5% Slide"]}, {"stats": ["+10% Slide"]}, {"stats": ["+15% Slide"]}]},
+    {"uniqueName": "/Mods/Stance", "name": "Stance", "description": "Powerful arcing strikes."},
+    {"uniqueName": "/Mods/Nothing", "name": "Nothing"}],
+    "ExportAvionics": [{"uniqueName": "/Railjack/Warhead", "name": "Warhead", "levelStats": [{"stats": ["+5% Ordnance Damage"]}, {"stats": ["+9% Ordnance Damage"]}]}],
+    "ExportRelicArcane": [
+    {"uniqueName": "/Arcanes/Reaper", "name": "Arcane Reaper", "levelStats": [
+        {"stats": ["On Melee Kill:\r\n+4 Health Regen/s and +110 Armor for 10s."]},
+        {"stats": ["On Melee Kill:\r\n+8 Health Regen/s and +220 Armor for 10s.\r\n+1 Arcane Revive", "+1 Arcane Revive"]}]},
+    {"uniqueName": "/Projections/LithA1", "name": "Lith A1 Relic", "description": "Relic"}]}
+
+
+def market_mod(name, ref, top):
+    return {"slug": name.lower().replace(" ", "_"), "gameRef": ref, "maxRank": top, "i18n": {"en": {"name": name, "icon": "big.webp"}}}
+
+
+def test_what_mods_and_arcanes_do_at_every_rank(data_dir, monkeypatch):
+    asked = []
+    monkeypatch.setattr(core, "_de_index", lambda: "")
+    monkeypatch.setattr(core, "_de_export", lambda kind, index: asked.append(kind) or EFFECTS)
+    overkill = market_mod("Overkill", "/Mods/Overkill", 5)
+    assert core.item_effect(overkill) == []                                              # not there yet
+    assert core.load_item_effects() and asked == ["ExportUpgrades", "ExportManifest", "ExportRelicArcane"]
+    assert not core.load_item_effects() and len(asked) == 3                              # kept for a week
+    texts = core.item_effect(overkill)
+    assert len(texts) == 6 and texts[0] == "+30% Weak Point Damage\n+10% Toxin"
+    assert core.effect_table(texts) == {"moving": [0, 1], "rows": [[f"+{30 * n}%", f"+{10 * n}%"] for n in range(1, 7)]}
+    reaper = core.item_effect(market_mod("Arcane Reaper", "/Arcanes/Reaper", 1))
+    assert reaper[1] == "On Melee Kill:\n+8 Health Regen/s and +220 Armor for 10s.\n+1 Arcane Revive"
+    assert core.effect_table(reaper) == {"moving": [0, 1], "rows": [["+4 Health", "+110 Armor"], ["+8 Health", "+220 Armor", "+1 Arcane Revive"]]}
+    # another path on warframe.market: by its name, but not the beginner's copy. No more ranks than there are
+    assert core.item_effect(market_mod("Maglev", "/Mods/Maglev", 1)) == ["+5% Slide", "+10% Slide"]
+    assert core.item_effect(market_mod("Stance", "/Mods/Stance", 3)) == ["Powerful arcing strikes."]
+    assert core.item_effect(market_mod("Warhead", "/Railjack/Warhead", 1)) == ["+5% Ordnance Damage", "+9% Ordnance Damage"]
+    assert core.item_effect(market_mod("Nothing", "/Mods/Nothing", 3)) == []
+    # Warframe's site is down: the ones here stay
+    monkeypatch.setattr(core, "_de_index", lambda: 1 / 0)
+    assert not core.load_item_effects(max_age=0) and core.item_effect(overkill) == texts
+
+
+@pytest.mark.parametrize("stats, text", [
+    (["Costs <LOWER_IS_BETTER>6.5 <ENERGY> Energy/s"], "Costs 6.5 Energy/s"),
+    (["Grants 50<ENERGY>. The next one"], "Grants 50 Energy. The next one"),
+    (["restore 50 <SHIELD>Shields within <AFFINITY_SHARE>Affinity Range"], "restore 50 Shields within Affinity Range"),
+    (["Tap <ACTIVATE_ABILITY_1> again, or <SECONDARY_FIRE> to launch"], "Tap [Ability 2] again, or [Secondary Fire] to launch"),
+    (["+30 for each <UNAIRU_CLEAN>Unairu Mod"], "+30 for each Unairu Mod"),
+    (["increased by |PERCENT|%."], "increased by ?%."),
+    (["<LINE_SEPARATOR>\\n60% chance", "+100% Gore Chance"], "60% chance\n+100% Gore Chance")])
+def test_effect_text_without_the_games_tags(stats, text):
+    assert core.effect_text(stats) == text
+
+
+def test_no_table_when_the_words_change_with_the_rank():
+    assert core.effect_table(["Slows by 5%", "Freezes for 5s"]) is None and core.effect_table(["Once"]) is None and core.effect_table([]) is None
+
+
+def test_a_part_without_a_picture_gets_its_sets():
+    """warframe.market has a "?" for the parts of Nautilus, Sevagoth and Epitaph Prime, but not for their sets."""
+    def item(name, thumb, *tags):
+        return {"tags": ["prime", *tags], "i18n": {"en": {"name": name, "thumb": thumb, "subIcon": "sub/part.png"}}}
+    none = f"thumbs/x.{core.NO_PICTURE}.128x128.webp"
+    parts = core.build_art_index([item("Nautilus Prime Cerebrum", none, "component"), item("Nautilus Prime Set", "naut.webp", "set"),
+                                  item("Ash Prime Blueprint", "ash.png", "blueprint"), item("Ash Prime Set", "ashes.png", "set"),
+                                  item("Bo Prime Ornament", none, "component"), item("Bo Prime Set", none, "set")])["parts"]
+    assert parts[core.norm("Nautilus Prime Cerebrum")] == ["naut.webp", "sub/part.png"]
+    assert parts[core.norm("Ash Prime Blueprint")][0] == "ash.png"
+    assert parts[core.norm("Bo Prime Ornament")][0] == "" == parts[core.norm("Bo Prime Set")][0]        # no "?" either
+
+
+# ---------------------------------------------------------------- mods and rivens drawn as cards
+
+def upgrade(path, name, top=5, **more):
+    return {"uniqueName": path, "name": name, "rarity": "RARE", "polarity": "AP_ATTACK", "baseDrain": 4, "fusionLimit": top, "compatName": "Rifle",
+            "levelStats": [{"stats": [f"+{10 * n}% Damage"]} for n in range(1, top + 2)], **more}
+
+
+CARD_EXPORTS = {
+    "ExportUpgrades": [upgrade("/Mods/Hit", "Hit"), upgrade("/Mods/Glow", "Glow", baseDrain=-2, compatName="AURA", polarity="AP_WARD"),
+                       upgrade("/Mods/Zen", "Zen", baseDrain=0, fusionLimit=0), upgrade("/Mods/Augur", "Augur Pact", modSet="/Sets/Augur"),
+                       upgrade("/Mods/Galv", "Galvanized Hit"), upgrade("/Mods/Immortal/One", "Fass"), upgrade("/Mods/Norare", "Plain", rarity=None)],
+    "ExportModSet": [{"uniqueName": "/Sets/Augur", "numUpgradesInSet": 6, "stats": ["40% of <ENERGY>Energy", "80% of <ENERGY>Energy"]}],
+    "Manifest": [{"uniqueName": "/Mods/Hit", "textureLocation": "\\Lotus\\Hit.jpg!00_abc"},
+                 {"uniqueName": next(iter(core._UNVEILED_TYPES)), "textureLocation": "/Lotus/OmegaMod.png!00_def"}]}
+
+
+def test_what_is_on_a_mods_card(data_dir, monkeypatch):
+    monkeypatch.setattr(core, "_de_index", lambda: "")
+    monkeypatch.setattr(core, "_de_export", lambda kind, index: CARD_EXPORTS)
+    hit = market_mod("Hit", "/Mods/Hit", 5)
+    assert core.mod_card(hit) is None                                                    # not there yet
+    assert core.load_item_effects()
+    assert core.mod_card(hit) == {"tier": "Rare", "name": "Hit", "body": ["+60% Damage"], "for": "RIFLE", "polarity": "Madurai", "rank": 5,
+                                  "top": 5, "drain": "9", "art": "/Lotus/Hit.jpg!00_abc", "set": None}
+    glow, zen = core.mod_card(market_mod("Glow", "/Mods/Glow", 5)), core.mod_card(market_mod("Zen", "/Mods/Zen", 0))
+    assert (glow["drain"], glow["polarity"], glow["for"], zen["drain"]) == ("+7", "Unairu", "AURA", "")
+    assert core.mod_card(market_mod("Augur Pact", "/Mods/Augur", 5))["set"] == [6, "40% of Energy"]
+    # frames of their own: warframe.market's picture stays
+    assert [core.mod_card(market_mod(n, p, 5)) for n, p in (("Galvanized Hit", "/Mods/Galv"), ("Fass", "/Mods/Immortal/One"), ("Plain", "/Mods/Norare"),
+                                                            ("Unknown", "/Mods/Unknown"))] == [None] * 4
+
+
+def test_effects_saved_before_the_cards_are_got_again(data_dir, monkeypatch):
+    core._write_json(core.EFFECTS_FILE, {"ts": time.time(), "items": {"/Mods/Hit": ["Hit", ["+1%"]]}})
+    monkeypatch.setattr(core, "_de_index", lambda: "")
+    monkeypatch.setattr(core, "_de_export", lambda kind, index: CARD_EXPORTS)
+    assert core.item_effect(market_mod("Hit", "/Mods/Hit", 5)) == ["+1%"] and core.mod_card(market_mod("Hit", "/Mods/Hit", 5)) is None
+    assert core.load_item_effects() and core.mod_card(market_mod("Hit", "/Mods/Hit", 5))["body"] == ["+60% Damage"]
+
+
+def test_what_is_on_a_rivens_card(data_dir):
+    stat = lambda number, name: {"text": f"{number} {name}", "stat": name, "grade": "A"}
+    card = core.riven_card({"name": "Torid Visi-critatis", "pos": [stat("+164.3%", "Crit Chance"), stat("+90%", "Damage")],
+                            "neg": [stat("-40%", "Slide Crit Chance")], "mr": 14, "rolls": 24, "polarity": "Naramon"})
+    assert card["body"] == ["+164.3% Critical Chance", "+90% Damage", "-40% Critical Chance for Slide Attack"]
+    assert (card["tier"], card["left"], card["rolls"], card["drain"], card["art"]) == ("Riven", "MR 14", 24, "18", "")
+
+
+def test_a_rivens_card_has_the_games_artwork(data_dir):
+    art = {"Serration": "/S.jpg", "Gunslinger": "/G.jpg", "Hornet Strike": "/H.jpg"}
+    core._write_json(core.EFFECTS_FILE, {"ts": time.time(), "items": {f"/{n}": [n, ["+1%"]] for n in art},
+                                         "cards": {core.RIVEN_ART: "/mark.png", **{f"/{n}": ["", "", 0, 0, "", a] for n, a in art.items()}}})
+    stat = lambda name: {"text": f"+1% {name}", "stat": name, "grade": "A"}
+    riven = {"weapon": "Furis", "type": "Pistol", "name": "Furis Croni-armamag", "pos": [stat("Magazine"), stat("Fire Rate")], "neg": []}
+    card = core.riven_card(riven)
+    assert (card["art"], card["scene"]) == ("/G.jpg", True)                         # by the first stat in its name, not in the list
+    assert core.riven_card({**riven, "pos": [stat("Zoom")]})["art"] == "/H.jpg"      # that mod isn't known: the damage mod's
+    assert core.riven_card({**riven, "type": "Rifle", "pos": []})["art"] == "/S.jpg"
+    small = core.riven_card(riven, scene=False)
+    assert (small["art"], small["scene"]) == ("/mark.png", False)
+    plan = cards.layout(card, letters)
+    assert plan["scene"] == "/G.jpg" and cards.art_size(plan) > cards.art_size(cards.layout(small, letters))
+
+
+def test_a_rivens_artwork_has_blocks_moved():
+    size = 100
+    art = b"".join(bytes((x, y, 90, 255)) for y in range(size) for x in range(size))
+    broken = cards._broken(art, size, "/G.jpg")
+    assert len(broken) == len(art) and broken != art and set(broken[3::4]) == {255}
+    assert broken == cards._broken(art, size, "/G.jpg") != cards._broken(art, size, "/H.jpg")
+
+
+def test_a_cards_artwork_is_downloaded_once(data_dir, monkeypatch):
+    asked, sizes = [], []
+    monkeypatch.setattr(core, "http_bytes", lambda url, **k: asked.append(url) or (b"\xff\xd8\xffjpg" if "Hit" in url else b"<html>"))
+    monkeypatch.setattr(core, "picture_pixels", lambda path, size=None: sizes.append(size) or (size, size, b"rgba"))
+    assert core.card_art("/Lotus/Hit.jpg!00_abc", 298) == b"rgba" == core.card_art("/Lotus/Hit.jpg!00_abc", 142)
+    assert asked == ["https://content.warframe.com/PublicExport/Lotus/Hit.jpg!00_abc"] and sizes == [298, 142]
+    assert core.card_art("/Lotus/Gone.jpg!00_abc", 298) is None and core.card_art("", 298) is None and len(asked) == 2
+
+
+def card_words(plan):
+    """Every text on a card with the pixels it takes: (left, top, right, bottom, text)."""
+    for x, y, anchor, size, bold, _color, text in plan["words"]:
+        w = letters(text, size, bold)
+        left = x - w / 2 if anchor == "center" else x - w if anchor == "e" else x
+        yield left, y - size * 0.6, left + w, y + size * 0.6, text
+
+
+def letters(text, size, bold):
+    """Wider than Windows' own letters are, on average."""
+    return sum(0.3 if c in " .,'il-" else 0.95 if c in "mwMW%" else 0.62 for c in text) * size * (1.06 if bold else 1)
+
+
+LONG_STATS = ["+189.9% Magazine Reloaded/s when Holstered", "+123.4% Critical Chance for Slide Attack", "+112.3% Heavy Attack Wind Up Speed",
+              "-122.2% Chance to Gain Combo Count"]
+
+
+@pytest.mark.parametrize("scale", [cards.SCALE, 0.9])
+@pytest.mark.parametrize("name, body, rolls", [
+    ("Torid Visi-critatis", ["+164.3% Critical Chance", "+124.9% Critical Damage"], 0), ("Deth Machine Rifle Prime Magna-tempinent", LONG_STATS, 99999),
+    ("Balefire Charger Prime Hexa-saticron", LONG_STATS[:3], 7), ("Prisma Dual Cleavers Vexi-insitox", LONG_STATS[::-1], 1234)])
+@pytest.mark.parametrize("grades", [False, True])
+def test_everything_on_a_riven_fits_inside(name, body, rolls, scale, grades):
+    # d, Dec 23: "make sure to test rivens and make sure all the text fits inside nicely"
+    plan = cards.layout({"tier": "Riven", "name": name, "body": body, "left": "MR 16", "rolls": rolls, "polarity": "Naramon", "drain": "18",
+                         "rank": 8, "top": 8, "art": "", "grades": ["B-"] * len(body) if grades else None}, letters, scale)
+    wide, high = plan["size"]
+    over, words = cards.OVER["Riven"], sorted(card_words(plan), key=lambda w: w[1])
+    inside = lambda units, k: (units + over[k]) * scale
+    for left, top, right, bottom, text in words:
+        assert inside(14, 0) <= left and right <= inside(cards.WIDE - 14, 0) and top >= inside(4, 1) and bottom <= inside(plan["high"] - 36, 1), text
+    middle = [w for w in words if w[4] not in ("18", "MR 16", f"{rolls:,}")]
+    assert all(a[3] <= b[1] + 3 for a, b in zip(middle, middle[1:]))               # no line over another
+    assert " ".join(w[4] for w in middle).replace("- ", "-") == " ".join([name, *body])                          # and none left out
+    assert inside(plan["art"], 1) < middle[0][1] + 3 and plan["art"] >= cards.ART_LEAST
+    bar = [w for w in words if w[4] in ("MR 16", f"{rolls:,}")]
+    assert max(w[3] for w in middle) < min(w[1] for w in bar)
+    if rolls:
+        assert next(w for w in bar if w[4] == "MR 16")[2] + 25 * scale < next(w for w in bar if w[4] != "MR 16")[0]
+    assert len(plan["grades"]) == len(body) * grades
+    for (x, y, w, h, _grade), after in zip(plan["grades"], [*plan["grades"][1:], None]):  # (each in front of its stat, clear of the next)
+        beside = [q for q in middle if q[1] < y + h and q[3] > y and q[4] not in name]
+        assert inside(14, 0) <= x and beside and all(x + w < q[0] for q in beside) and (not after or y + h < after[1])
+    left, symbol = plan["drain"]
+    drain = next(w for w in words if w[4] == "18")
+    assert inside(left + 6, 0) < drain[0] and drain[2] <= inside(symbol, 0)
+
+
+def test_a_mods_longest_text_fits_too():
+    text = ("Every 15s spits out a maggot that latches onto the nearest enemy, drawing fire from those within 40m. On death, the maggot bursts, "
+            "dealing 100% of accumulated damage Viral Damage (+40% damage if the enemy dies while latched) to those within 10m.")
+    card = {"tier": "Rare", "name": "Primed Shotgun Ammo Mutation", "body": [text], "for": "THROWN MELEE WEAPON", "polarity": "Unairu", "drain": "+7",
+            "rank": 3, "top": 3, "art": "", "set": [6, "40% of Energy spent on Abilities is converted to Shields."]}
+    plan = cards.layout(card, letters)
+    words = list(card_words(plan))
+    assert all(cards.SCALE * 14 <= w[0] and w[2] <= cards.SCALE * (cards.WIDE - 5 + 3) and w[3] <= plan["size"][1] - 40 for w in words)
+    assert plan["high"] > cards.LEAST and plan["set"][1] == 6                             # it got higher for them
+    assert plan["drain"][0] < 205 and next(w for w in words if w[4] == "+7")[0] > cards.SCALE * (plan["drain"][0] + 6)
+    short = cards.layout({**card, "body": ["+60% Damage"], "set": None}, letters)
+    assert short["high"] == cards.LEAST and short["art"] >= cards.ART_LEAST + 60 and plan["art"] < cards.ART_LEAST + 1
+
+
+@pytest.mark.parametrize("tier", list(cards.TIERS))
+def test_drawing_each_kind_of_card(tier):
+    more = {"left": "MR 8", "rolls": 3} if tier == "Riven" else {"for": "RIFLE", "set": [4, "+5% Damage"]}
+    plan = cards.layout({"tier": tier, "name": "Hit", "body": ["+60% Damage"], "polarity": "Madurai", "drain": "9", "rank": 5, "top": 10, **more},
+                        letters, 0.6)
+    n = cards.art_size(plan)
+    w, h, pixels = cards.paint(plan, bytes([200, 40, 40, 255]) * n * n, "#123456")
+    at = lambda x, y: tuple(pixels[(y * w + x) * 4:][:4])
+    assert (w, h) == plan["size"] and len(pixels) == w * h * 4 and at(0, h - 1) == (0x12, 0x34, 0x56, 255)
+    red = at(w // 2, h // 3 if tier == "Riven" else h // 8)                               # its artwork
+    assert red[0] > 100 > red[1]
+    assert cards.paint(plan)[:2] == (w, h)                                                # without any artwork
+
+
+# ---------- prices in 3 and 6 months ----------
+
+def _long(slug, price, vaulted, day, dates=None):
+    return core.long_term(slug, price, vaulted, dates or core.load_prime_dates(), core._day_of(day) * core.DAY + 3600)
+
+
+def test_long_term_follows_a_primes_life(data_dir, monkeypatch):
+    monkeypatch.setattr(core, "_resurgence", {"refs": [], "until": core._day_of("2027-01-07") * core.DAY + 60000})
+    lavos = _long("lavos_prime_set", 100, True, "2026-12-24")                      # vaulted 15 days ago
+    cell = core.LONG_TERM[True, "vaulted", 90][1]
+    assert lavos["ahead"][90] == {"price": round(100 * cell[2]), "low": round(100 * cell[1]), "high": round(100 * cell[3]), "when": "late March"}
+    assert lavos["why"] == "vaulted Dec 9" and lavos["ahead"][180]["price"] > lavos["ahead"][90]["price"]
+    assert core.long_lines(lavos)[0].startswith("About 133p by late March (")
+    kullervo = _long("kullervo_prime_set", 100, False, "2026-12-24")
+    assert kullervo["ahead"][180]["price"] < kullervo["ahead"][90]["price"] < 100 and kullervo["why"] == "released Dec 9"
+    yareli = _long("yareli_prime_set", 100, False, "2026-12-24")                   # its turn to be vaulted: only 6 months can be told
+    assert yareli["ahead"][90] is None and yareli["ahead"][180]["price"] > 100 and "May 21 2025" in yareli["why"]
+    assert core.long_lines(yareli)[0] == "In 3 months: can't tell"
+    varzia = _long("sevagoth_prime_set", 100, core.RESURGENCE, "2026-12-24")
+    assert varzia["why"] == "Varzia stops selling it Jan 7" and varzia["ahead"][90]["price"] > 100
+    assert _long("protea_prime_set", 100, True, "2026-12-24")["why"] == "Varzia stopped selling it Oct 29"
+
+
+def test_long_term_says_when_it_cant_tell(data_dir, monkeypatch):
+    monkeypatch.setattr(core, "_resurgence", {"refs": [], "until": core._day_of("2027-02-04") * core.DAY + 60000})
+    for slug, vaulted in (("garuda_prime_set", True), ("saryn_prime_set", True), ("caliban_prime_set", False), ("braton_prime_set", False),
+                          ("lavos_prime_set", None), ("ivara_prime_set", False), ("sevagoth_prime_set", core.RESURGENCE)):  # (more than 3 weeks to go)
+        g = _long(slug, 100, vaulted, "2026-12-24")
+        assert not any(g["ahead"].values()) and core.long_lines(g) == ["In 3 and 6 months: can't tell"], slug
+        assert core.long_cell(g, 100) == ("can't tell", float("-inf"))
+    assert "Too cheap" in _long("lavos_prime_blueprint", 3, True, "2026-12-24")["more"]
+    assert _long("lavos_prime_systems_blueprint", 10, True, "2026-12-24")["ahead"][180] is None        # a part: only 3 months were sure enough
+    assert _long("serration", 100, None, "2026-12-24") is None and _long("lavos_prime_set", None, True, "2026-12-24") is None
+    assert core.long_cell(None, None) == ("", float("-inf"))
+    assert core.long_cell(_long("lavos_prime_set", 100, True, "2026-12-24"), 100) == ("145p (+45%)", 45)
+
+
+def test_long_term_table_is_in_order():
+    for (_set, stage, ahead), cells in core.LONG_TERM.items():
+        assert ahead in core.LONG_AHEAD and [c[0] for c in cells] == sorted(c[0] for c in cells)
+        for _until, low, middle, high in cells:
+            assert low is None or low < middle < high and (middle < 1) == (stage == "new")
+    names = [k for _r, _v, names in core.PRIME_WAVES for k in names.split()]
+    assert len(names) == len(set(names)) and set(core.VARZIA_LEFT) <= set(names)
+
+
+def test_primes_vaulted_or_out_later_are_noticed(data_dir, monkeypatch):
+    at = lambda d: core._day_of(d) * core.DAY + 3600
+    monkeypatch.setattr(core, "_resurgence", {"refs": [], "until": None})
+    core.track_primes({"yareli_prime_set": False, "caliban_prime_set": False, "yareli_prime_barrel": False}, {}, at("2027-02-20"))
+    new = {"nova2_prime_set": {"released": at("2027-02-25")}}
+    core.track_primes({"yareli_prime_set": True, "caliban_prime_set": False, "nova2_prime_set": False}, new, at("2027-02-25"))
+    dates = core.load_prime_dates()
+    assert dates["vaulted"]["yareli"] == core._day_of("2027-02-25") and "caliban" not in dates["vaulted"]
+    assert dates["released"]["nova2"] == core._day_of("2027-02-25")
+    assert dates["vaulted"]["lavos"] == core._day_of("2026-12-09")                     # what's in the list stays
+    # Varzia sells it for the first time, then no longer
+    core._resurgence["until"] = at("2027-07-20")
+    core.track_primes({"yareli_prime_set": core.RESURGENCE}, {}, at("2027-07-01"))
+    core._resurgence["until"] = None                                                   # (her list couldn't be read for a day)
+    assert "yareli" not in core.track_primes({"yareli_prime_set": True}, {}, at("2027-07-02"))["left"]
+    dates = core.track_primes({"yareli_prime_set": True}, {}, at("2027-07-25"))
+    assert dates["left"]["yareli"] == core._day_of("2027-07-20")
+    assert core.prime_stage("yareli", True, dates, core._day_of("2027-07-25")) == ("varzia", 5)
+
+
+def test_a_prime_vaulted_while_reliquary_was_closed_has_no_date(data_dir):
+    at = lambda d: core._day_of(d) * core.DAY
+    core.track_primes({"yareli_prime_set": False}, {}, at("2027-02-01"))
+    dates = core.track_primes({"yareli_prime_set": True}, {}, at("2027-03-01"))
+    assert "yareli" not in dates["vaulted"] and core.prime_stage("yareli", True, dates, core._day_of("2027-03-01")) is None
+
+
+def test_what_is_in_a_relic_goes_by_rarity_and_then_price(data_dir):
+    # d's Meso G1: a common part was over the uncommon ones, because it was dearer
+    chances = {"Venka Prime Blades": 25.33, "Silva & Aegis Prime Blade": 11, "Ballistica Prime String": 11, "Braton Prime Barrel": 25.33,
+               "Galatine Prime Blueprint": 2, "Forma Blueprint": 25.33}
+    prices = {"Venka Prime Blades": 40, "Silva & Aegis Prime Blade": 6, "Ballistica Prime String": 8, "Braton Prime Barrel": 2, "Galatine Prime Blueprint": 5}
+    cat = [{"slug": core.norm(n).replace(" ", "_"), "tags": ["prime", "blueprint"], "i18n": {"en": {"name": n}}} for n in prices]
+    cache = {it["slug"]: {"steady": prices[it["i18n"]["en"]["name"]], "ts_steady": time.time()} for it in cat}
+    row = core.relic_report({"Meso G1": 2}, {"Meso G1": {"Intact": chances}}, cat, "pc", "steady", 20, cache=cache)[0]
+    assert [p["name"] for p in row["parts"]] == ["Galatine Prime Blueprint", "Ballistica Prime String", "Silva & Aegis Prime Blade", "Venka Prime Blades",
+                                                 "Braton Prime Barrel", "Forma Blueprint"]
+    assert (row["best"], row["price"], row["rarity"], row["qualifies"]) == ("Venka Prime Blades", 40, "Common", True)
+
+
+def test_whats_projected_to_go_up_is_to_hold_not_to_sell():
+    # d, Dec 24: "if xaku is projected to go up, it's probably not the best time to sell and I should hold"
+    sig = {"kind": "high", "good": True, "top": True, "over": 4.0, "usual": 25.0, "pct": 16, "why": "highest in 2 months"}
+    ahead = lambda three, six: {"ahead": {90: three and {"price": three, "when": "late March"}, 180: six and {"price": six, "when": "late June"}}}
+    got = core.hold_signal(sig, ahead(None, 33))
+    assert (got["kind"], got["good"], got["why"], got["was"]) == ("hold", False, "hold, about 33p by late June", "highest in 2 months")
+    assert core.sell_text(got) == "" and core.sell_text(got, always=True) == "hold, about 33p by late June"
+    assert core.hold_signal(sig, ahead(35, 31))["why"] == "hold, about 35p by late March"                       # the best of the two
+    for guess in (None, ahead(None, None), ahead(20, 15), ahead(None, 29)):                                     # can't tell, or going down
+        assert core.hold_signal(sig, guess) is sig
+    low = core.hold_signal({**sig, "kind": "low", "good": False, "over": -8.0}, ahead(None, 33))
+    assert low["kind"] == "hold" and low["was"] == ""
+    new = {**sig, "kind": "new", "usual": None}
+    # a part that can't be told goes by its set; one that's getting cheaper itself doesn't
+    assert core.hold_signal(sig, ahead(None, None), True)["why"] == "hold, its set is projected to go up" and core.hold_signal(sig, ahead(20, 15), True) is sig
+    assert core.hold_signal(sig, ahead(None, 33), True)["why"] == "hold, about 33p by late June"
+    assert core.hold_signal(new, ahead(None, 99), True) is new and core.hold_signal(None, ahead(None, 33)) is None
+
+
+# ---------- Insights: the market, set flips, Varzia ----------
+
+JAN_7 = core._day_of("2027-01-07") * core.DAY + 19 * 3600
+DEC_24 = core._day_of("2026-12-24") * core.DAY + 3600
+
+
+def test_what_varzia_sells_next(monkeypatch):
+    assert core._pack_frames("/Lotus/Types/StoreItems/Packages/MegaPrimeVault/MPVNidusSarynPrimeDualPack") == ["nidus", "saryn"]
+    assert core._pack_frames("M P V Atlas Vauban Prime Dual Pack") == ["atlas", "vauban"] and core._pack_frames("LastChanceItemC") == []
+    monkeypatch.setattr(core, "_resurgence", {"refs": [], "until": JAN_7, "later": [[JAN_7 + 28 * core.DAY, []]]})
+    soon = core.varzia_next(DEC_24)                                                  # the New Year round has no names in her list: core.VARZIA_PLAN
+    assert soon["from"] == JAN_7 and core.short_day(soon["until"]) == "Feb 4" and soon["frames"][:2] == ["limbo", "trinity"]
+    assert {"zephyr", "kronen", "gauss", "akarius"} <= soon["primes"] and "sevagoth" not in soon["primes"]
+    assert core.varzia_soon("kronen_prime_blade", True, DEC_24) == soon
+    for slug, vaulted in (("kronen_prime_blade", False), ("kronen_prime_blade", core.RESURGENCE), ("lavos_prime_set", True), ("serration", True)):
+        assert core.varzia_soon(slug, vaulted, DEC_24) is None                       # farmable, sold already, not hers next, not a prime
+    # a round she names herself, once the plan is over
+    march = JAN_7 + 56 * core.DAY
+    monkeypatch.setattr(core, "_resurgence", {"refs": [], "until": JAN_7 + 28 * core.DAY, "later": [[march, ["saryn"]]]})
+    soon = core.varzia_next(JAN_7 + 5 * core.DAY)
+    assert (soon["from"], soon["until"], soon["primes"]) == (JAN_7 + 28 * core.DAY, march, {"saryn", "nikana", "spira"})
+    monkeypatch.setattr(core, "_resurgence", {"refs": [], "until": None})
+    assert core.varzia_next(JAN_7 + 60 * core.DAY) is None and core.frames_text(["limbo", "silva_and_aegis", "ash"]) == "Limbo, Silva & Aegis and Ash"
+
+
+def test_varzias_list_of_later_rounds_is_saved(web, data_dir, monkeypatch):
+    web.varzia = ["/Lotus/Types/Game/Projections/T4VoidProjectionE"]
+    real, day = web.http_json, lambda n: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(web.varzia_until + n * 86400))
+
+    def reply(url, *a, **k):
+        got = real(url, *a, **k)
+        if "vaultTrader" in url:
+            got["schedule"] = [{"expiry": day(56), "uniqueName": "/L/MPVNidusSarynPrimeDualPack"}, {"expiry": day(0), "item": "M P V Mag Nova Prime Dual Pack"},
+                               {"expiry": day(28), "item": "LastChanceItemC"}, {"item": "no date"}]
+        return got
+    monkeypatch.setattr(core, "http_json", reply)
+    assert [names for _end, names in core.load_resurgence()["later"]] == [[], ["nidus", "saryn"]]
+
+
+def test_what_varzia_sells_next_is_good_to_sell_now(monkeypatch):
+    monkeypatch.setattr(core, "_resurgence", {"refs": [], "until": JAN_7})
+    soon = core.varzia_soon("vauban_prime_set", True, DEC_24)
+    sig = {"kind": "low", "good": False, "top": False, "over": -10.0, "usual": 110.0, "pct": -9, "why": "low"}
+    got = core.soon_signal(sig, soon, True)
+    assert got["good"] and got["kind"] == "soon" and got["over"] == 17.0 and got["why"] == "Varzia sells it from Jan 7"
+    assert core.soon_signal(sig, None, True) is sig and core.soon_signal(None, soon, True) is None
+    text, tip, kind = core.outlook({"steady": 36}, True, soon)
+    assert (text, kind) == ("↓ Varzia from Jan 7", "soon") and "27% cheaper" in tip
+    later = _long("vauban_prime_set", 100, True, "2026-12-24")
+    assert later["ahead"] == {90: None, 180: None} and later["why"] == "Varzia sells it from Jan 7" and "17% cheaper" in later["more"]
+
+
+def _market_items(kinds):
+    return [mk_item(f"thing{i}{end}", f"Thing{i}", tags) for end, tags in kinds.items() for i in range(core.MARKET_FEW)]
+
+
+def test_how_the_market_is_doing(data_dir):
+    last = core._day_of("2026-12-23")
+    cat = _market_items({"_prime_set": ["prime", "set"], "_prime_barrel": ["prime", "component"], "_mod": ["mod"]})
+    cat += [mk_item(f"{w}_prime_set", w, ["prime", "set"]) for w in core.MARKET_NEWS[0][3].split()[:20]]
+    news = core._day_of("2026-12-09")
+    days = {}
+    for it in cat:
+        s = it["slug"]
+        if s.endswith("_prime_set"):
+            fell = not s.startswith("thing")
+            days[s] = {last - d: (80 if fell and last - d >= news else 100, 100, 9) for d in range(500)}
+            for back in range(1, 6):                                                 # 10% dearer a month later, every year
+                then = last - round(365.25 * back)
+                days[s].update({then - 3 + d: (110 if d > 10 else 100, 100, 9) for d in range(34)})
+        elif s.endswith("_barrel"):
+            days[s] = {last - d: (90 if d < 10 else 100, 100, 9) for d in range(100)}
+        else:
+            days[s] = {last - d: (1 if d < 10 else 2, 1, 9) for d in range(100)}     # under 3p: doesn't count
+    core.record_price_history("pc", days)
+    got = core.market(cat, (last + 1) * core.DAY)
+    assert got["day"] == last and got["kinds"]["Prime parts"]["change"] == {7: 0.0, 30: -10.0, 90: -10.0}
+    assert got["kinds"]["Prime sets"]["change"][30] == -10.0                         # half fell by 20%, half stayed
+    assert got["kinds"]["Mods"]["change"][30] is None and len(got["kinds"]["Mods"]["line"]) == 1 and got["kinds"]["Arcanes"]["change"][30] is None
+    line = got["kinds"]["Prime parts"]["line"]
+    assert line[-1] == (last * core.DAY, 100.0) and round(line[0][1]) == 111 and line[0][0] < line[-1][0]
+    assert got["news"][0][1:] == (news, -20.0, 0.0) and [pct for _y, pct in got["season"]] == [10.0] * 5
+    lead, why = core.market_says(got)
+    assert lead == "Prices are down. The typical prime set costs 10% less than a month ago, the typical part 10% less."
+    assert why[0].endswith("(since Dec 9). Those sets are down 20% since then, the rest about the same.")
+    assert why[1] == "In each of the last 5 years, the typical prime set cost more a month after this date, by about 10%."
+    assert core.market(cat, (last + 40) * core.DAY) is None                          # too old to say anything about now
+
+
+def test_no_market_without_prices(data_dir):
+    assert core.market(CATALOGUE) is None
+    few = {"kinds": {k: {"change": {7: None, 30: None, 90: None}, "line": []} for k in core.MARKET_KINDS}, "news": [], "season": []}
+    assert core.market_says(few) == ("Not enough saved prices yet to tell how the market is doing.", [])
+
+
+def test_sets_that_go_for_more_than_their_parts(data_dir):
+    core._write_json(core.DE_ITEMS_FILE, {"qty": INV_INFO["qty"]})
+    price = lambda p, n: {"steady": p, "n_steady": n, "ts_steady": time.time()}
+    cache = {"kronen_prime_set": price(100, 50), "kronen_prime_blade": price(20, 30), "kronen_prime_handle": price(10, 30)}
+    items = core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO)
+    (flip,) = core.set_flips(INV_CATALOGUE, cache, items)
+    assert (flip["slug"], flip["cost"], flip["gain"], flip["pct"]) == ("kronen_prime_set", 60, 40, 67)              # it takes 2 of each
+    assert (flip["have"], flip["kinds"]) == (2, 2) and core.set_flips(INV_CATALOGUE, cache)[0]["have"] == 0
+    for slug, other in (("kronen_prime_set", price(100, 5)), ("kronen_prime_blade", price(20, 2)), ("kronen_prime_blade", {}), ("kronen_prime_set", price(64, 50))):
+        assert core.set_flips(INV_CATALOGUE, {**cache, slug: other}) == []           # hardly sells, no price, or not worth it
+
+
+def test_varzias_relics_by_plat_per_aya(web, data_dir):
+    web.varzia = ["/Lotus/Types/Game/Projections/T4VoidProjectionE"]                 # Axi A1
+    cat = core.fetch_catalogue("pc")
+    cache = {s: {"steady": p, "n_steady": 9, "ts_steady": time.time()} for s, p in (("akstiletto_prime_barrel", 40), ("ash_prime_systems_blueprint", 100))}
+    rows = core.varzia_stock(core.relic_contents(DROP_TABLES["relics"]), cat, "pc", cache, {"Axi A1": 3})
+    assert [r["relic"] for r in rows] == ["Axi A1"] and rows[0]["qty"] == 3 and rows[0]["ev_intact"] == pytest.approx(6.4, abs=0.1)
+
+
+def test_projected_prices_are_saved_and_checked_later(data_dir, monkeypatch):
+    # d, Dec 24, on saving each projection so the app can later show how close it was: "yes"
+    cat, day0 = [{"slug": s} for s in ("lavos_prime_set", "vauban_prime_set")], core._day_of("2026-12-24")
+    monkeypatch.setattr(core, "inv_vaulted", lambda *a: {"lavos_prime_set": True, "vauban_prime_set": True})
+    at = lambda day: (day0 + day) * core.DAY + 3600
+    price = lambda p, day: {s["slug"]: {"steady": p, "ts_steady": at(day)} for s in cat}
+    assert core.load_projections() == [] and "Press Check prices" in core.projections_say([])
+    assert core.save_projections(cat, {}, price(100, -9), at(0)) == 0                 # old prices say nothing about today
+    assert core.save_projections(cat, {}, price(100, 0), at(0)) == 2                  # Lavos in 3 and 6 months; Vauban can't be told
+    rows = core.load_projections()
+    assert [(r["slug"], r["days"], r["price"], r["real"]) for r in rows] == [("lavos_prime_set", 90, 100, None), ("lavos_prime_set", 180, 100, None)]
+    assert core.projections_say(rows) == "No results yet. The first ones come due on Mar 24." and core.projection_went(rows[0]) is None
+    assert core.save_projections(cat, {}, price(100, 5), at(5)) == 0                  # the same again: once a month is enough
+    assert core.save_projections(cat, {}, price(105, 30), at(30)) == 2
+    # the day comes: without a price nothing is said, with one it's looked up
+    assert core.save_projections(cat, {}, {}, at(92)) == 0
+    guess = rows[0]["guess"]
+    core.record_price_history("pc", {"lavos_prime_set": {day0 + 88: (50, 50, 9), day0 + 91: (guess * 1.1, 50, 9), day0 + 99: (1, 1, 1)}})
+    assert core.save_projections(cat, {}, {}, at(91)) == 0                            # (that day's prices may not be in yet)
+    assert core.save_projections(cat, {}, {}, at(92)) == 1
+    first = core.load_projections()[0]
+    assert first["real"] == pytest.approx(guess * 1.1) and core.projection_went(first) == (10, True, first["low"] <= round(guess * 1.1) <= first["high"])
+    assert core.projections_say(core.load_projections()).startswith("1 projected price came due, usually about 10% off. 1 went the way it said")
+    assert core.projection_went({**first, "real": 80.0})[1:] == (False, False)        # it went down instead
+
+
+def test_projected_prices_arent_lost_when_the_file_cant_be_read(data_dir, monkeypatch):
+    with open(core.PROJECTIONS_FILE, "w", encoding="utf-8") as f:
+        f.write("{ half a file")
+    monkeypatch.setattr(core, "inv_vaulted", lambda *a: {"lavos_prime_set": True})
+    assert core.load_projections() is None
+    assert core.save_projections([], {}, {"lavos_prime_set": {"steady": 100, "ts_steady": DEC_24}}, DEC_24) == 0
+    assert open(core.PROJECTIONS_FILE, encoding="utf-8").read() == "{ half a file"
+
+
+# ---------------------------------------------------------------- d, Dec 24: "expand on the ideas i've given and see where you can add"
+
+def test_what_sells_for_more_once_its_maxed(data_dir):
+    cat = [_cat("serration", "Serration", "/Mods/Serration", ["mod", "uncommon"], maxRank=10), _cat("hush", "Hush", "/Mods/Hush", ["mod", "common"], maxRank=3),
+           _cat("arcane_energize", "Arcane Energize", "/Arc/Energize", ["arcane_enhancement", "legendary"], maxRank=5),
+           _cat("arcane_agility", "Arcane Agility", "/Arc/Agility", ["arcane_enhancement", "rare"], maxRank=5),
+           _cat("kronen_prime_blade", "Kronen Prime Blade", "/R/KronenPrimeBlade", ["component", "prime"])]
+    price = lambda low, top, sold=40: {"steady": low, "n_steady": 9, "max": {"steady": top, "n_steady": sold}, "max_rank": 5}
+    cache = {"serration": price(5, 60), "hush": price(2, 11), "arcane_energize": price(10, 250), "arcane_agility": price(4, 40), "kronen_prime_blade": {"steady": 9}}
+    assert [core.rank_endo(cat[0], n) for n in (0, 8, 10)] == [20460, 15360, 0]
+    assert core.rank_endo(cat[2]) is None and core.rank_endo(cat[4]) is None
+    items = {"serration": {"slug": "serration", "tab": "Mods", "have": 7, "ranks": {0: 4, 3: 2, 10: 1}, "equipped": 0, "max_rank": 10},
+             "arcane_agility": {"slug": "arcane_agility", "tab": "Arcanes", "have": 5, "ranks": {0: 3, 1: 1, 5: 1}, "equipped": 0, "max_rank": 5}}
+    mods, arcanes = core.rank_ups(cat, cache, items)
+    assert [(r["slug"], r["gain"], r["endo"], r["per"]) for r in mods] == [("serration", 55, 20460, 26.9)]              # Hush: 9p more isn't worth it
+    assert set(mods[0]["ranks"]) <= {0, 3} and sum(mods[0]["ranks"].values()) >= 5
+    assert [(r["slug"], r["copies"], r["gain"], r["have"]) for r in arcanes] == [("arcane_energize", 21, 40, 0), ("arcane_agility", 21, -44, 6)]
+    assert core.rank_ups(cat, {"serration": price(5, 60, 3)}) == ([], [])                                                # hardly anyone buys it
+
+
+@pytest.mark.parametrize("said, kind, want", [
+    ("cd 100.1 ms 140 fr 87.7 -zoom 68", "Pistol", [("Crit Damage", 100.1), ("Multishot", 140), ("Fire Rate", 87.7), ("Zoom", -68)]),
+    ("+100.1% Critical Damage\n+140% Multishot\n\u221268% Zoom", "Rifle", [("Crit Damage", 100.1), ("Multishot", 140), ("Zoom", -68)]),
+    ("ms140 cc 98,5 -imp152", "Rifle", [("Multishot", 140), ("Crit Chance", 98.5), ("Impact", -152)]),
+    ("Damage to Grineer x1.42, range 2.1, x0.6 corpus", "Melee", [("Grineer", 1.42), ("Range", 2.1)]),
+    ("x1.42 Damage to Grineer x0.6 corpus 50 fr", "Melee", [("Grineer", 1.42), ("Corpus", -0.6), ("Attack Speed", 50)]),
+    ("42 grineer 90 cd", "Shotgun", [("Grineer", 1.42), ("Crit Damage", 90)]),
+    ("100 cd -80 recoil", "Rifle", [("Crit Damage", 100), ("Recoil", 80)]),                                            # less recoil is a good one
+    ("100 cd +80 recoil", "Rifle", [("Crit Damage", 100), ("Recoil", -80)]),
+    ("cd 100 -rec 80", "Rifle", [("Crit Damage", 100), ("Recoil", -80)]),
+    ("hello there", "Rifle", []), ("", "Rifle", []), ("140", "Rifle", []), ("cd", "Rifle", [])])
+def test_stats_someone_typed(said, kind, want):
+    assert core.riven_said(said, kind) == want
+
+
+def test_a_riven_someone_shows_you(data_dir):
+    """Its numbers, back into the same riven: grades, name and all."""
+    core._write_json(core.DE_ITEMS_FILE, RIVEN_INFO)
+    mine = next(r for r in core.inventory_rivens(RIVEN_DAT, RIVEN_INFO) if r["weapon"] == "Sobek")
+    core._write_json(core.RIVEN_LOWS_FILE, {"platform": "pc", "weapons": {"Sobek": {"low": 40, "ts": 1}}})
+    for rank in (8, 0):
+        shows = lambda stats: [(x["stat"], core.riven_number(x, rank)) for x in stats]
+        got = core.check_riven("Sobek", "Shotgun", shows(mine["pos"]), shows(mine["neg"]), rank, 51)
+        assert (got["weapon"], got["rolls"], got["rank"], got["theirs"], got["price"], got["low"]["low"]) == ("Sobek", 51, rank, True, None, 40)
+        if rank:
+            assert got["name"] == mine["name"] and [x["grade"] for x in got["pos"] + got["neg"]] == [x["grade"] for x in mine["pos"] + mine["neg"]]
+    top = [(x["stat"], core.riven_number(x, 8)) for x in mine["pos"]]
+    bad = lambda *a: pytest.raises(ValueError, core.check_riven, "Sobek", "Shotgun", *a).value.args[0]
+    assert "2 or 3 positives" in bad(top[:1], []) and "twice" in bad(top[:2] + top[:1], [])
+    neg = [(x["stat"], core.riven_number(x, 8)) for x in mine["neg"]]
+    assert bad(top, neg, 5) == "Those numbers fit a rank 8 riven, not rank 5. Set Rank to 8."
+    wrong = bad([(top[0][0], 900)] + top[1:], neg)
+    assert wrong.startswith(f"{top[0][0]} can't be 900 here. With 3 positives and a negative it's ") and "at rank 8" in wrong
+
+
+def test_what_close_rivens_sold_for(data_dir):
+    close = lambda pos, neg=(): core.riven_close("Hek", "Shotgun", pos, neg)
+    row = {"weapon": "Hek", "low": {"low": 40}}
+    assert close(["Multishot", "Viral"]) == [] and core.riven_says({"weapon": "Hek", "low": None}, []) == []            # no file yet: nothing to say
+    sale = lambda day, plat, pos, neg=(): [day, plat, 5, list(pos), list(neg)]                                        # 0 CD, 1 MS, 2 FR, 3 Zoom, 4 Viral
+    with open(core.RIVEN_SALES_FILE, "wb") as f:
+        f.write(_sales_file(20809, {"hek": [sale(20800, 900, (0, 1, 4), (3,)), sale(20805, 400, (0, 1, 2)), sale(20801, 700, (0, 1, 4)),
+                                            sale(20807, 50, (2, 3)), sale(20808, 300, (1, 4))]}))
+    got = close(["Crit Damage", "Multishot", "Viral"], ["Zoom"])
+    assert [(x["price"], x["same"]) for x in got] == [(900, 3), (700, 3), (300, 2), (400, 2)]                           # Fire Rate + Zoom isn't like it
+    assert core.riven_close_text(got) == "4 close ones likely sold for 300p to 900p" and core.riven_close_text(got[:1]) == "1 close one likely sold for 900p"
+    last = lambda asked, close=got: core.riven_says(row, close, asked)[-1]
+    assert core.riven_says(row, got)[0] == "Unrolled Hek rivens go for about 40p."
+    assert last(35) == "35p is no more than an unrolled one goes for." and last(350) == "350p is less than 3 of those 4."
+    assert last(200) == "200p is less than all 4 of those." and last(1000) == "1,000p is more than all 4 of those."
+    assert last(900) == "900p is as much as the most expensive of those." and last(100, []) == "100p is 2.5\u00d7 an unrolled one."
+    assert core.riven_says(row, [])[-1] == "Nothing like it likely sold lately."
+
+
+def test_which_weapons_rivens_pay(data_dir):
+    assert core.riven_weapon_rows(["Hek"]) == []                                                                       # no file yet
+    raw = gzip.compress(json.dumps({"format": 2, "day": 20000, "days": [19970, 20000], "weeks": [19993, 20000], "weapons": {
+        "hek": {"asks": [30, 30, 30], "trash": [20, 30], "sold": [None, 25]}, "lex": {"asks": [90, 90, 90], "trash": [None, 90], "sold": [None, None]}}}).encode())
+    with open(core.RIVEN_DAY_FILE, "wb") as f:
+        f.write(raw)
+    with open(core.RIVEN_SALES_FILE, "wb") as f:
+        f.write(_sales_file(20000, {"hek": [[19990 + n % 9, 100 + n, 3, [0, 1], []] for n in range(7)] + [[19991, 30, 0, [0, 1], []]]}))
+    lex, hek = core.riven_weapon_rows(["Hek", "Lex"], [{"weapon": "Hek"}] * 2)
+    assert (lex["weapon"], lex["change"], lex["sold"], lex["week"], lex["rolled"], lex["top"], lex["have"]) == ("Lex", None, None, 0, None, None, 0)
+    assert (hek["weapon"], hek["change"], hek["sold"], hek["week"], hek["rolled"], hek["top"], hek["have"]) == ("Hek", 50, 25, 2, 103, 106, 2)
+
+
+def test_every_riven_weapons_type_is_saved(data_dir, monkeypatch):
+    asked, weapon = [], lambda name, group, kind: {"group": group, "rivenType": kind, "i18n": {"en": {"name": name}}}
+    data = {"data": [weapon("Boar", "primary", "shotgun"), weapon("Brakk", "secondary", "shotgun"), weapon("Cyngas", "archgun", "rifle"),
+                     weapon("Bubonico", "primary", "rifle"), weapon("Balla", "zaw", "zaw")]}
+    monkeypatch.setattr(core, "get", lambda path, platform, **k: asked.append(path) or data)
+    want = {"Boar": "Shotgun", "Brakk": "Pistol", "Cyngas": "Archgun", "Bubonico": "Shotgun", "Balla": "Zaw"}
+    assert core.load_riven_kinds() == want and core.load_riven_kinds() == want and asked == ["/riven/weapons"]
+    monkeypatch.setattr(core, "get", lambda *a, **k: 1 / 0)
+    assert core.load_riven_kinds(max_age=0) == want                                                                   # offline: the saved ones
+    os.remove(core.RIVEN_KINDS_FILE)
+    assert core.load_riven_kinds() == {}
+
+
+def test_what_everything_is_worth(data_dir):
+    now = time.time()
+    price = lambda p, sold=50, **k: {"steady": p, "n_steady": sold, "ts_steady": now, **k}
+    cache = {"serration": price(5, max={"steady": 60, "n_steady": 50}, max_rank=10), "hush": price(100, 2), "ash_prime_set": price(200), "ash_prime_systems": price(20)}
+    row = lambda slug, tab, have, ranks=None, prime=False: {"slug": slug, "name": slug, "tab": tab, "have": have, "ranks": ranks or {}, "equipped": 0,
+                                                            "prime": prime, "max_rank": 10 if ranks else None}
+    items = {r["slug"]: r for r in (row("serration", "Mods", 4, {0: 3, 10: 1}), row("hush", "Mods", 900, {0: 900}), row("ash_prime_set", "Sets", 1, prime=True),
+                                    row("ash_prime_systems", "Misc", 2, prime=True), row("unknown", "Misc", 5))}
+    relic = lambda name, qty, detail=None: {"relic": name, "qty": qty, "ev_intact": 4, "ev_by": {"Intact": 4, "Radiant": 10}, "detail": detail}
+    rivens = [{"weapon": "Hek", "low": {"low": 30}}] * 2 + [{"weapon": "Hek", "low": {"low": 30}, "equipped": True}, {"weapon": "Lex", "low": None}]
+    got = core.worth_now(items, [relic("Axi A1", 3, {"Intact": 1, "Radiant": 2}), relic("Lith B2", 5)], rivens, cache)
+    # 900 Hush, and people buy 2 a week: 8 of them count. A set counts as its parts
+    assert {k["kind"]: k["plat"] for k in got["kinds"]} == {"Mods": 75 + 800, "Prime parts": 40, "Relics": 24 + 20, "Rivens": 60}
+    assert got["total"] == 1019 and got["top"][0]["name"] == "hush" and got["top"][0]["n"] == 8 and got["priced"] == pytest.approx(now)
+    empty = core.worth_now({}, [], [], cache)
+    assert empty["total"] == 0 and not core.note_worth(empty)
+
+
+def test_worth_is_saved_once_a_day(data_dir):
+    got, now = {"total": 500, "kinds": [{"kind": "Mods", "plat": 500}], "priced": DEC_24}, DEC_24
+    assert core.load_worth() == [] and core.note_worth(got, 90, now) and core.note_worth({**got, "total": 510}, None, now + 60)
+    assert core.note_worth(got, 95, now + core.DAY) and not core.note_worth(got, 95, now + 9 * core.DAY)                # those prices are too old
+    assert [(p["total"], p["plat"]) for p in core.load_worth()] == [(510, None), (500, 95)]
+    with open(core.WORTH_FILE, "w", encoding="utf-8") as f:
+        f.write("{ half a file")
+    assert not core.note_worth(got, 95, now + core.DAY) and open(core.WORTH_FILE, encoding="utf-8").read() == "{ half a file"
+
+
+def test_when_the_plat_goal_comes():
+    now, day = DEC_24, core.DAY
+    points = [{"ts": now - n * day, "plat": 1000 - 10 * n} for n in range(40, -1, -1)]
+    got = core.plat_goal(points, 1200, now)
+    assert (got["have"], round(got["per_day"]), got["done"], round((got["day"] - now) / day)) == (1000, 10, False, 20)
+    assert core.plat_goal(points, 900, now)["done"] and core.plat_goal([], 900, now) is None
+    assert core.plat_goal(points[-2:], 1200, now)["day"] is None                                                      # a day says nothing yet
+    assert core.plat_goal([{"ts": now - 20 * day, "plat": 900}, {"ts": now, "plat": 800}], 1200, now)["day"] is None        # it's going down
+
+
+# ---------------------------------------------------------------- d, Dec 24: "lets do 1, 2, 5, 6", "this too actually" (3)
+
+FURIS_INFO = {"weapons": {"/W/Furis": ["Furis", 1.2], "/W/Vulcax": ["Vulcax", 1.2]}, "rivens": {}}
+FURIS_KINDS = {"Furis": "Pistol", "Vulcax": "Rifle", "Dorrclave": "Melee", "Ack & Brunt": "Melee"}
+
+
+def _looks(*looks):
+    """What the reader makes of a picture, a list of lines for each look at it."""
+    return [{"pass": n, "text": t} for n, look in enumerate(looks) for t in look]
+
+
+def test_a_riven_out_of_a_picture(data_dir):
+    core._write_json(core.DE_ITEMS_FILE, FURIS_INFO)
+    good = ["Furis", "Croni-armamag", "+69.8% Fire Rate", "+42.8% Magazine Capacity", "-74.3% Weapon Recoil", "MR 10 @ 23"]
+    got = core.riven_in_picture(_looks(good), FURIS_KINDS)
+    assert (got["weapon"], got["kind"], got["mr"], got["rolls"], got["rank"], got["neg"]) == ("Furis", "Pistol", 10, 23, 8, [])
+    assert got["pos"] == [("Fire Rate", 69.8), ("Magazine", 42.8), ("Recoil", 74.3)] and got["fits"]
+    core.check_riven("Furis", "Pistol", got["pos"], got["neg"], got["rank"], 23)                                       # it takes them as they are
+    # a lost point, a minus read as something else, a letter for a digit, a name over two lines and one bad look: the others win
+    lost = ["Furis Croni-", "armamag", "+698% Fire Rate", "+42 8% Magazine", "Capacity", "~74.3% Weapon Recoil", "MR10"]
+    junk = ["Furls Croni-armamag", "+69.9% Fire Rate", "+42.% Magazine Capacity", "-74.3% Weapon Recoil"]
+    for looks in ((lost,), (lost, junk, good), (junk, good, good)):
+        got = core.riven_in_picture(_looks(*looks), FURIS_KINDS)
+        assert got["weapon"] == "Furis" and got["pos"] == [("Fire Rate", 69.8), ("Magazine", 42.8), ("Recoil", 74.3)], looks
+    # x1.41 of a faction without its point, and a stat's name torn apart
+    got = core.riven_in_picture(_looks(["Vulcax Pura-armallo", "x141 Damage to Infested", "x13 6 Damage to Scakira", "+40.8% Magazine Ca pacity"]), FURIS_KINDS)
+    assert got["weapon"] == "Vulcax" and [s for s, _n in got["pos"]] == ["Infested", "Scaldra", "Magazine"] and got["pos"][:2] == [("Infested", 1.41), ("Scaldra", 1.36)]
+    got = core.riven_in_picture(_looks(["Dorrdave Gelillo", "x1.49 Damage to Scaldra", "+103.9% Cold"]), FURIS_KINDS)
+    assert got["weapon"] == "Dorrclave"                                                                                # (its riven name says it's one)
+    # no weapon in it: the stats still help. Nothing like a riven: None
+    got = core.riven_in_picture(_looks(["+69.8% Fire Rate", "+42.8% Magazine Capacity"]), FURIS_KINDS)
+    assert (got["weapon"], got["fits"]) == ("", False) and [s for s, _n in got["pos"]] == ["Fire Rate", "Magazine"]
+    for lines in ([], ["WTS [Furis Croni-armamag] 50p"], ["Furis", "+69.8% Fire Rate"], ["12:30", "100% health"]):
+        assert core.riven_in_picture(_looks(lines), FURIS_KINDS) is None, lines
+
+
+@pytest.mark.parametrize("lines, weapon, pos, neg", [                                 # what Windows' reader made of pictures (d's PC, Dec 24)
+    (["Boltace Lacius", "+187.4% Melee Damage on", "H eavy Attack", "+100.0% Heavy Attack", "Efficiency", "xO.75 Damage to Grineer", "MR 12"],
+     "Boltace", [("Heavy Attack Damage", 187.4), ("Heavy Attack Efficiency", 100.0)], [("Grineer", 0.75)]),
+    (["Hirudo Acri-", "plagaus", "+105.1% Critical Damage", "+75.3% H eavy Attack", "Efficiency", "+100.7% Statis Damage", "-84.1 % Viral", "MR 12"],
+     "Hirudo", [("Crit Damage", 105.1), ("Heavy Attack Efficiency", 75.3), ("Status Damage", 100.7)], [("Viral", 84.1)]),
+    (["TonkkattCari-", "argigia", "x1.49 Damage to Grineer", "x1.48 Damage to Techrot", "+101.0% Viral", "-21.8 Initial Combo", "MR 12"],
+     "Tonkkatt", [("Grineer", 1.49), ("Techrot", 1.48), ("Viral", 101.0)], [("Initial Combo", 21.8)]),
+    (["Oolfra Cali-", "gelipha", "+93.3% Heat", "+111.3% Gas", "+109.5% cold", "-99.2% Critical Chance", "for Si de Attack", "MR 12"],
+     "", [("Heat", 93.3), ("Gas", 111.3), ("Cold", 109.5)], [("Slide Crit Chance", 99.2)])])                 # (only a melee riven has that one)
+def test_what_windows_reader_gets_wrong(data_dir, lines, weapon, pos, neg):
+    names = ("Boltace", "Hirudo", "Tonkkatt", "Ooltha")
+    core._write_json(core.DE_ITEMS_FILE, {"weapons": {f"/W/{n}": [n, 1.2] for n in names}, "rivens": {}})
+    got = core.riven_in_picture(_looks(lines), {**FURIS_KINDS, **dict.fromkeys(names, "Melee")})
+    assert (got["weapon"], got["pos"], [(s, abs(n)) for s, n in got["neg"]], got["rank"]) == (weapon, pos, neg, 8)
+
+
+@pytest.mark.parametrize("stat, sign, whole, part, want", [
+    ("Heat", "+", "75", "5", [75.5]), ("Heat", "+", "755", None, [755, 75.5]), ("Heat", "+", "79", "", [79]), ("Range", "+", "21", None, [21, 2.1]),
+    ("Parry Angle", "+", "09", None, [9, 0.9]), ("Grineer", "x", "142", None, [142, 1.42]), ("Grineer", "x", "13", "6", [13.6, 1.36]),
+    ("Heat", "", "475", "5", [475.5, 75.5])])                                                                          # a + that became a 4
+def test_what_a_rivens_digits_can_stand_for(stat, sign, whole, part, want):
+    assert [n for _cost, n in core._riven_numbers(stat, sign, whole, part)] == want
+
+
+def test_a_picture_goes_to_the_reader_as_a_file(monkeypatch, tmp_path):
+    import base64
+    r, told, ran = core.ScreenReader(), [], []
+    monkeypatch.setattr(r, "_tell", lambda said: told.append(said) or {"lines": [{"pass": 2, "words": [["Furis", 5, 6, 30, 10]]}]})
+    path = str(tmp_path / "a b ü.bmp")
+    lines = r.read_picture(path, core.RIVEN_PASSES)
+    word, passes, where = told[0].split(" ")
+    assert (word, passes, base64.b64decode(where).decode()) == ("file", core.RIVEN_PASSES, path)
+    assert lines == [{"text": "Furis", "words": [("Furis", 5, 6, 30, 10)], "pass": 2, "named": None}]
+    monkeypatch.setattr(core, "_powershell", lambda script, *given: ran.append((script, given)))
+    core.paste_picture(path)
+    assert "GetImage" in ran[0][0] and "Next" in ran[0][0] and ran[0][1] == (path,)                                   # (the path isn't in the script)
+
+
+def test_what_to_dissolve_for_vosfor(data_dir):
+    names = [n for *_, text in core.VOSFOR for n in core._vosfor_names(text)]
+    assert len(names) == len(set(names)) and "magus vigor" in names and "akimbo slip shot" in names
+    for collection in {c for c, *_ in core.VOSFOR if c}:
+        assert sum({chance for c, chance, *_ in core.VOSFOR if c == collection}) == pytest.approx(1)                   # (two rows can share a chance)
+    arc = lambda slug, name: _cat(slug, name, "/A/" + slug, ["arcane_enhancement"], maxRank=5)
+    cat = [arc("arcane_barrier", "Arcane Barrier"), arc("arcane_ice", "Arcane Ice"), arc("arcane_new", "Arcane Brand New"), arc("arcane_steadfast", "Arcane Steadfast"),
+           _cat("serration", "Serration", "/M", ["mod"], maxRank=10)]
+    price = lambda low, top, sold=50: {"steady": low, "n_steady": sold, "ts_steady": time.time(), "max_rank": 5, "max": {"steady": top, "n_steady": 9}}
+    cache = {"arcane_barrier": price(3, 100), "arcane_ice": price(1, 10), "arcane_new": price(1, 10), "arcane_steadfast": price(10, 300)}
+    row = lambda it, ranks, worn=0: {"slug": it["slug"], "name": core.name_of(it), "tab": "Arcanes", "have": sum(ranks.values()), "ranks": ranks, "equipped": worn,
+                                     "in_use": {}, "max_rank": 5, "item": it, "prime": False, "mastered": None, "built": 0, "vaulted": None, "ducats": None}
+    items = {it["slug"]: row(it, ranks) for it, ranks in zip(cat, ({0: 12, 2: 1, 5: 2}, {0: 5}, {0: 9, 5: 1}, {0: 3, 5: 1}))}
+    rows = core.vosfor_rows(cat, cache, items)
+    # Barrier: an R2 has 6 copies in it, the maxed ones aren't for this. Ice: no maxed one yet, so nothing's spare. A new arcane isn't in the list
+    assert [r["slug"] for r in rows] == ["arcane_barrier", "arcane_steadfast"]
+    b = rows[0]
+    assert (b["vosfor"], b["spare"], b["ranks"], b["gets"]) == (98, 18, {0: 12, 2: 1}, 18 * 98)
+    assert b["each"] == pytest.approx(100 / 21) and b["per"] == round(100 / 21 / 98 * 100, 1)                          # 21 of them as an R5 get more
+    every = {r["slug"]: r for r in core.vosfor_rows(cat, cache, items, every=True)}
+    assert every["arcane_ice"]["spare"] == 4 and set(every) == {"arcane_barrier", "arcane_ice", "arcane_steadfast"}    # (one stays)
+    pools = {c["name"]: c for c in core.vosfor_collections(cat, cache)}
+    assert pools["Necralisk"]["plat"] == 30 and pools["Necralisk"]["per"] == 15 and pools["Necralisk"]["best"][0][0] == "Arcane Steadfast"
+    assert pools["Eidolon"]["plat"] == pytest.approx(3 * (.05 * 3 + .4 * 1), abs=0.06)
+    cache["arcane_steadfast"]["n_steady"] = 1                                                                          # nobody would buy it
+    assert "Necralisk" not in {c["name"] for c in core.vosfor_collections(cat, cache)}
+    assert core.vosfor_rows(cat, {}, items)[0]["per"] is None and core.vosfor_rows([], {}, None) == [] == core.vosfor_collections([], {})
+
+
+def test_when_baro_comes_and_what_he_has(data_dir, monkeypatch):
+    iso, asked, now = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t)), [], float(int(DEC_24))
+    reply = {"activation": iso(now + 9000), "expiry": iso(now + 9000 + core.BARO_STAYS), "location": "Kronia Relay (Saturn)", "inventory": []}
+    monkeypatch.setattr(core, "http_json", lambda url, **k: asked.append(url) or (reply if isinstance(reply, dict) else 1 / 0))
+    got = core.load_baro(now)
+    assert (got["from"], got["until"], got["where"], got["stock"]) == (now + 9000, now + 9000 + core.BARO_STAYS, "Kronia Relay (Saturn)", [])
+    core.load_baro(now + 3600)
+    assert asked == [core.BARO_URL]                                                                                    # (from the saved one)
+    # he's here: asks until his list is up, then not anymore
+    here = now + 9100
+    core.load_baro(here)
+    reply = {**reply, "inventory": [{"uniqueName": "/Lotus/StoreItems/Mods/Serration", "item": "Serration Mod", "ducats": 300, "credits": 100_000},
+                                    {"uniqueName": "/Lotus/StoreItems/Sigil", "item": "Some Sigil", "ducats": 50, "credits": 5}]}
+    baro = core.load_baro(here + core.BARO_RETRY + 1)
+    assert [s["ref"] for s in baro["stock"]] == ["/Lotus/Mods/Serration", "/Lotus/Sigil"] and len(asked) == 3
+    assert core.load_baro(here + core.DAY) == baro and len(asked) == 3
+    cat = [_cat("serration", "Serration", "/Lotus/Mods/Serration", ["mod"], maxRank=10)]
+    cache = {"serration": {"steady": 30, "n_steady": 70, "ts_steady": now}}
+    first, last = core.baro_rows(baro, cat, cache, {"serration": {"have": 2}})
+    assert (first["name"], first["price"], first["per"], first["sold"], first["have"]) == ("Serration", 30, 10, 70, 2)
+    assert (last["name"], last["slug"], last["price"]) == ("Some Sigil", None, None) and core.baro_rows({}, cat, cache) == []
+    # the site is down: his next visit is 14 days after the last one
+    reply = None
+    after = core.load_baro(baro["until"] + core.DAY)
+    assert (after["from"], after["until"], after["where"], after["stock"]) == (baro["from"] + 14 * core.DAY, baro["until"] + 14 * core.DAY, "", [])
+    os.remove(core.BARO_FILE)
+    assert core.load_baro(now) == {}
+    reply = {"activation": "soon"}
+    assert core.load_baro(now) == {}
+
+
+def test_which_parts_go_to_baro(data_dir):
+    items = core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO)                                                      # 4 blades and 5 handles, 2 of each in a set
+    cache = {"kronen_prime_blade": {"steady": 9, "n_steady": 9, "ts_steady": time.time()}}
+    rows = core.ducat_rows(items, cache)
+    assert [(r["slug"], r["spare"], r["ducats"], r["all"]) for r in rows] == [("kronen_prime_handle", 1, 45, 45)]          # both sets stay whole
+    items["kronen_prime_blade"]["have"] = 10
+    rows = core.ducat_rows(items, cache)
+    assert [(r["slug"], r["spare"], r["per"], r["worth"]) for r in rows] == [("kronen_prime_blade", 6, 20, 54), ("kronen_prime_handle", 1, None, None)]
+    assert core.ducat_rows(None, cache) == core.ducat_rows({}, {}) == []
+
+
+def test_chances_of_getting_enough():
+    assert core._at_least(1, [(0.1, 1)]) == pytest.approx(0.1) and core._at_least(1, [(0.1, 2)]) == pytest.approx(0.19)
+    assert core._at_least(2, [(0.5, 2)]) == pytest.approx(0.25) and core._at_least(2, [(0.5, 1), (0.2, 1)]) == pytest.approx(0.1)
+    assert core._at_least(1, [(0.25, 50_000)]) == 1 and core._at_least(1, []) == 0 == core._at_least(2, [(0.5, 1)])
+
+
+def test_which_relics_finish_a_set(data_dir):
+    core._write_json(core.DE_ITEMS_FILE, {"qty": INV_INFO["qty"]})
+    dat = {**INV_DAT, "Recipes": [{"ItemType": "/R/KronenPrimeBlade", "ItemCount": 1}]}                                  # needs another blade and 2 handles
+    items = core.inventory_items(dat, INV_CATALOGUE, INV_INFO)
+    drops = lambda blade, handle: {"Kronen Prime Blade": blade, **({"Kronen Prime Handle": handle} if handle else {})}
+    contents = {"Axi K1": {"Intact": drops(2, 25.33), "Radiant": drops(10, 16.67)}, "Lith K2": {"Intact": drops(11, None), "Radiant": drops(20, None)}}
+    cache = {s: {"steady": p, "n_steady": 9, "ts_steady": time.time()} for s, p in (("kronen_prime_set", 90), ("kronen_prime_blade", 20), ("kronen_prime_handle", 10))}
+    plan, = core.set_plans(INV_CATALOGUE, contents, cache, items, {"Axi K1": 3}, {"Axi K1": {"Intact": 1, "Radiant": 2}})
+    assert (plan["slug"], plan["price"], plan["cost"], plan["have"], plan["kinds"], plan["relics"]) == ("kronen_prime_set", 90, 40, 0, 2, 3)
+    blade, handle = plan["missing"]
+    assert (blade["lack"], blade["rarity"], [(x["relic"], x["own"]) for x in blade["relics"]]) == (1, "Rare", [("Axi K1", 3), ("Lith K2", 0)])
+    assert blade["chance"] == pytest.approx(1 - 0.98 * 0.9 ** 2) and blade["relics"][0]["chances"]["Radiant"] == 10
+    a, b = 0.2533, 0.1667
+    assert (handle["lack"], handle["rarity"]) == (2, "Common")
+    assert handle["chance"] == pytest.approx(a * (1 - (1 - b) ** 2) + (1 - a) * b ** 2) and plan["chance"] == pytest.approx(blade["chance"] * handle["chance"])
+    assert core.set_plans(INV_CATALOGUE, contents, cache, items, {}, {})[0]["chance"] == 0
+    whole = core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO)
+    assert core.set_plans(INV_CATALOGUE, contents, cache, whole, {}, {}) == []                                           # those are finished
+
+
+@pytest.mark.parametrize("text, want", [("+10", (10, False)), ("10", (10, False)), (" -1p ", (-1, False)), ("\u22125", (-5, False)), ("+5%", (5, True)), ("same", (0, False)),
+                                        ("", (0, False)), ("+10 plat", (10, False)), ("lots", None), ("+", None), ("1.5", None), ("10%p", None)])
+def test_how_much_over_the_cheapest_seller(text, want):
+    assert core.listing_amount(text) == want
+
+
+def test_your_price_next_to_the_cheapest_seller():
+    price = lambda low, text: core.listing_price(low, core.listing_amount(text))
+    assert [price(45, t) for t in ("+10", "same", "-1", "+5%")] == [55, 45, 44, 47] and price(3, "-10") == 1 and price(None, "+10") is None is price(5, "x")
+    assert core.cheapest_seller([[1, 1], [40, 1], [45, 2]], 50) == (40, 1) and core.cheapest_seller([[1, 1]], 50) == (1, 0)     # (the only one there is)
+    assert core.cheapest_seller([[1, 1], [40, 1]]) == (1, 0) and core.cheapest_seller([]) == (None, 0) == core.cheapest_seller(None, 5)
+    user = lambda name: {"ingameName": name, "slug": name.lower()}
+    reply = {"data": {"buy": [{"platinum": 90}], "sell": [{"platinum": 50, "quantity": 1, "user": user("Someone")}, {"platinum": 20, "quantity": 9, "user": user("Me")},
+                                                          {"platinum": 42, "perTrade": 6, "quantity": 12, "user": user("Other")}, {"platinum": 0}]}}
+    assert core.listing_sellers(reply, ["ME", None]) == [[7, 12], [50, 1]] and core.listing_sellers(None) == [] == core.listing_sellers({"data": None})
+
+
+def test_other_sellers_are_looked_up_once_each(data_dir, monkeypatch):
+    asked = []
+    monkeypatch.setattr(core, "get", lambda path, platform, **k: asked.append(path) or {"data": {"sell": [{"platinum": 9, "quantity": 1, "user": {}}]}})
+    wanted = [("serration", {"rank": 10}), ("serration", {"rank": 0}), ("serration", {"rank": 10}), ("ayatan_anasa", {"cyanStars": 2, "amberStars": 2}), ("ash_prime_set", {})]
+    got = core.fetch_listing_sellers(wanted, "pc", ["me"])
+    assert sorted(asked) == ["/orders/item/ash_prime_set/top", "/orders/item/ayatan_anasa/top?cyanStars=2&amberStars=2", "/orders/item/serration/top?rank=0",
+                             "/orders/item/serration/top?rank=10"]
+    assert got == core.load_listing_sellers("pc") and got["serration rank=10"]["asks"] == [[9, 1]] and "ayatan_anasa amberStars=2 cyanStars=2" in got
+    assert core.load_listing_sellers("xbox") == {}
+
+
+def _listed(slug, price, of=None, **k):
+    return {"slug": slug, "name": slug.title(), "price": price, "qty": 1, "rank": (of or {}).get("rank"), "of": of or {}, "per": 1, **k}
+
+
+def test_your_listings_next_to_the_others(data_dir):
+    entry = lambda p, **k: {"steady": p, "n_steady": 30, "ts_steady": time.time(), **k}
+    cache = {"nova": entry(50), "arc": entry(2, max_rank=5, max={"steady": 60, "n_steady": 7}), "cheap": entry(2), "joke": entry(100)}
+    asks = lambda *low: {"ts": 5, "asks": [[p, 1] for p in low]}
+    sellers = {"nova": asks(45, 46), "arc rank=5": asks(50), "arc rank=0": asks(2), "cheap": asks(2), "joke": asks(3, 90), "fair": asks(35), "pack": asks(6), "none": asks()}
+    mine = [_listed("nova", 75), _listed("arc", 90, {"rank": 5}), _listed("arc", 12, {"rank": 0}), _listed("cheap", 3), _listed("joke", 100), _listed("fair", 45),
+            _listed("pack", 60, per=6), _listed("none", 9), _listed("unchecked", 9), {k: v for k, v in _listed("old", 5).items() if k not in ("of", "per")}]
+    rows = {core.listing_key(r["slug"], r["of"]): r for r in core.compare_listings(mine, sellers, cache, (10, False))}
+    pick = lambda key, *names: tuple(rows[key][n] for n in names)
+    assert pick("nova", "low", "over", "new", "why", "usual", "sold") == (45, 30, 55, "", 50, 30)
+    assert pick("arc rank=5", "low", "new", "usual", "why", "sold") == (50, 60, 60, "", 7)                              # a maxed one next to maxed ones
+    assert pick("arc rank=0", "new", "why") == (12, "same") and pick("cheap", "new", "why") == (12, "high")           # 12p for a 2p thing: by hand only
+    assert pick("joke", "low", "jokes", "new", "why") == (90, 1, 100, "same") and pick("fair", "new", "why") == (45, "same")
+    assert pick("pack", "each", "over", "why") == (10, 4, "pack")
+    assert pick("none", "low", "ts", "new", "over") == (None, 5, None, None) and pick("unchecked", "low", "ts", "new") == (None, None, None)
+    assert [r["slug"] for r in core.compare_listings(mine, sellers, cache, (10, False))][:2] == ["arc", "nova"]
+    assert core.compare_listings([_listed("nova", 45)], {"nova": asks(24, 25)}, {"nova": entry(50)}, None)[0]["new"] is None
+    assert core.compare_listings([_listed("nova", 45)], {"nova": asks(26)}, {"nova": entry(50)}, (-10, False))[0]["why"] == "low"
+
+
+def test_changing_the_prices_you_picked(market):
+    import urllib.error
+    account = signed_in(market)
+    items = {s: {"id": "id-" + s, "slug": s} for s in ("a", "b", "c", "d")}
+    order = lambda n, s, p, **k: {"id": f"o{n}", "itemId": "id-" + s, "type": "sell", "platinum": p, "quantity": 3, "visible": n != 1, **k}
+    market.orders = [order(0, "a", 60, rank=5), order(1, "a", 9, rank=0), order(2, "b", 30), order(3, "c", 70)]
+    change = lambda s, was, price, **of: {"slug": s, "of": of, "was": was, "price": price}
+    told = []
+    changes = [change("a", 60, 55, rank=5), change("b", 40, 35), change("d", 5, 6), change("c", 70, 65)]
+    got = core.market_change_prices(account, changes, items, "pc", lambda *n: told.append(n))
+    assert got["done"] == [changes[0], changes[3]] and got["problem"] is None and told[-1] == (4, 4)
+    assert [(c["slug"], why) for c, why in got["left"]] == [("b", "it's 30p there now, not 40p"), ("d", "it isn't listed anymore")]
+    assert [(o["platinum"], o["quantity"], o["visible"]) for o in market.orders] == [(55, 3, True), (9, 3, False), (30, 3, True), (65, 3, True)]     # nothing else about them
+    # it says no to one: the rest goes on. Too fast, or no answer: it stops there
+    market.fail[("PATCH", "/v2/order/o0")] = urllib.error.HTTPError("", 400, "", {}, io.BytesIO(b""))
+    got = core.market_change_prices(account, [change("a", 55, 50, rank=5), change("b", 30, 28)], items)
+    assert [c["slug"] for c in got["done"]] == ["b"] and [c["slug"] for c, _why in got["left"]] == ["a"] and got["problem"] is None
+    for problem, kind in ((urllib.error.HTTPError("", 429, "", {}, io.BytesIO(b"")), "refused"), ("lost", "unsure")):
+        market.fail[("PATCH", "/v2/order/o0")] = problem
+        got = core.market_change_prices(account, [change("a", 55, 50, rank=5), change("b", 28, 20)], items)
+        assert (got["done"], got["left"], got["problem"].kind) == ([], [], kind) and market.orders[2]["platinum"] == 28
+    market.ended = True
+    assert core.market_change_prices(account, changes, items)["problem"].kind == "login"

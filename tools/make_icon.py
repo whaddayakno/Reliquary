@@ -1,156 +1,107 @@
 #!/usr/bin/env python3
-"""
-Draws Reliquary's icon: a glowing pale-gold orb wrapped in streaks of light, on a dark rounded tile.
-Writes reliquary.ico (all Windows sizes) and reliquary.png (256 px, for the window).
+"""Draws Reliquary's icon: a gold shrine with a gold R in it. Own shapes only, no game artwork.
 
-    python tools/make_icon.py        (needs Pillow + numpy - only for regenerating the icon)
+Run it from anywhere:  python tools/make_icon.py   (needs Pillow and numpy; the app itself doesn't)
+Writes reliquary.ico, reliquary.png and tools/icon_preview.png (a check sheet, not shipped).
 """
 import os
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw
 
-S = 1024  # draw big, scale down for clean edges
 OUT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+S = 2048                # drawn big, then shrunk
+K = S / 256             # shapes below are on a 256 grid
+SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
+SMALL = 32              # up to this size: thinner frame and bigger R, so the R stays readable
+
+GOLD = [(0, "#ffe9a8"), (.5, "#eebb4d"), (1, "#b9782a")]
+PURPLE = [(0, "#4a3278"), (1, "#1d1238")]
+
+# The R, 136 wide and 160 high. The round part and the leg end at the same x, and both top corners are cut,
+# so the gaps left and right are the same.
+R_BOX = (62, 48, 198, 208)
+R = [
+    ([(62, 60), (74, 48), (98, 48), (98, 208), (62, 208)], GOLD),
+    ([(98, 48), (168, 48), (198, 78), (198, 86), (162, 86), (154, 80), (98, 80)], "#ffe39a"),
+    ([(198, 86), (198, 114), (166, 146), (146, 114), (162, 100), (162, 86)], "#d9993a"),
+    ([(98, 114), (146, 114), (166, 146), (98, 146)], "#efbb50"),
+    ([(112, 146), (166, 146), (198, 194), (198, 208), (154, 208)], "#b87a2c"),
+    ([(62, 60), (74, 48), (98, 48), (98, 80)], "#fff6d6"),
+]
 
 
-def lerp(a, b, t):
-    return tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(len(a)))
+def rgb(h):
+    return np.array([int(h[i:i + 2], 16) for i in (1, 3, 5)], np.float32)
 
 
-def radial(size, center, radius, inner, outer, power=1.0):
-    """RGBA image with a radial gradient from inner colour (centre) to outer colour (radius)."""
-    y, x = np.mgrid[0:size, 0:size]
-    d = np.sqrt((x - center[0]) ** 2 + (y - center[1]) ** 2) / radius
-    t = np.clip(d, 0, 1) ** power
-    arr = np.zeros((size, size, 4), np.float32)
-    for c in range(4):
-        arr[..., c] = inner[c] + (outer[c] - inner[c]) * t
-    return Image.fromarray(arr.astype(np.uint8), "RGBA")
+def blend(stops, box, diagonal):
+    """An S x S picture going through the colors across the box (x0, y0, x1, y1 on the 256 grid)."""
+    x0, y0, x1, y1 = box
+    g = np.arange(S, dtype=np.float32) / K
+    ty = np.clip((g - y0) / (y1 - y0), 0, 1)[:, None]
+    tx = np.clip((g - x0) / (x1 - x0), 0, 1)[None, :]
+    t = (tx + ty) / 2 if diagonal else np.broadcast_to(ty, (S, S))
+    at = [s for s, _ in stops]
+    return Image.fromarray(np.stack([np.interp(t, at, [rgb(c)[i] for _, c in stops]) for i in range(3)],
+                                    -1).astype(np.uint8), "RGB")
 
 
-def linear(size, top, bottom):
-    t = np.linspace(0, 1, size)[:, None]
-    arr = np.zeros((size, size, 4), np.float32)
-    for c in range(4):
-        arr[..., c] = top[c] + (bottom[c] - top[c]) * t
-    return Image.fromarray(arr.astype(np.uint8), "RGBA")
+def fill(img, points, paint, box, diagonal=True):
+    mask = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(mask).polygon([(x * K, y * K) for x, y in points], fill=255)
+    img.paste(paint if isinstance(paint, str) else blend(paint, box, diagonal), (0, 0), mask)
 
 
-def mask(polys, size=S, blur=0):
-    m = Image.new("L", (size, size), 0)
-    d = ImageDraw.Draw(m)
-    for p in polys:
-        d.polygon(p, fill=255)
-    return m.filter(ImageFilter.GaussianBlur(blur)) if blur else m
+def arch(inset):
+    """The shrine's outline, moved in by inset on every side."""
+    left, bottom, top = 28 + inset, 248 - inset, 4 + inset * 1.15
+    a, b, c, d = (left, 134), (left, 78 + inset * .5), (62 + inset * .7, 32 + inset * .9), (128, top)
+    t = np.linspace(0, 1, 200)
+    side = [tuple((1 - u) ** 3 * np.array(a) + 3 * (1 - u) ** 2 * u * np.array(b)
+                  + 3 * (1 - u) * u * u * np.array(c) + u ** 3 * np.array(d)) for u in t]
+    half = [(left, bottom)] + side
+    return half + [(256 - x, y) for x, y in reversed(half)]
 
 
-def scale(points, cx, cy, k):
-    return [(cx + (x - cx) * k, cy + (y - cy) * k) for x, y in points]
-
-
-def glow_line(layer_size, draw_fn, blur, core_alpha=255, glow_alpha=200):
-    """A thin bright stroke plus a blurred copy of itself, as an L mask."""
-    m = Image.new("L", (layer_size, layer_size), 0)
-    draw_fn(ImageDraw.Draw(m))
-    soft = m.filter(ImageFilter.GaussianBlur(blur))
-    out = np.maximum(np.asarray(m, np.float32) * core_alpha / 255,
-                     np.minimum(np.asarray(soft, np.float32) * 3.0, 255) * glow_alpha / 255)
-    return Image.fromarray(out.astype(np.uint8), "L")
-
-
-def draw():
+def draw(small=False):
+    frame, scale, middle = (15, .90, 145) if small else (20, .78, 143)
     img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    cx, cy, R = S / 2, S / 2 + 6, 300
-
-    # --- tile: near-black rounded square with a faint warm glow behind the orb
-    tile = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(tile).rounded_rectangle((40, 40, S - 40, S - 40), radius=210, fill=255)
-    bg = linear(S, (30, 30, 36, 255), (12, 12, 16, 255))
-    bg.alpha_composite(radial(S, (cx, cy), 560, (120, 96, 50, 255), (120, 96, 50, 0), power=1.4))
-    img.paste(bg, (0, 0), tile)
-
-    # --- outer halo
-    img.alpha_composite(radial(S, (cx, cy), R * 1.45, (255, 236, 180, 200), (255, 236, 180, 0), power=1.8))
-
-    # --- the orb: translucent, darker centre, bright pale-gold rim (like a glowing glass sphere)
-    y, x = np.mgrid[0:S, 0:S]
-    d = np.sqrt((x - cx) ** 2 + (y - cy) ** 2) / R
-    inside = d <= 1
-    t = np.clip(d, 0, 1)
-    rim = t ** 5                                   # brightness climbs sharply toward the edge
-    centre = (1 - t) ** 3 * 0.22                   # a little light deep in the middle
-    lum = np.clip(rim * 1.05 + centre + 0.06, 0, 1)
-    orb = np.zeros((S, S, 4), np.float32)
-    dark, light = np.array([66, 54, 32]), np.array([255, 238, 186])
-    for c in range(3):
-        orb[..., c] = dark[c] + (light[c] - dark[c]) * lum
-    # light from the upper left
-    shade = np.clip(1.08 - ((x - cx) * 0.25 + (y - cy) * 0.35) / R * 0.35, 0.8, 1.15)
-    orb[..., :3] = np.clip(orb[..., :3] * shade[..., None], 0, 255)
-    orb[..., 3] = np.where(inside, 255, 0)
-    # anti-aliased edge
-    edge = np.clip((1 - d) * R / 1.5, 0, 1)
-    orb[..., 3] = 255 * edge
-    img.alpha_composite(Image.fromarray(orb.astype(np.uint8), "RGBA"))
-
-    # faint swirling bands inside the orb (clipped to it)
-    orb_mask = Image.fromarray((edge * 255).astype(np.uint8), "L")
-    inner = Image.new("L", (S, S), 0)
-    for ang, rx, ry, w, arc in [(10, 280, 70, 8, (190, 340)), (-16, 270, 110, 6, (10, 170)),
-                                (24, 260, 50, 5, (200, 320)), (-6, 300, 150, 5, (215, 300)),
-                                (4, 250, 30, 6, (20, 150))]:
-        band = glow_line(S, lambda dr, rx=rx, ry=ry, w=w, arc=arc: dr.arc((cx - rx, cy - ry, cx + rx, cy + ry),
-                                                                         arc[0], arc[1], fill=255, width=w),
-                         blur=16, core_alpha=170, glow_alpha=110)
-        inner = Image.fromarray(np.maximum(np.asarray(inner), np.asarray(band.rotate(ang, center=(cx, cy),
-                                                                                    resample=Image.BICUBIC))), "L")
-    inner = Image.fromarray((np.asarray(inner, np.float32) * np.asarray(orb_mask, np.float32) / 255).astype(np.uint8))
-    img.paste((255, 240, 196, 255), (0, 0), inner)
-
-    # --- streaks of light orbiting the sphere (wider than it, so they wrap around the edge)
-    streaks = Image.new("L", (S, S), 0)
-    for ang, rx, ry, w, arc in [(-14, 400, 120, 9, (150, 390)), (8, 380, 60, 7, (170, 370)),
-                                (-30, 360, 150, 5, (-10, 200)), (22, 410, 95, 6, (200, 330))]:
-        st = glow_line(S, lambda dr, rx=rx, ry=ry, w=w, arc=arc: dr.arc((cx - rx, cy - ry, cx + rx, cy + ry),
-                                                                       arc[0], arc[1], fill=255, width=w),
-                       blur=10, core_alpha=255, glow_alpha=160)
-        st = st.rotate(ang, center=(cx, cy), resample=Image.BICUBIC)
-        streaks = Image.fromarray(np.maximum(np.asarray(streaks), np.asarray(st)), "L")
-    img.paste((255, 244, 210, 255), (0, 0), streaks)
-
-    # --- a few sparks around it
-    sparks = Image.new("L", (S, S), 0)
-    sd = ImageDraw.Draw(sparks)
-    rng = np.random.default_rng(7)
-    for _ in range(26):
-        a = rng.uniform(0, 2 * np.pi)
-        r = R * rng.uniform(1.03, 1.35)
-        px, py, sz = cx + r * np.cos(a), cy + r * np.sin(a) * 0.9, rng.uniform(3, 8)
-        sd.ellipse((px - sz, py - sz, px + sz, py + sz), fill=int(rng.uniform(150, 255)))
-    img.paste((255, 244, 210, 255), (0, 0), sparks.filter(ImageFilter.GaussianBlur(1.5)))
-
-    # keep everything inside the tile
-    out = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    out.paste(img, (0, 0), tile)
-    return out
+    fill(img, arch(0), GOLD, (28, 4, 228, 248))
+    fill(img, arch(frame), PURPLE, (48, 26, 208, 228), diagonal=False)
+    # a soft glow behind the R
+    g = np.arange(S, dtype=np.float32) / K
+    far = np.sqrt((g[None, :] - 128) ** 2 + (g[:, None] - middle) ** 2) / 84
+    inside = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(inside).polygon([(x * K, y * K) for x, y in arch(frame)], fill=255)
+    glow = np.clip(1 - far, 0, 1) * .36 * np.asarray(inside, np.float32)
+    img.paste((255, 207, 107, 255), (0, 0), Image.fromarray(glow.astype(np.uint8), "L"))
+    # the R, its box centered left to right
+    x0, y0, x1, y1 = R_BOX
+    def put(x, y):
+        return 128 + (x - (x0 + x1) / 2) * scale, middle + (y - (y0 + y1) / 2) * scale
+    for points, paint in R:
+        points = [put(x, y) for x, y in points]
+        xs, ys = zip(*points)
+        fill(img, points, paint, (min(xs), min(ys), max(xs), max(ys)))
+    return img
 
 
 def main():
-    big = draw()
-    sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
-    big.resize((256, 256), Image.LANCZOS).save(os.path.join(OUT, "reliquary.png"))
-    big.resize((256, 256), Image.LANCZOS).save(os.path.join(OUT, "reliquary.ico"),
-                                                sizes=[(s, s) for s in sizes])
-    # preview sheet (not shipped): every size on light and dark backgrounds
-    sheet = Image.new("RGBA", (sum(sizes) + 20 * len(sizes) + 20, 2 * 296), (240, 240, 240, 255))
+    big, little = draw(), draw(small=True)
+    icons = [(little if s <= SMALL else big).resize((s, s), Image.LANCZOS) for s in SIZES]
+    icons[-1].save(os.path.join(OUT, "reliquary.png"))
+    icons[-1].save(os.path.join(OUT, "reliquary.ico"), sizes=[(s, s) for s in SIZES], append_images=icons[:-1])
+    # check sheet: every size on light and dark, and the small ones zoomed in
+    sheet = Image.new("RGBA", (sum(SIZES) + 20 * len(SIZES) + 20, 3 * 296), (240, 240, 240, 255))
     sheet.paste((32, 32, 36, 255), (0, 296, sheet.width, sheet.height))
     x = 20
-    for s in sizes:
-        icon = big.resize((s, s), Image.LANCZOS)
+    for icon in icons:
         for row in (0, 1):
             sheet.alpha_composite(icon, (x, row * 296 + 20))
-        x += s + 20
+        x += icon.width + 20
+    for i, icon in enumerate(icons[:4]):
+        sheet.alpha_composite(icon.resize((192, 192), Image.NEAREST), (20 + i * 212, 2 * 296 + 20))
     sheet.save(os.path.join(OUT, "tools", "icon_preview.png"))
     print("wrote reliquary.ico, reliquary.png, tools/icon_preview.png")
 

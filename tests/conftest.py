@@ -2,12 +2,14 @@ import time
 """Shared fixtures: an isolated data folder and fake versions of every web API the app talks to."""
 import atexit
 import base64
+import io
 import json
 import os
 import shutil
 import struct
 import sys
 import tempfile
+import urllib.error
 
 import pytest
 
@@ -24,6 +26,11 @@ for _name, _path in list(vars(core).items()):
     if isinstance(_path, str) and os.path.dirname(_path) == core.HERE and os.path.basename(_path).startswith(
             ("reliquary_", "Reliquary.log")) and not _path.endswith(".py"):
         setattr(core, _name, os.path.join(_SCRATCH, os.path.basename(_path)))
+core.GAME_LOG = os.path.join(_SCRATCH, "EE.log")                      # nor the real game's log
+
+
+OPEN_HERE = core._open_here
+CREDENTIALS = core.credential_save, core.credential_load, core.credential_delete
 
 
 def mk_item(slug, name, tags, **extra):
@@ -117,9 +124,25 @@ def nothing_starts_for_real(monkeypatch):
         raise AssertionError(f"a test tried to start a real program: {a[:1]}")
     import subprocess
     monkeypatch.setattr(subprocess, "Popen", no_programs)   # the updater's restart, Trade watch's OCR helper
+    # never the real Credential Manager, nor a real warframe.market account
+    kept = core.__dict__.setdefault("_test_credentials", {})
+    kept.clear()
+    monkeypatch.setattr(core, "credential_save", lambda name, user, secret: kept.__setitem__(name, (user, secret)))
+    monkeypatch.setattr(core, "credential_load", kept.get)
+    monkeypatch.setattr(core, "credential_delete", lambda name: kept.pop(name, None))
+
+    def no_account(*a, **k):
+        raise AssertionError("a test tried to reach a real account")
+    monkeypatch.setattr(core, "_open_here", no_account)
     monkeypatch.setattr(core, "DAILY_URL", "")
     monkeypatch.setattr(core, "RIVEN_URL", "")
+    monkeypatch.setattr(core, "RIVEN_SALES_URL", "")
+    monkeypatch.setattr(core, "_riven_sales_failed", {"ts": 0.0})
+    monkeypatch.setattr(core, "_riven_sales_read", {"key": None, "got": (None, {})})
     monkeypatch.setattr(core, "_riven_day_failed", {"ts": 0.0})
+    monkeypatch.setattr(core, "_riven_unfiled", {})
+    monkeypatch.setattr(core, "_daily_newest", {"day": None, "ts": 0.0})
+    monkeypatch.setattr(core, "_riven_read", {"key": None, "got": (None, {})})
     monkeypatch.setattr(core, "DAILY_FILL", 0)              # no test downloads relics.run's file, unless it brings its own
     monkeypatch.setattr(core, "_daily_failed", {"ts": 0.0})
     monkeypatch.setattr(core, "_riven_asked", {"ts": None})
@@ -139,16 +162,25 @@ def data_dir(tmp_path, monkeypatch):
                         ("AUTOPOST_OWNER_FILE", "reliquary_autopost_owner.txt"),
                         ("AUTOPOST_LAST_FILE", "reliquary_autopost_last.txt"),
                         ("WHISPER_FILE", "reliquary_whispers.txt"), ("CHAT_BOX_FILE", "reliquary_chat_box.txt"), ("WHISPER_SENT_FILE", "reliquary_whispers_sent.txt"),
-                        ("RESURGENCE_FILE", "reliquary_resurgence.json"),
+                        ("RESURGENCE_FILE", "reliquary_resurgence.json"), ("PRIME_DATES_FILE", "reliquary_prime_dates.json"),
+                        ("PROJECTIONS_FILE", "reliquary_projections.json"),
+                        ("WORTH_FILE", "reliquary_my_worth.json"), ("RIVEN_KINDS_FILE", "reliquary_riven_weapons.json"),
                         ("CHAT_LINES_FILE", "reliquary_chat_lines.json"), ("CHAT_FONT_FILE", "reliquary_chat_font.json"),
                         ("RELIC_DROPS_FILE", "reliquary_relic_drops.json"),
-                        ("MY_PARTS_FILE", "reliquary_my_parts.json"), ("DE_RELICS_FILE", "reliquary_de_relics.json"),
-                        ("MY_ITEMS_FILE", "reliquary_my_items.json"), ("LISTINGS_FILE", "reliquary_my_listings.json"), ("RIVEN_LOWS_FILE", "reliquary_riven_prices.json"),
-                        ("RIVEN_DAY_FILE", "reliquary_riven_daily.json"), ("DE_ITEMS_FILE", "reliquary_de_items.json"),
+                        ("MY_PARTS_FILE", "reliquary_my_parts.json"), ("KUVA_FILE", "reliquary_my_kuva.json"), ("DE_RELICS_FILE", "reliquary_de_relics.json"),
+                        ("MY_ITEMS_FILE", "reliquary_my_items.json"), ("LISTINGS_FILE", "reliquary_my_listings.json"),
+                        ("LISTING_SELLERS_FILE", "reliquary_listing_sellers.json"), ("BARO_FILE", "reliquary_baro.json"), ("RIVEN_LOWS_FILE", "reliquary_riven_prices.json"),
+                        ("RIVEN_DAY_FILE", "reliquary_riven_history.json.gz"),
+                        ("RIVEN_SALES_FILE", "reliquary_riven_sales.json.gz"),
+                        ("RIVEN_SHEET_FILE", "reliquary_riven_sheet.json"), ("RIVEN_MY_ROLLS_FILE", "reliquary_my_riven_rolls.json"), ("RIVEN_BUILDS_FILE", "reliquary_riven_builds.json"),
+                        ("DE_ITEMS_FILE", "reliquary_de_items.json"), ("EFFECTS_FILE", "reliquary_item_effects.json"), ("LISTING_ON_FILE", "reliquary_listing_on.txt"), ("SENDS_AS_FILE", "reliquary_sends_as.txt"),
                         ("PRICE_HISTORY_DB", "reliquary_price_history.db"), ("DAILY_DB", "reliquary_daily_prices.db"),
+                        ("PRICE_WEEKS_DB", "reliquary_price_weeks.db"),
                         ("IMAGE_DIR", "reliquary_images"),
                         ("_OLD_HISTORY_JSON", "reliquary_price_history.json"),
                         ("HISTORY_ARCHIVE_DIR", "reliquary_history_archive"),
+                        ("LOG_TRADES_FILE", "reliquary_log_trades.json"),
+                        ("GAME_LOG", "Warframe/EE.log"),              # never the real game's log
                         ("ALECA_DAT_FILE", "AlecaFrame/lastData.dat")]:   # never the real AlecaFrame file
         monkeypatch.setattr(core, const, str(tmp_path / name))
     monkeypatch.setattr(core, "_resurgence", {"refs": [], "until": None})
@@ -200,6 +232,8 @@ class FakeWeb:
         self.stats = STATS_REPLY
         self.varzia = []     # Prime Resurgence: game paths of the relics Varzia sells (none by default)
         self.varzia_until = time.time() + 20 * 86400
+        self.baro = None     # his visit, as the site has it (None: it's down)
+        self.tops = {}       # 'serration?rank=10' -> who sells it right now: [(plat, how many, name)]
 
     def http_json(self, url, headers=None, retries=5, timeout=30):
         self.calls.append(url)
@@ -210,6 +244,14 @@ class FakeWeb:
                     "inventory": [{"uniqueName": p.replace("/Lotus/Types/", "/Lotus/StoreItems/Types/") + "Bronze",
                                    "item": "relic"} for p in self.varzia]
                     + [{"uniqueName": "/Lotus/StoreItems/Powersuits/Pirate/HydroidPrime", "item": "Hydroid Prime"}]}
+        if url == core.BARO_URL:
+            if self.baro is None:
+                raise OSError("the site is down")
+            return self.baro
+        if "/top?" in url or url.endswith("/top") and url.split("/")[-2] in self.tops:
+            asked = url.split("/orders/item/")[1].replace("/top", "")
+            return {"data": {"buy": [], "sell": [{"platinum": p, "quantity": n, "user": {"ingameName": who, "slug": who.lower()}}
+                                                 for p, n, who in self.tops.get(asked, [])]}}
         if url.endswith("/items"):
             return {"data": CATALOGUE}
         if "/v1/items/" in url and url.endswith("/statistics"):   # price history: steady price = base price
@@ -273,3 +315,80 @@ def web(monkeypatch, tmp_path):
     monkeypatch.setattr(core, "http_json", w.http_json)
     monkeypatch.setattr(core, "http_bytes", w.http_bytes)
     return w
+
+
+class FakeMarket:
+    """warframe.market with one made-up account: signing in, orders (v2) and rivens (v1). Stands in for core._open_here, so it sees
+    every request as it would be sent."""
+    EMAIL, PASSWORD, TOKEN = "tenno@example.com", "made-up password", "made.up-token_" + "x" * 40
+
+    def __init__(self):
+        self.asked, self.orders, self.auctions, self.ended, self.fail, self.direct = [], [], [], False, {}, True
+        self.says_slug = True
+
+    def bodies(self, method, path):
+        return [b for m, p, b in self.asked if (m, p) == (method, path)]
+
+    def __call__(self, req, timeout, context=None):
+        path = req.full_url.removeprefix("https://api.warframe.market")
+        assert path != req.full_url and context is None
+        body = json.loads(req.data) if req.data else None
+        method, auth = req.get_method(), req.get_header("Authorization")
+        self.asked.append((method, path, body))
+        problem = self.fail.pop((method, path), None)
+        if isinstance(problem, Exception):
+            raise problem
+        if path == "/v1/auth/signin":
+            if (body["email"], body["password"]) != (self.EMAIL, self.PASSWORD):
+                return self.no(req, 400, {"error": {"password": ["app.account.password_invalid"]}})
+            return self.yes({"payload": {"user": {"ingame_name": "tenno."}}}, {"Authorization": "JWT " + self.TOKEN})
+        if self.ended or auth != ("JWT " if path.startswith("/v1") else "Bearer ") + self.TOKEN:
+            return self.no(req, 401, {"error": {"request": ["app.errors.unauthorized"]}})
+        reply = self.answer(req, method, path, body)
+        if problem == "lost":                            # it did it, but the answer never came
+            raise TimeoutError("timed out")
+        return reply
+
+    def answer(self, req, method, path, body):
+        if path == "/v2/auth/signout":
+            self.ended = True
+            return self.yes(None)
+        if path == "/v2/orders/my":
+            return self.yes({"data": self.orders})
+        if (method, path) == ("POST", "/v2/order"):
+            self.orders.append({**body, "id": f"o{len(self.orders)}"})
+            return self.yes({"data": self.orders[-1]})
+        if path.startswith("/v2/order/"):
+            order = next(o for o in self.orders if o["id"] == path.split("/")[-1])
+            if method == "DELETE":
+                self.orders.remove(order)
+            else:
+                order.update(body)
+            return self.yes({"data": order})
+        if path == "/v2/me":
+            return self.yes({"data": {"ingameName": "tenno.", **({"slug": "tenno-1234"} if self.says_slug else {})}})
+        if path == "/v1/profile/tenno-1234/auctions":
+            return self.yes({"payload": {"auctions": self.auctions}})
+        if path == "/v1/profile/tenno./auctions":       # with the name, the real one sends you to the address above
+            return self.no(req, 301, {}, {"Location": "https://api.warframe.market/v1/profile/tenno-1234/auctions"})
+        if (method, path) == ("POST", "/v1/auctions/create"):
+            self.auctions.append({**body, "id": f"a{len(self.auctions)}", "visible": True, "closed": False, "is_direct_sell": self.direct})
+            return self.yes({"payload": {"auction": self.auctions[-1]}})
+        raise AssertionError(f"unexpected request {method} {path}")
+
+    @staticmethod
+    def yes(reply, headers=None):
+        r = io.BytesIO(b"" if reply is None else json.dumps(reply).encode())
+        r.headers = headers or {}
+        return r
+
+    @staticmethod
+    def no(req, code, reply, headers=None):
+        raise urllib.error.HTTPError(req.full_url, code, "no", headers or {}, io.BytesIO(json.dumps(reply).encode()))
+
+
+@pytest.fixture
+def market(monkeypatch, data_dir):
+    m = FakeMarket()
+    monkeypatch.setattr(core, "_open_here", m)
+    return m

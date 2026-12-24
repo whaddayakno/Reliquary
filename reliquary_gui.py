@@ -21,9 +21,13 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import traceback
+import urllib.parse
 import webbrowser
+from functools import lru_cache
 from tkinter import filedialog, messagebox, ttk
 
+import reliquary_cards
 import reliquary_core as core
 
 # One typeface everywhere. Tk's own named fonts (menus, entries, tables, tooltips) are pointed at it in
@@ -57,27 +61,29 @@ logger = logging.getLogger("reliquary")
 
 # ---------------------------------------------------------------- wording
 
-STEADY_HELP = ("Prices are warframe.market's Steady price: the 7-day moving average of completed sales\n"
-               "(like AlecaFrame's prices). Changes slowly - one odd listing or a short spike won't move it,\n"
-               "but it also lags a real price change by a day or two. * = fewer than 3 sales in the last week.")
+STEADY_HELP = ("Prices are what it actually sold for on warframe.market: the average of the last 7 days (their Steady price,\nsame as AlecaFrame's "
+               "prices). One weird listing or a short spike won't move it, but when a price really\nchanges it takes a day or two to catch up. * = "
+               "less than 3 sales in the last week.")
 PLATFORMS = [("PC", "pc"), ("PlayStation", "ps4"), ("Xbox", "xbox"), ("Switch", "switch"),
              ("Mobile", "mobile")]
 
 DEFAULTS = dict(threshold=40, by="steady", platform="pc", include_sets=False,
                 week_margin=10, month_margin=20, reuse_min=30, aleca_auto=False, theme="system",
                 lookup_hours=2, steady_hours=6, stats_sync_min=15, seen_intro=False, chat_custom="", show_tips=True,
-                autopost_keys={}, aleca_dat=False, chat_learn=False)
+                autopost_keys={}, aleca_dat=False, chat_learn=False, log_trades=True)
+LOG_CHECK_MS = 2000       # how often Warframe's log is looked at for new trades
 DAT_CHECK_MS = 60_000     # how often AlecaFrame's lastData.dat is looked at (only its time; read when it changed)
 
 # The notebook's tabs, in the order they're built. They have no handles to click: the sidebar opens them.
-TAB_PARTS, TAB_MINE, TAB_LOOKUP, TAB_STATS, TAB_TRADES, TAB_CHAT, TAB_RUNS, TAB_INV, TAB_WATCH = range(9)
+TAB_PARTS, TAB_MINE, TAB_LOOKUP, TAB_STATS, TAB_TRADES, TAB_CHAT, TAB_RUNS, TAB_INV, TAB_WATCH, TAB_INSIGHTS, TAB_PLANNER, TAB_LISTINGS = range(12)
 # The pages, as the sidebar lists them. A page is a tab, or one of the Inventory tab's lists (INV_PAGES)
 NAV = [("ITEMS", ["Relics", "Prime Parts", "Sets", "Mods", "Arcanes", "Rivens", "Misc"]),
+       ("MARKET", ["Insights", "Planner", "Listings"]),
        ("IN GAME", ["Trade Chat", "Trade Watch", "Relic Runs"]),
        ("HISTORY", ["Trades", "Stats"])]
 PAGE_OF = {TAB_PARTS: "Prime Parts", TAB_MINE: "Relics", TAB_LOOKUP: "Relics", TAB_STATS: "Stats",
            TAB_TRADES: "Trades", TAB_CHAT: "Trade Chat", TAB_RUNS: "Relic Runs",
-           TAB_WATCH: "Trade Watch"}
+           TAB_WATCH: "Trade Watch", TAB_INSIGHTS: "Insights", TAB_PLANNER: "Planner", TAB_LISTINGS: "Listings"}
 INV_PAGES = ("Prime Parts", "Sets", "Mods", "Arcanes", "Rivens", "Misc")
 SCOPED = ("Relics", "Prime Parts", "Sets", "Mods", "Arcanes", "Misc")   # pages with the Mine / All switch
 # The big button is always top right and does one thing: get live prices for what the page lists
@@ -85,52 +91,47 @@ CHECK = "Check prices"
 PAGES = [p for _group, pages in NAV for p in pages]
 # One line under the title: what the page is for. (page, True) = its Mine side, (page, False) = All
 PAGE_TIPS = {
-    ("Relics", True): "The relics you have. Right-click to copy them, list them in Trade Chat or host them in VRC.",
-    ("Relics", False): "Every relic. Search for one (Axi C6), several (C6, A1, V9), or a part or frame (chroma).",
-    ("Prime Parts", True): "Prime parts you have. Click one for its price history and relics. Right-click makes WTS "
-                           "messages for your spares.",
-    ("Prime Parts", False): "What every prime part sells for. Click one for its price history and the relics "
-                            "that drop it.",
-    "Sets": "Click ▸ to see a set's parts. Right-click makes WTS messages for your spares.",
-    "Mods": "Spare = copies past the ones you use. Right-click makes WTS messages for them.",
-    "Arcanes": "Spare = copies past the ones you use. Right-click makes WTS messages for them.",
-    "Rivens": "Your unveiled rivens at R8, every stat graded S to F. Double-click opens that weapon's rivens on "
-              "warframe.market.",
-    "Misc": "Everything else you can trade. Right-click makes WTS messages for your spares.",
-    "Trade Chat": "Pick what to list and a minimum, then press Copy next and paste it in game (Ctrl+V).",
-    "Trade Watch": "Reads your screen while you play: prices the relics someone puts in a trade, or finds people in chat "
-                   "buying what you have.",
-    "Relic Runs": "Paste hosts' messages, or Primes like  Vaub, Limbo, Nek & Boar,  to see which runs you have "
-                  "relics for.",
-    "Trades": "Every trade AlecaFrame recorded, ranked Bad to Great by warframe.market's price on that day. Click one to "
-              "see what was in it.",
-    "Stats": "What you have, and what came in and went out. Click a box to see its graph, and hover the graph for exact "
-             "values.",
+    ("Relics", True): "Your relics. Right-click to copy them, send them to Trade Chat or host them in VRC.",
+    ("Relics", False): "Every relic. Search for one (Axi C6), a few (C6, A1, V9), or a part or frame (chroma).",
+    ("Prime Parts", True): "Your prime parts. Click one for its price history and relics. Right-click for WTS messages for your spares.",
+    ("Prime Parts", False): "What every prime part sells for. Click one for its price history and which relics drop it.",
+    "Sets": "Click a set for its parts and price history. Right-click for WTS messages for your spares.",
+    "Mods": "Click a mod for its price history, or its picture to see what it does. Spare = extras you aren't using. Right-click for WTS messages.",
+    "Arcanes": "Click an arcane for its price history, or its picture to see what it does. Spare = extras once you have a maxed one.",
+    "Rivens": "Your unveiled rivens at R8, every stat graded S to F. Double-click to see that weapon's rivens on warframe.market.",
+    "Misc": "Everything else you can trade. Right-click for WTS messages for your spares.",
+    "Insights": "Are prices up or down, and why. Click a box for its graph.",      # (its other views: INSIGHT_TIPS)
+    "Planner": "Sets you're close to finishing, and the relics that can finish them. Double-click one to open it on Sets.",      # (and PLAN_TIPS)
+    "Listings": "What you're selling on warframe.market, next to the cheapest seller who's online right now.",
+    "Trade Chat": "Click an item to leave it out. Then hit Copy next and paste it in game (Ctrl+V).",
+    "Trade Watch": "Watches your screen while you play. Shows what the stuff in a trade is worth, and who in chat wants to buy what you have.",
+    "Relic Runs": "Paste hosts' messages, or primes like  Vaub, Limbo, Nek & Boar,  to see which runs you have relics for.",
+    "Trades": "Your trades from Warframe's log and AlecaFrame, rated Bad to Great by what the price was that day. Click one to see what was in it.",
+    "Stats": "What you have, and what came in and went out. Click a box for its graph, hover over the graph for exact numbers.",
 }
-CHAT_HELP = """Make lists to paste into trade chat, e.g.
-•  every relic with a part worth 35p+ (WTB relics)
-•  every Prime set worth 100p+
-•  every vaulted Warframe set: Prime sets, at least 0, Warframes, Vaulted
+CHAT_HELP = """Makes messages for trade chat. Pick a list at the top. What goes in is on the left, the messages are on the right.
 
-Type = what the part / set is for (relics: only parts of that type count). Prices are your saved ones; Check prices updates them for this list. With a minimum of 0, items without a price are included.
+Relics: every relic with a part worth your min or more. "up to 5p" = the most you can pay for one and still get a good deal. Prime parts: parts or whole sets worth that much. If your min is 0, stuff without a price is in there too. It uses your saved prices, Check prices gets new ones.
 
-Sellers = how many people sell the item on warframe.market (checked with the prices, kept for a day). 'Most sellers first' puts common items at the top of the list and the first messages, and rare ones at the end.
+Click an item to leave it out, click it again to put it back.
 
-Popular (relics): for each part worth the minimum, the relic with the most trades in 90 days and the one with the most sellers (often the same). Relics under the min sellers (8 by default) are left out. Leave one out and the next one takes its place.
+Sellers = how many people are selling it on warframe.market (updates once a day). 'Most sellers first' puts common stuff in the first messages and rare stuff at the end.
 
-My rivens / My items for sale: what you're selling on warframe.market, e.g. 'WTS [Sobek Cronican] 500p [Lanka Satiata] 200p'. Price = buyout, or the starting price for auctions. At most 5 rivens go in one message (trade chat's limit).
+More filters: type (for relics, only parts of that type count), vaulted or not, and Popular (relics). Popular only shows the easiest relics to find for each part: the one with the most trades in 90 days and the one with the most sellers. Relics under the min sellers (8 to start with) are left out. If you leave one out, the next one takes its place.
 
-Custom messages: type your own, one per line - sent exactly as written. What you send here from Sets, Mods, Arcanes, Rivens or Misc lands there too: untick Add prices for the names only."""
-CHAT_MSG_HELP = """The list is split into messages that fit trade chat: 180 characters, where the game counts every [link] as 6 extra (Length shows that count). Double-click a message (or Copy next) and paste it in game with Ctrl+V.
+My warframe.market listings: what you're selling there, e.g. 'WTS [Sobek Cronican] 500p [Lanka Satiata] 200p'. For your rivens, pick Rivens in its list. Only 5 fit in one message, that's trade chat's limit.
 
-Add prices: relics get your 'Pay up to' price (a Good deal - see Relics, All), sets and parts their market price.
+Custom messages: type your own, one per line. They go out exactly how you type them. Untick one on the right to save it for later. It won't get sent, and you click it to put it back. Lists you send here from other pages go in there too. Untick Add prices if you only want the names.
 
-Short names (relics): Lith C3,C4,C8 Meso C4,K4. Many more fit in one message, but they aren't links in game. For one price for all of them, put e.g. 6:15p (15p for any 6) in End with.
+THE MESSAGES
+They always fit in trade chat (180 characters, and the game counts every [link] as 6 extra). Click one to copy it, or press Copy next, then paste it in game with Ctrl+V.
 
-Each list keeps its own texts, order, Add prices and Short names."""
-AUTOPOST_HELP = """Auto-post types your messages into Warframe's chat with AutoHotkey v2 (free, autohotkey.com). Change the keys in Settings.
+Short names (relics): Lith C3,C4,C8 Meso C4,K4. Fits a lot more in one message, but they aren't links in game. If you want one price for all of them, put something like 6:15p (15p for any 6) in End.
 
-Before you start: in Warframe, open chat, pick the Trade tab, then close chat.
+Every list remembers its own Start and End text, order, Add prices and Short names."""
+AUTOPOST_HELP = """Auto-post puts your messages in trade chat for you. It needs AutoHotkey v2 (free, autohotkey.com). You can change the keys in Settings.
+
+Before you start: in Warframe, open chat, go to the Trade tab, then close chat.
 
 {last}  -  show the last message sent
 {next}  -  send the next message
@@ -138,76 +139,90 @@ Before you start: in Warframe, open chat, pick the Trade tab, then close chat.
 {restart}  -  back to message 1
 {quit}  -  quit auto-post
 
-{next} sends straight away. In trade chat, press it at most once every 2 minutes - the game drops messages sent sooner. In a DM, tap it once per message to send your whole list.
+{next} sends right away. In trade chat, don't press it more than once every 2 minutes, the game drops messages sent sooner. In a DM, tap it once per message to send your whole list.
 
-{auto} posts one message about every 2 minutes while you're not typing, and stops after 30 minutes. Warframe doesn't have to be in front: it's brought forward for each message, then your window comes back, so AlecaFrame's Discord alerts still reach you. Borderless Fullscreen makes the switch instant.
+{auto} posts one message about every 2 minutes while you're not typing, and stops after 30 minutes. You don't have to be in Warframe. It switches to the game for each message, then back to what you were doing, so you still get AlecaFrame's Discord alerts. Borderless Fullscreen makes that instant.
 
-It goes through your messages in order, then starts over. Change the list and it starts again with the new one.
+It goes through your messages in order, then starts over. If you change the list, it starts from the top with the new one.
 
-Heads-up: Warframe's rules forbid automation that plays for you. {auto} posts on its own - use it at your own risk, and only while you're watching. Try {next} once first and check the message arrived in Trade."""
-WHISPER_HELP = """Each press of {next} in game sends one whisper: opens chat, pastes it and presses Enter. You set the pace - nothing is sent without a press.
+Heads up: Warframe's rules don't allow automation that plays for you. {auto} posts by itself, so use it at your own risk, and only while you're watching. Try {next} once first and check that the message shows up in Trade."""
+WHISPER_HELP = """Every time you press {next} in game it sends one whisper: opens chat, pastes it and presses Enter. Nothing gets sent unless you press it.
 
-It only goes to buyers on your list, in the order you added them, and stops when the list is empty. Click Add on a line to add someone, their number to take them off. A ✓ marks who had theirs.
+It only whispers buyers on your list, in the order you added them, and stops when the list is empty. Press Add on a line to add someone, click their number to take them off. A ✓ means they already got theirs.
 
-What it says is under Options: your own words, with or without the price. {last} shows the last whisper sent. After each one you see who's next, and if their message is over 3 minutes old.
+Change what it says under Options, with or without the price. {last} shows the last whisper. After each one you see who's next, and it tells you if their message is over 3 minutes old.
 
-If a whisper moves chat to that player's tab, go back to Trade so Buyers can keep reading. While '{next} sends my list' is ticked, {next} and {auto} don't post your Trade Chat messages.
+If a whisper switches chat to that player's tab, go back to Trade so Buyers can keep reading. While '{next} sends my list' is ticked, {next} and {auto} don't post your Trade Chat messages.
 
-Needs AutoHotkey v2 (free, autohotkey.com). Warframe has to be the window in front. Start it now?"""
-WHISPER_NOW_HELP = """Send whispers that buyer straight away: Warframe comes to the front, chat opens, the whisper is pasted and sent. One click = one whisper, only to them. Click a few and they go out one after the other.
+Needs AutoHotkey v2 (free, autohotkey.com), and you have to be in Warframe when you press it. Start it now?"""
+WHISPER_NOW_HELP = """Send whispers that buyer right away. It switches to Warframe, opens chat, pastes the whisper and sends it. One click = one whisper, only to them. Click a few and they go out one after the other.
 
-After the last one you're back in the window you clicked. Anything you had typed in chat and not sent is cleared.
+After the last one it goes back to the window you clicked in. If you had something typed in chat, it gets cleared.
 
-If chat is open but its text box isn't selected, the box is clicked first.
+If chat is open but the text box isn't selected, it clicks the box first.
 
-If Warframe isn't running, or chat is closed or you're in a loading screen, nothing is sent. The buyer stays on your {next} list, and {next} in game sends it.
+If Warframe isn't running, chat is closed or you're in a loading screen, nothing gets sent. The buyer stays on your {next} list, and you can send it by pressing {next} in game.
 
-If a whisper moves chat to that player's tab, go back to Trade so Buyers can keep reading.
+If a whisper switches chat to that player's tab, go back to Trade so Buyers can keep reading.
 
-To collect buyers first and send with {next}, untick 'Send right away' under Options: the button is Add then. While '{next} sends my list' is ticked, {next} and {auto} don't post your Trade Chat messages.
+If you'd rather pick your buyers first and send with {next}, untick 'Send right away' under Options. The button is Add then. While '{next} sends my list' is ticked, {next} and {auto} don't post your Trade Chat messages.
 
 Needs AutoHotkey v2 (free, autohotkey.com). Send this one now?"""
 # Trade Chat's big button and tip depend on what you're listing
 CHAT_LOAD_RIVENS = "Load my rivens"
 CHAT_LOAD_LISTINGS = "Load my listings"
-CHAT_TIP_LISTINGS = ("What you're selling on warframe.market (your name there goes in Settings). Press Load my listings, "
-                     "then Copy next or Auto-post.")
-CHAT_TIP_RIVENS = ("The rivens you're selling on warframe.market (your name there goes in Settings). Press Load my "
-                   "rivens, then Copy next or Auto-post.")
-CHAT_TIP_CUSTOM = "Type your own messages, one per line. They're sent exactly as written, with Copy next or Auto-post."
-QUICK_START = """Reliquary shows what your Warframe relics, prime parts and other items are worth, using what they've actually been selling for on warframe.market.
+CHAT_TIP_LISTINGS = ("What you're selling on warframe.market (put your name there in Settings). Press Load my listings, then Copy next or Auto-post.")
+CHAT_TIP_RIVENS = ("The rivens you're selling on warframe.market (put your name there in Settings). Press Load my rivens, then Copy next or "
+                   "Auto-post.")
+CHAT_TIP_CUSTOM = "Type your own messages, one per line. They go out exactly how you type them, with Copy next or Auto-post."
+# The buttons over Trade Chat: (name, its lists in core.CHAT_KINDS, tip)
+CHAT_LISTS = [("Relics", [core.CHAT_KINDS[0]], "Relics with a part worth your min or more"),
+              ("Prime parts", ["Prime parts", "Prime sets"], "Parts or whole sets worth your min or more"),
+              ("Custom messages", [core.CUSTOM_KIND], "Your own messages, and anything you send here from other pages"),
+              ("My warframe.market listings", [core.LISTINGS_KIND, core.RIVEN_KIND],
+               "Everything you're selling on warframe.market, rivens too, ready to post in chat")]
+CHAT_PARTS = ["Parts", "Whole sets"]
+CHAT_MY_ITEMS = ["All items", *core.LISTING_SHOW[1:], "Rivens"]       # (core.LISTING_SHOW with rivens at the end)
+QUICK_START = """Reliquary shows what your relics, prime parts and other Warframe stuff are worth, going by what they actually sell for on warframe.market.
 
 EVERY PAGE WORKS THE SAME
-•  Pick a page on the left. Mine = what you have, All = everything there is.
-•  Lists show the prices saved so far. Check prices (top right) gets today's.
+•  Pick a page on the left. Mine = what you have, All = everything.
+•  You see the saved prices. Check prices (top right) gets today's, for every page at once.
 •  Right-click a list to copy it or send it to Trade Chat. Click a column title to sort.
-•  ⓘ explains a page in detail: hover over it, or click to keep the text open.
+•  ⓘ explains the page. Hover over it, or click it to keep the text open.
 
 FIRST TIME
 1.  Settings, AlecaFrame: tick "Read AlecaFrame's saved inventory", and paste your public token for your trades and stats. Then press Sync AlecaFrame (bottom left).
      No AlecaFrame? On Relics: More, then "Load a relic list from a file…" (one per line, like "Axi A1 x3").
-2.  Prime Parts, All: press Check prices to get today's price of every prime part.
+2.  Press Check prices to get today's prices.
 
-WHERE TO FIND WHAT
+WHERE TO FIND STUFF
 •  What are my relics worth?  Relics, Mine
-•  Is this relic worth buying?  Relics, All: type it (Axi A1). Pay up to = still a good deal
+•  Is this relic worth buying?  Relics, All: type it in (Axi A1). Pay up to = the most you can pay and still get a good deal
 •  What can I sell?  Sets, Mods, Arcanes, Rivens, Misc: right-click for WTS messages
-•  Make WTB / WTS messages  Trade Chat
-•  What's in this trade? Who's buying what I have?  Trade Watch reads it off your screen, on its page or in its own window
+•  Are prices up or down? What should I sell before Varzia has it?  Insights
+•  Which relics finish a set? What's worth ranking up? What goes to Baro or into Vosfor?  Planner
+•  Is somebody cheaper than me on warframe.market?  Listings
+•  Is this riven worth buying?  Rivens: Check a riven
+•  I need WTB / WTS messages  Trade Chat
+•  Is this trade good? Who wants to buy my stuff?  Trade Watch, it reads your screen
 •  Which relic runs can I join?  Relic Runs: paste the hosts' messages
-•  How good were my trades? Where did my plat go?  Trades, Stats
+•  Were my trades good? Where did my plat go? What's all my stuff worth?  Trades, Stats
 
 Help (bottom left) opens this again."""
 REST_MAX_AGE = 7 * 86400  # Mods, Sets...: prices under your minimum that wait longer than this are asked about
 LOOKUP_DELAY_MS = 700  # Relics > All checks live prices this long after you stop typing
+LISTINGS_MIN_AGE = 60  # seconds before Check prices reads your warframe.market listings again
 DATA_MAX_AGE = 3600  # keep the item list + drop tables in memory this long (seconds)
 
+LATER_COL = ("later", "In 6 months", 100, "center", True)      # core.long_term: "38p (+41%)"; sorts by the change
 PART_COLS = [  # (id, heading, width, anchor, numeric)
     ("name", "Part", 220, "w", False),
     ("steady", "Price", 50, "center", True),
     ("vs", "× min", 50, "center", True),           # price ÷ your minimum: 2× and up is bold
     ("trend", "Trend", 52, "center", True),        # 2 weeks
     ("outlook", "Outlook", 122, "w", False),       # core.outlook: Resurgence, new price level, high / falling
+    LATER_COL,
     ("sold", "Sold/wk", 56, "center", True),
     ("have", "Have", 46, "center", True),          # copies of the part itself (AlecaFrame's lastData.dat)
     ("relics", "Relics", 50, "center", True),      # relics you have that drop it
@@ -215,30 +230,43 @@ PART_COLS = [  # (id, heading, width, anchor, numeric)
     ("vaulted", "Vaulted", 68, "center", False),
     ("age", "Checked", 70, "center", True),
 ]
-OUTLOOK_HELP = ("Outlook = where the price is probably going. Hover over it for details.\n"
-                "   Resurgence → Jan 7 = in Prime Resurgence until then. Usually low while Varzia has it, "
-                "goes up after\n"
-                "   ↓ new: ~9p in 2 wk = released in the last 2 months. New primes drop fast, last release lost "
-                "about half in 2 weeks. Hover for the 1 and 2 month guesses\n"
-                "   ▼45% Dec 10 = dropped that day and stayed there. Price shown is since then, not the old avg\n"
-                "   ↑ high = well over its 30 day avg. These came back down 69% of the time\n"
-                "   ↓ falling = well under its 30 day avg. These were back up only 44% of the time\n"
-                "   Steady = close to its 30 day avg\n"
-                "Day to day moves can't be predicted. Tested on 3 months of warframe.market history and nothing "
-                "beat 'it stays about where it is'. Needs the Steady price (Settings).")
-PART_HELP = ("Price = Steady price: what it has been selling for lately (7-day average of completed sales)\n"
-             "× min = the price compared with your minimum (2.0× = twice it). Parts worth 2× or more are bold.\n"
-             "Trend = that average now vs two weeks ago (+12% = rising, -8% = falling)\n"
-             "Sold/wk = completed sales on warframe.market in the last 7 days - how popular it is\n"
-             "Have = how many of the part you have (AlecaFrame's saved inventory)\n"
-             "Relics = how many relics you have that can drop it\n"
-             "Vaulted = Yes if none of the relics with this part still drop, No if at least one does, "
-             "Resurgence if Varzia sells one of them right now\n"
-             "Checked = how long ago its price was fetched\n"
-             f"{core.THIN_NOTE}.\n\n"
-             f"{OUTLOOK_HELP}\n\n"
-             "Click a column title to sort. Double-click a part to open it on warframe.market. A narrow window "
-             "leaves out some columns.")
+SELL_HELP = ("Good to sell now = your spares that are selling high right now: at least 15% over what they usually sold for in the last year, and "
+             "close to the year's highest. Only stuff worth 10p or more that sells 10 or more a week. (+29p) = 29p more than usual. Down from 34p = "
+             "it was 34p in the last 30 days, those come after the ones that are at their top now. New stuff from the last 2 months that's getting "
+             "cheaper counts too. \"All-time high\" goes back as far as the saved prices do, Sep 2021 at most.\n\n"
+             "Tested on 5 years of prices: 7 out of 10 were cheaper a month later (anything else: 5 out of 10). At their top it was 3 out of 4, "
+             "already down from it 6 out of 10. Works best for mods, arcanes and relics, and worst for sets. No promises though, a high price can "
+             "still go higher.\n\nVarzia sells it from Jan 7 = your spares of what she's selling next show up too, no matter the price. That "
+             f"usually makes sets about {core.VARZIA_DROP[True]:.0%} cheaper and parts about {core.VARZIA_DROP[False]:.0%}.\n\n"
+             "Hold = it's projected to go up (or its set is, see In 6 months), so it's left out even if the price is high. About 8 out of 10 of "
+             "those were even higher 6 months later.")
+SELL_TIP = "Only spares that are selling high right now, best first. The ⓘ says how it picks them"
+SELL_HELP_RELICS = ("Good to sell now = your relics that are selling high right now, going by the Intact price: 30% or more over what they usually "
+                    "sold for in the last year, and close to the year's highest. This is about the relic itself, not what's in it, so Worth at "
+                    "least doesn't count here. Only relics that sell well and get you 10p or more, with up to 6 in a trade.\n\n"
+                    "Tested on 5 years of prices: 7 out of 10 were cheaper a month later (others: 4 out of 10). No promises though.")
+SELL_HELP_RIVENS = ("Good to sell now = trash rivens for that weapon sell for 30% or more over their usual price of the last year, going by "
+                    "Warframe's own weekly numbers. It's about trash rivens, but if people want the weapon it helps a good roll too. In the past "
+                    "year these were cheaper again a month later more than 8 out of 10 times.")
+OUTLOOK_HELP = ("Outlook = where the price is probably going. Hover over it for more.\n   Resurgence → Jan 7 = Varzia has it until then. Usually "
+                "low while she does, goes up after\n   ↓ Varzia from Jan 7 = she's selling it from then, so it'll probably get cheaper. Sell your "
+                "spares before that\n   ↓ new: ~9p in 2 wk = came out in the last 2 months. New primes drop fast, the last release lost about half "
+                "in 2 weeks. Hover for the 1 and 2 month guesses\n   ▼45% Dec 10 = dropped that day and stayed there. The price shown is since "
+                "then, not the old avg\n   ↑ high = way over its 30 day avg. 69% of these came back down\n   ↓ falling = way under its 30 day avg. "
+                "Only 44% of these came back up\n   Steady = close to its 30 day avg\nYou can't predict day to day moves. Tested on 3 months of "
+                "warframe.market history, and nothing beat 'it stays about the same'. Needs the Steady price (Settings).")
+LATER_HELP = ("In 6 months = what it'll probably sell for by then, and how much that is up or down. Click one to see 3 months too, and the range 8 "
+              "out of 10 older primes ended up in. It only guesses when older primes almost all did the same thing:\n   In their first year = they "
+              "get cheaper\n   Around when they get vaulted = they go up\n   Right after Varzia sold them for the first time = they come back up\n"
+              "For everything else it says can't tell. Tested on 5 years of prices: about 9 out of 10 went the way it says. How far is harder to "
+              "say, and an update can change everything.")
+PART_HELP = ("Price = what it's been selling for lately (Steady price, 7 day average)\n× min = the price compared to your min (2.0× = twice your "
+             "min). Parts worth 2× or more are bold.\nTrend = the price now vs two weeks ago (+12% = going up, -8% = going down)\nSold/wk = how "
+             "many sold on warframe.market in the last 7 days\nHave = how many you have (from AlecaFrame's saved inventory)\nRelics = how many "
+             "relics you have that can drop it\nVaulted = Yes if you can't farm any relic with this part anymore, No if you can, Resurgence if "
+             f"Varzia is selling one right now\nChecked = how old the price is\n{core.THIN_NOTE}.\n\n"
+             f"{OUTLOOK_HELP}\n\n{LATER_HELP}\n\nClick a relic next to the list to see what's in it, and a part in there to open that one.\n\n"
+             "Click a column title to sort. Double-click a part to open it on warframe.market. If the window is narrow, some columns are hidden.")
 RELIC_COLS = [
     ("relic", "Relic", 80, "center", False),
     ("rarity", "Rarity", 72, "center", False),
@@ -246,6 +274,8 @@ RELIC_COLS = [
     ("radiant", "Rad", 54, "center", True),
     ("status", "Vaulted", 74, "center", False),
 ]
+SELL = "Good to sell now"
+SELL_COL = ("sell", SELL, 200, "w", True)               # why: "highest in 2 years (+29p)"; sorts best first, like a number
 MINE_COLS = [  # the inventory: every relic you own
     ("relic", "Relic", 85, "center", False),
     ("match", "Matches", 190, "w", False),      # parts matching a part / frame search; hidden otherwise
@@ -254,13 +284,14 @@ MINE_COLS = [  # the inventory: every relic you own
     ("exc", "Exc", 45, "center", True),
     ("fla", "Flaw", 45, "center", True),
     ("rad", "Rad", 45, "center", True),
-    ("best", "Most valuable part", 230, "w", False),
+    ("best", "Best part", 230, "w", False),
     ("price", "Price", 54, "center", True),
     ("outlook", "Outlook", 124, "w", False),       # the most valuable part's
     ("rarity", "Rarity", 72, "center", False),
     ("ev", "Avg/crack", 70, "center", True),
     ("ev_rad", "Avg Rad", 64, "center", True),
     ("status", "Vaulted", 74, "center", False),
+    SELL_COL,
 ]
 TRADE_COLS = [
     ("when", "When", 130, "w", False),          # Dec 1  19:02
@@ -290,17 +321,12 @@ CHAT_ITEM_COLS = [
     ("trades", "Trades 90d", 82, "center", True),
     ("status", "Vaulted", 70, "center", False),
 ]
-CHAT_MSG_COLS = [
-    ("n", "#", 40, "center", True),
-    ("msg", "Message (double-click to copy)", 700, "w", False),
-    ("len", "Length", 60, "center", True),   # as the game counts it: each [link] adds 6
-]
 DEAL_ORDER = {d: i for i, d in enumerate(core.DEAL_LEVELS)}
 LOOKUP_COLS = [
     ("relic", "Relic", 85, "center", False),
     ("match", "Matches", 190, "w", False),
     ("own", "Have", 50, "center", True),
-    ("best", "Most valuable part", 240, "w", False),
+    ("best", "Best part", 240, "w", False),
     ("price", "Price", 60, "center", True),
     ("outlook", "Outlook", 124, "w", False),       # the most valuable part's
     ("rarity", "Rarity", 75, "center", False),
@@ -319,7 +345,7 @@ RUN_COLS = [  # Relic Runs: host messages pasted from recruiting chat
     ("slots", "Slots", 50, "center", False),
     ("have", "You have", 110, "center", False),
     ("what", "What to do", 200, "w", False),
-    ("best", "Most valuable part", 200, "w", False),
+    ("best", "Best part", 200, "w", False),
     ("price", "Price", 54, "center", True),
     ("ev", "Avg/crack", 68, "center", True),
     ("alts", "Also in", 120, "center", False),     # other relics with the best part
@@ -338,7 +364,7 @@ COMPARE_COLS = [  # Relics > Compare with a friend: relics you could run togethe
     ("relic", "Relic", 85, "center", False),
     ("me", "You", 130, "center", False),
     ("them", "Them", 130, "center", False),
-    ("best", "Most valuable part", 230, "w", False),
+    ("best", "Best part", 230, "w", False),
     ("price", "Price", 60, "center", True),
     ("rarity", "Rarity", 75, "center", False),
     ("ev", "Avg/crack", 70, "center", True),
@@ -388,13 +414,12 @@ HISTORY_COLS = [  # one row per relic per update; rows from the same update shar
 ]
 # In a window too narrow for all of a table's columns, these are left out, first one first (App._fit)
 GIVE_WAY = [
-    (PART_COLS, ("vs", "age", "ducats", "relics", "vaulted", "trend")),
-    (MINE_COLS, ("ev_rad", "outlook", "rarity")),
+    (PART_COLS, ("vs", "age", "ducats", "relics", "vaulted", "later", "trend")),
+    (MINE_COLS, ("ev_rad", "outlook", "rarity", "ev", "status", "fla", "exc")),
     (LOOKUP_COLS, ("ev_rad", "outlook", "rarity")),
     (LOOKUP_PART_COLS, ("outlook", "age")),
     (TRADE_COLS, ("ev_rad", "ev", "best", "each", "market", "plat")),
     (RUN_COLS, ("status", "missions", "alts", "cycles")),
-    (CHAT_ITEM_COLS, ("trades", "status")),
 ]
 
 
@@ -440,17 +465,19 @@ def vaulted_text(v):
     return core.VAULTED_TEXT[v].split(" to ")[0]
 
 
-SEARCH_TIP = ("A relic (C6, Axi C6), several (C6, A1, V9), an era (Axi) or a part / frame (chroma, axi chroma)")
+NO_PRIMES = "Didn't find any primes in that"
+SEARCH_TIP = ("A relic (C6, Axi C6), a few (C6, A1, V9), an era (Axi) or a part / frame (chroma, axi chroma)")
 
 STAT_RANGES = {"Last 24 hours": 1, "Last 7 days": 7, "Last 30 days": 30, "Last 90 days": 90, "All time": None}
 STAT_SHORT = {"Last 24 hours": "24 h", "Last 7 days": "7 days", "Last 30 days": "30 days", "Last 90 days": "90 days",
               "All time": "All"}
 STAT_FROM = "Where from"
 TRADE_BEST = "Best sellers"
-TRADE_TIP_BEST = "What sells best for you. You only get so many trades a day, so plat per trade comes first."
-STAT_VIEWS = {"Amount": "What you had over time", "Gained / used": "What came in and what went out, per day",
-              STAT_FROM: "What you sold for plat, and what you spent it on"}
-STAT_PAGES = {"Graphs": "Every stat over time", "Week": "One week at a glance: plat, trades, relics and your biggest sales"}
+TRADE_TIP_BEST = "What sells best for you. You only get so many trades a day, so it goes by plat per trade."
+STAT_VIEWS = {"Amount": "What you had over time", "Gained / used": "What came in and went out per day",
+              STAT_FROM: "What you sold, and what you spent your plat on"}
+STAT_PAGES = {"Graphs": "Every stat over time", "Week": "One week at a glance: plat, trades, relics and your biggest sales",
+              "Worth": "What all your stuff is worth, and when you'll hit your plat goal"}
 
 
 def fmt_num(v):
@@ -492,6 +519,11 @@ def trend_text(pct):
     if pct is None:
         return ""
     return "0%" if pct == 0 else f"{pct:+d}%".replace("-", "−")
+
+
+def plat_text(plat):
+    """A price in whole plat, to the half under 10: '62', '2.5'."""
+    return f"{plat:,.0f}" if plat >= 10 else f"{round(plat * 2) / 2:g}"
 
 
 def star(value, thin):
@@ -571,8 +603,11 @@ def dark_titlebar(win, dark):
         for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (newer / older builds)
             if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
                 break
-        win.withdraw()  # nudge Windows into repainting the title bar
-        win.deiconify()
+        # Windows 10 only repaints the title bar when the window changes between in front and not (hiding it and showing it again
+        # does it too, but that's a flash; d, Dec 23)
+        front = ctypes.windll.user32.GetForegroundWindow() == hwnd
+        for on in (not front, front):
+            ctypes.windll.user32.SendMessageW(ctypes.c_void_p(hwnd), 0x0086, int(on), 0)         # WM_NCACTIVATE
     except Exception:  # noqa: BLE001 - purely cosmetic
         pass
 
@@ -830,6 +865,20 @@ class Art:
         self.photos[key] = img
         return img
 
+    def settled(self, rel):
+        """Is this picture here, or known not to be had? Asks for it if not."""
+        return self.get(rel) is not None or not rel or rel in self.failed
+
+    def bigger(self, rel):
+        """The picture at twice its size, or None."""
+        key = (rel, -2)
+        if key not in self.photos:
+            img = self.get(rel)
+            if img is None:
+                return None
+            self.photos[key] = img.zoom(2)
+        return self.photos[key]
+
     def blueprint(self, thumb):
         """The list picture of a main blueprint: the item itself. None while it's still downloading."""
         item = self.get(thumb, LIST_SHRINK)
@@ -877,6 +926,111 @@ class Art:
             self.app.q.put(("art_ready",))                # failed too: a blueprint then says 'BP'
 
 
+class DrawnCards:
+    """Mods and rivens as cards like the game's (reliquary_cards), without their words: LookView puts those on. Each one is drawn in the
+    background when it's first asked for ('card_ready' when it's done)."""
+    KEEP = 24
+
+    def __init__(self, app):
+        self.app, self.plans, self.done, self.photos, self.busy = app, {}, {}, {}, set()
+
+    def facts(self, row):
+        """What's on this row's card, or None for one that isn't drawn: arcanes and mods with a special frame."""
+        return core.riven_card(row) if "pos" in row else core.mod_card(row["item"]) if row.get("tab") == "Mods" else None
+
+    def get(self, row, high):
+        """(its reliquary_cards.layout, the picture) at most `high` pixels high; (layout, None) while it's being drawn; None: there's none."""
+        card = self.facts(row)
+        if card is None:
+            return None
+        back = PALETTES[current_mode()]["panel"]
+        key = repr((card, high, back))
+        plan = self.plans.get(key)
+        if plan is None:
+            measure = lambda text, size, bold: text_width(self.app, text, card_font(size, bold))
+            plan = reliquary_cards.layout(card, measure)
+            if plan["size"][1] > high:
+                plan = reliquary_cards.layout(card, measure, reliquary_cards.SCALE * high / (plan["size"][1] + 2))
+            self.plans[key] = plan
+        if key in self.done:
+            made = self.done[key]
+            if made is None:                             # no artwork to be had, or it couldn't be drawn
+                return None
+            if key not in self.photos:
+                self.photos[key] = tk.PhotoImage(master=self.app, data=base64.b64encode(made))
+            return plan, self.photos[key]
+        if key not in self.busy:
+            self.busy.add(key)
+            threading.Thread(target=self._draw, args=(key, plan, card["art"], back), daemon=True).start()
+        return plan, None
+
+    def _draw(self, key, plan, rel, back):
+        made = None
+        try:
+            art = core.card_art(rel, reliquary_cards.art_size(plan))
+            if art is not None or plan["tier"] == "Riven":                       # (a mod without its artwork: warframe.market's picture)
+                made = core.png(*reliquary_cards.paint(plan, art, back))
+        except Exception as e:  # noqa: BLE001 - the picture from before shows instead
+            logger.warning("couldn't draw the card %s: %s", key[:120], e)
+        self.done[key] = made
+        self.busy.discard(key)
+        self.app.q.put(("card_ready", key))
+
+    def forget(self, newest):
+        """Only the last KEEP stay. One without a picture is tried again after a while."""
+        for key in [k for k in self.done if k != newest][:max(0, len(self.done) - self.KEEP)]:
+            del self.done[key], self.plans[key]
+            self.photos.pop(key, None)
+
+
+class SmallCards:
+    """Rivens' cards as thumbnails (reliquary_cards.thumb), for the cards on the Rivens page. Drawn one after the other in the
+    background, the last ones asked for first ('art_ready' when there are new ones)."""
+    WIDE, HIGH = 68, 88
+    AT_ONCE = 12                                         # so many new ones, then they show
+
+    def __init__(self, app):
+        self.app, self.want, self.done, self.photos, self.kept, self.busy = app, {}, {}, {}, {}, False
+        sys.setswitchinterval(0.001)                     # (the window waits less for the drawing: Python's own is 0.005)
+
+    def get(self, riven, back):
+        """The picture, or None while it's being drawn. back: the color it's on."""
+        card = core.riven_card(riven, scene=False)          # (each artwork takes 0.2 s: too long for 200)
+        key = repr((card, back))
+        if key not in self.photos:
+            if key not in self.done:
+                self.want[key] = card, back
+                if not self.busy:
+                    self.busy = True
+                    threading.Thread(target=self._draw, daemon=True).start()
+                return None
+            made = self.done[key]
+            self.photos[key] = made and tk.PhotoImage(master=self.app, data=base64.b64encode(made))
+        return self.photos[key]
+
+    def _draw(self):
+        n = 0
+        while self.want:
+            key, (card, back) = self.want.popitem()
+            try:
+                art = lru_cache(maxsize=None)(lambda size: core.card_art(card["art"], size))
+                sheet = reliquary_cards.thumb(card, self.HIGH, art, back, self.kept)
+                self.done[key] = core.png(sheet.w, sheet.h, sheet.rgba(clear=back))
+            except Exception as e:  # noqa: BLE001 - its card shows without a picture
+                logger.warning("couldn't draw a small card: %s", e)
+                self.done[key] = None
+            n += 1
+            if n % self.AT_ONCE == 0:
+                self.app.q.put(("art_ready",))
+        self.busy = False
+        self.app.q.put(("art_ready",))
+
+
+def card_font(size, bold):
+    """The letters on a card: `size` pixels high, whatever Windows' scaling."""
+    return (UI_FONT, -size, "bold") if bold else (UI_FONT, -size)
+
+
 def mix(a, b, t):
     """Colour t of the way from a to b ('#rrggbb')."""
     ca, cb = (tuple(int(c[i:i + 2], 16) for i in (1, 3, 5)) for c in (a, b))
@@ -897,7 +1051,23 @@ def day_text(ts, fmt):
 
 
 GRAPH_RANGES = [("30d", 30), ("90d", 90), ("1y", 365), ("2y", 730), ("All", None)]
-GRAPH_POINTS = 200    # more days than this in the range: drawn as one point per few days (a week, a month)
+GRAPH_POINTS = 100    # more days than this in the range: drawn as one point per few days (a week, a month)
+
+
+NOT_PROJECTED = "No projected price"       # over the graph, where others have the switch
+
+
+def axis_steps(lo, hi):
+    """Round prices for a graph's side, 2 to 5 of them, from at or under lo to at or over hi: 73 to 177 gives 50, 100, 150, 200."""
+    size = 1
+    while True:
+        for step in (size, 2 * size, 2.5 * size, 5 * size):
+            first, last = int(lo // step), int(-(-hi // step))
+            if step == int(step) and last - first <= 4:
+                if last == first:                        # one price all along: in the middle
+                    first, last = max(0, first - 1), last + 1
+                return [int(step * k) for k in range(first, last + 1)]
+        size *= 10
 
 
 class PartCard:
@@ -912,7 +1082,8 @@ class PartCard:
         self.cv.bind("<Configure>", lambda e: self.draw())
         self.cv.bind("<Motion>", self._hover)
         self.cv.bind("<Leave>", lambda e: self._hover(None))
-        self._plot, self._spans = None, {}
+        self._plot, self._spans, self._guess, self._ahead = None, {}, {}, []      # (_guess: core.long_term's, _ahead: what's drawn of it)
+        self.art, self.graph = self.ART, True            # how high the first block is now; show the price graph?
 
     def show(self, row):
         self.row = row
@@ -960,19 +1131,34 @@ class PartCard:
         status = {True: "Vaulted", False: "Farmable", core.RESURGENCE: "Resurgence"}.get(r.get("vaulted"), "")
         colour = {False: p["green"], core.RESURGENCE: p["orange"]}.get(r.get("vaulted"), p["muted"])
         outlook = (r.get("outlook") or ("",))[0]
+        soon = core.varzia_soon(r["slug"], r.get("vaulted"))
+        if soon:
+            outlook = f"Varzia sells it from {core.short_day(soon['from'])}. Sell your spares before then"
         if outlook.startswith("Resurgence"):
             status = ""                                  # 'Resurgence → Jan 7' says it already
         if status:
             y = self._text(c, x, y + 2, status, ui_font(9, "bold"), colour, tw)
         if outlook:
-            moving = outlook[:1] in "↑↓▲▼" or outlook.startswith("Resurgence")
+            moving = soon or outlook[:1] in "↑↓▲▼" or outlook.startswith("Resurgence")
             y = self._text(c, x, y + (0 if status else 2), outlook, ui_font(9, "bold" if moving else None),
                            p["orange"] if moving else p["muted"], tw)
-        art = max(self.ART, y + 14)
-        if self.cv.cget("height") not in (art + self.GRAPH, str(art + self.GRAPH)):
-            self.cv.configure(height=art + self.GRAPH)
-        c.tag_lower(self._round_rect(c, 0, 0, w - 1, art + self.GRAPH - 1, 10, p["panel"]))
-        self._graph(c, p, 14, art, w - 14, art + self.GRAPH - 10)
+        later = self.app.long_term(r["slug"], price, r.get("vaulted"))
+        sig = self.app._sell_got.get(r["slug"])
+        if sig and sig["kind"] == "hold":
+            y = self._text(c, x, y + 3, sig["why"][:1].upper() + sig["why"][1:], ui_font(9, "bold"), p["accent"], tw)
+        if later and not soon:
+            sure = any(later["ahead"].values())
+            for k, line in enumerate(core.long_lines(later)):
+                y = self._text(c, x, y + (0 if k else 3), line, ui_font(9), p["fg" if sure else "muted"], tw)
+            if later["why"]:
+                y = self._text(c, x, y, later["why"][:1].upper() + later["why"][1:], ui_font(9), p["muted"], tw)
+        art = self.art = max(self.ART, y + 14)
+        h = art + (self.GRAPH if self.graph else 0)
+        if self.cv.cget("height") not in (h, str(h)):
+            self.cv.configure(height=h)
+        c.tag_lower(self._round_rect(c, 0, 0, w - 1, h - 1, 10, p["panel"]))
+        if self.graph:
+            self._graph(c, p, 14, art, w - 14, h - 10)
 
     @staticmethod
     def _round_rect(c, x0, y0, x1, y1, rad, fill):
@@ -991,10 +1177,53 @@ class PartCard:
 
     # ---------- price graph ----------
 
+    def _history(self):
+        return core.price_history(self.app.cfg["platform"], self.row["slug"])
+
+    def _get_history(self):
+        """There's none saved: get it, or say why there's none."""
+        slug = self.row["slug"]
+        self.app._fetch_history(slug)
+        return "Getting price history…" if slug in self.app._history_busy else \
+            "No price history yet. It saves every time you check prices."
+
+    def _second(self):
+        """[(day, plat)] of a set's parts, for the text under the mouse."""
+        return []
+
+    def _title(self):
+        """Over a graph without a projected price. Where others have one it says so (d, Dec 24: "confusing that there's the option on some and
+        not others")."""
+        return NOT_PROJECTED if self.app.cfg["platform"] == "pc" and len(self._history()) > 1 else "Price"
+
+    def _legend(self, p):
+        """Left over the graph: the switch for the projected price, or what the graph shows when there's none."""
+        c = self.cv
+        c.delete("legend")
+        c.itemconfigure("range", state="normal")
+        title = "" if self._guess else self._title()
+        none = title == NOT_PROJECTED
+        c.itemconfigure(self._head, text=title, fill=p["muted" if none else "fg"], font=ui_font(9, None if none else "bold"))
+        if not self._guess:
+            return
+        x, y = c.coords(self._head) or (16, 70)
+        on, tags = self.app.cfg.get("graph_ahead", True), ("legend", "ahead")
+        c.create_rectangle(x, y + 2, x + 12, y + 14, fill=p["accent"] if on else p["field"], outline=p["accent"] if on else p["muted"], tags=tags)
+        if on:
+            c.create_line(x + 3, y + 8, x + 5, y + 11, x + 10, y + 5, fill="#ffffff", width=2, tags=tags)
+        c.create_text(x + 18, y, text="Projected price", anchor="nw", font=ui_font(9), fill=p["fg"], tags=tags)
+        c.tag_bind("ahead", "<Button-1>", lambda e: self.app.show_projected(not on))
+        c.tag_bind("ahead", "<Enter>", lambda e: c.config(cursor="hand2"))
+        c.tag_bind("ahead", "<Leave>", lambda e: c.config(cursor=""))
+
+    def _later(self):
+        """core.long_term for what's shown."""
+        return self.app.long_term(self.row["slug"], self.row.get("steady"), self.row.get("vaulted"))
+
     def _points(self):
         """The range's days; a long range is thinned to one point per few days (avg, middle median, sales
         added up). self._spans: first day -> last day of each such point, for the hover text."""
-        pts = core.price_history(self.app.cfg["platform"], self.row["slug"])
+        pts = self._history()
         if pts and self.range:
             cut = pts[-1][0] - self.range * core.DAY
             pts = [q for q in pts if q[0] > cut]
@@ -1014,9 +1243,10 @@ class PartCard:
         return out
 
     def _graph(self, c, p, x0, y0, x1, y1):
-        slug = self.row["slug"]
-        all_pts = core.price_history(self.app.cfg["platform"], slug)
-        self._head = c.create_text(x0 + 4, y0, text="Price", font=ui_font(9, "bold"), fill=p["fg"], anchor="nw")
+        all_pts = self._history()
+        self._head = c.create_text(x0 + 4, y0, text="", font=ui_font(9, "bold"), fill=p["fg"], anchor="nw")
+        later = self._later()
+        self._guess = {h: g for h, g in later["ahead"].items() if g} if later and len(all_pts) > 1 else {}
         # range picks: only the ones the saved history reaches
         span = (all_pts[-1][0] - all_pts[0][0]) / core.DAY if all_pts else 0
         picks = [(label, days) for label, days in GRAPH_RANGES
@@ -1030,49 +1260,55 @@ class PartCard:
             box = c.bbox(i)
             rx = (box[0] if box else rx - 30) - 12
         pts = self._points()
-        px0, px1, py0, py1 = x0 + 36, x1 - 4, y0 + 24, y1 - 40
-        vb0, vb1 = py1 + 6, y1 - 16       # sales bars under the prices
+        px0, px1, py0, py1 = x0 + 40, x1 - 6, y0 + 28, y1 - 20
+        self._legend(p)
         if len(pts) < 2:
-            if not all_pts:
-                self.app._fetch_history(slug)
-            msg = ("Getting price history…" if slug in self.app._history_busy else
-                   "No price history yet. It saves with each price check.")
+            msg = "Only one day of sales so far" if all_pts else self._get_history()
             c.create_text((x0 + x1) / 2, (py0 + y1) / 2, text=msg, fill=p["muted"], font=ui_font(9))
             return
         t0, t1 = pts[0][0], pts[-1][0]
-        vals = [q[1] for q in pts] + [q[2] for q in pts if q[2] is not None]
-        lo, hi = min(vals), max(vals)
-        pad = max((hi - lo) * 0.08, 1)
-        lo, hi = max(0, lo - pad), hi + pad
-        X = lambda t: px0 + (t - t0) / max(t1 - t0, 1) * (px1 - px0)
+        guess = self._guess if self.app.cfg.get("graph_ahead", True) else {}
+        ahead = self._ahead = [(t1 + h * core.DAY, g) for h, g in sorted(guess.items())]
+        vals = [q[1] for q in pts] + [v for _t, g in ahead for v in (g["low"], g["high"])]
+        steps = axis_steps(min(vals), max(vals))
+        lo, hi = steps[0], steps[-1]
+        # what's still to come gets a quarter to under half of the width, whatever the range: 6 months next to 30 days would leave those no room
+        t2 = ahead[-1][0] if ahead else t1
+        now = px1 - (px1 - px0) * min(0.45, max(0.25, (t2 - t1) / (t2 - t0))) if ahead else px1
+        X = lambda t: px0 + (t - t0) / (t1 - t0) * (now - px0) if t <= t1 else now + (t - t1) / (t2 - t1) * (px1 - now)
         Y = lambda v: py1 - (v - lo) / (hi - lo) * (py1 - py0)
-        grid, faint = mix(p["panel"], p["muted"], 0.25), mix(p["panel"], p["muted"], 0.55)
-        for k in range(3):
-            v = lo + (hi - lo) * k / 2
+        grid = mix(p["panel"], p["muted"], 0.2)
+        for v in steps:
             c.create_line(px0, Y(v), px1, Y(v), fill=grid)
-            c.create_text(px0 - 6, Y(v), text=f"{v:.0f}", anchor="e", fill=p["muted"], font=ui_font(8))
-        top_v = max(q[3] or 0 for q in pts) or 1
-        bar = max(1.0, (px1 - px0) / len(pts) - 1)
-        for t, _, _, v in pts:
-            if v:
-                h = (vb1 - vb0) * v / top_v
-                c.create_rectangle(X(t) - bar / 2, vb1 - h, X(t) + bar / 2, vb1, fill=grid, outline="")
-        meds = [(X(t), Y(m)) for t, _, m, _ in pts if m is not None]
-        if len(meds) > 1:
-            c.create_line(*[v for xy in meds for v in xy], fill=faint, width=1)
+            c.create_text(px0 - 8, Y(v), text=f"{v:,}p", anchor="e", fill=p["muted"], font=ui_font(8))
         line = [(X(t), Y(a)) for t, a, _, _ in pts]
-        c.create_polygon(px0, py1, *[v for xy in line for v in xy], px1, py1, fill=mix(p["panel"], p["accent"], 0.16),
-                         outline="")
+        end = line[-1]
+        if ahead:
+            band = [end, *[(X(t), Y(g["high"])) for t, g in ahead], *[(X(t), Y(g["low"])) for t, g in reversed(ahead)]]
+            c.create_polygon(*[v for xy in band for v in xy], fill=mix(p["panel"], p["muted"], 0.2), outline="", tags=("projected",))
+            c.create_line(now, py0, now, py1, fill=p["muted"], dash=(2, 3))
+        c.create_polygon(px0, py1, *[v for xy in line for v in xy], end[0], py1, fill=mix(p["panel"], p["accent"], 0.16), outline="")
         c.create_line(*[v for xy in line for v in xy], fill=p["accent"], width=2)
-        c.create_oval(line[-1][0] - 3, line[-1][1] - 3, line[-1][0] + 3, line[-1][1] + 3, fill=p["accent"],
-                      outline="")
+        if ahead:
+            c.create_line(*end, *[v for t, g in ahead for v in (X(t), Y(g["price"]))], fill=p["fg"], width=2, dash=(5, 4), tags=("projected",))
+        c.create_oval(end[0] - 3, end[1] - 3, end[0] + 3, end[1] + 3, fill=p["accent"], outline="")
+        was = pts[-1][1]
+        for t, g in ahead:
+            x, y = X(t), Y(g["price"])
+            c.create_oval(x - 3, y - 3, x + 3, y + 3, fill=p["fg"], outline="", tags=("projected",))
+            under = g["price"] < was and y + 22 < py1            # (on the side the line doesn't come from)
+            c.create_text(min(x, px1 - 12), y + 6 if under else y - 6, text=f"{g['price']}p", anchor="n" if under else "s",
+                          font=ui_font(9, "bold"), fill=p["fg"], tags=("projected",))
+            was = g["price"]
         fmt = "%b %Y" if t1 - t0 > 300 * core.DAY else "%b %d"
-        for t, anchor in ((t0, "w"), (t1, "e")):
-            c.create_text(X(t), y1 - 6, text=day_text(t, fmt), anchor=anchor, fill=p["muted"], font=ui_font(8))
-        if t1 - t0 > 20 * core.DAY:
-            mid = (t0 + t1) / 2
-            c.create_text(X(mid), y1 - 6, text=day_text(mid, fmt), fill=p["muted"], font=ui_font(8))
-        self._plot = (pts, X, Y, px0, px1, py0, vb1)
+        marks = [(t0, day_text(t0, fmt), "w")]
+        if ahead:
+            marks += [(t1, "Now", "center"), *[(t, day_text(t, "%b"), "e" if t == t2 else "center") for t, _g in ahead]]
+        else:
+            marks += [((t0 + t1) / 2, day_text((t0 + t1) / 2, fmt), "center")] * (t1 - t0 > 20 * core.DAY) + [(t1, day_text(t1, fmt), "e")]
+        for t, text, anchor in marks:
+            c.create_text(X(t), y1 - 6, text=text, anchor=anchor, fill=p["muted"], font=ui_font(8))
+        self._plot = (pts, X, Y, px0, px1, py0, py1)
 
     def _set_range(self, days):
         self.range = days
@@ -1086,17 +1322,35 @@ class PartCard:
         pts, X, Y, px0, px1, py0, py1 = self._plot
         p = PALETTES[current_mode()]
         if e is None or not (px0 - 6 <= e.x <= px1 + 6 and py0 - 6 <= e.y <= py1 + 6):
-            c.itemconfigure(self._head, text="Price", fill=p["fg"])
+            self._legend(p)
             return
-        t, avg, med, vol = min(pts, key=lambda q: abs(X(q[0]) - e.x))
+        t, avg, _med, vol = min(pts, key=lambda q: abs(X(q[0]) - e.x))
+        later = min(self._ahead, key=lambda a: abs(X(a[0]) - e.x), default=None)
+        if later and abs(X(later[0]) - e.x) < abs(X(t) - e.x):
+            t, g = later
+            avg = g["price"]
+        else:
+            g = None
         x, y = X(t), Y(avg)
         c.create_line(x, py0, x, py1, fill=p["border"], tags=("hover",))
         c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=p["accent"], outline=p["fg"], tags=("hover",))
+        if g:
+            self._say(p, f"{g['when'][:1].upper()}{g['when'][1:]}", f"about {g['price']}p", f"({g['low']} to {g['high']}p)")
+            return
         day = day_text(t, "%b %d %Y")
         if self._spans.get(t, t) != t:                     # a thinned point: the days it covers
             day += " – " + day_text(self._spans[t], "%b %d %Y")
-        bits = [day, f"{avg:g}p avg"] + ([f"{med:g}p median"] if med is not None else []) + [f"{vol or 0} sold"]
-        c.itemconfigure(self._head, text="   ".join(bits), fill=p["fg"])
+        near = min(self._second(), key=lambda q: abs(q[0] - t), default=None)
+        self._say(p, day, f"{plat_text(avg)}p", f"parts {plat_text(near[1])}p" if near else "", f"{vol or 0:,} sold")
+
+    def _say(self, p, *bits):
+        """What the point under the mouse says, over the graph in place of the switch (and of the ranges, when there's no room for both)."""
+        c = self.cv
+        c.delete("legend")
+        c.itemconfigure(self._head, text="   ".join(b for b in bits if b), fill=p["fg"], font=ui_font(9, "bold"))
+        text, picks = c.bbox(self._head), c.bbox("range")
+        if text and picks and text[2] > picks[0] - 6:
+            c.itemconfigure("range", state="hidden")
 
 
 def style_plain(widget, p):
@@ -1119,19 +1373,487 @@ def style_plain(widget, p):
         style_plain(child, p)
 
 
-class PartPane:
-    """Prime Parts, right of the list on Mine and on All: the clicked part's card, then the relics that drop it."""
+RIVEN_RANK_COLORS = {"God": "tier50", "Top": "green", "Good": "green", "Decent": "fg", "Unclear": "muted", "Trash?": "red"}      # palette names
 
-    def __init__(self, paned, app):
-        self.app = app
-        right = ttk.Frame(paned)
+
+class SidePane(tk.Frame):
+    """On the Items pages, beside the list (under it in a tall, narrow window): what you clicked, in a text that scrolls, with a graph
+    under it. The × puts it away."""
+    WIDE, NARROW = 400, 330
+
+    def __init__(self, page, app, below, graph, what):
+        """page: what holds the list; below: the list's frame. The pane gets its room first. what: 'a riven', to click."""
+        super().__init__(page, borderwidth=0, highlightthickness=0)
+        self.app, self.page, self.below, self.closed, self.stacked = app, page, below, False, None
+        self.graph = graph(self, app)
+        self.main = self._build_main()
+        self.x = tk.Label(self, text="×", font=ui_font(13), cursor="hand2", borderwidth=0)
+        self.x.bind("<Button-1>", lambda e: self.close())
+        Tooltip(self.x, f"Close this for more room. Click {what} to bring it back")
+        self.bar = ttk.Scrollbar(self, command=self.text.yview)
+        self.text.config(yscrollcommand=self._scrolled)
+        self.pack_propagate(False)
+        page.bind("<Configure>", lambda e: self.place_it(e.width, e.height))
+
+    def _build_main(self):
+        """What goes over (or, under the list, left of) the graph. Makes self.text."""
+        self.text = self._text_box(self)
+        return self.text
+
+    @staticmethod
+    def _text_box(parent):
+        return tk.Text(parent, width=10, height=5, wrap="word", relief="flat", borderwidth=0, padx=16, pady=12, cursor="arrow",
+                       font=ui_font(10))
+
+    def graph_height(self, h):
+        """How much of a pane this high the graph gets."""
+        return 250 if h >= 600 else 178
+
+    def has_any(self):
+        """Is there something to show?"""
+        raise NotImplementedError
+
+    def place_it(self, w=None, h=None):
+        """Beside the list, or under it when the window is narrow and tall. Not at all once it's closed."""
+        w, h = w or self.page.winfo_width() or 0, h or self.page.winfo_height() or 0
+        if not self.has_any() or self.closed:
+            self.pack_forget()
+            return
+        if w < 200:                                      # not on screen yet
+            w, h = 1300, 700
+        stacked = w < 1000 and h >= 850
+        if stacked:
+            self.config(height=min(560, round(h * 0.42)))
+        else:
+            self.config(width=max(self.NARROW, min(self.WIDE, round(w * 0.3))))
+        if stacked != self.stacked:
+            self.stacked = stacked
+            self.graph.cv.pack_forget()
+            self.main.pack_forget()
+            self.graph.cv.pack(side="right" if stacked else "bottom", fill="both" if stacked else "x", expand=stacked)
+            self.main.pack(side="left" if stacked else "top", fill="both", expand=True)
+        if not stacked:
+            self.graph.cv.config(height=self.graph_height(h))
+        self.pack(before=self.below, **(dict(side="bottom", fill="x", padx=0, pady=(10, 0)) if stacked else
+                                        dict(side="right", fill="y", padx=(12, 0), pady=0)))
+        self.x.place(relx=1.0, x=-8, y=6, anchor="ne")
+        self.x.lift()
+
+    def _scrolled(self, first, last):
+        """The scroll bar shows only when there's more than fits. It sits in the text's margin, so nothing moves."""
+        self.bar.set(first, last)
+        if float(first) <= 0 and float(last) >= 1:
+            self.bar.place_forget()
+        else:
+            self.bar.place(in_=self.text, relx=1.0, y=32, relheight=1.0, height=-32, anchor="ne", bordermode="outside")
+
+
+class RivenPane(SidePane):
+    """Rivens: the clicked riven's card and stats, how it compares with your own good rolls and the public sheet's (core.rate_riven),
+    those rolls for its weapon, and the weapon's past prices (RivenGraph)."""
+
+    def __init__(self, page, app, below):
+        self.riven, self.sheet, self.busy, self.why, self.tip = None, {}, False, "", None
+        super().__init__(page, app, below, RivenGraph, "a riven")
+        self.text.bind("<Configure>", lambda e: self.text.config(tabs=(max(100, e.width - 34), "right")))
+        for tag, opts in {"head": dict(font=ui_font(10, "bold"), spacing1=12, spacing3=4),
+                          "roll": dict(lmargin1=14, lmargin2=28, spacing1=2), "first": dict(lmargin1=0, lmargin2=28, spacing1=4),
+                          "note": dict(font=ui_font(9), lmargin1=14, lmargin2=14, spacing1=1), "have": dict(font=ui_font(10, "bold")),
+                          "small": dict(font=ui_font(9), spacing1=10), "paid": dict(font=ui_font(10, "bold")),
+                          "deal": dict(lmargin1=0, lmargin2=54, spacing1=2, tabs=(54,)),
+                          "since": dict(font=ui_font(9), spacing1=5, spacing3=2)}.items():
+            self.text.tag_configure(tag, **opts)
+        for tag, go in (("open", lambda e: webbrowser.open(core.RIVEN_SHEET_PAGE)),
+                        ("open2", lambda e: webbrowser.open(core.RIVEN_SHEET2_PAGE)), ("get", lambda e: self.update_sheet()),
+                        ("own", lambda e: self.app.open_my_rolls(self.riven)),
+                        ("rolls_tab", lambda e: self._turn(False)), ("sells_tab", lambda e: self._turn(True))):
+            self.text.tag_bind(tag, "<Button-1>", go)
+            self.text.tag_bind(tag, "<Enter>", lambda e: self.text.config(cursor="hand2"))
+            self.text.tag_bind(tag, "<Leave>", lambda e: self.text.config(cursor="arrow"))
+
+    NARROW = 370                                         # room for the card and the longest stat beside it
+
+    def graph_height(self, h):
+        """In a very low window the best rolls get the graph's room."""
+        return super().graph_height(h) if h >= 470 else 1
+
+    def _build_main(self):
+        box = tk.Frame(self, borderwidth=0, highlightthickness=0)
+        self.top = tk.Canvas(box, highlightthickness=0, borderwidth=0, height=200, width=100)
+        self.top.pack(fill="x")
+        self.top.bind("<Configure>", lambda e: self.draw_top())
+        for tag, go in (("look", lambda e: self.app.look_at(self.riven)), ("sell", lambda e: self.app.open_listing_of(self.riven))):
+            self.top.tag_bind(tag, "<Button-1>", go)
+            self.top.tag_bind(tag, "<Enter>", lambda e, tag=tag: self._over(e, tag))
+            self.top.tag_bind(tag, "<Leave>", lambda e: self._over(None))
+        self.top.tag_bind("why", "<Enter>", lambda e: self._over(e, "why"))
+        self.top.tag_bind("why", "<Leave>", lambda e: self._over(None))
+        self.text = self._text_box(box)
+        self.text.config(pady=0)
+        self.text.pack(fill="both", expand=True)
+        return box
+
+    def _over(self, e, tag=""):
+        """The mouse is on the card's picture, the rating (why it has that) or the Sell button."""
+        if self.tip is not None:
+            self.tip.destroy()
+            self.tip = None
+        self.top.delete("magnifier")
+        self.top.config(cursor="hand2" if tag in ("look", "sell") else "")
+        if tag == "look" and self.spot:
+            magnifier(self.top, PALETTES[current_mode()], *self.spot, tags=("magnifier", "look"))
+            self.app.get_big(self.riven)
+        elif tag == "why" and self.why:
+            self.tip = small_tip(self.top, self.why, e.x_root, e.y_root)
+
+    def has_any(self):
+        return self.riven is not None
+
+    def close(self):
+        self.closed = True
+        tree = self.app.inv_trees["Rivens"]
+        tree.selection_set(())
+        self.place_it()
+        self.app._riven_columns()
+
+    def show(self, r, sheet=None):
+        """r: a riven, a row of rivens_you_have; None = there's none to show. sheet: riven_rolls'."""
+        self.riven = r
+        self.sheet = self.sheet if sheet is None else sheet
+        self.place_it()
+        self.graph.show(r)
+        self.draw()
+
+    def _rating(self):
+        return core.riven_rating(self.riven, self.sheet) if self.sheet else {"rank": "", "why": "", "rolls": [], "roll": None}
+
+    def draw_top(self):
+        """Its card, small, and beside it the stats and what you ask."""
+        p, r, c = PALETTES[current_mode()], self.riven, self.top
+        self._over(None)
+        c.delete("all")
+        c.config(background=p["panel"])
+        self.spot = None
+        if r is None:
+            return
+        rate, w = self._rating(), max(c.winfo_width() or 0, 300)
+        self.why, right, low = rate["why"], w - 16, (self.winfo_height() or 600) < (400 if self.stacked else 620)
+        i = c.create_text(16, 12, text=r["name"], anchor="nw", font=ui_font(13, "bold"), fill=p["fg"], width=right - 32)
+        y = (c.bbox(i) or (0, 0, 0, 36))[3] + 8
+        left, end = 16, y
+        slim = low or w < 420
+        got = self.app.drawn_cards.get(r, 136 if slim else 184)
+        if got:
+            plan, picture = got
+            if picture is not None:
+                c.create_image(left - 4, y, image=picture, anchor="nw", tags=("look",))
+                for tx, ty, anchor, size, bold, color, text in plan["words"]:
+                    c.create_text(left - 4 + tx, y + ty, text=text, anchor=anchor, font=card_font(size, bold), fill=color, tags=("look",))
+            self.spot = left + plan["size"][0] - 22, y + plan["size"][1] - 18
+            end = y + plan["size"][1]
+            left += plan["size"][0] + 10
+        top = y + 12
+        if rate["rank"]:
+            rank_pill(c, p, left, top, rate["rank"], p["panel"], tags=("why",), color=p[RIVEN_RANK_COLORS.get(rate["rank"], "fg")])
+            top += 16
+        else:
+            top -= 10
+        top = stat_rows(c, p, r, left, top, w - 6, 22 if slim else 24, 9 if slim else 10, p["panel"]) + 8
+        facts = "  \u00b7  ".join(f for f in (rolls_text(r["rolls"]), "in a build" if r["equipped"] else "") if f)
+        i = c.create_text(left, top, text=facts, anchor="nw", font=ui_font(9), fill=p["muted"])
+        top = (c.bbox(i) or (0, 0, 0, top + 15))[3] + 14
+        if r.get("price") or self.app._can_list(r):
+            at = left
+            if r.get("price"):
+                i = c.create_text(left, top, text="you ask", anchor="w", font=ui_font(9), fill=p["muted"])
+                i = c.create_text((c.bbox(i) or (0, 0, left + 42))[2] + 5, top, text=f"{r['price']:,}p", anchor="w", font=ui_font(11, "bold"), fill=p["fg"])
+                at = (c.bbox(i) or (0, 0, left + 90))[2] + 12
+            if self.app._can_list(r):
+                rank_pill(c, p, at, top, "Listed\u2026" if r.get("price") or r.get("listed") else "Sell\u2026", p["panel"], tags=("sell",), color=p["accent"])
+            top += 12
+        c.config(height=max(end, top) + 4)
+
+    def draw(self):
+        p, r, t = PALETTES[current_mode()], self.riven, self.text
+        back = p["panel"]
+        self.config(background=back)
+        self.main.config(background=back)
+        self.x.config(background=back, foreground=p["muted"])
+        self.draw_top()
+        t.config(state="normal", background=back, foreground=p["fg"], highlightthickness=0)
+        t.delete("1.0", "end")
+        if r is None:
+            t.config(state="disabled")
+            return
+        ready, rate = bool(self.sheet.get("weapons")), self._rating()
+        for tag, c in (("note", "muted"), ("more", "muted"), ("have", "green"), ("open", "link"), ("open2", "link"),
+                       ("get", "link"), ("own", "link"), ("bad", "red")):
+            t.tag_configure(tag, foreground=p[c])
+        t.tag_configure("mine", foreground=p["accent"])
+        has, lost = {x["stat"] for x in r["pos"]}, {x["stat"] for x in r["neg"]}
+        yours, paid = any(x.get("mine") for x in rate["rolls"]), core.riven_paid(r["weapon"], r["type"])
+        sells = bool(paid) and bool(self.app.cfg.get("riven_sells"))
+        for tag, c in (("rolls_tab", "link" if sells else "fg"), ("sells_tab", "fg" if sells else "link")):
+            t.tag_configure(tag, foreground=p[c])
+        t.insert("end", "Best rolls", ("head", "rolls_tab"))
+        if paid:
+            t.insert("end", "      ", "head")
+            t.insert("end", "What sells", ("head", "sells_tab"))
+        t.insert("end", "\t", "head")
+        t.tag_configure("small_link", font=ui_font(9))
+        if sells:
+            t.insert("end", f"usually {paid['usual']:,}p\n", ("head", "small_link", "more"))
+            self._paid(paid, has, lost)
+            t.config(state="disabled")
+            return
+        t.insert("end", "Your rolls" if yours else "Add your own", ("head", "small_link", "own"))
+        t.insert("end", "\n", "head")
+        if rate.get("builds"):
+            self._builds(rate["builds"], has)
+            t.insert("end", "For any build\n", "head")
+        if not ready:
+            if yours:
+                self._rolls(rate, has, lost)
+                t.insert("end", "\n")
+            t.insert("end", "Getting the sheet…" if self.busy else "Get the sheet of best rolls", "more" if self.busy else "get")
+            t.insert("end", "\nShows the best rolls for each weapon and rates your rivens. It comes from two public Google Sheets made by players. "
+                            "It only downloads when you click here, and it's saved on this PC.", "note")
+        else:
+            if rate["rolls"]:
+                self._rolls(rate, has, lost)
+                t.insert("end", ">  better    /  as good    ", ("small", "more"))
+            t.insert("end", "Community sheet", ("small", "open"))        # (both sheets are always linked where their rolls show: d)
+            t.insert("end", "  \u00b7  ", ("small", "more"))
+            t.insert("end", "getting it…" if self.busy else "Update", ("small", "more" if self.busy else "get"))
+            t.insert("end", "\n")
+            second = core.second_rolls(r["weapon"], self.sheet)
+            if second:                                       # (d: "Show both")
+                t.insert("end", f"From {self.sheet['second'].get('by') or 'another sheet'}\t", "head")
+                t.insert("end", "Their sheet", ("head", "small_link", "open2"))
+                t.insert("end", "\n", "head")
+                self._rolls({"rolls": second, "roll": None}, has, lost)
+        t.config(state="disabled")
+
+    def _turn(self, sells):
+        """A click on "Best rolls" or "What sells": that one shows, for the next rivens too."""
+        if sells != bool(self.app.cfg.get("riven_sells")):
+            self.app.cfg["riven_sells"] = sells
+            self.app.save_cfg()
+            self.draw()
+
+    def _paid(self, got, has, lost):
+        """What sells on this weapon: the closest ones to this riven (core.riven_close), then what sells for the most (core.riven_paid): its
+        stats and the most expensive ones."""
+        t, whole = self.text, lambda s: s.replace(" ", "\u00a0")        # (a stat stays on one line)
+
+        def deal(x):
+            t.insert("end", f"{x['price']:,}p", ("paid", "deal"))
+            t.insert("end", "\t", "deal")
+            for k, stat in enumerate(x["pos"]):
+                t.insert("end", " + " if k else "", ("more", "deal"))
+                t.insert("end", whole(stat), ("have", "deal") if stat in has else "deal")
+            for stat in x["neg"]:
+                t.insert("end", "  \u2212\u00a0", ("bad", "deal"))
+                t.insert("end", whole(stat), ("have", "deal") if stat in lost else "deal")
+            t.insert("end", "\n", "deal")
+        r = self.riven
+        close = core.riven_close(r["weapon"], r["type"], [x["stat"] for x in r["pos"]], [x["stat"] for x in r["neg"]])
+        if close:
+            t.insert("end", "Closest to this one\n", ("since", "more"))
+            for x in close:
+                deal(x)
+            t.insert("end", "\n", "since")
+        if got["stats"]:
+            t.insert("end", f"Top {got['of']} by price:  ", ("more", "first"))
+            for k, (stat, n) in enumerate(got["stats"]):
+                t.insert("end", "  \u00b7  " if k else "", ("more", "first"))
+                t.insert("end", whole(stat), ("have", "first") if stat in has else "first")
+                t.insert("end", f" {n}", ("more", "first"))
+            t.insert("end", "\n")
+        t.insert("end", f"Most expensive since {day_text((got['since'] + 0.5) * core.DAY, '%b %d')}. About 1 in 3 might not have sold.\n",
+                 ("since", "more"))
+        for x in got["tops"]:
+            deal(x)
+
+    BUILD_ROLLS = 3
+
+    def _builds(self, builds, has):
+        """The weapon's builds (core.riven_builds) with their best rolls. The first ones are what this riven does best in."""
+        t = self.text
+        for i, b in enumerate(builds):
+            t.insert("end", "•  ", ("have" if i == 0 and b["share"] else "more", "first"))
+            t.insert("end", b["name"][:1].upper() + b["name"][1:], ("mine", "first"))
+            t.insert("end", f"\tthis one: {b['share']:.0%}\n" if b["share"] else "\n", ("have", "first"))
+            for x in b["rolls"][:self.BUILD_ROLLS if i == 0 or b["share"] else 1]:
+                for k, stat in enumerate(x["pos"]):
+                    t.insert("end", " + " if k else "", ("more", "roll"))
+                    t.insert("end", stat, ("have", "roll") if stat in has else "roll")
+                t.insert("end", f"\t+{x['gain']:.0f}%\n", ("more", "roll"))
+        t.insert("end", "+% = how much damage it adds to that build\n", "note")
+
+    def _rolls(self, rate, has, lost):
+        """Every roll: a line per slot, the first two on one line when each is a single stat ('Multishot + Crit Damage')."""
+        t = self.text
+        for i, roll in sorted(enumerate(rate["rolls"]), key=lambda x: x[0] != rate["roll"]):      # the one it's closest to first
+            slots, mine = roll["pos"][:1] if roll["any"] else roll["pos"], roll.get("mine")
+            one = lambda slot: sum(map(len, slot)) == 1
+            t.insert("end", "•  ", ("have" if i == rate["roll"] else "more", "first"))
+            if mine:
+                t.insert("end", f"yours, {mine}:  ", ("mine", "first"))
+            if roll["any"]:
+                t.insert("end", "any of  ", ("more", "first"))
+            for k, slot in enumerate(slots):
+                line = "first" if k == 0 or mine or k == 1 and one(slots[0]) and one(slot) else "roll"
+                if k:
+                    t.insert("end", "  +  " if line == "first" else "\n+  ", ("more", line))
+                if k == roll.get("two"):
+                    t.insert("end", "two of  ", ("more", line))
+                self._steps(slot, has, line)
+            if roll["neg"]:
+                t.insert("end", "\n−  ", ("bad", "roll"))
+                self._steps(roll["neg"], lost, "roll")
+            t.insert("end", "\n")
+            if roll["note"]:
+                t.insert("end", roll["note"] + "\n", "note")
+
+    def _steps(self, steps, has, line):
+        for i, step in enumerate(steps):
+            for k, (stat, extra) in enumerate(step):
+                self.text.insert("end", " / " if k else "  >  " if i else "", ("more", line))
+                self.text.insert("end", stat.lower() if stat in ("Nothing", "Anything") else stat, ("have", line) if stat in has else line)
+                if extra:
+                    self.text.insert("end", {"infl": " (Melee Influence)", "inc": " (Incarnon)"}[extra], ("more", line))
+
+    def update_sheet(self):
+        if self.busy:
+            return
+        self.busy = True
+        self.draw()
+
+        def work():
+            try:
+                note = f"Got the best rolls for {core.update_riven_sheet():,} weapons."
+                saved = core.load_riven_sheet()
+                if (saved.get("second") or {}).get("ts") != saved.get("ts"):
+                    note += " Couldn't get the second sheet."
+            except Exception as e:  # noqa: BLE001 - no internet, or the sheet changed: what was saved stays
+                logger.warning("riven sheet: %s", e)
+                note = f"Couldn't get the best rolls: {e}" + (
+                    ". Still using the saved one" if core.load_riven_sheet() else "")
+            self.app.q.put(("riven_sheet", note))
+        threading.Thread(target=work, daemon=True).start()
+
+
+class RelicInside:
+    """Prime Parts, under the relics that drop the part: everything in the one you clicked, rare ones first. Click a part to open it."""
+    HEAD, ROW = 38, 36
+    RARITY = {"Common": "#b07a4b", "Uncommon": "#9aa4ae", "Rare": "#d9a92e"}     # bronze, silver and gold, as in the game
+
+    def __init__(self, parent, pane):
+        self.pane, self.app, self.row, self.over = pane, pane.app, None, None
+        self.cv = tk.Canvas(parent, highlightthickness=0, borderwidth=0, height=self.HEAD, width=100)
+        self.cv.bind("<Configure>", lambda e: self.draw())
+        self.cv.bind("<Motion>", lambda e: self._hover(e.x, e.y))
+        self.cv.bind("<Leave>", lambda e: self._hover(-1, -1))
+        self.cv.bind("<Button-1>", lambda e: self._click(e.x, e.y))
+
+    def height(self):
+        return self.HEAD + self.ROW * len(self.row["parts"]) + 6 if self.row else 0
+
+    def show(self, row, part=None):
+        """row: the relic, from core.relic_report. part: the slug of the part the card is about."""
+        self.row, self.part, self.over = row, part, None
+        self.had = core.my_parts(self.app._data["catalogue"]) if row else {}
+        self.cv.configure(height=self.height())
+        self.draw()
+
+    def _at(self, x, y):
+        """What's at x, y: "close", the number of a part you can open, or None."""
+        if not self.row or x < 0:
+            return None
+        if y < self.HEAD:
+            return "close" if y >= 0 and x > max(self.cv.winfo_width() or 0, 300) - 36 else None
+        n = (y - self.HEAD) // self.ROW
+        parts = self.row["parts"]
+        return n if n < len(parts) and parts[n]["slug"] not in (None, self.part) else None
+
+    def _hover(self, x, y):
+        over = self._at(x, y)
+        if over != self.over:
+            self.over = over
+            self.cv.configure(cursor="" if over is None else "hand2")
+            self.draw()
+
+    def _click(self, x, y):
+        at = self._at(x, y)
+        if at == "close":
+            self.pane.close_relic()
+        elif at is not None:
+            self.pane.open_part(self.row["parts"][at]["slug"])
+
+    def draw(self):
+        c, r = self.cv, self.row
+        c.delete("all")
+        if r is None:
+            return
+        p, w = PALETTES[current_mode()], max(c.winfo_width() or 0, 300)
+        c.configure(background=p["bg"])
+        PartCard._round_rect(c, 0, 0, w - 1, self.height() - 1, 10, p["panel"])
+        i = c.create_text(14, 19, text=f"Inside {r['relic']}", anchor="w", font=ui_font(10, "bold"), fill=p["fg"])
+        have = f"you have {r['qty']:,}" if r["qty"] else "you have none"
+        c.create_text((c.bbox(i) or (0, 0, 110))[2] + 10, 19, text=have, anchor="w", font=ui_font(9), fill=p["muted"])
+        c.create_text(w - 20, 19, text="×", font=ui_font(12), fill=p["fg" if self.over == "close" else "muted"])
+        for n, part in enumerate(r["parts"]):
+            y = self.HEAD + n * self.ROW
+            mid, here = y + self.ROW / 2, part["slug"] is not None and part["slug"] == self.part
+            if here or n == self.over:
+                c.create_rectangle(4, y, w - 5, y + self.ROW, outline="", fill=mix(p["panel"], p["accent"], 0.28 if here else 0.12))
+            if here:
+                c.create_rectangle(4, y, 7, y + self.ROW, outline="", fill=p["accent"])
+            icon = self.app.art.list_icon("part", part["name"])[1]
+            if icon is not None:
+                c.create_image(28, mid, image=icon)
+            c.create_text(50, mid - 8, text=core.short_name(part["name"]), anchor="w", font=ui_font(9, "bold" if here else None),
+                          fill=p["fg" if part["tradable"] else "muted"])
+            c.create_oval(51, mid + 5, 58, mid + 12, outline="", fill=self.RARITY.get(part["rarity"], p["muted"]))
+            chance = f"{part['rarity']}  ·  {part['intact']:g}% intact"
+            if part["radiant"] is not None:
+                chance += f", {part['radiant']:g}% radiant"
+            c.create_text(63, mid + 9, text=chance, anchor="w", font=ui_font(8), fill=p["muted"])
+            if not part["tradable"]:
+                c.create_text(w - 14, mid, text="can't trade", anchor="e", font=ui_font(8), fill=p["muted"])
+                continue
+            price = part["price"]
+            c.create_text(w - 14, mid - 8, text="?" if price is None else f"{star(price, part['thin'])}p", anchor="e",
+                          font=ui_font(9, "bold"), fill=price_colour(p, price))
+            n_had = self.had.get(core.name_of(self.app._item_of(part["slug"])))
+            if n_had:
+                c.create_text(w - 14, mid + 9, text=f"have {n_had:,}", anchor="e", font=ui_font(8), fill=p["muted"])
+
+
+class PartPane:
+    """Prime Parts, right of the list on Mine and on All: the clicked part's card, the relics that drop it, and what else is in
+    the relic you click there."""
+
+    def __init__(self, paned, app, find, refill):
+        """find: the page's search box; refill: shows the part that's picked."""
+        self.app, self.find, self.refill = app, find, refill
+        self.relic = None                                # the relic you clicked
+        self._aside = None                               # a part opened from a relic that isn't in the list: (slug, the search then)
+        right = self.right = ttk.Frame(paned)
         top = ttk.Frame(right)
         top.pack(fill="x", pady=(6, 8))
-        ttk.Label(top, text="Relics that drop it", font=ui_font(10, "bold")).pack(side="left")
-        ttk.Checkbutton(top, text="Hide vaulted", variable=app.v_hide_vaulted,
-                        command=app._hide_vaulted_changed).pack(side="right")
+        self.title = ttk.Label(top, text="Relics that drop it", font=ui_font(10, "bold"))
+        self.title.pack(side="left")
+        self.back = ttk.Button(top, text="‹ All relics that drop it", style="Ghost.TButton", command=self.close_relic)
+        self.tick = ttk.Checkbutton(top, text="Hide vaulted", variable=app.v_hide_vaulted,
+                                    command=app._hide_vaulted_changed)
+        self.tick.pack(side="right")
         self.card = PartCard(right, app, top)
         self.relics = app._tree(right, RELIC_COLS, sortable=False)
+        self.relics.bind("<<TreeviewSelect>>", lambda e: self._relic_clicked())
+        self.inside = RelicInside(right, self)
+        right.bind("<Configure>", lambda e: self._fit())
         paned.add(right, weight=0)
 
         def place(e):                                    # its width, once the window's is known; then it's yours to drag
@@ -1140,23 +1862,503 @@ class PartPane:
                 app.after_idle(lambda: paned.sashpos(0, e.width - min(440, max(370, round(e.width * 0.34)))))
         paned.bind("<Configure>", place)
 
+    def aside(self):
+        """The part opened from a relic that the list hasn't got; None once you search for something else."""
+        if self._aside and self._aside[1] != self.find.get():
+            self._aside = None
+        return self._aside and self._aside[0]
+
+    def picked(self):
+        """You picked a part in the list."""
+        self._aside = None
+        self.refill()
+
+    def open_part(self, slug):
+        """A part inside the relic: picked in the list if it's there, else only shown here."""
+        tree = self.tree
+        self._aside = None if tree.exists(slug) else (slug, self.find.get())
+        tree.selection_set((slug,) if tree.exists(slug) else ())
+        if tree.exists(slug):
+            tree.focus(slug)
+            tree.see(slug)
+        self.refill()
+
+    def close_relic(self):
+        self.relic = None
+        self.relics.selection_set(())
+        self._show_relic()
+
+    def _relic_clicked(self):
+        sel = self.relics.selection()
+        relic = self.relics.set(sel[0], "relic") if sel else None
+        if relic and relic != self.relic:                # (none: the list is being filled again)
+            self.relic = relic
+            self._show_relic()
+
+    def _show_relic(self):
+        rows = self.app._relic_rows([self.relic]) if self.relic and self.app._data else []
+        row = self.card.row
+        self.inside.show(rows[0] if rows and rows[0]["parts"] else None, row and row["slug"])
+        self._fit()
+
+    def _fit(self):
+        """Room for the relic's parts: right under the list of relics, which only gets as high as it is. In a low window they take its
+        place, and if that's not enough the price graph's too."""
+        card, t, need = self.card, self.relics, self.inside.height()
+        room = (self.right.winfo_height() or 0) - card.art - 10 - 36         # (what's above and below the card, the title)
+        line, n = ICON_ROW, len(t.get_children(""))
+        both = fits = 0
+        if need:
+            head = max(0, (t.winfo_reqheight() or 0) - int(t.cget("height") or 0) * line)
+            fits = int((room - card.GRAPH - head - 8 - need) // line)
+            both = fits >= min(n, 3)
+        graph = not need or room >= card.GRAPH + need
+        if graph != card.graph:
+            card.graph = graph
+            card.draw()
+        low = need and not both
+        for w, on, side in ((self.title, not low, "left"), (self.back, low, "left"), (self.tick, not low, "right")):
+            w.pack(side=side) if on else w.pack_forget()
+        t.configure(height=min(n, fits) if both else 10)
+        self.inside.cv.pack_forget()
+        t.box.pack_forget()
+        if not low:
+            t.box.pack(fill="x" if need else "both", expand=not need)
+        if need:
+            self.inside.cv.pack(fill="x", pady=(8 if both else 0, 0))
+        if both and t.selection():
+            t.see(t.selection()[0])
+
+    def draw(self):
+        self.card.draw()
+        self.inside.draw()
+
     def show(self, row):
         """row: a part as core.part_row gives it; None when none is picked."""
         self.card.show(row)
         t = self.relics
         t.delete(*t.get_children())
         self.app._set_empty(t, "" if row else "Click a part to see\nits price history and\nwhich relics drop it")
+        again = None
         for e in row["relics"] if row else []:
             if self.app.v_hide_vaulted.get() and e["vaulted"] is not False:
                 continue
             tag = "vaulted" if e["vaulted"] else ("farmable" if e["vaulted"] is False else "")
             rad = "" if e["radiant"] is None else f"{e['radiant']:g}%"
-            t.insert("", "end", tags=(tag,),
-                     values=(e["relic"], e["rarity"], f"{e['intact']:g}%", rad, vaulted_text(e["vaulted"])))
+            iid = t.insert("", "end", tags=(tag,),
+                           values=(e["relic"], e["rarity"], f"{e['intact']:g}%", rad, vaulted_text(e["vaulted"])))
+            if e["relic"] == self.relic:
+                again = iid
+        if again is None:                                # another part, that isn't in the relic you had open
+            self.relic = None
+        else:
+            t.selection_set(again)
+        self._show_relic()
+
+
+class RivenGraph:
+    """Rivens, in the pane: what the clicked riven's weapon goes for, its trash price each day and what unrolled ones sold for each week."""
+
+    def __init__(self, parent, app):
+        self.app, self.riven, self.range = app, None, 90
+        self.cv = tk.Canvas(parent, highlightthickness=0, borderwidth=0, width=100, height=250)
+        self.cv.bind("<Configure>", lambda e: self.draw())
+        self.cv.bind("<Motion>", self._hover)
+        self.cv.bind("<Leave>", lambda e: self._hover(None))
+        self._plot = None
+
+    def show(self, riven):
+        """riven: a row as core.rivens_you_have gives it, or None."""
+        self.riven = riven
+        self.draw()
+
+    def draw(self):
+        c, r = self.cv, self.riven
+        c.delete("all")
+        self._plot = None
+        p = PALETTES[current_mode()]
+        c.configure(background=p["panel"])
+        if r is None or c.cget("height") == "1":         # (graph_height: no room for it)
+            return
+        w, h = max(c.winfo_width() or 0, 300), max(c.winfo_height() or 0, 170)
+        c.create_line(16, 0, w - 16, 0, fill=p["border"])
+        low, trash = r.get("low") or {}, (r.get("low") or {}).get("low")
+        # the title says what these are for: not the clicked riven, any unrolled one
+        title = clip(c, f"Unrolled {r['weapon']} rivens", ui_font(10, "bold"), w - 48)
+        i = c.create_text(16, 9, text=title, anchor="nw", font=ui_font(10, "bold"), fill=p["fg"])
+        self._title, top = (i, title), (c.bbox(i) or (0, 0, 0, 26))[3] + 3
+        y, wide = top, 104
+        for k, (price, what, color) in enumerate(((star(trash, low.get("offline")) if trash else None,
+                                                   "trash, offline" if low.get("offline") else "trash price", p["accent"]),
+                                                  (low.get("sold"), "sold last week", p["orange"]))):
+            if price or k == 0:                          # each in its line's color: that's all the graph needs for a legend
+                x = 16 + k * wide
+                under = PartCard._text(c, x, top, f"{price}p" if price else "?", ui_font(12, "bold"), color, wide)
+                y = max(y, PartCard._text(c, x, under, what, ui_font(9), p["muted"], wide - 4))
+        self._graph(c, p, 16, y - 14, w - 16, h - 8, low.get("slug") or core.riven_slug(r["weapon"]))
+
+    def _graph(self, c, p, x0, y0, x1, y1, slug):
+        got = core.riven_history(slug)
+        rx = x1
+        days = [d for d, _ in got["trash"] + got["sold"]]
+        span = max(days) - min(days) if days else 0
+        for label, n in reversed([(label, n) for label, n in GRAPH_RANGES if n in (30, 90) or n and span > n or n is None and span > 90]):
+            on = n == self.range
+            i = c.create_text(rx, y0, text=label, anchor="ne", font=ui_font(9, "bold" if on else None),
+                              fill=p["accent"] if on else p["muted"], tags=("range",))
+            c.tag_bind(i, "<Button-1>", lambda e, n=n: self._set_range(n))
+            box = c.bbox(i)
+            rx = (box[0] if box else rx - 30) - 10
+        since = max(days) - self.range if days and self.range else 0
+        trash, sold = ([(d, v) for d, v in got[k] if d >= since] for k in ("trash", "sold"))
+        points = trash + sold
+        if len(points) < 2:
+            c.create_text((x0 + x1) / 2, (y0 + y1) / 2, fill=p["muted"], font=ui_font(9),
+                          text="No old prices for this weapon yet." if core.riven_saved_day()[0] is not None else
+                          "No old prices yet. Press Check prices to get them (PC only).")
+            return
+        px0, px1, py0, py1 = x0 + 28, x1 - 6, y0 + 28, y1 - 18
+        d0, d1 = min(d for d, _ in points), max(d for d, _ in points)
+        steps = axis_steps(min(v for _, v in points), max(v for _, v in points))
+        lo, hi = steps[0], steps[-1]
+        X = lambda d: px0 + (d - d0) / max(d1 - d0, 1) * (px1 - px0)
+        Y = lambda v: py1 - (v - lo) / (hi - lo) * (py1 - py0)
+        grid = mix(p["panel"], p["muted"], 0.25)
+        for v in steps:
+            c.create_line(px0, Y(v), px1, Y(v), fill=grid)
+            c.create_text(px0 - 6, Y(v), text=f"{v}", anchor="e", fill=p["muted"], font=ui_font(8))
+        for pts, color, wide in ((sold, p["orange"], 1), (trash, p["accent"], 2)):
+            if len(pts) > 1:
+                c.create_line(*[v for d, plat in pts for v in (X(d), Y(plat))], fill=color, width=wide)
+        for d, v in sold:
+            c.create_oval(X(d) - 2, Y(v) - 2, X(d) + 2, Y(v) + 2, fill=p["orange"], outline="")
+        noon = lambda d: (d + 0.5) * core.DAY                      # (its own day in any time zone)
+        fmt = "%b %Y" if d1 - d0 > 300 else "%b %d"
+        for d, anchor in ((d0, "w"), ((d0 + d1) / 2, "center"), (d1, "e")):
+            c.create_text(X(d), y1 - 4, text=day_text(noon(d), fmt), anchor=anchor, fill=p["muted"], font=ui_font(8))
+        self._plot = (dict(trash), dict(sold), X, Y, px0, px1, py0, py1, noon)
+
+    def _set_range(self, days):
+        self.range = days
+        self.draw()
+
+    def _hover(self, e):
+        c = self.cv
+        c.delete("hover")
+        if not self._plot:
+            return
+        trash, sold, X, Y, px0, px1, py0, py1, noon = self._plot
+        p = PALETTES[current_mode()]
+        if e is None or not (px0 - 6 <= e.x <= px1 + 6 and py0 - 6 <= e.y <= py1 + 6):
+            c.itemconfigure(self._title[0], text=self._title[1])
+            return
+        d = min(trash.keys() | sold.keys(), key=lambda d: abs(X(d) - e.x))
+        c.create_line(X(d), py0, X(d), py1, fill=p["border"], tags=("hover",))
+        for got, color in ((sold, p["orange"]), (trash, p["accent"])):
+            if d in got:
+                c.create_oval(X(d) - 4, Y(got[d]) - 4, X(d) + 4, Y(got[d]) + 4, fill=color, outline=p["fg"], tags=("hover",))
+        week = next((w for w in sorted(sold) if d <= w < d + 7), None)     # the week this day was in: its figures come after it
+        bits = [day_text(noon(d), "%b %d" if self.range and self.range <= 90 else "%b %d %Y")] + ([f"{trash[d]}p trash"] if d in trash else []) + \
+            ([f"sold for {sold[week]}p"] if week is not None else [])
+        c.itemconfigure(self._title[0], text="   ".join(bits))              # (in the title's place)
+
+
+class ItemGraph(PartCard):
+    """Sets, Mods and Arcanes, in the pane: what the clicked item goes for and its price each day. A mod or arcane has one graph unranked
+    and one at max rank."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent, app, None)
+        self.cv.configure(width=100, height=250)
+        self.maxed = None                                # which rank you picked; None: the one to sell now, or the best you have
+        self._read = {}                                  # what the graph has read for this item
+
+    def show(self, row, values=None, parts=()):
+        """row, values: as on the list (App._inv_rows), or None. parts: [(item, how many)] of a set."""
+        self.row, self.values, self.parts, self._read = row, values, parts, {}
+        self.draw()
+
+    def again(self):
+        """Its history was saved just now."""
+        self._read = {}
+        self.draw()
+
+    def _top(self):
+        """Show the max rank?"""
+        r = self.row
+        if not r.get("max_rank"):
+            return False
+        if self.maxed is not None:
+            return self.maxed
+        sig = self.app._sell_got.get(r["slug"])
+        if sig and sig["good"]:                          # the one the pane says is good to sell
+            return sig["rank"] == r["max_rank"]
+        return any(rank >= r["max_rank"] for rank in r["ranks"]) or not r["have"]
+
+    def _entry(self):
+        e = self.app._inv_prices.get(self.row["slug"]) or {}
+        return (e.get("max") or {}) if self._top() else e
+
+    def _history(self):
+        rank = self.row["max_rank"] if self._top() else 0
+        if rank not in self._read:
+            self._read[rank] = core.item_history(self.app.cfg["platform"], self.row["item"], rank)
+        return self._read[rank]
+
+    def _second(self):
+        if self.parts and "parts" not in self._read:
+            self._read["parts"] = core.parts_history(self.app.cfg["platform"], self.parts)
+        return self._read.get("parts") or []
+
+    def _get_history(self):
+        slug = self.row["slug"]
+        self.app._fetch_history(slug, self.row["item"])
+        return "Getting price history…" if slug in self.app._history_busy else "No sales in the last 90 days."
+
+    def draw(self):
+        c, r = self.cv, self.row
+        c.delete("all")
+        self._plot = None
+        if r is None:
+            return
+        p, e, v = PALETTES[current_mode()], self._entry(), self.values
+        c.configure(background=p["panel"])
+        w, h = max(c.winfo_width() or 0, 300), max(c.winfo_height() or 0, 170)
+        c.create_line(16, 0, w - 16, 0, fill=p["border"])
+        price = e.get("steady")
+        what = "set price" if r["tab"] == "Sets" else "price" if not r.get("max_rank") else \
+            f"R{r['max_rank']} price" if self._top() else "unranked price"
+        at = self._rank_buttons(p, r["max_rank"]) if r.get("max_rank") else 10
+        y = self._text(c, 16, at, "?" if price is None else f"{plat_text(price)}p", ui_font(18, "bold"), price_colour(p, price), 120)
+        low_y = self._text(c, 16, y, what, ui_font(9), p["muted"], 120)
+        y, apart = at + 3, v.get("parts_total")
+        for text in (f"{plat_text(apart)}p as parts" if apart else "",
+                     f"{e['n_steady']:,} sold in a week" if e.get("n_steady") else "",
+                     f"{trend_text(core.price_trend(e))} in 2 weeks" if core.price_trend(e) is not None else ""):
+            y = self._text(c, 146, y, text, ui_font(9), p["muted"], w - 160)
+        self._graph(c, p, 12, max(y, low_y) + 10, w - 12, h - 2)
+
+    def _rank_buttons(self, p, top_rank):
+        """Unranked / R10: the graph and the numbers over it are for one of them, never both. Returns where the rest starts."""
+        c, x = self.cv, 16
+        c.delete("rank")
+        for text, top in (("Unranked", False), (f"R{top_rank} (max)", True)):
+            on, tag = top == self._top(), f"rank{int(top)}"
+            i = c.create_text(x + 14, 24, text=text, anchor="w", font=ui_font(9, "bold"), fill="#ffffff" if on else p["fg"], tags=("rank", tag))
+            end = (c.bbox(i) or (0, 0, x + 80))[2] + 14
+            box = round_rect(c, x, 11, end, 37, 7, fill=p["accent"] if on else p["field"], outline=p["accent"] if on else p["border"],
+                             tags=("rank", tag))
+            c.tag_lower(box, i)
+            c.tag_bind(tag, "<Button-1>", lambda e, t=top: self.pick_rank(t))
+            c.tag_bind(tag, "<Enter>", lambda e: c.config(cursor="hand2"))
+            c.tag_bind(tag, "<Leave>", lambda e: c.config(cursor=""))
+            x = end + 6
+        return 46
+
+    def _title(self):
+        r = self.row
+        if r["tab"] == "Sets":
+            return super()._title()
+        return "Price" if not r.get("max_rank") else f"R{r['max_rank']} price" if self._top() else "Unranked price"
+
+    def _later(self):
+        return self.app.long_term(self.row["slug"], self.values["price"], self.row["vaulted"]) if self.row["tab"] == "Sets" else None
+
+    def pick_rank(self, top):
+        self.maxed = top
+        self.draw()
+
+
+class ItemPane(SidePane):
+    """Sets, Mods and Arcanes: the clicked item with its picture, what you have of it, a set's parts or a mod's ranks with what each
+    goes for, and its past prices (ItemGraph)."""
+    HEAD = 92
+
+    def __init__(self, page, app, below, name):
+        self.name, self.row, self.values, self.parts = name, None, None, []
+        super().__init__(page, app, below, ItemGraph, {"Sets": "a set", "Mods": "a mod", "Arcanes": "an arcane"}[name])
+        for tag, opts in {"fact": dict(spacing1=1, spacing3=2), "head": dict(font=ui_font(10, "bold"), spacing1=12, spacing3=4),
+                          "row": dict(spacing1=2, spacing3=2), "sum": dict(font=ui_font(10, "bold"), spacing1=6, spacing3=2),
+                          "note": dict(font=ui_font(9), spacing1=3), "link": dict(font=ui_font(9), spacing1=10)}.items():
+            self.text.tag_configure(tag, **opts)
+        self.text.bind("<Configure>", lambda e: self.text.config(tabs=(max(120, e.width - 96), "right", max(180, e.width - 34), "right")))
+        self.text.tag_bind("link", "<Button-1>", lambda e: webbrowser.open(f"https://warframe.market/items/{self.row['slug']}"))
+        self.text.tag_bind("link", "<Enter>", lambda e: self.text.config(cursor="hand2"))
+        self.text.tag_bind("link", "<Leave>", lambda e: self.text.config(cursor="arrow"))
+        self.text.tag_configure("sell", font=ui_font(9), spacing1=10)
+        self.text.tag_configure("look", font=ui_font(9), spacing1=4)
+        self.text.tag_bind("look", "<Button-1>", lambda e: self.app.look_at(self.row))
+        self.text.tag_bind("look", "<Enter>", lambda e: self.text.config(cursor="hand2"))
+        self.text.tag_bind("look", "<Leave>", lambda e: self.text.config(cursor="arrow"))
+        self.text.tag_configure("verdict", font=ui_font(10, "bold"), spacing1=2, spacing3=4)
+        self.text.tag_bind("sell", "<Button-1>", lambda e: self.app.open_listing_of(self.row))
+        self.text.tag_bind("sell", "<Enter>", lambda e: self.text.config(cursor="hand2"))
+        self.text.tag_bind("sell", "<Leave>", lambda e: self.text.config(cursor="arrow"))
+
+    def _build_main(self):
+        box = tk.Frame(self, borderwidth=0, highlightthickness=0)
+        self.top = tk.Canvas(box, highlightthickness=0, borderwidth=0, height=self.HEAD, width=100)
+        self.top.pack(fill="x")
+        self.top.bind("<Configure>", lambda e: self.draw_top())
+        self.top.tag_bind("look", "<Button-1>", lambda e: self.app.look_at(self.row))
+        self.top.tag_bind("look", "<Enter>", lambda e: (self.top.config(cursor="hand2"), self.app.get_big(self.row)))
+        self.top.tag_bind("look", "<Leave>", lambda e: self.top.config(cursor=""))
+        self.text = self._text_box(box)
+        self.text.config(pady=0)
+        self.text.pack(fill="both", expand=True)
+        return box
+
+    def has_any(self):
+        return self.row is not None
+
+    def graph_height(self, h):
+        rows = len(self.parts) + 8 if self.parts else len(set(self.row["ranks"]) | {0, self.row.get("max_rank") or 0}) + 1
+        if self.row["tab"] != "Sets":                    # what it does: its lines, about, and the ones around it
+            rows += sum(3 + sum(1 + len(line) // 50 for line in t.split("\n")) for t in core.item_effect(self.row["item"])[-1:])
+        return max(super().graph_height(h), min(420, h - 220 - 21 * rows))       # (the text's height, about: the graph has the rest)
+
+    def close(self):
+        self.closed = True
+        self.app.inv_trees[self.name].selection_set(())
+        self.place_it()
+        self.app._item_columns(self.name)
+
+    def show(self, row, values=None):
+        """row, values: as on the list (App._inv_rows); None = there's nothing to show."""
+        self.row, self.values = row, values
+        self.parts = self.app._set_parts(row) if row and row["tab"] == "Sets" else []
+        self.place_it()
+        self.graph.show(row, values, [(it, p["need"]) for p, it in self.parts])
+        self.draw()
+
+    def draw_top(self):
+        """The picture, the name, and what kind of thing it is."""
+        c, r = self.top, self.row
+        c.delete("all")
+        if r is None:
+            return
+        p, w = PALETTES[current_mode()], max(c.winfo_width() or 0, 300)
+        c.configure(background=p["panel"])
+        look = () if r["tab"] == "Sets" else ("look",)
+        item_picture(c, self.app, p, self.app._item_face(it=r["item"]), 48, 48, 64, look)
+        if look:
+            magnifier(c, p, 70, 72, look)
+        y = PartCard._text(c, 92, 14, r["name"], ui_font(13, "bold"), p["fg"], w - 92 - 34)
+        tags = set(r["item"].get("tags") or ())
+        if r["tab"] == "Sets":
+            state = {True: "Vaulted", False: "Farmable", core.RESURGENCE: "Resurgence"}.get(r["vaulted"], "") if r["prime"] else ""
+            color = {False: "green", core.RESURGENCE: "orange"}.get(r["vaulted"], "muted")
+            facts = [f"{r['ducats']} ducats" if r.get("ducats") else ""]
+        else:
+            state = next((t.capitalize() for t in ("legendary", "rare", "uncommon", "common", "peculiar") if t in tags), "")
+            color, facts = "muted", [f"up to R{r['max_rank']}" if r.get("max_rank") else ""]
+        i = c.create_text(92, y + 3, text=state, anchor="nw", font=ui_font(9), fill=p[color])
+        x = (c.bbox(i) or (0, 0, 92))[2] if state else 92
+        facts = "  ·  ".join(f for f in facts if f)
+        c.create_text(x, y + 3, text=("  ·  " if state and facts else "") + facts, anchor="nw", font=ui_font(9), fill=p["muted"])
+
+    def draw(self):
+        p, r, v, t = PALETTES[current_mode()], self.row, self.values, self.text
+        back = p["panel"]
+        self.config(background=back)
+        self.main.config(background=back)
+        self.x.config(background=back, foreground=p["muted"])
+        self.draw_top()
+        t.config(state="normal", background=back, foreground=p["fg"], highlightthickness=0)
+        t.delete("1.0", "end")
+        if r is not None:
+            for tag, color in (("fact", "muted"), ("note", "muted"), ("more", "muted"), ("bad", "red"), ("good", "green"), ("link", "link"), ("sell", "link"),
+                               ("look", "link"), ("moving", "accent")):
+                t.tag_configure(tag, foreground=p[color])
+            sig = self.app._sell_got.get(r["slug"])
+            if sig and sig["kind"] == "hold":
+                t.insert("end", "Hold: ", ("verdict", "moving"))
+                t.insert("end", f"projected to go up, {sig['why'].removeprefix('hold, ')}\n", "verdict")
+                if sig["was"]:
+                    t.insert("end", f"{sig['was'][:1].upper()}{sig['was'][1:]} right now, but primes at this point usually keep going up.\n", "note")
+            elif sig and sig["kind"]:
+                rank = f"R{sig['rank']}: " if r.get("max_rank") else ""
+                usual = f" {plat_text(sig['usual'])}p" if sig["usual"] else ""
+                t.insert("end", f"{SELL}: " if sig["good"] else "Low now: ", ("verdict", "good") if sig["good"] else ("verdict", "more"))
+                why = sig["why"].replace(" usual", f" its usual{usual}")
+                t.insert("end", rank + why + (f", {plat_text(sig['over'])}p over its usual{usual}" if sig["kind"] == "high" and why == sig["why"]
+                                              else "") + "\n", "verdict")
+            (self._set if r["tab"] == "Sets" else self._ranks)(r, v)
+            if self.app._can_list(r):
+                t.insert("end", ("Edit your listing…" if v["listed"] else "List on warframe.market…") + "\n", "sell")
+            t.insert("end", "Open on warframe.market", "link")
+        t.config(state="disabled")
+
+    def _facts(self, *facts):
+        self.text.insert("end", "  ·  ".join(f for f in facts if f) + "\n", "fact")
+
+    def _set(self, r, v):
+        t, n = self.text, r.get("complete") or 0
+        spare = f"{core.spare_text(v)} spare" + (f", {plat_text(v['spare_worth'])}p" if v["spare_worth"] else "") if v["spare"] else ""
+        self._facts(f"{n} full set" + ("" if n == 1 else "s") if n else "No full set", "built" if r["built"] else "",
+                    "mastered" if r["mastered"] else "", spare, "listed" if v["listed"] else "")
+        later = self.app.long_term(r["slug"], v["price"], r["vaulted"])
+        if later:
+            t.insert("end", "Later\n", "head")
+            for line in core.long_lines(later) if not core.varzia_soon(r["slug"], r["vaulted"]) else ():
+                t.insert("end", line + "\n", "row" if any(later["ahead"].values()) else ("row", "more"))
+            t.insert("end", (later["why"][:1].upper() + later["why"][1:] + ". " if later["why"] else "") + later["more"] + "\n", "note")
+        if not self.parts:
+            return
+        base = r["name"].removesuffix(" Set") + " "
+        t.insert("end", "Parts", "head")
+        t.insert("end", "\thave\teach\n", ("note", "more"))
+        any_, lack, cost = any(p["have"] for p, _it in self.parts), 0, 0
+        for p, _it in self.parts:
+            plat = core.item_price(self.app._inv_prices.get(p["slug"]))
+            short = max(0, p["need"] - p["have"])
+            lack, cost = lack + short, None if cost is None or short and plat is None else cost + short * (plat or 0)
+            t.insert("end", core.short_name(p["name"]).removeprefix(base), "row")
+            t.insert("end", f"\t{p['have']}/{p['need']}", ("row", "bad" if any_ else "more") if short else ("row", "good"))
+            t.insert("end", f"\t{'?' if plat is None else plat_text(plat) + 'p'}\n", "row")
+        price, apart = v["price"], v["parts_total"]
+        if price is not None and apart:
+            better = round(price - apart)
+            t.insert("end", f"All parts\t\t{plat_text(apart)}p\n", "sum")
+            t.insert("end", (f"The set sells for {better}p more than its parts." if better > 0 else
+                             f"The parts sell for {-better}p more than the set." if better < 0 else "The set and its parts sell for the same.") + "\n",
+                     ("note", "good") if better and any_ else "note")
+        if any_ and lack:
+            t.insert("end", f"You need {lack} more part" + ("" if lack == 1 else "s") +
+                     (f", about {plat_text(cost)}p." if cost else ".") + "\n", "note")
+
+    def _ranks(self, r, v):
+        t, e = self.text, self.app._inv_prices.get(r["slug"]) or {}
+        spare = f"{core.spare_text(v)} spare" + (f", {plat_text(v['spare_worth'])}p" if v["spare_worth"] else "") if v["spare"] else \
+            core.to_max_text(r, v)
+        self._facts(f"You have {r['have']:,}" if r["have"] else "You have none", f"{r['equipped']} in a build" if r["equipped"] else "",
+                    spare, "listed" if v["listed"] else "")
+        if r["have"] > 1 and v["total"]:
+            self._facts(f"All {r['have']:,} together: {plat_text(v['total'])}p")
+        top = r.get("max_rank") or 0
+        t.insert("end", "Rank", "head")
+        t.insert("end", "\thave\teach\n", ("note", "more"))
+        for rank in sorted({0, top} | set(r["ranks"])):
+            plat = v["price"] if rank == 0 else v["max"] if rank == top else None
+            t.insert("end", "Unranked" if rank == 0 else f"R{rank}" + (" (max)" if rank == top else ""), "row")
+            t.insert("end", f"\t{format(r['ranks'].get(rank) or '–', ',' if r['ranks'].get(rank) else '')}", "row" if r["ranks"].get(rank) else ("row", "more"))
+            t.insert("end", f"\t{'–' if rank not in (0, top) else '?' if plat is None else plat_text(plat) + 'p'}\n",
+                     ("row", "more") if plat is None else "row")
+        if e.get("variants"):
+            t.insert("end", "That's the price of the cheapest kind.\n", "note")
+        texts = core.item_effect(r["item"])
+        if texts:
+            table, last = core.effect_table(texts), len(texts) - 1
+            t.insert("end", "What it does" + (f" at R{last}" if last else "") + "\n", "head")
+            put_effect(t, texts[-1], table, "row")
+            if table and table["rows"][0]:
+                t.insert("end", "Unranked: " + "  ·  ".join(table["rows"][0]) + "\n", "note")
+            t.insert("end", "Big picture" + (" and every rank" if last else "") + "\n", "look")
 
 
 # ---------------------------------------------------------------- the Trades page's cards
 
+_widths = {}
 _fonts = {}
 
 
@@ -1166,7 +2368,7 @@ def clip(widget, text, font, room):
         from tkinter import font as tkfont
         f = _fonts.get(font) or _fonts.setdefault(font, tkfont.Font(root=widget, font=font))
         room = f.measure(room) if isinstance(room, str) else room
-        if f.measure(text) <= room:
+        if text_width(widget, text, font) <= room:
             return text
         lo, hi = 0, len(text)
         while lo < hi:
@@ -1177,15 +2379,30 @@ def clip(widget, text, font, room):
         return text
 
 
+def text_width(widget, text, font):
+    """How many pixels wide a text is. Remembered: a page of cards asks for hundreds, mostly the same ones."""
+    wide = _widths.get((text, font))
+    if wide is None:
+        try:
+            from tkinter import font as tkfont
+            wide = (_fonts.get(font) or _fonts.setdefault(font, tkfont.Font(root=widget, font=font))).measure(text)
+        except (ImportError, tk.TclError):
+            return 7 * len(text)
+        if len(_widths) > 5000:
+            _widths.clear()
+        _widths[text, font] = wide
+    return wide
+
+
 def signed(net):
     """'+65p' / '−36p' / '' for the plat a trade brought in or cost."""
     return f"{'+' if net > 0 else '−'}{abs(net):,}p" if net else ""
 
 
-def rank_pill(cv, p, x, y, rank, back, tags=()):
+def rank_pill(cv, p, x, y, rank, back, tags=(), color=None):
     """A trade's rank as a small label at (x, y), its left middle: in its color, Great filled with a ★ (as in Trade
-    Watch). Returns where it ends."""
-    color, great = p[core.DEAL_COLORS[rank]], rank == "Great"
+    Watch). color: for other ranks than a trade's. Returns where it ends."""
+    color, great = color or p[core.DEAL_COLORS[rank]], rank == "Great"
     i = cv.create_text(x + 8, y, text="★ Great" if great else rank, anchor="w", font=ui_font(9, "bold"),
                        fill=p["fg"] if great else color, tags=tags)
     box = cv.bbox(i)
@@ -1193,6 +2410,37 @@ def rank_pill(cv, p, x, y, rank, back, tags=()):
     pill = round_rect(cv, x, y - 10, end, y + 10, 7, fill=mix(back, color, 0.42 if great else 0.16), outline="", tags=tags)
     cv.tag_lower(pill, i)
     return end
+
+
+# Warframe's polarity symbols, on a 100 x 100 square: the outline, then what's cut out of it
+POLARITY_SHAPES = {
+    "Madurai": ([(8, 24), (41, 8), (41, 45), (69, 21), (77, 18), (86, 20), (96, 31), (74, 41), (52, 56), (35, 74), (22, 94), (18, 94), (21, 33), (16, 27)],),
+    "Vazarin": ([(7, 13), (71, 11), (78, 5), (86, 32), (88, 50), (83, 71), (71, 94), (63, 74), (49, 52), (30, 31)],
+                [(55, 36), (77, 35), (76, 47), (71, 59)]),
+    "Naramon": ([(4, 38), (78, 38), (80, 24), (84, 29), (97, 60), (26, 60), (20, 76), (16, 68)],)}
+_polarity_pictures = {}
+
+
+def polarity_picture(root, name, color, size=18):
+    """A polarity's symbol with smooth edges and nothing behind it, or None for one without a symbol."""
+    if name not in POLARITY_SHAPES:
+        return None
+    if (name, color, size) not in _polarity_pictures:
+        def inside(x, y, shape):
+            odd = False
+            for (ax, ay), (bx, by) in zip(shape, shape[1:] + shape[:1]):
+                if (ay > y) != (by > y) and x < ax + (y - ay) * (bx - ax) / (by - ay):
+                    odd = not odd
+            return odd
+        rgb, fine = bytes(int(color[i:i + 2], 16) for i in (1, 3, 5)), 5
+        rgba = bytearray()
+        for y in range(size):
+            for x in range(size):
+                hits = sum(sum(inside((x + (i + 0.5) / fine) * 100 / size, (y + (j + 0.5) / fine) * 100 / size, shape)
+                               for shape in POLARITY_SHAPES[name]) % 2 for i in range(fine) for j in range(fine))
+                rgba += rgb + bytes([round(hits * 255 / fine ** 2)])
+        _polarity_pictures[name, color, size] = tk.PhotoImage(master=root, data=base64.b64encode(core.png(size, size, bytes(rgba))))
+    return _polarity_pictures[name, color, size]
 
 
 def item_picture(cv, app, p, face, x, y, size, tags=()):
@@ -1210,6 +2458,285 @@ def item_picture(cv, app, p, face, x, y, size, tags=()):
         by = y + size / 2 - r + 2
         cv.create_oval(bx - r, by - r, bx + r, by + r, fill=p["field"], outline=p["border"], tags=tags)
         cv.create_image(bx, by, image=badge, tags=tags)
+
+
+def rolls_text(n):
+    return f"{n:,} reroll" + ("" if n == 1 else "s") if n else "unrolled"
+
+
+def fitted(cv, text, size, room, *bold):
+    """(text, font) for a line in that much room: a bit smaller if that's enough, else cut off."""
+    for n in (size, size - 1):
+        if text_width(cv, text, ui_font(n, *bold)) <= room:
+            return text, ui_font(n, *bold)
+    return clip(cv, text, ui_font(size - 1, *bold), room), ui_font(size - 1, *bold)
+
+
+def stat_rows(cv, p, r, x, y, right, high, size, back, tags=()):
+    """A riven's stats, one under the other from (x, y), `high` pixels each: how well it rolled on the left, the number, what it is, each
+    in a column of its own. d, Dec 24: "the stat tier rating should be on the left, not right. and the alignment should look nice"."""
+    stats = r["pos"] + r["neg"]
+    parts = [x["text"].partition(" ") if x["text"] != x["stat"] else ("", "", x["stat"]) for x in stats]
+    font, chip = ui_font(size), 16 + size
+    number = x + chip + 7 + max([text_width(cv, value, font) for value, _s, _n in parts], default=0)
+    for k, (stat, (value, _space, name)) in enumerate(zip(stats, parts)):
+        mid, good, color = y + high * (k + 0.5), stat["grade"][0] in "SA", p["red" if stat in r["neg"] else "fg"]
+        tone = p["green" if good else "muted"]
+        round_rect(cv, x, mid - high / 2 + 2, x + chip, mid + high / 2 - 2, 5, fill=mix(back, tone, 0.18), outline="", tags=tags)
+        cv.create_text(x + chip / 2, mid, text=stat["grade"].replace("-", "\u2212"), font=ui_font(size - 1, "bold"), fill=tone, tags=tags)
+        cv.create_text(number, mid, text=value, anchor="e", font=font, fill=color, tags=tags)
+        name, small = fitted(cv, name, size, right - number - 5)
+        cv.create_text(number + 5, mid, text=name, anchor="w", font=small, fill=color, tags=tags)
+    return y + high * len(stats)
+
+
+def small_tip(widget, text, x, y):
+    """A line that explains what's under the mouse, at (x, y) of the screen. It stays until it's destroyed."""
+    tip, p = tk.Toplevel(widget), PALETTES[current_mode()]
+    tip.wm_overrideredirect(True)
+    tip.attributes("-topmost", True)
+    tip.wm_geometry(f"+{x + 14}+{y + 18}")
+    tk.Label(tip, text=text, background=p["tip_bg"], foreground=p["fg"], relief="solid", borderwidth=1, padx=6, pady=4, justify="left",
+             wraplength=360).pack()
+    return tip
+
+
+def magnifier(cv, p, x, y, tags=("magnifier",)):
+    """A small magnifying glass in a circle with its middle at (x, y): this picture opens."""
+    cv.create_oval(x - 10, y - 10, x + 10, y + 10, fill=p["field"], outline=p["accent"], tags=tags)
+    cv.create_oval(x - 5, y - 5, x + 2, y + 2, outline=p["accent"], width=2, tags=tags)
+    cv.create_line(x + 1, y + 1, x + 5, y + 5, fill=p["accent"], width=2, tags=tags)
+
+
+def put_effect(t, text, table, tag):
+    """An effect into a Text, the numbers that change with the rank in the tag "moving" (core.effect_table)."""
+    at, spans = 0, core.number_spans(text)
+    for k in (table or {}).get("moving") or ():
+        if k < len(spans):
+            a, b = spans[k]
+            t.insert("end", text[at:a], tag)
+            t.insert("end", text[a:b], (tag, "moving"))
+            at = b
+    t.insert("end", text[at:] + "\n", tag)
+
+
+class LookView(tk.Frame):
+    """A mod's or arcane's picture, big, and what it does at every rank, or a riven's card and its stats with their grades, over the middle
+    of the window. A click outside it, × or Esc closes it, and presses nothing else: it has the mouse to itself. d, Dec 23: "I should be
+    able to click on the picture of a mod/arcane to see what it does". Mods and rivens are drawn like in the game (DrawnCards)."""
+    ART, PAD, TEXT = 356, 24, 440                        # the picture's column, the space around, the text's width at most
+    WAIT, LOOK = 0.4, 15                                 # it opens once its picture is here, or after so many seconds; ms between looks
+
+    def __init__(self, app):
+        super().__init__(app, borderwidth=0, highlightthickness=1)
+        self.app, self.row, self.before, self.size = app, None, None, None      # size: None = not on show
+        self.coming = None                               # the row whose picture is on its way
+        self.cv = tk.Canvas(self, highlightthickness=0, borderwidth=0, width=self.ART, height=100)
+        self.cv.pack(side="left", fill="y", padx=(self.PAD, 0), pady=self.PAD)
+        self.text = tk.Text(self, width=10, height=5, wrap="word", relief="flat", borderwidth=0, highlightthickness=0, padx=0, pady=0,
+                            cursor="arrow", font=ui_font(11))
+        self.bar = ttk.Scrollbar(self, command=self.text.yview)
+        self.text.config(yscrollcommand=self._scrolled)
+        self.text.pack(side="left", fill="both", expand=True, padx=(self.PAD, 34), pady=self.PAD)
+        for tag, opts in {"name": dict(font=ui_font(16, "bold"), spacing3=2), "fact": dict(font=ui_font(10), spacing3=4),
+                          "head": dict(font=ui_font(10, "bold"), spacing1=14, spacing3=4), "does": dict(font=ui_font(12), spacing3=3),
+                          "row": dict(font=ui_font(10), spacing1=3, spacing3=3, tabs=(40, 130), lmargin2=130),
+                          "stat": dict(font=ui_font(12), spacing1=3, spacing3=3), "rank": dict(font=ui_font(10, "bold")),
+                          "mine": dict(font=ui_font(10, "bold")), "moving": {}, "muted": {}, "bad": {}, "good": {}}.items():
+            self.text.tag_configure(tag, **opts)
+        self.x = tk.Label(self, text="×", font=ui_font(15), cursor="hand2", borderwidth=0)
+        self.x.bind("<Button-1>", lambda e: self.close())
+        self.x.place(relx=1.0, x=-10, y=6, anchor="ne")
+        for w in (self, self.cv, self.text):
+            w.bind("<Escape>", lambda e: self.close())
+        self.bind("<Button-1>", self._outside)
+        app.bind("<Configure>", lambda e: self.place_it() if e.widget is app else None, add="+")
+
+    def open(self, row):
+        """Show it with its picture, which takes about 0.1 s the first time. d, Dec 23: "the mod picture itself now appears small when the
+        window first comes up, then gets bigger"."""
+        if self.coming is not row:                       # (a second click: it's coming)
+            self.coming = row
+            self._open_when_here(row, time.time() + self.WAIT)
+
+    def _open_when_here(self, row, until):
+        if self.coming is not row:                       # another one was clicked
+            return
+        if self.settled(row) or time.time() > until:
+            self.coming = None
+            self.show(row)
+        else:
+            self.app.after(self.LOOK, lambda: self._open_when_here(row, until))
+
+    def card_high(self):
+        """How high a card can be in this window."""
+        return max(self.app.winfo_height() or 0, 400) - 40 - 2 * self.PAD - 2
+
+    def settled(self, row):
+        """Is its picture here, or known not to be had? Asks for it if not."""
+        card = self.app.drawn_cards.get(row, self.card_high())
+        return card[1] is not None if card else "pos" in row or self.app.art.settled(core.big_picture(row["item"]))
+
+    def show(self, row):
+        if self.row is None:
+            try:
+                self.before = self.app.focus_get()
+            except KeyError:                             # (a drop-down list has it: tkinter doesn't know those)
+                self.before = None
+        self.row = row
+        self.draw()
+        self.lift()
+        self.place_it()
+        self.focus_set()
+        try:
+            self.grab_set()                              # a click outside comes here, and to nothing else
+        except tk.TclError as e:                         # (another window has the mouse: × and Esc still close it)
+            logger.info("the big picture couldn't take the mouse: %s", e)
+
+    def close(self):
+        if self.row is None:
+            return
+        self.row = self.size = None
+        self.grab_release()
+        self.place_forget()
+        if self.before is not None:
+            self.before.focus_set()
+
+    def _outside(self, e):
+        w, h = self.size or (0, 0)
+        if not (0 <= e.x < w and 0 <= e.y < h):
+            self.close()
+
+    def _scrolled(self, first, last):
+        self.bar.set(first, last)
+        if float(first) <= 0 and float(last) >= 1:
+            self.bar.place_forget()
+        else:
+            self.bar.place(relx=1.0, x=-6, y=40, relheight=1.0, height=-52, anchor="ne")
+
+    def place_it(self):
+        """In the middle, as high as the picture and the text need, if the window has that. It's measured and drawn out of sight, so it's
+        first seen as it stays. d, Dec 23: "it looks like the window flashes in full screen, then minimizes"."""
+        if self.row is None:
+            return
+        full_w, full_h = max(self.app.winfo_width() or 0, 700), max(self.app.winfo_height() or 0, 400)
+        w, shown = min(full_w - 40, self.ART + self.TEXT + self.PAD + 60), self.size
+        if shown is None:
+            self._put(w, full_h - 40)
+        elif shown[0] != w:                              # (the main window got narrower or wider)
+            self._put(w, shown[1], seen=True)
+        self.draw_art()
+        try:
+            tall = self.text.count("1.0", "end", "ypixels")
+        except tk.TclError:
+            tall = None
+        tall = (tall[0] if isinstance(tall, tuple) else tall) or 300
+        least = shown[1] if shown else 0                 # (it doesn't shrink while you look at it)
+        self.size = w, min(full_h - 40, max(tall + 8 + 2 * self.PAD + 2, self.art_h + 2 * self.PAD + 2, least))
+        if shown is None:
+            self._put(*self.size)
+        if self.size != shown:
+            self._put(*self.size, seen=True)
+
+    def _put(self, w, h, seen=False):
+        self.place(**(dict(relx=0.5, rely=0.5, x=0, y=0, anchor="center") if seen else
+                      dict(relx=0, rely=0, x=-w - 100, y=0, anchor="nw")), width=w, height=h)
+        self.update_idletasks()                          # the text wraps at its new width
+
+    def draw_art(self):
+        """The card as in the game, or the big picture. Until it's here, only room for it: a card is 250 x 365, other pictures are lower.
+        None at all: the small one."""
+        cv, p = self.cv, PALETTES[current_mode()]
+        cv.delete("all")
+        card = self.app.drawn_cards.get(self.row, self.card_high())
+        if card:
+            plan, img = card
+            self.art_h = plan["size"][1]
+            if img is not None:
+                left = (self.ART - plan["size"][0]) // 2
+                cv.create_image(left, 0, image=img, anchor="nw")
+                for x, y, anchor, size, bold, color, text in plan["words"]:
+                    for off, tone in ((1, "#000000"), (0, color)):
+                        cv.create_text(left + x + off, y + off, text=text, anchor=anchor, font=card_font(size, bold), fill=tone)
+            return
+        if "pos" in self.row:                            # (it couldn't be drawn: its stats are beside it)
+            self.art_h = 200
+            return
+        item, rel = self.row["item"], core.big_picture(self.row["item"])
+        img = self.app.art.get(rel)
+        if img is not None and (img.width() or 0) > self.ART:                    # the newer arcanes' are wide
+            img = self.app.art.get(rel, 2)
+        elif img is not None and (img.width() or self.ART) * 2 <= 200:           # the older arcanes' are tiny
+            img = self.app.art.bigger(rel)
+        if img is None:
+            face = self.app._item_face(it=item)
+            small = self.app.art.get(face["thumb"])
+            card, none = small is not None and (small.height() or 0) > (small.width() or 0), self.app.art.settled(rel)
+            self.art_h = 374 if card and not none else 266
+            if none:
+                item_picture(cv, self.app, p, face, self.ART / 2, self.art_h / 2, 128)
+        else:
+            self.art_h = max(200, img.height() or 0)
+            cv.create_image(self.ART / 2, 0, image=img, anchor="n")
+
+    def draw(self):
+        p, r, t = PALETTES[current_mode()], self.row, self.text
+        back = p["panel"]
+        self.config(background=back, highlightbackground=p["accent"], highlightcolor=p["accent"])
+        self.cv.config(background=back)
+        self.x.config(background=back, foreground=p["muted"])
+        t.config(state="normal", background=back, foreground=p["fg"])
+        for tag, color in (("fact", "muted"), ("muted", "muted"), ("moving", "accent"), ("bad", "red"), ("good", "green")):
+            t.tag_configure(tag, foreground=p[color])
+        t.delete("1.0", "end")
+        if "pos" in r:
+            self._draw_riven(p, r, t)
+            t.config(state="disabled")
+            return
+        top, tags = r.get("max_rank") or 0, set(r["item"].get("tags") or ())
+        t.insert("end", r["name"] + "\n", "name")
+        t.insert("end", "  ·  ".join(f for f in (
+            next((k.capitalize() for k in ("legendary", "rare", "uncommon", "common", "peculiar") if k in tags), ""),
+            f"up to R{top}" if top else "", f"you have {core.rank_text(r['ranks'], top) if top else r['have']}" if r["have"] else "you have none")
+            if f) + "\n", "fact")
+        texts = core.item_effect(r["item"])
+        if not texts:
+            t.insert("end", ("\nLooking up what it does…" if self.app._effects_busy else
+                             "\nCouldn't find what this one does.") + "\n", "muted")
+        else:
+            table, last = core.effect_table(texts), len(texts) - 1
+            t.insert("end", (f"At max rank, R{last}" if last else "At every rank" if top else "What it does") + "\n", "head")
+            put_effect(t, texts[-1], table, "does")
+            if last:
+                t.insert("end", "Every rank\n", "head")
+            for rank in range(last + 1) if last else ():
+                n = r["ranks"].get(rank)
+                t.insert("end", f"R{rank}\t", ("row", "mine") if n else ("row", "muted"))
+                t.insert("end", (f"you have {n:,}" if n else "") + "\t", ("row", "muted"))
+                t.insert("end", ("  ·  ".join(table["rows"][rank]) if table else texts[rank].replace("\n", " ")) + "\n", ("row", "mine") if n else "row")
+        t.config(state="disabled")
+
+    def _draw_riven(self, p, r, t):
+        """Beside a riven's card: its stats with their grades, and what isn't on the card."""
+        rate = core.riven_rating(r, core.riven_rolls()) if core.riven_rolls() else {}
+        t.insert("end", r["name"] + "\n", "name")
+        facts = [f"{r['type']} riven" if r.get("type") else "Riven", f"rank {r['rank']} now" if r.get("rank") is not None else "",
+                 "in a build" if r.get("equipped") else ""]
+        t.insert("end", "  ·  ".join(f for f in facts if f) + "\n", "fact")
+        if rate.get("rank"):
+            color = p[RIVEN_RANK_COLORS.get(rate["rank"], "fg")]
+            t.tag_configure("rank", foreground=color, background=mix(p["panel"], color, 0.2))
+            t.insert("end", f"  {rate['rank']}  ", "rank")
+            t.insert("end", f"  {rate.get('why') or ''}\n", "fact")
+        t.insert("end", f"Stats at R{core.RIVEN_MAX_RANK} and how good the rolls are\n", "head")
+        t.tag_configure("stat", tabs=(16, "center", 120, "right", 130, "left"))
+        for x in r["pos"] + r["neg"]:                    # the grade, the number, what it is
+            value, _space, name = x["text"].partition(" ") if x["text"] != x["stat"] else ("", "", x["stat"])
+            t.insert("end", "\t" + x["grade"].replace("-", "\u2212"), ("stat", "good" if x["grade"][0] in "SA" else "muted"))
+            t.insert("end", f"\t{value}\t{name}\n", ("stat", "bad") if x in r["neg"] else "stat")
+        if r.get("price"):
+            t.insert("end", "\nYou ask  ", "muted")
+            t.insert("end", f"{r['price']:,}p\n", "name")
 
 
 class TradeSummary:
@@ -1258,12 +2785,12 @@ class TradeSummary:
             box = c.bbox(i)
             x = (box[2] if box else x + 50) + 12
         if self.rest and x1 - x > 90:
-            c.create_text(x, 45, text=f"{self.rest} not ranked", anchor="w", font=ui_font(9), fill=p["muted"])
+            c.create_text(x, 45, text=f"{self.rest} with no rating", anchor="w", font=ui_font(9), fill=p["muted"])
 
 
 class StatTiles:
     """Stats: every stat in a box of its own, what you have of it and what changed. The one you click is on the graph."""
-    GAP, LOW, TALL, LEAST = 8, 64, 88, 116       # TALL: with the small graph; LEAST: how narrow one gets
+    GAP, LOW, TALL, LEAST = 8, 64, 88, 112       # TALL: with the small graph; LEAST: how narrow one gets
 
     def __init__(self, parent, on_pick, plain=False):
         """plain: never with small graphs."""
@@ -1383,6 +2910,7 @@ def kind_bars(c, p, x0, y0, x1, y1, title, kinds, color, empty, rows=0):
 
 class StatWeek:
     """Stats, Week: the plat of each day, what it came from and the biggest sales, under the week's boxes (StatTiles)."""
+    TOP, NONE = "Biggest sales", "You didn't sell anything this week"
 
     def __init__(self, parent, app):
         self.app, self.data = app, None
@@ -1415,7 +2943,7 @@ class StatWeek:
 
     def _days(self, c, p, x0, y0, x1, y1):
         days = self.data["days"]
-        c.create_text(x0, y0, text="Plat from trades, per day", anchor="nw", font=ui_font(10, "bold"), fill=p["fg"])
+        c.create_text(x0, y0, text="Plat from trades per day", anchor="nw", font=ui_font(10, "bold"), fill=p["fg"])
         x = x1
         for text, color in (("Spent", p["red"]), ("Earned", p["green"])):
             i = c.create_text(x, y0 + 8, text=text, anchor="e", font=ui_font(9), fill=p["muted"])
@@ -1442,14 +2970,14 @@ class StatWeek:
     def _kinds(self, c, p, x0, y0, x1, y1):
         kinds = self.data["kinds"]
         kind_bars(c, p, x0, y0, x1, y1, "Where it came from", kinds or [], p["green"],
-                  "Loading the item list…" if kinds is None else "Nothing sold for plat this week")
+                  "Loading the item list…" if kinds is None else "You didn't sell anything this week")
 
     def _sales(self, c, p, x0, y0, x1, y1):
         sales = self.data["sales"]
-        c.create_text(x0, y0, text="Biggest sales", anchor="nw", font=ui_font(10, "bold"), fill=p["fg"])
+        c.create_text(x0, y0, text=self.TOP, anchor="nw", font=ui_font(10, "bold"), fill=p["fg"])
         y = y0 + 26
         if not sales:
-            c.create_text(x0, y + 2, text="Nothing sold for plat this week", anchor="nw", font=ui_font(9), fill=p["muted"])
+            c.create_text(x0, y + 2, text=self.NONE, anchor="nw", font=ui_font(9), fill=p["muted"])
         for s in sales[:max(1, int((y1 - y) // 44))]:
             img = self.app.art.get(s["face"]["thumb"], 4)
             if img is not None:
@@ -1467,6 +2995,106 @@ class StatWeek:
             y += 44
 
 
+class StatWorth(StatWeek):
+    """Stats, Worth: what your stuff was worth each day, what it's made of and the things worth the most, under their boxes (StatTiles)."""
+    TOP, NONE = "Worth the most", ""
+
+    def __init__(self, parent, app):
+        super().__init__(parent, app)
+        self.spots, self.area = [], None
+        self.cv.bind("<Motion>", self._hover)
+        self.cv.bind("<Leave>", lambda e: self.cv.delete("hover"))
+
+    def show(self, data):
+        """data: {"points": [(ts, plat)], "kinds": core.worth_now's, "sales": its "top" as StatWeek shows them, "empty": what to say when
+        there's nothing to count}."""
+        self.spots = []
+        super().show(data)
+
+    def _days(self, c, p, x0, y0, x1, y1):
+        """The graph, where a week has its days."""
+        c.create_text(x0, y0, text="Worth over time", anchor="nw", font=ui_font(10, "bold"), fill=p["fg"])
+        pts = self.data["points"]
+        if len(pts) < 2:
+            c.create_text(x0, y0 + 28, anchor="nw", width=x1 - x0, font=ui_font(9), fill=p["muted"], text=(
+                "Reliquary saves this once a day from now on, so there's a graph from tomorrow." if pts else self.data["empty"] or
+                "Your prices are a few days old. Press Check prices on an items page, and the graph starts."))
+            return
+        ticks = nice_ticks(min(v for _t, v in pts), max(v for _t, v in pts) + 1, max(2, min(5, int((y1 - y0 - 60) // 34))))
+        lo, hi, t0, t1 = ticks[0], ticks[-1], pts[0][0], pts[-1][0]
+        left, top, low = x0 + 44, y0 + 34, y1 - 20
+        X, Y = lambda t: left + (t - t0) / ((t1 - t0) or 1) * (x1 - left - 4), lambda v: low - (v - lo) / ((hi - lo) or 1) * (low - top)
+        for v in ticks:
+            c.create_line(left, Y(v), x1, Y(v), fill=mix(p["panel"], p["muted"], 0.25))
+            c.create_text(left - 6, Y(v), text=fmt_num(v), anchor="e", fill=p["muted"], font=ui_font(8))
+        flat = [z for t, v in pts for z in (X(t), Y(v))]
+        c.create_polygon(left, low, *flat, X(t1), low, fill=mix(p["panel"], p["accent"], 0.18), outline="")
+        c.create_line(*flat, fill=p["accent"], width=2)
+        for t, v in pts if len(pts) <= 14 else pts[-1:]:
+            c.create_oval(X(t) - 3, Y(v) - 3, X(t) + 3, Y(v) + 3, fill=p["accent"], outline="")
+        for t, anchor in ((t0, "w"), (t1, "e")):
+            c.create_text(X(t), y1 - 6, text=day_text(t, "%b %d"), anchor=anchor, font=ui_font(8), fill=p["muted"])
+        self.spots = [(X(t), Y(v), t, v) for t, v in pts]
+        self.area = left, top, x1, low
+
+    def _hover(self, e):
+        """The mouse is on the graph: that day, and what it was worth."""
+        c, p = self.cv, PALETTES[current_mode()]
+        c.delete("hover")
+        if not self.spots or not (self.area[0] - 10 <= e.x <= self.area[2] + 10 and self.area[1] - 10 <= e.y <= self.area[3] + 10):
+            return
+        x, y, t, v = min(self.spots, key=lambda s: abs(s[0] - e.x))
+        c.create_line(x, self.area[1], x, self.area[3], fill=p["muted"], dash=(2, 3), tags="hover")
+        c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=p["accent"], outline=p["fg"], tags="hover")
+        right = x < (self.area[0] + self.area[2]) / 2
+        i = c.create_text(x + (12 if right else -12), self.area[1] + 14, text=f"{day_text(t, '%b %d')}   {v:,}p", anchor="w" if right else "e",
+                          font=ui_font(9, "bold"), fill=p["fg"], tags="hover")
+        a, b, d, f = c.bbox(i)
+        c.tag_lower(round_rect(c, a - 6, b - 4, d + 6, f + 4, 6, fill=p["bg"], outline=p["muted"], tags="hover"), i)
+
+    def _kinds(self, c, p, x0, y0, x1, y1):
+        kind_bars(c, p, x0, y0, x1, y1, "What it's made of", self.data["kinds"], p["accent"], "")
+
+
+class GoalDialog(tk.Toplevel):
+    """Stats, Worth: how much plat you want to have."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("Plat goal")
+        self.resizable(False, False)
+        self.transient(app)
+        self.bind("<Escape>", lambda e: self.close())
+        self.bind("<Return>", lambda e: self.save())
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="How much plat do you want?", font=ui_font(12, "bold")).pack(anchor="w")
+        ttk.Label(body, text="You'll see when you get there if you keep going like the last 30 days.", style="Muted.TLabel").pack(anchor="w", pady=(4, 8))
+        self.v_goal = tk.StringVar(value=str(app.cfg.get("plat_goal") or ""))
+        e = ttk.Entry(body, textvariable=self.v_goal, width=12)
+        e.pack(anchor="w")
+        bar = ttk.Frame(self, padding=(14, 0, 14, 14))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Save", style="Accent.TButton", command=self.save).pack(side="right")
+        ttk.Button(bar, text="Cancel", command=self.close).pack(side="right", padx=6)
+        ttk.Button(bar, text="No goal", command=lambda: self.save("")).pack(side="left")
+        style_plain(self, PALETTES[current_mode()])
+        show_window(self)
+        e.focus_set()
+
+    def save(self, text=None):
+        self.app.cfg["plat_goal"] = min(int(re.sub(r"\D", "", self.v_goal.get() if text is None else text) or 0), 10_000_000)
+        self.app.save_cfg()
+        self.app._draw_stats()
+        self.close()
+
+    def close(self):
+        self.app.goal_dlg = None
+        self.destroy()
+
+
 class TradeCards:
     """Trades, Cards: every trade as a card with a picture, what it went for and its rank, a few beside each other, under
     the day they were on. Only what's in view is drawn, so years of trades scroll as easily as a week."""
@@ -1475,7 +3103,7 @@ class TradeCards:
     def __init__(self, parent, app, on_pick):
         self.app, self.on_pick = app, on_pick
         self.groups, self.cards, self.places, self.heads, self.empty = [], {}, {}, [], ""
-        self.drawn, self.picked, self.over, self.wide = set(), None, None, 0
+        self.drawn, self.picked, self.over, self.wide, self.sel = set(), None, None, 0, set()
         self.frame = ttk.Frame(parent)
         cv = self.cv = tk.Canvas(self.frame, highlightthickness=0, borderwidth=0, takefocus=1, yscrollincrement=1)
         self.sb = ttk.Scrollbar(self.frame, orient="vertical", command=self._bar)
@@ -1553,9 +3181,13 @@ class TradeCards:
                 box = cv.bbox(i)
                 cv.create_text((box[2] if box else 80) + 10, y + 18, text=note, anchor="w", font=ui_font(9), fill=p["muted"])
         for iid, (x, y) in self.places.items():
-            if y0 <= y + self.TALL and y <= y1 and iid not in self.drawn:
+            if y0 <= y + self.tall(iid) and y <= y1 and iid not in self.drawn:
                 self.drawn.add(iid)
                 self._card(p, self.cards[iid], x, y)
+
+    def tall(self, iid):
+        """How high this card is."""
+        return self.TALL
 
     def _back(self, p, iid):
         """(background, outline) of a card: plain, under the mouse, or the clicked one."""
@@ -1587,7 +3219,7 @@ class TradeCards:
         """The card at this spot of the window, or None."""
         y += self.cv.canvasy(0) or 0
         return next((i for i, (cx, cy) in self.places.items()
-                     if cx <= x < cx + self.wide and cy <= y < cy + self.TALL), None)
+                     if cx <= x < cx + self.wide and cy <= y < cy + self.tall(i)), None)
 
     def _paint(self, iid):
         if iid in self.drawn:
@@ -1642,6 +3274,328 @@ class TradeCards:
         elif y + self.TALL + self.GAP > top + tall:
             self.cv.yview_scroll(int(y + self.TALL + self.GAP - top - tall), "units")
         return "break"
+
+
+class ListCards(TradeCards):
+    """An Items list as cards, laid over its table. The table stays filled underneath, so its rows, order, selection and
+    right-click menu are the cards' too. draw(cards, p, iid, x, y, w, h, back) puts one card's text and pictures on cards.cv."""
+
+    def __init__(self, app, tree, draw, wide=270, tall=100):
+        super().__init__(tree.master, app, self.choose)
+        self.tree, self.draw_card, self.WIDE, self.TALL, self.on, self.anchor = tree, draw, wide, tall, False, None
+        tree._cards = self
+        cv = self.cv
+        cv.bind("<Control-Button-1>", lambda e: self._click(e, "add"))
+        cv.bind("<Shift-Button-1>", lambda e: self._click(e, "range"))
+        cv.bind("<Double-Button-1>", lambda e: app._inv_open(tree) if self.at(e.x, e.y) and not self.art_at(e) else None)
+        cv.bind("<Return>", lambda e: app._inv_open(tree))
+        cv.bind("<Button-3>", self._menu)
+        cv.bind("<Control-a>", lambda e: (tree.selection_set(tree.get_children("")), "break")[1])
+        tree.bind("<<TreeviewSelect>>", lambda e: self.mark(), add="+")
+        self.tip = self.tip_text = self.tip_art = None
+        self.view = None
+        cv.bind("<Motion>", self._say, add="+")
+        cv.bind("<Leave>", self._say, add="+")
+
+    def art_spot(self, iid):
+        """Where a card has its picture: (left, top, right, bottom)."""
+        x, y = self.places[iid]
+        if "pos" in self.app._inv_rows[iid][0]:
+            return x + 12, y + 34, x + 12 + SmallCards.WIDE, y + 34 + SmallCards.HIGH
+        return x + 10, y + self.TALL / 2 - 36, x + 78, y + self.TALL / 2 + 36
+
+    def art_at(self, e):
+        """The mod, arcane or riven whose picture is under the mouse."""
+        iid = self.at(e.x, e.y)
+        row = (self.app._inv_rows.get(iid) or (None,))[0] if iid else None
+        if not row or "pos" not in row and row.get("tab") not in ("Mods", "Arcanes"):
+            return None
+        x0, y0, x1, y1 = self.art_spot(iid)
+        return iid if x0 <= e.x <= x1 and y0 <= e.y + (self.cv.canvasy(0) or 0) <= y1 else None
+
+    def _say(self, e=None):
+        """What the symbol under the mouse means: draw_card gives it a tag "say:...". A mod's or arcane's picture can be clicked."""
+        if self.app._look is not None and self.app._look.row:            # (the big picture is over it)
+            e = None
+        on = (self.cv.gettags("current") or ()) if e is not None and self.at(e.x, e.y) else ()
+        art = self.art_at(e) if e is not None else None
+        text = ("See the card" if "pos" in self.app._inv_rows[art][0] else "See what it does") if art else next((t[4:] for t in on if t.startswith("say:")), None)
+        if (text, art) == (self.tip_text, self.tip_art):
+            return
+        if self.tip is not None:
+            self.tip.destroy()
+        if art != self.tip_art:
+            self.cv.delete("magnifier")
+            self.cv.configure(cursor="hand2" if art else "")
+            if art:
+                _x, _y, x, y = self.art_spot(art)
+                magnifier(self.cv, PALETTES[current_mode()], x - 12, y - 14)
+                self.cv.after(120, lambda: self._get_big(art))
+        self.tip, self.tip_text, self.tip_art = None, text, art
+        if text:
+            self.tip = small_tip(self.cv, text, e.x_root, e.y_root)
+
+    def _get_big(self, art):
+        """The mouse rests on that picture: have the big one ready for a click."""
+        if art == self.tip_art and art in self.app._inv_rows:
+            self.app.get_big(self.app._inv_rows[art][0])
+
+    def turn(self, on):
+        self.on = on
+        self.fill(top=True)
+
+    def fill(self, top=False):
+        """The table's rows as they are now. None: the table shows, with its note on why it's empty."""
+        ids = self.tree.get_children("") if self.on else ()
+        if not ids:
+            self.frame.place_forget()
+            return
+        self.sel = set(self.tree.selection())
+        self.show([("", "", [{"id": i} for i in ids])], next(iter(self.tree.selection()), None), top)
+        self.frame.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+        self.frame.lift()
+
+    def draw(self):
+        if self.on:
+            super().draw()
+
+    def _scrolled(self, first, last):
+        if (first, last) != self.view:                   # (it also comes when something is drawn, such as the magnifier)
+            self.view = first, last
+            super()._scrolled(first, last)
+
+    def _draw_view(self):
+        self._say()                                      # (scrolled or drawn again: the symbol is somewhere else)
+        # (another list's rows are loaded, or none: then it isn't on screen, and these cards are the ones from before)
+        if self.app.inv_trees.get(self.app._rows_on) is self.tree and self.tree.get_children(""):
+            super()._draw_view()
+
+    def _back(self, p, iid):
+        if iid in self.sel:
+            return mix(p["field"], p["accent"], 0.2), p["accent"]
+        return (p["hover"] if iid == self.over else p["field"]), ""
+
+    def _card(self, p, card, x, y):
+        iid = card["id"]
+        back, edge = self._back(p, iid)
+        round_rect(self.cv, x + 1, y + 1, x + self.wide - 1, y + self.TALL - 1, 10, fill=back, outline=edge, tags=("back:" + iid,))
+        self.draw_card(self, p, iid, x, y, self.wide, self.TALL, back)
+
+    def mark(self):
+        """Other rows are selected in the table."""
+        was, self.sel = self.sel, set(self.tree.selection())
+        if self.picked not in self.sel:
+            self.picked = next(iter(self.tree.selection()), None)
+        for iid in was ^ self.sel:
+            self._paint(iid)
+
+    def choose(self, iid, how=""):
+        """A click or an arrow key. how: 'add' (Ctrl) or 'range' (Shift, from the last one)."""
+        self.app._riven_auto = None                      # you picked it, even if it was already on show
+        if how != "add":
+            self.tree._auto = None
+        ids, now = list(self.places), list(self.tree.selection())
+        if how == "range" and self.anchor in self.places:
+            a, b = sorted((ids.index(self.anchor), ids.index(iid)))
+            now = ids[a:b + 1]
+        else:
+            self.anchor = iid
+            if how == "add":
+                self.app._drop_auto(self.tree)
+                now = list(self.tree.selection())
+            now = [iid] if how != "add" else [i for i in now if i != iid] if iid in now else now + [iid]
+        self.picked = iid
+        self.tree.focus(iid)
+        self.tree.selection_set(now)
+        self.mark()
+
+    def _click(self, e, how=""):
+        self.cv.focus_set()
+        iid = self.at(e.x, e.y)
+        if iid:
+            self.choose(iid, how)
+            if not how and any(t == "sell:" + iid for t in self.cv.gettags("current") or ()):
+                self.app.open_listing(iid)
+            elif not how and self.art_at(e):
+                self.app.look_at(self.app._inv_rows[iid][0])
+                self._say()
+        return "break"
+
+    def _menu(self, e):
+        self.app._row_menu(self.tree, e, self.at(e.x, e.y) or "")
+
+
+def wrap_chat(text, room, width):
+    """A chat message as lines that fit in `room` pixels: [[(x, text, is it a [link])]]. A [link] stays in one piece when it
+    fits on a line. width: how wide a text is."""
+    lines, x = [[]], 0
+    for piece in re.findall(r"\[[^\[\]]*\]|[^\s\[]+|\s+|\[", text):
+        link = piece[0] == "[" and piece[-1] == "]" and len(piece) > 1
+        while piece:
+            w = width(piece)
+            if x and x + w > room:                       # the next line (it doesn't start with a space)
+                lines.append([])
+                x = 0
+            if not x and piece.isspace() and len(lines) > 1:
+                break
+            n = len(piece)
+            while w > room and n > 1:                    # one word, longer than a line
+                n = max(1, min(n - 1, int(n * room / w)))
+                w = width(piece[:n])
+            last = lines[-1][-1] if lines[-1] else None
+            if last and last[2] == link:
+                lines[-1][-1] = last[0], last[1] + piece[:n], link
+            else:
+                lines[-1].append((x, piece[:n], link))
+            x, piece = x + w, piece[n:]
+    return lines
+
+
+class ChatList(TradeCards):
+    """What Trade Chat's two lists share: a click does something, so the arrow keys only scroll, and there's no scroll bar while
+    everything fits."""
+
+    def _step(self, dx, dy):
+        self.cv.yview_scroll(dy * 60, "units")
+        return "break"
+
+    def _scrolled(self, first, last):
+        if float(first) <= 0 and float(last) >= 1:
+            self.sb.pack_forget()
+        elif not self.sb.winfo_manager():
+            self.sb.pack(side="right", fill="y", before=self.cv)
+        super()._scrolled(first, last)
+
+
+class ChatCards(ChatList):
+    """Trade Chat, what goes in the messages: a card with a tick for each item. A click takes it out of the messages or puts it
+    back, and it stays where it is. A card: {"id", "out", "face" (makes an _item_face), "title", "price", "what", "note"}."""
+    WIDE, TALL, GAP = 245, 66, 8
+
+    def __init__(self, parent, app):
+        super().__init__(parent, app, app._chat_toggle)
+        self.cv.bind("<Button-3>", lambda e: app._chat_item_menu(e, self.at(e.x, e.y)))
+
+    def _back(self, p, iid):
+        out = self.cards[iid]["out"]
+        return p["hover"] if iid == self.over else mix(p["bg"], p["field"], 0.35) if out else p["field"], ""
+
+    def _card(self, p, card, x, y):
+        cv, w, h, iid, out = self.cv, self.wide, self.TALL, card["id"], card["out"]
+        back, edge = self._back(p, iid)
+        round_rect(cv, x + 1, y + 1, x + w - 1, y + h - 1, 10, fill=back, outline=edge, tags=("back:" + iid,))
+        tick_mark(cv, p, x + 12, y + h / 2 - 8, not out)
+        item_picture(cv, self.app, p, card["face"](), x + 58, y + h / 2, 42)
+        main, side = (p["grey"], p["grey"]) if out else (p["fg"], p["muted"])
+        left, right, bold = x + 88, x + w - 12, ui_font(10, "bold")
+        i = cv.create_text(right, y + 9, text=card["price"], anchor="ne", font=bold, fill=main)
+        box = cv.bbox(i) if card["price"] else None
+        room = (box[0] if box else right) - 8 - left
+        cv.create_text(left, y + 9, text=clip(cv, card["title"], bold, room), anchor="nw", font=bold, fill=main)
+        for dy, text in ((28, card["what"]), (44, card["note"])):
+            cv.create_text(left, y + dy, text=clip(cv, text, ui_font(9), right - left), anchor="nw", font=ui_font(9), fill=side)
+
+
+class ChatMessages(ChatList):
+    """Trade Chat, the messages, as they look in game: [links] in color. A click copies one. Its right side says what's next, or
+    what happened to it (App._chat_state). A card: {"id", "n", "text", "length" ("" = don't say), "on"}. on: a custom message has a
+    tick, False = saved for later; None = no tick."""
+    WIDE, GAP, SIDE, LINE = 200, 8, 104, 19              # SIDE: room for Copy and the rest; LINE: a line of text
+
+    def __init__(self, parent, app):
+        self.lines = {}                                  # card id: its text in lines (wrap_chat)
+        self.widths = {}                                 # how wide each [link] and word is: measuring them is slow
+        super().__init__(parent, app, lambda iid: app._chat_copy(int(iid[1:])))
+
+    def left(self, iid):
+        """Where a card's text starts."""
+        return 38 if self.cards[iid]["on"] is None else 64
+
+    def _click(self, e):
+        self.cv.focus_set()
+        iid = self.at(e.x, e.y)
+        on, n = (self.cards[iid]["on"], int(iid[1:])) if iid else (None, 0)
+        if iid and on is False:
+            if e.x > self.wide - 40:
+                self.app._saved_delete(n)
+            else:
+                self.app._saved_use(n)
+        elif iid and on and e.x < 38:
+            self.app._save_custom(n)
+        elif iid:
+            self.on_pick(iid)
+
+    def tall(self, iid):
+        return max(64 if self.cards[iid]["length"] else 48, 22 + self.LINE * len(self.lines[iid]))
+
+    def lay_out(self):
+        w = self.cv.winfo_width() or 0
+        if w < 100:
+            return
+        self.wide, self.places, self.lines, y = w - 4, {}, {}, 0
+
+        def width(text):
+            if text not in self.widths:
+                self.widths[text] = text_width(self.cv, text, ui_font(10))
+            return self.widths[text]
+        self.heads = []
+        for title, note, cards in self.groups:
+            if title:
+                self.heads.append((y, title, note))
+                y += self.HEAD
+            for iid, text in ((c["id"], c["text"]) for c in cards):
+                self.lines[iid] = wrap_chat(text, max(80, self.wide - self.left(iid) - 2 - self.SIDE), width)
+                self.places[iid] = 0, y
+                y += self.tall(iid) + self.GAP
+        self.cv.configure(scrollregion=(0, 0, w, max(y, self.cv.winfo_height() or 0)))
+        self.draw()
+
+    def _back(self, p, iid):
+        return p["hover"] if iid == self.over else p["field"], p["accent"] if iid == self.picked else ""
+
+    def _card(self, p, card, x, y):
+        cv, w, h, iid = self.cv, self.wide, self.tall(card["id"]), card["id"]
+        back, edge = self._back(p, iid)
+        round_rect(cv, x + 1, y + 1, x + w - 1, y + h - 1, 10, fill=back, outline=edge, tags=("back:" + iid,))
+        left, off = x + self.left(iid), card["on"] is False
+        if card["on"] is not None:
+            tick_mark(cv, p, x + 12, y + 12, not off)
+        cv.create_text(left - 12, y + 11, text=card["n"], anchor="ne", font=ui_font(10, "bold"), fill=p["muted"])
+        for n, line in enumerate(self.lines[iid]):
+            for dx, text, link in line:
+                cv.create_text(left + dx, y + 11 + n * self.LINE, text=text, anchor="nw", font=ui_font(10),
+                               fill=p["grey"] if off else p["link"] if link else p["fg"])
+        if off:
+            cv.create_text(x + w - 20, y + 20, text="×", font=ui_font(13), fill=p["muted"])
+            return
+        text, color = self.app._chat_state(int(iid[1:]))
+        right, mid = x + w - 12, y + (24 if card["length"] or h > 60 else h / 2)
+        if text == "Copy":                               # the one that's next has a filled button
+            on = iid == self.picked
+            round_rect(cv, right - 58, mid - 12, right, mid + 12, 7, fill=p["accent"] if on else mix(p["field"], p["muted"], 0.18),
+                       outline="")
+            cv.create_text(right - 29, mid, text=text, font=ui_font(9, "bold"), fill="#ffffff" if on else p["fg"])
+        else:
+            cv.create_text(right, mid, text=text, anchor="e", font=ui_font(9, "bold"), fill=p[color])
+        if card["length"] and h > 60:
+            cv.create_text(right, y + 46, text=card["length"], anchor="e", font=ui_font(8), fill=p["muted"])
+
+    def see(self, iid):
+        """Scroll this message into view."""
+        if iid not in self.places:
+            return
+        y, h, top = self.places[iid][1], self.tall(iid), self.cv.canvasy(0) or 0
+        if y < top:
+            self.cv.yview_scroll(int(y - top), "units")
+        elif y + h > top + (self.cv.winfo_height() or 0):
+            self.cv.yview_scroll(int(y + h + self.GAP - top - (self.cv.winfo_height() or 0)), "units")
+
+
+def tick_mark(cv, p, x, y, on):
+    """A tick box of 16 px, drawn on a canvas."""
+    round_rect(cv, x, y, x + 16, y + 16, 4, fill=p["accent"] if on else "", outline=p["accent"] if on else p["grey"])
+    if on:
+        cv.create_line(x + 4, y + 8, x + 7, y + 11, x + 12, y + 5, fill="#ffffff", width=2)
 
 
 def often_text(days):
@@ -1824,15 +3778,23 @@ class BestSellers:
 
 class TradeDetail:
     """Trades, Cards: the clicked trade beside the cards: picture, price and rank, what it's compared with, the things in
-    it, and the single trades of a row of them with one person."""
-    MOST = 8         # lines per side; the rest is "and 3 more"
+    it, and the single trades of a row of them with one person. Click a relic: what's inside it shows underneath."""
+    MOST = 8         # lines per side; the rest is "and 3 more" (relics are all there, or you couldn't click them)
+    PARTS = 250      # what a relic's parts need underneath
 
-    def __init__(self, parent, app, on_pick):
-        self.app, self.on_pick, self.row = app, on_pick, None
-        self.cv = tk.Canvas(parent, highlightthickness=0, borderwidth=0, height=300, width=320)
+    def __init__(self, parent, app, on_pick, on_relic):
+        """on_pick(row id): one of the single trades, or all of them. on_relic(name): a relic in the trade."""
+        self.app, self.on_pick, self.on_relic, self.row, self.relic = app, on_pick, on_relic, None, ""
+        self.parent, self.frame = parent, ttk.Frame(parent)
+        self.cv = tk.Canvas(self.frame, highlightthickness=0, borderwidth=0, height=300, width=320)
+        self.sb = ttk.Scrollbar(self.frame, orient="vertical", command=self.cv.yview)
+        self.cv.configure(yscrollcommand=self.sb.set)
+        self.cv.pack(side="left", fill="both", expand=True)
         self.cv.bind("<Configure>", lambda e: self.draw() if abs(e.width - self.width) > 1 else None)
         self.cv.bind("<MouseWheel>", lambda e: self._wheel(-1 if e.delta > 0 else 1))
+        parent.bind("<Configure>", lambda e: self._fit(), add="+")
         self.width = self.tall = 0
+        self.low = False                             # not much room above the parts: a smaller head
 
     def _wheel(self, way):
         if self.tall > (self.cv.winfo_height() or 0):    # a long one in a low window
@@ -1840,9 +3802,39 @@ class TradeDetail:
 
     def show(self, row):
         """row: App._trade_details'; None when no trade is clicked."""
+        same = self.row and row and self.row["id"] == row["id"]
         self.row = row
-        self.cv.yview_moveto(0)
+        if not same:                                 # (new prices for the same one: stay where it was scrolled to)
+            self.cv.yview_moveto(0)
         self.draw()
+
+    def mark(self, relic):
+        """The relic whose parts are underneath."""
+        if relic != self.relic:
+            self.relic = relic
+            self.draw()
+
+    def _room(self):
+        return (self.parent.winfo_height() or 0) - (self.PARTS if self.row["relics"] else 0)
+
+    def _is_low(self):
+        return len(self.row["relics"]) > 1 and 100 <= self._room() < 330
+
+    def _fit(self):
+        """As high as what's in it, but leave room for a relic's parts: then it scrolls."""
+        if not self.row:
+            return
+        room = self._room()
+        if self.low != self._is_low():
+            return self.draw()                       # (comes back here)
+        high = self.tall if room < 100 else min(self.tall, max(room, 180))
+        if str(self.cv.cget("height")) != str(high):
+            self.cv.configure(height=high)
+        if high < self.tall:
+            if not self.sb.winfo_manager():
+                self.sb.pack(side="right", fill="y", before=self.cv)
+        else:
+            self.sb.pack_forget()
 
     def draw(self):
         c, r, p = self.cv, self.row, PALETTES[current_mode()]
@@ -1857,14 +3849,19 @@ class TradeDetail:
         y = 14
         if r["back"]:                                # one trade out of a few: back to all of them
             y = self._link(c, p, 16, y, r["back"][1], r["back"][0]) + 6
-        item_picture(c, self.app, p, r["face"], 78, y + 62, 128)
-        x, room = 156, w - 156 - 12
+        self.low = low = self._is_low()
+        size, x = (64, 92) if low else (128, 156)
+        room = w - x - 12
+        item_picture(c, self.app, p, r["face"], 14 + size / 2, y + size / 2 - 2, size)
         end = text(c, x, y, r["title"], ui_font(11, "bold"), p["fg"], room)
-        end = text(c, x, end + 2, r["price"], ui_font(20, "bold"), p["fg"], room)
-        if r["rank"]:
+        end = text(c, x, end + 2, r["price"], ui_font(14 if low else 20, "bold"), p["fg"], room)
+        if r["rank"] and low:
+            rank_pill(c, p, x + 80, end - 12, r["rank"], p["panel"])
+        elif r["rank"]:
             rank_pill(c, p, x, end + 15, r["rank"], p["panel"])
             end += 30
-        y = max(y + 130, text(c, x, end + 2, r["who"], small, p["muted"], room)) + 10
+        who = r["who"].replace("\n", "  ·  ") if low else r["who"]
+        y = max(y + size + 2, text(c, x, end + 2, who, small, p["muted"], room)) + 10
         if r["numbers"]:                             # what it was compared with, side by side
             step = (w - 32) / len(r["numbers"])
             for k, (what, number) in enumerate(r["numbers"]):
@@ -1879,24 +3876,27 @@ class TradeDetail:
             c.create_line(16, y, w - 16, y, fill=p["border"])
             c.create_text(16, y + 8, text=side, anchor="nw", font=bold, fill=p["muted"])
             y += 30
-            for face, label, worth in things[:self.MOST]:
-                img = None if not face else self.app.art.get(        # a part by its type, as in the other lists
-                    face["part"] if face["part"] and not is_blueprint(face["part"]) else face["thumb"], LIST_SHRINK)
-                if img is not None:
-                    c.create_image(29, y + 12, image=img)
+            if len(self.row["relics"]) > 1 and all(relic for *_line, relic in things):
+                y = self._relics(c, p, y, w, things, side) + 6
+                continue
+            if any(relic for *_line, relic in things):
+                things = sorted(things, key=lambda t: not t[3])      # those you can click aren't in "and 3 more"
+            most = max(self.MOST, sum(bool(t[3]) for t in things))
+            for k, (face, label, worth, relic) in enumerate(things[:most]):
                 left = 48 if face else 16
+                if relic and len(r["relics"]) > 1:
+                    self._relic_back(c, p, f"{side[4:]}{k}", relic, 10, y - 1, w - 10, y + 25)
                 i = c.create_text(w - 16, y + 12, text=worth, anchor="e", font=small, fill=p["muted"])
                 box = c.bbox(i) if worth else None
-                c.create_text(left, y + 12, text=clip(c, label, small, (box[0] if box else w - 16) - 8 - left), anchor="w",
-                              font=small, fill=p["fg"])
+                self._thing(c, p, face, label, left, y + 12, (box[0] if box else w - 16) - 8 - left)
                 y += 28
-            if len(things) > self.MOST:
-                c.create_text(48, y + 8, text=f"and {len(things) - self.MOST} more", anchor="w", font=small, fill=p["muted"])
+            if len(things) > most:
+                c.create_text(48, y + 8, text=f"and {len(things) - most} more", anchor="w", font=small, fill=p["muted"])
                 y += 24
             y += 6
         if r["kids"]:
             c.create_line(16, y, w - 16, y, fill=p["border"])
-            c.create_text(16, y + 8, text=f"{len(r['kids'])} trades, ranked as one deal" if r["rank"] else
+            c.create_text(16, y + 8, text=f"{len(r['kids'])} trades, rated as one deal" if r["rank"] else
                           f"{len(r['kids'])} trades", anchor="nw", font=bold, fill=p["muted"])
             y += 30
             for iid, when, what, price, rank in r["kids"]:
@@ -1912,10 +3912,35 @@ class TradeDetail:
                 y += 26
             y += 4
         tall = self.tall = int(y + 8)
-        if str(c.cget("height")) != str(tall):
-            c.configure(height=tall)
+        self._fit()
         c.configure(scrollregion=(0, 0, w, tall))
         c.tag_lower(round_rect(c, 0, 0, w - 1, tall - 1, 10, fill=p["panel"], outline=""))
+
+    def _thing(self, c, p, face, label, x, y, room):
+        """A line's picture (left of x) and name, y its middle. A part by its type, as in the other lists."""
+        img = None if not face else self.app.art.get(
+            face["part"] if face["part"] and not is_blueprint(face["part"]) else face["thumb"], LIST_SHRINK)
+        if img is not None:
+            c.create_image(x - 19, y, image=img, state="disabled")       # (disabled: a click goes to what's under it)
+        c.create_text(x, y, text=clip(c, label, ui_font(9), room), anchor="w", font=ui_font(9), fill=p["fg"], state="disabled",
+                      disabledfill=p["fg"])
+
+    def _relics(self, c, p, y, w, things, side):
+        """Relics beside each other, so their parts still fit underneath. Returns where they end."""
+        n = max(1, (w - 20) // 130)
+        wide = (w - 20) // n
+        for k, (face, label, _worth, relic) in enumerate(things):
+            x, top = 10 + k % n * wide, y + k // n * 30
+            self._relic_back(c, p, f"{side[4:]}{k}", relic, x, top - 1, x + wide - 4, top + 25)
+            self._thing(c, p, face, label, x + 36, top + 12, wide - 46)
+        return y + -(-len(things) // n) * 30
+
+    def _relic_back(self, c, p, name, relic, x0, y0, x1, y1):
+        """What you click for a relic: lit when its parts are the ones underneath."""
+        on, tag = relic == self.relic, "relic:" + name
+        fill = mix(p["panel"], p["accent"], 0.28) if on else p["panel"]
+        round_rect(c, x0, y0, x1, y1, 6, fill=fill, outline=p["accent"] if on else p["border"], tags=(tag,))
+        self._clickable(c, tag, relic, tag, p, self.on_relic, fill)
 
     def _link(self, c, p, x, y, text, iid):
         i = c.create_text(x, y, text=text, anchor="nw", font=ui_font(9), fill=p["link"], tags=("up",))
@@ -1923,15 +3948,988 @@ class TradeDetail:
         box = c.bbox(i)
         return box[3] if box else y + 16
 
-    def _clickable(self, c, tag, iid, back=None, p=None):
-        c.tag_bind(tag, "<Button-1>", lambda e: self.app.after_idle(lambda: self.on_pick(iid)))
+    def _clickable(self, c, tag, iid, back=None, p=None, do=None, fill=None):
+        """do(iid) on a click (else on_pick). back: what lights up under the mouse, from `fill`."""
+        c.tag_bind(tag, "<Button-1>", lambda e: self.app.after_idle(lambda: (do or self.on_pick)(iid)))
 
         def over(on):
             c.configure(cursor="hand2" if on else "")
             if back:
-                c.itemconfigure(back, fill=p["hover"] if on else p["panel"])
+                c.itemconfigure(back, fill=p["hover"] if on else fill or p["panel"])
         c.tag_bind(tag, "<Enter>", lambda e: over(True))
         c.tag_bind(tag, "<Leave>", lambda e: over(False))
+
+
+# ---------------------------------------------------------------- the Insights page
+
+INSIGHT_VIEWS = {"Market": "Are prices up or down, and why",
+                 "Set flips": "Sets that sell for more than the parts cost",
+                 "Varzia": "Which of her relics are worth it, and what she's selling next",
+                 "Rivens": "Which weapons' rivens go for the most",
+                 "Projections": "How close the projected prices were"}
+INSIGHT_TIPS = {"Market": PAGE_TIPS["Insights"],
+                "Set flips": "Buy the parts, sell the set. Click a set to see what each part costs, double-click to open it on Sets.",
+                "Varzia": "What her relics are worth, and what you should sell before she has it too.",
+                "Rivens": "What each weapon's rivens go for. Click one for the stats that sell, double-click for its rivens on warframe.market.",
+                "Projections": "Every projected price, and what it really ended up at."}
+FLIP_HELP = ("Set flips = sets that sell for more than it costs to buy the parts. The most plat is on top.\n\n"
+             "Prices are what things actually sold for in the last 7 days. Sellers might be asking more right now, so look before you buy.\nIt only "
+             f"shows sets that make {core.FLIP_LEAST}p or more and actually sell: {core.FLIP_SALES} a week, and {core.FLIP_PART_SALES} of each "
+             "part.\nYou have = how many of the parts you already have, so you don't need to buy those.\nEvery part is a trade, and you only get so "
+             "many a day.")
+STOCK_HELP = ("Every relic Varzia sells costs 1 Aya. Plat per Aya = what cracking one gets you on average.\nIntact is how she sells them. Radiant = "
+              "the same relic after you refine it with 100 void traces.\n\n"
+              "Sell these first: your spare parts of what she's selling next. In the 45 rounds since November 2022, parts were usually about "
+              f"{core.VARZIA_DROP[False]:.0%} cheaper two weeks after she got them than two weeks before, and sets about "
+              f"{core.VARZIA_DROP[True]:.0%}. More than 8 in 10 got cheaper.")
+MARKET_HELP = ("Every box compares the same items then and now and shows the typical one: half of them changed more, half less. Mods and arcanes "
+               f"are unranked. Anything under {core.MARKET_LEAST}p doesn't count, those jump around for no reason.\n\n"
+               "Prices are what things sold for (7 day average), up to yesterday.\n\n"
+               "The graph goes back a year. +10% = prices were 10% higher than now.")
+PROJECTED_HELP = ("Projected price = what a prime set or part will probably sell for in 3 and 6 months. Reliquary saves them when you check prices "
+                  "(PC), once a month for each, and looks up the real price when the day comes.\n\n"
+                  "Projected: the likely range is in brackets.\nReal price: the 7 day average of that day. Until then it's today's price.\nResult: "
+                  "how far off it was. In range = it ended up in the likely range. Wrong way = it went up instead of down, or down instead of up.")
+RANK_HELP = ("Mods: You make = how much more a maxed one goes for than an R0 one. Per 10k Endo = the same for every 10,000 Endo it takes, so you can see "
+             "where your Endo does the most.\nSpares = the ones you have that aren't maxed, minus the one you keep.\n\n"
+             "Arcanes: ranking up takes copies, 21 for an R5. You make = a maxed one minus what those copies sell for at R0. Red = you'd lose plat. "
+             "But 21 copies is 4 trades and a maxed one is just 1, so about even can still be worth it.\nYou have = copies you can put in, a ranked "
+             "one counts as the copies it's made of. Ones in a build don't count.\n\n"
+             f"Prices are what things sold for in the last 7 days. It only shows what sells {core.RANK_SALES} or more a week maxed, and mods that make "
+             f"{core.RANK_LEAST}p or more.")
+WEAPON_HELP = ("Trash price = what the cheapest unrolled rivens for that weapon go for.\n30 days = how much that changed.\nSold for = what unrolled ones "
+               "really sold for last week, from Warframe's own numbers.\nRolled = what rolled ones usually went for, good and bad rolls together.\nBest "
+               "= the most expensive one that likely sold.\nLikely sold/wk = how many went a week, rolled or not.\n\nWarframe.market doesn't say if a "
+               "riven sold. Rolled, Best and Likely sold are listings that disappeared, and about 1 in 3 of those might not have sold. PC only.")
+INSIGHT_HELP = {"Market": MARKET_HELP, "Set flips": FLIP_HELP, "Varzia": STOCK_HELP, "Rivens": WEAPON_HELP, "Projections": PROJECTED_HELP}
+PLAN_VIEWS = {"Finish sets": "Which relics to crack to finish a set",
+              "Rank up": "Mods and arcanes that sell for more once they're maxed",
+              "Baro": "When he comes, what's worth buying from him, and which parts to turn into ducats",
+              "Vosfor": "Which arcanes to dissolve, and what Loid's collections get you"}
+PLAN_TIPS = {"Finish sets": PAGE_TIPS["Planner"],
+             "Rank up": "What you make if you max it before you sell it. Click one for what it takes, double-click to open it on its page.",
+             "Baro": "Which parts to turn into ducats, and what's worth buying from Baro once he's here.",
+             "Vosfor": "Which arcanes to dissolve. Green = worth more dissolved than sold. Double-click one to open it on Arcanes."}
+SETS_HELP = ("Every prime set you have a part of but not all.\n\nMissing = the parts you still need. Chance = how likely you get all of them if you crack every "
+             "relic you have for them, the way they're refined now.\nBuy it for = what the missing parts go for. Set sells for = the whole set.\nMy relics = "
+             "how many relics you have that can drop one of them.\n\nClick a set to see its relics. Intact and Radiant = the chance to get the part from one. "
+             "Squad of 4 = everyone cracks that relic, refined the better way, and you pick from 4 drops.\nRefining helps for rare and uncommon parts. For a "
+             "common one it makes the chance smaller, so leave those Intact.\n\nGrey relics are ones you don't have.")
+BARO_HELP = ("Baro comes every 2 weeks and stays for 2 days. What he has shows up here once he's there.\n\nPlat per 100 ducats = for your parts, the plat you "
+             "give up for 100 ducats. For his stuff, the plat you get back for them. So parts with a low number are the ones to turn into ducats, and what "
+             "he has with a high number is what to buy.\nSells for = an unranked one, as it comes from him. Prices drop while he's here since everyone's "
+             "buying the same stuff.\n\nExtra = parts you have left after keeping enough for all your full sets, and one set's worth of everything else.\n"
+             "Prices are what things sold for in the last 7 days.")
+VOSFOR_HELP = ("Loid (Necralisk) dissolves arcanes into Vosfor, and sells 3 random arcanes from a collection for 200 Vosfor and 50,000 credits.\n\nPlat per 100 "
+               "Vosfor = the plat you give up for 100 Vosfor. The ones on top are the best to dissolve. Green = worth more dissolved: the best collection "
+               "gets you more plat for that Vosfor than selling the arcane does. That's on average, so you need to buy a bunch of them.\nSells for = "
+               "one copy, or its share of a maxed one if that goes for more.\nSpares = the ones that aren't maxed, once you have a maxed one. A ranked one "
+               "counts as the copies in it, an R5 has 21.\n\nThe collections: 3 arcanes = what the 3 you get go for on average, at R0 prices. Stuff that "
+               "barely sells counts as 0.")
+PLAN_HELP = {"Finish sets": SETS_HELP, "Rank up": RANK_HELP, "Baro": BARO_HELP, "Vosfor": VOSFOR_HELP}
+# The pages with views to pick at the top right: (the setting that remembers which, the views, their tips, their help)
+VIEW_PAGES = {"Insights": ("insight", INSIGHT_VIEWS, INSIGHT_TIPS, INSIGHT_HELP), "Planner": ("plan", PLAN_VIEWS, PLAN_TIPS, PLAN_HELP)}
+LISTINGS_HELP = ("Everything you're selling on warframe.market, next to the cheapest one from someone else who's online right now. Check prices looks them up.\n\n"
+                 "New price = the cheapest seller plus the amount you picked. Type your own if you want, like +10, -1, 5% or same.\nOver = how much more you "
+                 "ask than the cheapest seller.\nUsual = what it sold for in the last 7 days.\n\nA seller under half of the usual price doesn't count if "
+                 "there are others, that's a joke or a mistake.\nOrange = the new price is far off the usual one, so look before you use it. Pick all leaves "
+                 "those out.\n\nRivens aren't in here since no two are the same.")
+SET_PLAN_COLS = [
+    ("name", "Set", 190, "w", False),
+    ("have", "You have", 72, "center", True),
+    ("missing", "Missing", 220, "w", False),
+    ("chance", "Chance", 66, "center", True),
+    ("cost", "Buy it for", 74, "center", True),
+    ("price", "Set sells for", 88, "center", True),
+    ("relics", "My relics", 74, "center", True),
+]
+PLAN_RELIC_COLS = [
+    ("part", "Part", 190, "w", False),
+    ("relic", "Relic", 90, "center", False),
+    ("own", "You have", 130, "center", True),
+    ("intact", "Intact", 64, "center", True),
+    ("rad", "Radiant", 68, "center", True),
+    ("four", "Squad of 4", 80, "center", True),
+    ("status", "Vaulted", 74, "center", False),
+]
+BARO_COLS = [
+    ("name", "He has", 230, "w", False),
+    ("per", "Plat per 100 ducats", 128, "center", True),
+    ("price", "Sells for", 72, "center", True),
+    ("ducats", "Ducats", 62, "center", True),
+    ("credits", "Credits", 78, "center", True),
+    ("sold", "Sold/wk", 64, "center", True),
+    ("have", "You have", 72, "center", True),
+]
+DUCAT_COLS = [
+    ("name", "Part", 230, "w", False),
+    ("spare", "Extra", 56, "center", True),
+    ("price", "Each", 56, "center", True),
+    ("ducats", "Ducats", 62, "center", True),
+    ("per", "Plat per 100 ducats", 128, "center", True),
+    ("all", "All ducats", 78, "center", True),
+    ("worth", "Total", 64, "center", True),
+]
+VOSFOR_COLS = [
+    ("name", "Arcane", 200, "w", False),
+    ("spare", "Spares", 110, "center", True),
+    ("each", "Sells for", 72, "center", True),
+    ("vosfor", "Vosfor", 60, "center", True),
+    ("per", "Plat per 100 Vosfor", 130, "center", True),
+    ("gets", "All Vosfor", 78, "center", True),
+    ("worth", "Total", 64, "center", True),
+]
+COLLECTION_COLS = [
+    ("name", "Collection", 120, "w", False),
+    ("plat", "3 arcanes", 74, "center", True),
+    ("per", "Plat per 100 Vosfor", 130, "center", True),
+    ("best", "Best ones in it, and the chance to get one", 420, "w", False),
+]
+LISTINGS_COLS = [
+    ("name", "Item", 220, "w", False),
+    ("of", "Rank", 70, "center", True),
+    ("qty", "Listed", 56, "center", True),
+    ("ask", "You ask", 66, "center", True),
+    ("low", "Cheapest", 74, "center", True),
+    ("over", "Over", 56, "center", True),
+    ("usual", "Usual", 60, "center", True),
+    ("new", "New price", 78, "center", True),
+    ("sold", "Sold/wk", 64, "center", True),
+]
+RANK_COLS = [
+    ("name", "Mod", 230, "w", False),
+    ("gain", "You make", 74, "center", True),
+    ("per", "Per 10k Endo", 92, "center", True),
+    ("endo", "Endo", 66, "center", True),
+    ("low", "R0", 56, "center", True),
+    ("top", "Maxed", 62, "center", True),
+    ("sold", "Sold/wk", 64, "center", True),
+    ("have", "Spares", 90, "center", True),
+]
+RANK_ARCANE_COLS = [
+    ("name", "Arcane", 230, "w", False),
+    ("gain", "You make", 74, "center", True),
+    ("low", "R0", 56, "center", True),
+    ("copies", "All copies", 78, "center", True),
+    ("top", "Maxed", 62, "center", True),
+    ("sold", "Sold/wk", 64, "center", True),
+    ("have", "You have", 90, "center", True),
+]
+WEAPON_COLS = [
+    ("name", "Weapon", 200, "w", False),
+    ("low", "Trash price", 84, "center", True),
+    ("change", "30 days", 64, "center", True),
+    ("sold", "Sold for", 70, "center", True),
+    ("rolled", "Rolled", 66, "center", True),
+    ("top", "Best", 66, "center", True),
+    ("week", "Likely sold/wk", 104, "center", True),
+    ("have", "You have", 72, "center", True),
+]
+PROJECTED_COLS = [
+    ("name", "Item", 200, "w", False),
+    ("was", "Price then", 76, "center", True),
+    ("guess", "Projected", 116, "center", True),
+    ("due", "For", 84, "center", True),
+    ("real", "Real price", 80, "center", True),
+    ("went", "Result", 150, "center", True),
+]
+FLIP_COLS = [
+    ("name", "Set", 230, "w", False),
+    ("gain", "You make", 74, "center", True),
+    ("pct", "%", 54, "center", True),
+    ("cost", "Parts cost", 78, "center", True),
+    ("price", "Set sells for", 92, "center", True),
+    ("sold", "Sold/wk", 64, "center", True),
+    ("have", "You have", 72, "center", False),
+]
+STOCK_COLS = [
+    ("relic", "Relic", 90, "center", False),
+    ("aya", "Plat per Aya", 92, "center", True),
+    ("rad", "Radiant", 68, "center", True),
+    ("best", "Best part", 230, "w", False),
+    ("price", "Goes for", 68, "center", True),
+    ("own", "You have", 78, "center", True),
+]
+SOON_COLS = [
+    ("name", "Part", 250, "w", False),
+    ("spare", "Spare", 56, "center", True),
+    ("price", "Each", 56, "center", True),
+    ("worth", "Total", 74, "center", True),
+]
+
+
+class ViewPage:
+    """A page with views to pick at the top right (VIEW_PAGES)."""
+    PAGE = ""
+
+    def __init__(self, app, tab):
+        self.app = app
+        self.views = {name: ttk.Frame(tab) for name in VIEW_PAGES[self.PAGE][1]}
+
+    @staticmethod
+    def _words(page, style="", bottom=False):
+        """A text over the page's whole width."""
+        w = ttk.Label(page, text="", justify="left", font=ui_font(10, "bold") if not style and not bottom else ui_font(11, "bold") if style == "Page"
+                      else ui_font(9 if style else 10), **({"style": "Muted.TLabel"} if style == "Muted" else {}))
+        w.pack(side="bottom" if bottom else "top", fill="x", pady=(4, 0))
+        w.bind("<Configure>", lambda e: w.configure(wraplength=max(200, e.width - 10)) if abs(int(str(w.cget("wraplength") or 0)) - e.width + 10) > 4 else None)
+        return w
+
+    def view(self):
+        """The one you had last."""
+        key, views = VIEW_PAGES[self.PAGE][:2]
+        got = self.app.cfg.get(key)
+        return got if got in views else next(iter(views))
+
+    def bring(self):
+        """That one on screen, the others away -> its name."""
+        view = self.view()
+        for name, frame in self.views.items():
+            if name != view:
+                frame.pack_forget()
+        if not self.views[view].winfo_manager():
+            self.views[view].pack(fill="both", expand=True, pady=(4, 6))
+        return view
+
+    def fill(self, tree, rows, empty):
+        """The rows of a table, sorted as you had it: [(row id, {column: text}, a tag of colors or "")]. empty: what it says without any. Keeps
+        what you picked -> those."""
+        was = tree.selection()
+        tree.delete(*tree.get_children(""))
+        for iid, values, *tag in rows:
+            tree.insert("", "end", iid=iid, values=[values.get(c, "") for c in tree._col_ids], tags=tuple(t for t in tag if t))
+        self.app._reapply_sort(tree)
+        self.app._set_empty(tree, "" if rows else empty)
+        there = [i for i in was if tree.exists(i)]
+        if there:
+            tree.selection_set(there)
+        return there
+
+    def colors(self, tree):
+        p = PALETTES[current_mode()]
+        for tag, color in (("good", "green"), ("loss", "red"), ("odd", "orange"), ("none", "grey")):
+            tree.tag_configure(tag, foreground=p[color])
+
+
+class Insights(ViewPage):
+    """The Insights page: how the market is doing, sets worth putting together, and Varzia. All from saved prices."""
+    PAGE = "Insights"
+
+    def __init__(self, app, tab):
+        super().__init__(app, tab)
+        self.market, self.kind, self.busy, self.stamp = None, next(iter(core.MARKET_KINDS)), False, None
+        self.flips, self._places = {}, []
+        page = self.views["Market"]
+        self.lead = self._words(page, "Page")
+        self.tiles = StatTiles(page, self._pick, plain=True)
+        self.tiles.cv.pack(fill="x", pady=(8, 8))
+        self.why = self._words(page, bottom=True)
+        self.why_head = ttk.Label(page, text="What's behind it", font=ui_font(10, "bold"))
+        self.why_head.pack(side="bottom", anchor="w", pady=(8, 0))
+        cv = self.graph = tk.Canvas(page, highlightthickness=0, height=160)
+        cv.pack(fill="both", expand=True)
+        cv.bind("<Configure>", lambda e: self.draw())
+        cv.bind("<Motion>", self._hover)
+        cv.bind("<Leave>", lambda e: cv.delete("hover"))
+
+        page = self.views["Set flips"]
+        self.flip_parts = self._words(page, bottom=True)
+        self.flip_tree = app._tree(page, FLIP_COLS, give_way=("pct", "sold"))
+        self.flip_tree.bind("<<TreeviewSelect>>", lambda e: self._flip_picked())
+        self.flip_tree.bind("<Double-1>", lambda e: self._open_flip(e))
+
+        page = self.views["Varzia"]
+        self.now = self._words(page)
+        box = ttk.Frame(page)
+        box.pack(fill="x", pady=(4, 0))
+        self.stock_tree = app._tree(box, STOCK_COLS, rows=6, give_way=("rad",))
+        self.next = self._words(page)
+        self.next.pack_configure(pady=(14, 0))
+        self.next_note = self._words(page, "Muted")
+        self.soon_tree = app._tree(page, SOON_COLS)
+        self.soon_tree.frame.pack_configure(pady=(4, 0))
+
+        page = self.views["Rivens"]
+        bar = ttk.Frame(page)
+        bar.pack(fill="x", pady=(4, 6))
+        ttk.Label(bar, text="Search").pack(side="left")
+        self.v_weapon = tk.StringVar()
+        ttk.Entry(bar, textvariable=self.v_weapon, width=20).pack(side="left", padx=(6, 14))
+        self.v_weapon_mine = tk.BooleanVar(value=False)
+        b = ttk.Checkbutton(bar, text="Only weapons I have rivens for", variable=self.v_weapon_mine, command=self._fill_weapons)
+        b.pack(side="left")
+        self.v_weapon.trace_add("write", lambda *_: self._fill_weapons())
+        self.weapon_say = self._words(page, bottom=True)
+        self.weapon_tree = app._tree(page, WEAPON_COLS, give_way=("week", "sold"))
+        self.weapon_tree.bind("<<TreeviewSelect>>", lambda e: self._weapon_picked())
+        self.weapon_tree.bind("<Double-1>", lambda e: self._open_weapon(e))
+        self.weapons = []
+
+        page = self.views["Projections"]
+        self.record = self._words(page, "Page")
+        self.record_tree = app._tree(page, PROJECTED_COLS, give_way=("was",))
+        self.record_tree.frame.pack_configure(pady=(8, 0))
+
+    def show(self):
+        """The view you picked, from what's saved now."""
+        view, d = self.bring(), self.app._data
+        if view == "Market":
+            self._show_market(d)
+        elif view == "Projections":
+            self._show_projections(d)
+        else:
+            self.app._inv_all_rows()                     # (reads what you have, if that's not done yet)
+            {"Set flips": self._show_flips, "Rivens": self._show_weapons}.get(view, self._show_varzia)(d)
+
+    # ----- market
+    def _show_market(self, d):
+        files = [os.path.getmtime(f) if os.path.exists(f) else 0 for f in (core.DAILY_DB, core.PRICE_WEEKS_DB)]
+        platform = self.app.cfg["platform"]
+        if d and platform == "pc" and not self.busy and self.stamp != files:
+            self.busy, self.stamp = True, files
+
+            def work():
+                got = None
+                try:
+                    got = core.market(d["catalogue"])
+                except Exception:  # noqa: BLE001 - the page says there's nothing to show
+                    logger.exception("market")
+                self.app.q.put(("market_moves", got))
+            threading.Thread(target=work, daemon=True, name="market").start()
+        got = self.market
+        lead, why = core.market_says(got) if got else \
+            ("PC only, that's where the saved prices are from." if platform != "pc" else "Looking at old prices…" if self.busy or not d else
+             "No recent prices saved yet. Press Check prices.", [])
+        soon = core.varzia_next()
+        if got and soon:
+            why = why + [f"Varzia sells {core.frames_text(soon['frames'])} from {core.short_day(soon['from'])} to {core.short_day(soon['until'])}. "
+                         "They'll get cheaper, so sell your spares first (see Varzia, top right)."]
+        self.lead.config(text=lead)
+        self.why.config(text="\n".join(f"•  {w}" for w in why))
+        self.why_head.config(text="What's behind it" if why else "")
+        say = lambda pct: "?" if pct is None else f"{round(pct):+d}%".replace("-", "−") if round(pct) else "±0%"
+        self.tiles.show([{"id": kind, "name": kind, "number": f"{say(k['change'][30])} in 30 days", "note": f"{say(k['change'][90])} in 90 days",
+                          "color": "muted"} for kind, k in got["kinds"].items()] if got else [], self.kind)
+        self.draw()
+
+    def got_market(self, got):
+        self.market, self.busy = got, False
+        if self.app._page() == "Insights" and self.view() == "Market":
+            self._show_market(self.app._data)
+
+    def _pick(self, kind):
+        self.kind = kind
+        self._show_market(self.app._data)
+
+    def draw(self):
+        """The graph: a year of the kind you clicked, compared with now."""
+        c, p = self.graph, PALETTES[current_mode()]
+        c.delete("all")
+        c.configure(background=p["field"])
+        self._places = []
+        line = self.market["kinds"][self.kind]["line"] if self.market else []
+        w, h = c.winfo_width() or 0, c.winfo_height() or 0
+        if len(line) < 2 or w < 200 or h < 80:
+            return
+        c.create_text(16, 10, text=f"{self.kind}: higher or lower than now", anchor="nw", font=ui_font(9, "bold"), fill=p["fg"], tags=("title",))
+        x0, x1, y0, y1 = 58, w - 18, 40, h - 26
+        ticks = nice_ticks(min(v for _t, v in line) - 100, max(v for _t, v in line) - 100, max(2, min(5, int((y1 - y0) // 34))))
+        lo, hi, t0, t1 = ticks[0], ticks[-1], line[0][0], line[-1][0]
+        X, Y = lambda t: x0 + (t - t0) / (t1 - t0) * (x1 - x0), lambda v: y1 - (v - lo) / ((hi - lo) or 1) * (y1 - y0)
+        for v in ticks:
+            c.create_line(x0, Y(v), x1, Y(v), fill=p["muted"] if v == 0 else mix(p["field"], p["border"], 0.6), dash=(2, 3) if v == 0 else ())
+            c.create_text(x0 - 8, Y(v), text="now" if v == 0 else f"{v:+g}%".replace("-", "−"), anchor="e", fill=p["muted"], font=ui_font(8))
+        pts = [(X(t), Y(v - 100), t, v - 100) for t, v in line]
+        flat = [z for x, y, *_ in pts for z in (x, y)]
+        c.create_polygon(x0, y1, *flat, x1, y1, fill=mix(p["field"], p["accent"], 0.13), outline="")
+        c.create_line(*flat, fill=p["accent"], width=2)
+        c.create_oval(x1 - 3, pts[-1][1] - 3, x1 + 3, pts[-1][1] + 3, fill=p["accent"], outline="")
+        for k in range(5):
+            t = t0 + (t1 - t0) * k / 4
+            c.create_text(X(t), y1 + 8, text=day_text(t, "%b %Y" if t1 - t0 > 200 * core.DAY else "%b %d"), anchor="nw" if k == 0 else "ne" if k == 4 else "n",
+                          fill=p["muted"], font=ui_font(8))
+        self._places = pts
+
+    def _hover(self, e):
+        c, p = self.graph, PALETTES[current_mode()]
+        c.delete("hover")
+        if not self._places:
+            return
+        x, y, t, v = min(self._places, key=lambda q: abs(q[0] - e.x))
+        c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=p["accent"], outline=p["fg"], tags=("hover",))
+        text = f"{day_text(t, '%b %d %Y')}   " + (f"{abs(round(v))}% {'higher' if v > 0 else 'lower'} than now" if round(v) else "about the same as now")
+        c.create_text(c.winfo_width() - 18, 10, text=text, anchor="ne", font=ui_font(9, "bold"), fill=p["fg"], tags=("hover",))
+
+    # ----- how projected prices turned out
+    def _show_projections(self, d):
+        tree, p = self.record_tree, PALETTES[current_mode()]
+        rows = core.load_projections() or []
+        names = {it["slug"]: core.name_of(it) for it in d["catalogue"]} if d else {}
+        cache, today = core.load_cache("pc"), time.time() // core.DAY
+        self.record.config(text=core.projections_say(rows))
+        tree.delete(*tree.get_children(""))
+        tree.tag_configure("good", foreground=p["green"])
+        tree.tag_configure("bad", foreground=p["red"])
+        # what came due first, the newest on top; then what comes next, the dearest on top
+        due = lambda r: r["day"] + r["days"]
+        for r in sorted(rows, key=lambda r: (r["real"] is None, due(r) if r["real"] is None else -due(r), -r["price"])):
+            went, now = core.projection_went(r), core.item_price(cache.get(r["slug"]))
+            if went is None and today > due(r) + 30:     # (no price was saved around that day)
+                continue
+            off, right, inside = went or (0, True, False)
+            tree.insert("", "end", iid=f"{r['slug']} {r['day']} {r['days']}", tags=("good",) if inside else () if right else ("bad",), values=(
+                names.get(r["slug"], r["slug"].replace("_", " ").title()), f"{plat_text(r['price'])}p", f"{r['guess']}p ({r['low']} to {r['high']})",
+                day_text(due(r) * core.DAY, "%b %d %Y"), f"{plat_text(r['real'])}p" if went else f"{plat_text(now)}p now" if now is not None else "",
+                "" if went is None else f"{off}% off" + (", in range" if inside else "" if right else ", wrong way")))
+        self.app._reapply_sort(tree)
+
+    # ----- set flips
+    def _show_flips(self, d):
+        tree, was = self.flip_tree, self.flip_tree.selection()
+        rows = core.set_flips(d["catalogue"], core.load_cache(self.app.cfg["platform"]), self.app._inv_items) if d else []
+        self.flips = {f["slug"]: f for f in rows}
+        tree.delete(*tree.get_children(""))
+        for f in rows:
+            values = {"name": f["name"].removesuffix(" Set"), "gain": f"{plat_text(f['gain'])}p", "pct": f"{f['pct']}%", "cost": f"{plat_text(f['cost'])}p",
+                      "price": f"{plat_text(f['price'])}p", "sold": f["sold"], "have": f"{f['have']} of {f['kinds']}" if f["have"] else ""}
+            tree.insert("", "end", iid=f["slug"], values=[values[c] for c in tree._col_ids])
+        self.app._reapply_sort(tree)
+        self.app._set_empty(tree, "" if rows else "Loading the item list…" if not d else "No sets worth flipping right now, or there's no saved "
+                                                                                           "prices yet. Press Check prices.")
+        first = tree.get_children("")[:1]
+        if first:
+            tree.selection_set(was if was and tree.exists(was[0]) else first)
+        self._flip_picked()
+
+    def _flip_picked(self):
+        f = self.flips.get((self.flip_tree.selection() or ("",))[0])
+        if f is None:
+            self.flip_parts.config(text="")
+            return
+        base = f["name"].removesuffix(" Set") + " "
+        parts = [f"{'%d× ' % q['need'] if q['need'] > 1 else ''}{core.short_name(q['name']).removeprefix(base)} {plat_text(q['price'])}p"
+                 + (" (have it)" if q["have"] >= q["need"] else "") for q in f["parts"]]
+        self.flip_parts.config(text=f"{base.strip()}: " + "  ·  ".join(parts))
+
+    def _open_flip(self, e):
+        slug = self.flip_tree.identify_row(e.y)
+        if slug in self.flips:
+            self.app.open_set(self.flips[slug]["name"], slug)
+
+    # ----- which weapons' rivens go for the most
+    def _show_weapons(self, d):
+        app = self.app
+        self.weapons = core.riven_weapon_rows(core.riven_weapons(), [r for r in core.rivens_you_have() if "pos" in r]) if app.cfg["platform"] == "pc" else []
+        self._fill_weapons()
+
+    def _fill_weapons(self):
+        tree, find = self.weapon_tree, self.v_weapon.get().strip().lower()
+        was = tree.selection()
+        shown = [r for r in self.weapons if find in r["weapon"].lower() and (r["have"] or not self.v_weapon_mine.get())]
+        money = lambda n: "" if n is None else f"{n:,}p"
+        tree.delete(*tree.get_children(""))
+        for r in shown:
+            values = {"name": r["weapon"], "low": "" if r["low"] is None else star(r["low"], r["offline"]) + "p", "sold": money(r["sold"]),
+                      "change": "" if r["change"] is None else f"{r['change']:+d}%".replace("-", "−") if r["change"] else "0%", "rolled": money(r["rolled"]),
+                      "top": money(r["top"]), "week": "" if r["week"] is None else "<1" if 0 < r["week"] < 1 else f"{r['week']:.0f}", "have": r["have"] or ""}
+            tree.insert("", "end", iid=r["slug"], values=[values[c] for c in tree._col_ids])
+        self.app._reapply_sort(tree)
+        self.app._set_empty(tree, "" if shown else "PC only, that's where the prices are from." if self.app.cfg["platform"] != "pc" else
+                            "No riven prices yet. Press Check prices." if not self.weapons else "No weapon like that")
+        first = tree.get_children("")[:1]
+        if first:
+            tree.selection_set(was if was and tree.exists(was[0]) else first)
+        self._weapon_picked()
+
+    def _weapon_picked(self):
+        r = next((r for r in self.weapons if r["slug"] == (self.weapon_tree.selection() or ("",))[0]), None)
+        paid = r and core.riven_paid(r["weapon"], self.app.riven_kind(r["weapon"]))
+        if not r:
+            text = ""
+        elif paid and paid["stats"]:
+            text = f"{r['weapon']}: the {paid['of']} most expensive ones had " + ",  ".join(f"{stat} ({n})" for stat, n in paid["stats"])
+        else:
+            text = f"{r['weapon']}: no stats sell for a lot more than unrolled ones." if paid else f"{r['weapon']}: nothing likely sold lately."
+        self.weapon_say.config(text=text)
+
+    def _open_weapon(self, e):
+        r = next((r for r in self.weapons if r["slug"] == self.weapon_tree.identify_row(e.y)), None)
+        if r:
+            webbrowser.open(core.riven_market_url(r["weapon"]))
+
+    def export(self):
+        """The table on screen: (tree, its columns, a name for the file), or None on Market."""
+        return {"Set flips": (self.flip_tree, FLIP_COLS, "set_flips.csv"), "Varzia": (self.stock_tree, STOCK_COLS, "varzia.csv"),
+                "Rivens": (self.weapon_tree, WEAPON_COLS, "riven_weapons.csv"),
+                "Projections": (self.record_tree, PROJECTED_COLS, "projections.csv")}.get(self.view())
+
+    # ----- Varzia
+    def _show_varzia(self, d):
+        app, stock, soon = self.app, self.stock_tree, self.soon_tree
+        cache = core.load_cache(app.cfg["platform"])
+        owned = {r["relic"]: r["qty"] for r in app.mine_rows}
+        rows = core.varzia_stock(d["contents"], d["catalogue"], app.cfg["platform"], cache, owned) if d else []
+        for tree in (stock, soon):
+            tree.delete(*tree.get_children(""))
+        for r in rows:
+            stock.insert("", "end", iid=r["relic"], values=(r["relic"], f"{r['ev_intact']:g}p" if r["ev_intact"] is not None else "?",
+                                                            f"{r['ev_radiant']:g}p" if r["ev_radiant"] is not None else "?", r["best"] or "",
+                                                            f"{plat_text(r['price'])}p" if r["price"] is not None else "?", r["qty"] or ""))
+        app._reapply_sort(stock)
+        frames, until = core.varzia_frames(app._inv_vaulted), core.resurgence_until_text()
+        self.now.config(text=f"Varzia sells {core.frames_text(frames)} until {until}" if frames and until else "What Varzia has now")
+        app._set_empty(stock, "" if rows else "Loading the item list…" if not d else "Can't tell what Varzia is selling right now")
+        coming = core.varzia_next()
+        spares = core.varzia_spares(app._inv_items, cache) if coming else []
+        self.next.config(text=f"Next, {core.short_day(coming['from'])} to {core.short_day(coming['until'])}: {core.frames_text(coming['frames'])}" if coming else
+                         "Don't know what she's selling next yet")
+        worth = sum(v["spare_worth"] or 0 for _r, v in spares)
+        self.next_note.config(text=f"Sell these first: your spare parts of those, worth {round(worth):,}p total. They usually get about "
+                                   f"{core.VARZIA_DROP[False]:.0%} cheaper once she has them." if spares else "")
+        for r, v in spares:
+            soon.insert("", "end", iid=r["slug"], values=(r["name"], v["spare"], f"{plat_text(v['price'])}p" if v["price"] is not None else "?",
+                                                          f"{plat_text(v['spare_worth'])}p" if v["spare_worth"] is not None else "?"))
+        app._reapply_sort(soon)
+        app._set_empty(soon, "" if spares or not coming else "You don't have any spares of those")
+
+
+class Planner(ViewPage):
+    """The Planner page: what to do with what you have. Sets to finish, what to rank up, Baro and Vosfor. All from saved prices."""
+    PAGE = "Planner"
+    PER_PART = 12                                        # relics shown for a part that's missing
+    BARO_AGAIN = 600                                     # seconds until it asks again when he comes (core.load_baro has its own copy)
+
+    def __init__(self, app, tab):
+        super().__init__(app, tab)
+        self.plans, self.ranks, self.baro, self.baro_at, self.baro_busy = {}, {}, {}, 0, False
+
+        page = self.views["Finish sets"]
+        bar = ttk.Frame(page)
+        bar.pack(fill="x", pady=(4, 6))
+        self.v_can = self._keep(bar, "plan_can", True, "Only what my relics can finish", "Hides sets where a part isn't in any relic you have")
+        self.v_new = self._keep(bar, "plan_new", False, "Only ones I haven't mastered")
+        box = ttk.Frame(page)
+        box.pack(side="bottom", fill="x")
+        self.set_say = self._words(box)
+        self.relic_tree = app._tree(box, PLAN_RELIC_COLS, rows=8, give_way=("status", "four"))
+        self.relic_tree.frame.pack_configure(pady=(6, 0))
+        self.relic_tree.bind("<Double-1>", lambda e: self._open_relic(e))
+        self.set_tree = app._tree(page, SET_PLAN_COLS, rows=6, give_way=("relics", "have"))
+        self.set_tree.bind("<<TreeviewSelect>>", lambda e: self._set_picked())
+        self.set_tree.bind("<Double-1>", lambda e: self._open_set(e))
+
+        page = self.views["Rank up"]
+        bar = ttk.Frame(page)
+        bar.pack(fill="x", pady=(4, 6))
+        self.v_rank_mine = self._keep(bar, "rank_mine", True, "Only what I have", "Mods you have a spare of that isn't maxed, and arcanes you have a copy of")
+        self.rank_say = self._words(page, bottom=True)
+        self.arcane_tree = app._tree(page, RANK_ARCANE_COLS, rows=5, give_way=("sold", "copies"))
+        self.arcane_tree.frame.pack_configure(side="bottom", fill="x", expand=False, pady=(10, 0))
+        self.rank_tree = app._tree(page, RANK_COLS, rows=6, give_way=("sold", "endo"))
+        for tree in (self.rank_tree, self.arcane_tree):
+            tree.bind("<<TreeviewSelect>>", lambda e, t=tree: self._rank_picked(t))
+            tree.bind("<Double-1>", lambda e, t=tree: self._open_rank(t, e))
+
+        page = self.views["Baro"]
+        self.baro_say = self._words(page, "Page")
+        self.baro_box = ttk.Frame(page)
+        self.baro_tree = app._tree(self.baro_box, BARO_COLS, rows=8, give_way=("credits", "sold"))
+        self.baro_tree.bind("<Double-1>", lambda e: self._open_baro(e))
+        self.ducat_head = self._words(page)
+        self.ducat_head.config(text="Your extra parts, the best ones to turn into ducats first")
+        self.ducat_head.pack_configure(pady=(12, 0))
+        bar = ttk.Frame(page)
+        bar.pack(fill="x", pady=(4, 6))
+        ttk.Label(bar, text="Only parts under").pack(side="left")
+        self.v_under = tk.StringVar(value=str(app.cfg.get("baro_under", 5)))
+        ttk.Spinbox(bar, from_=1, to=100, textvariable=self.v_under, width=5).pack(side="left", padx=6)
+        ttk.Label(bar, text="plat each").pack(side="left")
+        self.ducat_say = ttk.Label(bar, text="", style="Muted.TLabel")
+        self.ducat_say.pack(side="left", padx=(16, 0))
+        self.v_under.trace_add("write", lambda *_: self._under_typed())
+        self.ducat_tree = app._tree(page, DUCAT_COLS, rows=6, give_way=("worth", "all"))
+        self.ducat_tree.bind("<Double-1>", lambda e: self._open_part(e))
+
+        page = self.views["Vosfor"]
+        bar = ttk.Frame(page)
+        bar.pack(fill="x", pady=(4, 6))
+        self.v_every = self._keep(bar, "vosfor_every", False, "Also arcanes I don't have maxed", "Without this it only counts copies you don't need, because "
+                                                                                               "you have a maxed one. With it, all but one of each")
+        box = ttk.Frame(page)
+        box.pack(side="bottom", fill="x")
+        self.vosfor_say = self._words(box, bottom=True)
+        self.pool_tree = app._tree(box, COLLECTION_COLS, rows=6)
+        self.pool_tree.frame.pack_configure(pady=(10, 0))
+        self.vosfor_tree = app._tree(page, VOSFOR_COLS, rows=6, give_way=("worth", "vosfor"))
+        self.vosfor_tree.bind("<Double-1>", lambda e: self._open_arcane(e))
+
+    def _keep(self, bar, key, usual, text, tip=None):
+        """A tick that's remembered as the setting `key`."""
+        v = tk.BooleanVar(value=self.app.cfg.get(key, usual))
+
+        def changed():
+            self.app.cfg[key] = v.get()
+            self.app.save_cfg()
+            self.show()
+        self.app._tick(bar, v, text, changed, tip).pack_configure(padx=(0, 14))
+        return v
+
+    def show(self):
+        """The view you picked, from what's saved now."""
+        view, d = self.bring(), self.app._data
+        self.app._inv_all_rows()                         # (reads what you have, if that's not done yet)
+        {"Rank up": self._show_ranks, "Baro": self._show_baro, "Vosfor": self._show_vosfor}.get(view, self._show_sets)(d)
+
+    def _nothing(self, d, text):
+        """What an empty table says."""
+        return "Loading the item list…" if not d else "Press Sync AlecaFrame first, so it knows what you have." if not self.app._inv_items else text
+
+    def _cache(self):
+        return core.load_cache(self.app.cfg["platform"])
+
+    # ----- sets to finish
+    @staticmethod
+    def _part(plan, part):
+        """'Chassis Blueprint' of Oberon Prime Chassis Blueprint."""
+        return core.short_name(part["name"]).removeprefix(core.short_name(plan["name"]).removesuffix(" Set") + " ")
+
+    @staticmethod
+    def _chance(p):
+        """0.034 -> '3%', a sure thing only when it is one."""
+        return "100%" if p >= 1 else f"{min(99, round(p * 100))}%" if p >= 0.01 or not p else "0.5%" if p >= 0.005 else "0.1%"
+
+    def _show_sets(self, d):
+        app = self.app
+        owned = {r["relic"]: r["qty"] for r in app.mine_rows}
+        plans = core.set_plans(d["catalogue"], d["contents"], self._cache(), app._inv_items or {}, owned, app._inv_detail) if d else []
+        self.plans = {s["slug"]: s for s in plans}
+        money = lambda n: "?" if n is None else f"{plat_text(n)}p"
+        shown = [s for s in plans if (s["chance"] > 0 or not self.v_can.get()) and not (self.v_new.get() and s["mastered"])]
+        rows = [(s["slug"], {"name": s["name"].removesuffix(" Set"), "have": f"{s['have']} of {s['kinds']}", "chance": self._chance(s["chance"]),
+                             "missing": ", ".join(self._part(s, m) + (f" ×{m['lack']}" if m["lack"] > 1 else "") for m in s["missing"]),
+                             "cost": money(s["cost"]), "price": money(s["price"]), "relics": f"{s['relics']:,}" if s["relics"] else ""}) for s in shown]
+        there = self.fill(self.set_tree, rows, self._nothing(d, "No sets like that. Untick one of the boxes to see more." if plans else
+                                                             "You don't have parts of any set you haven't finished."))
+        first = self.set_tree.get_children("")[:1]
+        if first and not there:
+            self.set_tree.selection_set(first)
+        self._set_picked()
+
+    def _set_picked(self):
+        """You clicked a set: how to get what's missing."""
+        s = self.plans.get((self.set_tree.selection() or ("",))[0])
+        rows = []
+        for m in s["missing"] if s else ():
+            for x in m["relics"][:self.PER_PART]:
+                radiant = x["chances"].get("Radiant")
+                best = max(radiant or 0, x["intact"]) / 100
+                better = sum(n for ref, n in x["refs"].items() if ref != "Intact") if x["own"] else 0
+                rows.append((f"{m['slug']} {x['relic']}", {
+                    "part": self._part(s, m), "relic": x["relic"], "intact": f"{x['intact']:.0f}%", "rad": f"{radiant:.0f}%" if radiant else "",
+                    "four": f"{(1 - (1 - best) ** 4) * 100:.0f}%", "status": vaulted_text(x["vaulted"]),
+                    "own": f"{x['own']:,}" + (f" ({better:,} refined)" if better else "") if x["own"] else ""}, "" if x["own"] else "none"))
+        self.colors(self.relic_tree)
+        self.fill(self.relic_tree, rows, "")
+        if not s:
+            self.set_say.config(text="")
+            return
+        say = [f"{s['name'].removesuffix(' Set')}: " + ("" if s["cost"] is None else f"buy the rest for about {plat_text(s['cost'])}p" + (
+            f", the set sells for {plat_text(s['price'])}p. " if s["price"] else ". ")) + ("You mastered it already." if s["mastered"] else "")]
+        for m in s["missing"]:
+            mine = next((x for x in m["relics"] if x["own"]), None)
+            part, radiant = self._part(s, m), mine and mine["chances"].get("Radiant")
+            if not mine:
+                say.append(f"{part}: none of your relics have it.")
+            elif radiant and radiant < mine["intact"]:
+                say.append(f"{part}: leave them Intact, that's {mine['intact']:.0f}% and Radiant is only {radiant:.0f}%.")
+            elif radiant:
+                say.append(f"{part}: refine to Radiant, that's {radiant:.0f}% instead of {mine['intact']:.0f}%.")
+        self.set_say.config(text="  ".join(t.strip() for t in say))
+
+    def _open_set(self, e):
+        s = self.plans.get(self.set_tree.identify_row(e.y))
+        if s:
+            self.app.open_set(s["name"], s["slug"])
+
+    def _open_relic(self, e):
+        row = self.relic_tree.identify_row(e.y)
+        if row:
+            self.app.open_relic(row.partition(" ")[2])
+
+    # ----- what's worth ranking up
+    def _show_ranks(self, d):
+        app, only, p = self.app, self.v_rank_mine.get(), PALETTES[current_mode()]
+        mods, arcanes = core.rank_ups(d["catalogue"], core.load_cache(app.cfg["platform"]), app._inv_items) if d else ([], [])
+        self.ranks = {r["slug"]: r for r in mods + arcanes}
+        money = lambda n: f"{plat_text(n)}p".replace("-", "−")
+        for tree, rows in ((self.rank_tree, mods), (self.arcane_tree, arcanes)):
+            was, shown = tree.selection(), [r for r in rows if not only or r.get("ranks") or r.get("have")]
+            tree.delete(*tree.get_children(""))
+            tree.tag_configure("loss", foreground=p["red"])
+            for r in shown:
+                values = {"name": r["name"], "gain": money(r["gain"]), "low": money(r["low"]), "top": money(r["top"]), "sold": f"{r['sold']:,}"}
+                if "endo" in r:
+                    values |= {"per": f"{r['per']:.0f}p" if r["per"] >= 10 else f"{r['per']:.1f}p", "endo": f"{r['endo']:,}",
+                               "have": self._spares_text(r["ranks"])}
+                else:
+                    values |= {"copies": money(r["copies"] * r["low"]), "have": f"{r['have']:,} of {r['copies']}" if r["have"] else ""}
+                tree.insert("", "end", iid=r["slug"], values=[values[c] for c in tree._col_ids], tags=("loss",) if r["gain"] < 0 else ())
+            app._reapply_sort(tree)
+            app._set_empty(tree, "" if shown else "Loading the item list…" if not d else "Nothing you have. Untick Only what I have to see the rest." if rows
+                           else "No saved prices yet. Press Check prices.")
+            if was and tree.exists(was[0]):
+                tree.selection_set(was)
+        endo = next((v for _t, v in reversed(core.stat_series(core.merged_points(app._stats), "endo"))), None)
+        self.rank_say.config(text=f"You have {endo:,} Endo." if endo else "")
+
+    @staticmethod
+    def _spares_text(ranks):
+        """{0: 14, 2: 1} -> '14 R0 + 1 R2', and with more ranks than fit '6 (R2 to R8)'."""
+        if len(ranks) > 2:
+            return f"{sum(ranks.values()):,} (R{min(ranks)} to R{max(ranks)})"
+        return " + ".join(f"{n:,} R{rk}" for rk, n in sorted(ranks.items()))
+
+    def _rank_picked(self, tree):
+        """You clicked one: what it takes."""
+        r = self.ranks.get((tree.selection() or ("",))[0])
+        if r is None:
+            return
+        other = self.arcane_tree if tree is self.rank_tree else self.rank_tree
+        if other.selection():
+            other.selection_set(())
+        if "endo" in r:
+            best = max(r["ranks"], default=0)
+            endo = core.rank_endo(r["item"], best)
+            text = f"{r['name']}: R{best} to R{r['max_rank']} takes {endo:,} Endo and {fmt_num(endo * core.RANK_CREDITS)} credits, and gets you about " \
+                   f"{plat_text(r['gain'])}p more than selling it at R0."
+        else:
+            left = r["copies"] - r["have"]
+            text = f"{r['name']}: an R{r['max_rank']} takes {r['copies']} copies. " + (
+                "You have enough." if left <= 0 else f"You need {left} more, about {plat_text(left * r['low'])}p at R0 price.")
+        self.rank_say.config(text=text)
+
+    def _open_rank(self, tree, e):
+        r = self.ranks.get(tree.identify_row(e.y))
+        if r:
+            self.app.open_item("Arcanes" if "copies" in r else "Mods", r["name"])
+
+    # ----- Baro
+    @staticmethod
+    def _when(ts):
+        """'Fri Dec 25, 9:00 AM', by this PC's clock."""
+        return re.sub(r" 0(?=\d)", " ", time.strftime("%a %b %d, %I:%M %p", time.localtime(ts))).strip()
+
+    def _baro_says(self, now):
+        b = self.baro
+        if not b:
+            return "Looking up when Baro comes…" if self.baro_busy else "Couldn't find out when Baro comes. Check your internet and open this again."
+        where = f" {b['where']}." if b.get("where") else ""
+        if b["from"] <= now < b["until"]:
+            return f"Baro is here until {self._when(b['until'])}.{where}"
+        hours = (b["from"] - now) / 3600
+        left = f"in {round(hours / 24)} days" if hours >= 36 else f"in {round(hours)} hours" if hours >= 1.5 else "in about an hour" if hours > 0.75 else "soon"
+        return f"Baro comes {self._when(b['from'])}, {left}.{where}"
+
+    def _show_baro(self, d):
+        app, now, cache = self.app, time.time(), self._cache()
+        if not self.baro_busy and now - self.baro_at > self.BARO_AGAIN:
+            self.baro_busy, self.baro_at = True, now
+            threading.Thread(target=lambda: app.q.put(("baro", core.load_baro())), daemon=True, name="Baro").start()
+        ducats = next((v for _t, v in reversed(core.stat_series(core.merged_points(app._stats), "ducats"))), None)
+        self.baro_say.config(text=self._baro_says(now) + (f" You have {ducats:,} ducats." if ducats else ""))
+        here = bool(self.baro) and self.baro["from"] <= now < self.baro["until"]
+        money = lambda n: "" if n is None else f"{plat_text(n)}p"
+        if here:
+            self.baro_box.pack(fill="x", pady=(8, 0), after=self.baro_say)
+            rows = core.baro_rows(self.baro, d["catalogue"], cache, app._inv_items) if d else []
+            self.colors(self.baro_tree)
+            self.fill(self.baro_tree, [(r["slug"] or f"-{n}", {
+                "name": r["name"], "per": money(r["per"]), "price": money(r["price"]) if r["slug"] else "can't trade", "ducats": f"{r['ducats']:,}",
+                "credits": fmt_num(r["credits"]), "sold": f"{r['sold']:,}" if r["sold"] else "", "have": f"{r['have']:,}" if r["have"] else ""},
+                "" if r["slug"] else "none") for n, r in enumerate(rows)], "His list isn't up yet, that can take a bit. Open this again in 10 minutes.")
+        else:
+            self.baro_box.pack_forget()
+        rows = core.ducat_rows(app._inv_items, cache) if d else []
+        under = self._under()
+        shown = [r for r in rows if under is None or r["price"] is not None and r["price"] < under]
+        self.fill(self.ducat_tree, [(r["slug"], {"name": r["name"], "spare": f"{r['spare']:,}", "price": money(r["price"]), "ducats": r["ducats"],
+                                                 "per": money(r["per"]), "all": f"{r['all']:,}", "worth": money(r["worth"])}) for r in shown],
+                  self._nothing(d, "No extra parts under that" if rows else "You don't have any extra prime parts."))
+        self.ducat_say.config(text=f"{sum(r['spare'] for r in shown):,} parts = {sum(r['all'] for r in shown):,} ducats. They'd sell for about "
+                                   f"{round(sum(r['worth'] or 0 for r in shown)):,}p." if shown else "")
+
+    def got_baro(self, got):
+        self.baro, self.baro_busy = got, False
+        if self.app._page() == "Planner" and self.view() == "Baro":
+            self._show_baro(self.app._data)
+
+    def _under(self):
+        text = self.v_under.get().strip()
+        return int(text) if re.fullmatch(r"\d{1,5}", text, re.A) else None
+
+    def _under_typed(self):
+        self.app.cfg["baro_under"] = "" if self._under() is None else self._under()
+        self.app.save_cfg()
+        self._show_baro(self.app._data)
+
+    def _open_baro(self, e):
+        slug = self.baro_tree.identify_row(e.y)
+        if slug and not slug.startswith("-"):
+            webbrowser.open(f"https://warframe.market/items/{slug}")
+
+    def _open_part(self, e):
+        name = (self.app._inv_items or {}).get(self.ducat_tree.identify_row(e.y), {}).get("name")
+        if name:
+            self.app.open_item("Prime Parts", name)
+
+    # ----- Vosfor
+    def _show_vosfor(self, d):
+        app, cache = self.app, self._cache()
+        pools = core.vosfor_collections(d["catalogue"], cache) if d else []
+        rows = core.vosfor_rows(d["catalogue"], cache, app._inv_items, self.v_every.get()) if d else []
+        money, best = lambda n: "?" if n is None else f"{plat_text(n)}p", pools[0] if pools else None
+        good = [r for r in rows if best and r["per"] is not None and r["per"] < best["per"]]
+        self.colors(self.vosfor_tree)
+        self.fill(self.vosfor_tree, [(r["slug"], {
+            "name": r["name"], "spare": self._spares_text(r["ranks"]), "each": money(r["each"]), "vosfor": r["vosfor"], "per": money(r["per"]),
+            "gets": f"{r['gets']:,}", "worth": money(r["worth"])}, "good" if r in good else "") for r in rows],
+            self._nothing(d, "No spare arcanes. Tick the box to see the ones you don't have maxed." if not self.v_every.get() else "No arcanes to dissolve"))
+        self.fill(self.pool_tree, [(c["name"], {"name": c["name"], "plat": money(c["plat"]), "per": money(c["per"]), "best": ",  ".join(
+            f"{name.removeprefix('Arcane ')} {plat_text(p)}p ({chance:.0%})" for name, p, chance in c["best"][:4])}) for c in pools],
+            "Loading the item list…" if not d else "No saved prices yet. Press Check prices.")
+        gets = sum(r["gets"] for r in good)
+        times = gets // core.VOSFOR_COST
+        text = f"The green ones make {gets:,} Vosfor. That buys {times:,} {best['name']} collection{'' if times == 1 else 's'} (and costs " \
+               f"{fmt_num(times * core.VOSFOR_CREDITS)} credits), worth about {round(times * best['plat']):,}p. Selling them instead gets you about " \
+               f"{round(sum(r['worth'] or 0 for r in good)):,}p." if times else \
+            "Nothing here is worth more dissolved than sold right now." if rows and best else ""
+        self.vosfor_say.config(text=text)
+
+    def _open_arcane(self, e):
+        name = (self.app._inv_items or {}).get(self.vosfor_tree.identify_row(e.y), {}).get("name")
+        if name:
+            self.app.open_item("Arcanes", name)
+
+    def export(self):
+        """The table on screen: (tree, its columns, a name for the file)."""
+        return {"Rank up": (self.rank_tree, RANK_COLS, "rank_up.csv"), "Baro": (self.ducat_tree, DUCAT_COLS, "ducats.csv"),
+                "Vosfor": (self.vosfor_tree, VOSFOR_COLS, "vosfor.csv")}.get(self.view(), (self.set_tree, SET_PLAN_COLS, "finish_sets.csv"))
+
+
+class Listings(ViewPage):
+    """The Listings page: what you're selling on warframe.market, next to the cheapest other seller who's online."""
+    AMOUNTS = ["+10", "+5", "+1", "same", "-1", "+5%", "+10%"]
+    OLD_MINS = 30                                        # the sellers may be others by now
+
+    def __init__(self, app, tab):
+        self.app, self.rows, self.when = app, {}, None
+        page = self.page = ttk.Frame(tab)
+        page.pack(fill="both", expand=True, pady=(4, 6))
+        bar = app._list_bar(page, LISTINGS_HELP)
+        f = bar.box()
+        ttk.Label(f, text="Search").pack(side="left", padx=(0, 6))
+        self.v_find = tk.StringVar()
+        ttk.Entry(f, textvariable=self.v_find, width=20).pack(side="left")
+        f = bar.box()
+        ttk.Label(f, text="New price: cheapest seller").pack(side="left", padx=(0, 6))
+        self.v_amount = tk.StringVar(value=app.cfg.get("list_amount") or core.LISTING_AMOUNT)
+        cb = ttk.Combobox(f, textvariable=self.v_amount, values=self.AMOUNTS, width=7)
+        cb.pack(side="left")
+        Tooltip(cb, "What goes on top of the cheapest seller's price. Pick one or type your own: +10, -1, 5% or same")
+        self.lbl_when = ttk.Label(bar.box(), text="", style="Muted.TLabel")
+        self.lbl_when.pack(side="left")
+        self.say = self._words(page, bottom=True)
+        self.tree = app._tree(page, LISTINGS_COLS, multi=True, give_way=("sold", "qty", "usual"))
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.picked())
+        self.tree.bind("<Double-1>", lambda e: self._open(e))
+        self.v_find.trace_add("write", lambda *_: self.show())
+        self.v_amount.trace_add("write", lambda *_: self._amount_typed())
+
+    def _amount_typed(self):
+        if core.listing_amount(self.v_amount.get()) is not None:
+            self.app.cfg["list_amount"] = self.v_amount.get().strip()
+            self.app.save_cfg()
+        self.show()
+
+    @staticmethod
+    def of_text(of):
+        """'R5', 'Radiant', '2 amber 2 cyan'"""
+        return f"R{of['rank']}" if "rank" in of else str(of["subtype"]).capitalize() if "subtype" in of else \
+            f"{of.get('amberStars', 0)} amber {of.get('cyanStars', 0)} cyan" if of else ""
+
+    def show(self):
+        """Your listings, from what's saved now."""
+        app, tree, platform = self.app, self.tree, self.app.cfg["platform"]
+        user, saved = core.load_settings().get("wfm_user", "").strip(), core.load_my_listings()
+        mine = saved.get("items") or [] if user and (saved.get("user"), saved.get("platform")) == (user, platform) else []
+        amount, find = core.listing_amount(self.v_amount.get()), self.v_find.get().strip().lower()
+        rows = core.compare_listings(mine, core.load_listing_sellers(platform), core.load_cache(platform), amount)
+        self.rows = {f"{core.listing_key(r['slug'], r['of'])} #{n}": r for n, r in enumerate(rows)}
+        money = lambda n: "" if n is None else f"{plat_text(n)}p".replace("-", "−")
+        shown = [(iid, {"name": r["name"], "of": self.of_text(r["of"]), "qty": r["qty"], "ask": money(r["price"]), "over": money(r["over"]),
+                        "low": money(r["low"]) if r["low"] is not None else "nobody" if r["ts"] else "", "usual": money(r["usual"]),
+                        "new": "" if r["new"] is None or r["why"] == "pack" else "same" if r["why"] == "same" else money(r["new"]), "sold": f"{r['sold']:,}" if r["sold"] else ""},
+                  "odd" if r["why"] in ("low", "high") else "none" if r["why"] == "same" else "") for iid, r in self.rows.items() if find in r["name"].lower()]
+        self.colors(tree)
+        self.fill(tree, shown, "" if rows and not find else "Nothing like that in your listings" if rows else
+                  "Put your warframe.market name in Settings to see your listings here." if not user else "Press Check prices to load your listings.")
+        app._offer_settings(tree, not user, 0.4)
+        self.when = min((r["ts"] for r in rows if r["ts"]), default=None)
+        self.lbl_when.config(text=f"Checked {ago(self.mins())}" if self.when else "")
+        self.picked()
+
+    def mins(self):
+        """How many minutes ago the sellers were looked up."""
+        return None if self.when is None else max(0, int((time.time() - self.when) / 60))
+
+    def pick_all(self):
+        """Everything with a new price that makes sense."""
+        self.tree.selection_set([i for i in self.tree.get_children("") if self.rows[i]["new"] is not None and not self.rows[i]["why"]])
+        self.picked()
+
+    def to_change(self):
+        """The ones you picked that can get another price."""
+        return [r for r in (self.rows[i] for i in self.tree.selection() if i in self.rows) if r["new"] is not None and r["why"] not in ("same", "pack")]
+
+    def picked(self):
+        """You picked some: what there is to know, and how many the button changes."""
+        rows, n = [self.rows[i] for i in self.tree.selection() if i in self.rows], len(self.to_change())
+        self.app.b_change_prices.config(text=f"Change {n} price{'' if n == 1 else 's'}…" if n else "Change prices…", state="normal" if n else "disabled")
+        if core.listing_amount(self.v_amount.get()) is None:
+            text = "That amount doesn't work. Try something like +10, -1, 5% or same."
+        elif len(rows) != 1:
+            text = f"{len(rows)} picked." if rows else ""
+        else:
+            r = rows[0]
+            name, asks = " ".join(x for x in (r["name"], self.of_text(r["of"])) if x), {}
+            for plat, qty in r["asks"]:
+                asks[plat] = asks.get(plat, 0) + qty
+            text = f"{name}: " + ("nobody else who's online sells it right now." if r["ts"] and r["low"] is None else "not checked yet, press Check prices." if
+                                  not r["ts"] else "the cheapest ones online are " + ", ".join(f"{f'{q}× ' if q > 1 else ''}{plat_text(a)}p" for a, q in asks.items()) + ".")
+            if r["jokes"]:
+                text += f" The cheapest {'one doesn' if r['jokes'] == 1 else str(r['jokes']) + ' don'}'t count, way under the usual {plat_text(r['usual'])}p."
+            if r["why"] == "pack":
+                text += f" You sell {r['per']} at a time, so change that one on warframe.market."
+            elif r["why"] in ("low", "high"):
+                text += f" {r['new']}p is far off the usual {plat_text(r['usual'])}p, so look before you use it."
+        self.say.config(text=text)
+
+    def _open(self, e):
+        r = self.rows.get(self.tree.identify_row(e.y))
+        if r and self.app.open_listing_for(r["slug"], r["of"]) is False:
+            webbrowser.open(f"https://warframe.market/items/{r['slug']}")
+
+    def change(self):
+        rows = self.to_change()
+        return PriceChangeDialog(self.app, rows, self.mins()) if rows and core.listing_on() else None
+
+    def export(self):
+        return self.tree, LISTINGS_COLS, "my_listings.csv"
+
+
+def help_wrap(text, usual):
+    """How wide help text gets before it wraps: a really long one is wider, so it isn't taller than a 1080 screen."""
+    return 860 if len(text) > 3000 else usual
 
 
 class Tooltip:
@@ -1964,7 +4962,24 @@ class Tooltip:
         pal = PALETTES[current_mode()]
         tk.Label(self.tip, text=text, justify="left", background=pal["tip_bg"], foreground=pal["fg"],
                  relief="solid",
-                 borderwidth=1, wraplength=self.wrap, padx=6, pady=4).pack()
+                 borderwidth=1, wraplength=help_wrap(text, self.wrap), padx=6, pady=4).pack()
+        if help_wrap(text, self.wrap) != self.wrap:
+            self.fit(x, y)
+
+    def fit(self, x, y):
+        """Moves a big tip so all of it is on the screen. Next to the mouse if it has to go up: under the mouse it would close."""
+        try:
+            self.tip.update_idletasks()
+            w, h, left = self.tip.winfo_reqwidth(), self.tip.winfo_reqheight(), self.widget.winfo_rootx()
+            sx, sy, sw, sh = work_area(x, y, self.widget)
+            if y + h > sy + sh:
+                y = max(sy, sy + sh - h)
+                x = left - w - 4 if left - w - 4 >= sx else left + self.widget.winfo_width() + 4
+            else:
+                x = max(sx, min(x, sx + sw - w))
+            self.tip.wm_geometry(f"+{x}+{y}")
+        except (TypeError, ValueError, tk.TclError):
+            pass
 
     def hide(self, _e=None):
         if self.due:
@@ -1994,17 +5009,14 @@ def show_help(anchor, text, title="Help", middle=False):
     win.resizable(False, False)
     body = ttk.Frame(win, padding=14)
     body.pack(fill="both", expand=True)
-    ttk.Label(body, text=text, justify="left", wraplength=520).pack(anchor="w")
+    ttk.Label(body, text=text, justify="left", wraplength=help_wrap(text, 520)).pack(anchor="w")
     ttk.Button(body, text="Close", command=win.destroy).pack(anchor="e", pady=(12, 0))
     win.bind("<Escape>", lambda e: win.destroy())
     style_plain(win, PALETTES[current_mode()])
-    x, y = anchor.winfo_rootx() + 10, anchor.winfo_rooty() + anchor.winfo_height() + 6
     if middle:
-        win.update_idletasks()
-        x = anchor.winfo_rootx() + ((anchor.winfo_width() or 0) - (win.winfo_reqwidth() or 0)) // 2
-        y = anchor.winfo_rooty() + max(0, (anchor.winfo_height() or 0) - (win.winfo_reqheight() or 0)) // 2
-    win.geometry(on_screen(win, x, y))
-    dark_titlebar(win, current_mode() == "dark")
+        show_window(win)
+    else:
+        show_window(win, anchor.winfo_rootx() + 10, anchor.winfo_rooty() + anchor.winfo_height() + 6)
     return win
 
 
@@ -2037,7 +5049,7 @@ def show_patch_notes(anchor):
     text.tag_configure("item", lmargin1=8, lmargin2=22, spacing1=2)
     notes = read_patch_notes()
     if not notes:
-        text.insert("end", "The patch notes (CHANGELOG.md) aren't next to Reliquary.")
+        text.insert("end", "Can't find the patch notes. CHANGELOG.md should be next to Reliquary.")
     # '## version' headings and '- ' items; an item's wrapped lines (indented) are joined back on
     blocks, started = [], False
     for line in notes.splitlines():
@@ -2063,13 +5075,7 @@ def show_patch_notes(anchor):
     win.text = text
     win.bind("<Escape>", lambda e: win.destroy())
     style_plain(win, p)
-    try:                                                 # centred on Reliquary's window (cosmetic)
-        root = anchor.winfo_toplevel()
-        win.geometry(f"+{root.winfo_rootx() + max(0, (root.winfo_width() - 640) // 2)}"
-                     f"+{root.winfo_rooty() + max(0, (root.winfo_height() - 520) // 2)}")
-    except (AttributeError, TypeError, tk.TclError):
-        pass
-    dark_titlebar(win, current_mode() == "dark")
+    show_window(win)
     return win
 
 
@@ -2176,7 +5182,7 @@ class VrcHostDialog(tk.Toplevel):
         ttk.Combobox(body, textvariable=self.v_kind, values=kinds, state="readonly", width=14) \
             .grid(row=1, column=1, sticky="w", padx=6, pady=(8, 0))
         if not self.relics:                          # opened from the button with nothing selected
-            names = "Tip: to host relics, select them in the list first\n(Ctrl+click for several) - or right-click one"
+            names = "To host relics, pick them in the list first\n(Ctrl+click for more than one), or right-click one"
         self.lbl_relics = ttk.Label(body, text=names, style="Muted.TLabel", justify="left")
         self.lbl_relics.grid(row=1, column=2, columnspan=2, sticky="w", padx=(12, 0), pady=(8, 0))
         self.boxes = {}
@@ -2190,9 +5196,8 @@ class VrcHostDialog(tk.Toplevel):
             self.boxes[key].grid(row=r, column=1, sticky="w", padx=6, pady=(8, 0))
         ttk.Checkbutton(body, text="Steel Path", variable=self.v_sp).grid(row=2, column=2, sticky="w", padx=(12, 0))
         ttk.Checkbutton(body, text="Railjack", variable=self.v_rj).grid(row=3, column=2, sticky="w", padx=(12, 0))
-        ttk.Label(body, style="Muted.TLabel", text="Bot's default = RelicBot's usual way to run that relic "
-                                                   "(or your own RELIC DEFAULTS). 1/4 = just you. A traces farm "
-                                                   "only needs the era.",
+        ttk.Label(body, style="Muted.TLabel", text="Bot's default = how RelicBot usually runs that relic (or your own RELIC DEFAULTS). 1/4 = just "
+                                                   "you. For a traces farm you only need the era.",
                   wraplength=380, justify="left").grid(row=6, column=0, columnspan=4, sticky="w", pady=(8, 0))
         self.lbl_preview = ttk.Label(body, text="", font=(MONO_FONT, 10), justify="left")
         self.lbl_preview.grid(row=7, column=0, columnspan=4, sticky="w", pady=(10, 0))
@@ -2206,7 +5211,7 @@ class VrcHostDialog(tk.Toplevel):
         self.bind("<Return>", lambda e: self.copy())
         self.bind("<Escape>", lambda e: self.destroy())
         style_plain(self, PALETTES[current_mode()])
-        dark_titlebar(self, current_mode() == "dark")
+        show_window(self)
 
     def traces(self):
         return self.v_kind.get() == self.KINDS[1]
@@ -2233,20 +5238,22 @@ class VrcHostDialog(tk.Toplevel):
         self.app.save_cfg()
         lines = self.lines()
         self.app._copy(core.vrc_host_message(lines), "the VRC host" + ("s" if len(lines) > 1 else ""))
-        self.app.v_status.set(f"Copied {len(lines)} VRC host{'s' if len(lines) > 1 else ''} - paste it in VRC's "
-                              "#recruitment (one message hosts them all).")
+        self.app.v_status.set(f"Copied {len(lines)} VRC host{'s' if len(lines) > 1 else ''}. Paste it in VRC's #recruitment, one message hosts them "
+                              "all.")
         self.destroy()
 
 
 # ---------------------------------------------------------------- update popup
 
 class RivenPictureDialog(tk.Toplevel):
-    """Rivens > Picture…: your rivens as one picture (stats, grades, rerolls, price) to post where you sell them."""
+    """Rivens > Picture…: your rivens' cards as one picture, with grades and prices, to post where you sell them. d, Dec 24: "I wanted
+    this to show the actual riven cards you made"."""
 
     def __init__(self, app, rivens, note):
         super().__init__(app)
         self.app, self.rivens = app, rivens[:core.RIVEN_PICTURE_MAX]
         self.closed, self.turn, self.drawn, self.img, self._later = False, 0, False, None, None
+        self.kept = {}                                   # drawn frames, for when the title or Prices change
         self.dir = tempfile.mkdtemp(prefix="reliquary_")
         self.title("Rivens as a picture")
         self.resizable(False, False)
@@ -2260,11 +5267,12 @@ class RivenPictureDialog(tk.Toplevel):
         ttk.Entry(top, textvariable=self.v_title, width=44).pack(side="left", padx=6)
         c = ttk.Checkbutton(top, text="Prices", variable=self.v_prices)
         c.pack(side="left", padx=(6, 0))
-        Tooltip(c, "What you list each riven at on warframe.market. Ones you don't list show no price")
+        Tooltip(c, "What you're asking on warframe.market. Rivens you haven't listed don't show a price")
         ttk.Label(self, text=note, style="Muted.TLabel", padding=(12, 0)).pack(anchor="w")
         mid = ttk.Frame(self, padding=(12, 8))
         mid.pack()
-        self.cv = tk.Canvas(mid, width=770, height=480, highlightthickness=0, borderwidth=0,
+        self.wide, high = min(max(self.winfo_screenwidth() - 160, 770), 1140), min(max(self.winfo_screenheight() - 340, 480), 740)
+        self.cv = tk.Canvas(mid, width=self.wide, height=high, highlightthickness=0, borderwidth=0,
                             bg=PALETTES[current_mode()]["bg"])
         sb = ttk.Scrollbar(mid, orient="vertical", command=self.cv.yview)
         self.cv.configure(yscrollcommand=sb.set)
@@ -2280,14 +5288,14 @@ class RivenPictureDialog(tk.Toplevel):
         self.b_save.pack(side="right", padx=6)
         t = ttk.Button(b, text="Copy as text", command=self.copy_text)
         t.pack(side="right")
-        Tooltip(t, "The same rivens written out, for places that don't take pictures")
+        Tooltip(t, "The same rivens as text, for places you can't post pictures")
         self.v_title.trace_add("write", lambda *_: self.changed())
         self.v_prices.trace_add("write", lambda *_: self.changed())
         self.bind("<Escape>", lambda e: self.destroy())
         self.bind("<MouseWheel>", lambda e: self.cv.yview_scroll(-1 if e.delta > 0 else 1, "units"))
         self.protocol("WM_DELETE_WINDOW", self.destroy)
         style_plain(self, PALETTES[current_mode()])
-        dark_titlebar(self, current_mode() == "dark")
+        show_window(self)
         self.draw()
 
     def _file(self, name="rivens.png"):
@@ -2328,13 +5336,22 @@ class RivenPictureDialog(tk.Toplevel):
         self._busy("Drawing…")
         title, prices, n = self.v_title.get(), self.v_prices.get(), self.turn
         big, small = self._file(f"{n}.png"), self._file(f"{n}s.png")      # its own files: an older drawing may still run
-        self._work("draw", lambda: core.save_riven_picture(self.rivens, big, title, prices, preview=small))
+        letter = lru_cache(maxsize=None)(lambda c, size, bold: text_width(self.app, c, card_font(size, bold)))
+        cards = core.riven_picture_cards(self.rivens, prices)
+        plan, words = reliquary_cards.picture(cards, lambda text, size, bold: sum(letter(c, size, bold) for c in text), title,
+                                              "Stats at rank 8. The letter is how good that stat rolled, S is best and F is worst.")
+
+        def job():
+            mark = next((c["art"] for c in cards if not c["scene"]), "")
+            pixels = lru_cache(maxsize=None)(lambda scene, size: core.card_art(scene or mark, size))
+            core.save_picture(reliquary_cards.picture_sheet(plan, pixels, self.kept).bmp(), words, big, small, self.wide)
+        self._work("draw", job)
 
     def done(self, what, turn, error):
         if self.closed or turn != self.turn:         # shut, or changed since
             return
         if what == "copy":
-            self._busy(f"Couldn't copy it: {error}" if error else "Copied - paste it with Ctrl+V.")
+            self._busy(f"Couldn't copy it: {error}" if error else "Copied. Paste it with Ctrl+V.")
             return
         if error:
             self._busy(f"Couldn't draw it: {error}")
@@ -2343,8 +5360,9 @@ class RivenPictureDialog(tk.Toplevel):
         self._busy("")
         self.img = tk.PhotoImage(master=self, file=self._file(f"{turn}s.png"))
         self.cv.delete("all")
-        self.cv.create_image(0, 0, image=self.img, anchor="nw")
-        self.cv.configure(scrollregion=(0, 0, self.img.width(), self.img.height()))
+        self.cv.create_image(self.wide // 2, 0, image=self.img, anchor="n")
+        self.cv.configure(scrollregion=(0, 0, self.wide, self.img.height() or 0))
+        self.cv.yview_moveto(0)
 
     def copy(self):
         if self.drawn:
@@ -2369,7 +5387,7 @@ class RivenPictureDialog(tk.Toplevel):
 
     def copy_text(self):
         self.app._copy(core.rivens_as_text(self.rivens, self.v_prices.get()), "the rivens as text")
-        self.lbl.config(text="Copied as text - paste it with Ctrl+V.")
+        self.lbl.config(text="Copied as text. Paste it with Ctrl+V.")
 
     def destroy(self):
         self.closed = True
@@ -2396,7 +5414,7 @@ class UpdateDialog(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.later)
         body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
-        ttk.Label(body, text=f"Reliquary {info['version']} is available", font=ui_font(12, "bold")).pack(anchor="w")
+        ttk.Label(body, text=f"Reliquary {info['version']} is out", font=ui_font(12, "bold")).pack(anchor="w")
         ttk.Label(body, text=f"You have {core.__version__}.", style="Muted.TLabel").pack(anchor="w", pady=(2, 8))
         notes = re.sub(r"\*\*(.+?)\*\*", r"\1", info.get("notes") or "").strip()
         if notes:
@@ -2417,7 +5435,7 @@ class UpdateDialog(tk.Toplevel):
         ttk.Button(self.bar, text="Later", command=self.later).pack(side="right", padx=6)
         ttk.Button(self.bar, text="Skip this version", command=self.skip).pack(side="left")
         style_plain(self, PALETTES[current_mode()])
-        dark_titlebar(self, current_mode() == "dark")
+        show_window(self)
 
     def close(self):
         self.app.update_dlg = None
@@ -2429,7 +5447,7 @@ class UpdateDialog(tk.Toplevel):
     def skip(self):
         self.app.cfg["skip_version"] = self.info["version"]
         self.app.save_cfg()
-        self.app.v_status.set(f"Skipping {self.info['version']} - the next version will ask again.")
+        self.app.v_status.set(f"Skipping {self.info['version']}. It'll ask again for the next one.")
         self.close()
 
     def update_now(self):
@@ -2450,6 +5468,1045 @@ class UpdateDialog(tk.Toplevel):
         self.self_update = False
 
 
+class MyRollsDialog(tk.Toplevel):
+    """Rivens: the good rolls you added for a weapon, and a form to add or change one. Each counts as the rating you give it."""
+    NONE, ANY_NEG, ANY_POS = "None", "Any negative", "Anything"
+
+    def __init__(self, app, r):
+        """r: the riven you came from, a row of rivens_you_have. Its roll is filled in, unless it's one of yours already."""
+        super().__init__(app)
+        self.app, self.weapon, self.at = app, r["weapon"], None
+        self.title("Your good rolls")
+        self.resizable(False, False)
+        self.transient(app)
+        self.bind("<Escape>", lambda e: self.close())
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=f"Your good rolls for {self.weapon}", font=ui_font(12, "bold")).pack(anchor="w")
+        ttk.Label(body, text="Rivens with one of these get the rating you pick, no matter what the sheet says. They're saved on this PC, and "
+                             "updating the sheet doesn't touch them.", style="Muted.TLabel", justify="left", wraplength=640).pack(anchor="w", pady=(4, 8))
+        self.box = ttk.Frame(body)
+        self.box.pack(fill="x")
+        self.lbl_form = ttk.Label(body, font=ui_font(10, "bold"))
+        self.lbl_form.pack(anchor="w", pady=(10, 4))
+        stats = sorted({*core.riven_stat_names(r["type"]), *(x["stat"] for x in r["pos"] + r["neg"])})
+        form = ttk.Frame(body)
+        form.pack(anchor="w")
+        self.v_pos, self.v_neg = [tk.StringVar() for _ in range(3)], [tk.StringVar() for _ in range(4)]
+        self.v_rank, self.v_note = tk.StringVar(), tk.StringVar()
+        for row, (text, group, first) in enumerate((("Positives", self.v_pos, []), ("Harmless negatives", self.v_neg, [self.NONE, self.ANY_NEG]))):
+            ttk.Label(form, text=text).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=3)
+            for k, v in enumerate(group):
+                values = (first if row else [self.NONE, self.ANY_POS] if k == 2 else []) + stats
+                ttk.Combobox(form, textvariable=v, values=values, state="readonly", width=17).grid(row=row, column=k + 1, padx=(0, 6), pady=3)
+        ttk.Label(form, text="Counts as").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Combobox(form, textvariable=self.v_rank, values=core.RIVEN_MY_RANKS, state="readonly", width=17).grid(row=2, column=1, padx=(0, 6), pady=3)
+        ttk.Label(form, text="Note").grid(row=3, column=0, sticky="w", pady=3)
+        ttk.Entry(form, textvariable=self.v_note).grid(row=3, column=1, columnspan=4, sticky="ew", padx=(0, 6), pady=3)
+        self.lbl_say = ttk.Label(body, style="Muted.TLabel", justify="left", wraplength=640)
+        self.lbl_say.pack(anchor="w", pady=(6, 0))
+        bar = ttk.Frame(self, padding=(14, 0, 14, 14))
+        bar.pack(fill="x")
+        self.b_save = ttk.Button(bar, style="Accent.TButton", command=self.save)
+        self.b_save.pack(side="left")
+        self.b_new = ttk.Button(bar, text="Add another instead", command=lambda: self.fill(None))
+        ttk.Button(bar, text="Close", command=self.close).pack(side="right")
+        self.list()
+        here = {"pos": [x["stat"] for x in r["pos"]][:3], "neg": [x["stat"] for x in r["neg"]], "rank": "Top", "note": ""}
+        mine = next((i for i, x in enumerate(self.rolls) if set(x["pos"]) == set(here["pos"])), None)
+        self.fill(mine, here if mine is None else None)
+        if mine is None:
+            self.lbl_say.config(text=f"Filled in from your {r['name']}. Change whatever you want.")
+        show_window(self)
+
+    def list(self):
+        """The rolls you have for this weapon."""
+        self.rolls = core.my_rolls(self.weapon, {"mine": core.load_my_rolls()})
+        for w in self.box.winfo_children():
+            w.destroy()
+        for i, x in enumerate(self.rolls):
+            f = ttk.Frame(self.box)
+            f.pack(fill="x", pady=1)
+            ttk.Button(f, text="Remove", command=lambda i=i: self.remove(i)).pack(side="right")
+            ttk.Button(f, text="Change", command=lambda i=i: self.fill(i)).pack(side="right", padx=6)
+            ttk.Label(f, text=x["rank"], font=ui_font(10, "bold"), width=8).pack(side="left")
+            neg = "any negative" if "Anything" in x["neg"] else " / ".join(f"-{n}" for n in x["neg"])
+            ttk.Label(f, text=" + ".join(x["pos"]) + (f"   ({neg})" if neg else ""), wraplength=420, justify="left").pack(side="left")
+        style_plain(self, PALETTES[current_mode()])
+
+    def fill(self, i, roll=None):
+        """The form: roll i to change, or a new one (as `roll`, or empty)."""
+        self.at = i
+        x = self.rolls[i] if i is not None else roll or {"pos": [], "neg": [], "rank": "Top", "note": ""}
+        for k, v in enumerate(self.v_pos):
+            v.set(x["pos"][k] if k < len(x["pos"]) else self.NONE if k == 2 else "")
+        for k, v in enumerate(self.v_neg):
+            n = x["neg"][k] if k < len(x["neg"]) else self.NONE
+            v.set(self.ANY_NEG if n == "Anything" else n)
+        self.v_rank.set(x["rank"])
+        self.v_note.set(x["note"])
+        self.lbl_form.config(text="Add a roll" if i is None else "Change this roll")
+        self.b_save.config(text="Add this roll" if i is None else "Save the change")
+        self.lbl_say.config(text="")
+        if i is None:
+            self.b_new.pack_forget()
+        else:
+            self.b_new.pack(side="left", padx=(6, 0))
+
+    def save(self):
+        pos = [v.get() for v in self.v_pos if v.get() not in ("", self.NONE)]
+        neg = list(dict.fromkeys(v.get() for v in self.v_neg if v.get() not in ("", self.NONE)))
+        if not all(v.get() for v in self.v_pos[:2]) or len(set(pos)) < len(pos):
+            self.lbl_say.config(text="Pick 2 or 3 different positives.")
+            return
+        if self.ANY_NEG in neg:
+            neg = ["Anything"]
+        if set(pos) & set(neg) - {"Anything"}:
+            self.lbl_say.config(text=f"{(set(pos) & set(neg)).pop()} can't be a positive and a harmless negative at the same time.")
+            return
+        new = {"pos": pos, "neg": neg, "rank": self.v_rank.get(), "note": self.v_note.get().strip()}
+        same = next((i for i, x in enumerate(self.rolls) if set(x["pos"]) == set(pos) and i != self.at), None)
+        if same is not None:
+            self.lbl_say.config(text="You already have a roll with these positives. Press Change next to it.")
+            return
+        at = len(self.rolls) if self.at is None else self.at
+        if self.keep(self.rolls[:at] + [new] + self.rolls[at + 1:]):
+            self.fill(None)
+            self.lbl_say.config(text="Saved. Your rivens use it now.")
+
+    def remove(self, i):
+        """It goes into the form too, so a wrong click is easy to undo."""
+        x = self.rolls[i]
+        if self.keep(self.rolls[:i] + self.rolls[i + 1:]):
+            self.fill(None, x)
+            self.lbl_say.config(text="Removed. Press Add this roll to put it back.")
+
+    def keep(self, rolls):
+        try:
+            core.save_my_rolls(self.weapon, rolls)
+        except OSError as e:
+            logger.warning("your riven rolls: %s", e)
+            self.lbl_say.config(text=f"Not saved: {e}")
+            return False
+        self.list()
+        self.app.my_rolls_changed()
+        return True
+
+    def close(self):
+        self.app.rolls_dlg = None
+        self.destroy()
+
+
+class CheckedPane(RivenPane):
+    """RivenPane in CheckRivenDialog: always there, beside the form."""
+
+    def place_it(self, w=None, h=None):
+        self.closed = False
+        super().place_it(w, h)
+        self.x.place_forget()
+
+
+class PriceChangeDialog(tk.Toplevel):
+    """Listings > Change prices: every old and new price, and the one button that sends them to warframe.market."""
+    COLS = [("name", "Item", 250, "w", False), ("was", "Now", 60, "center", True), ("price", "New", 60, "center", True),
+            ("low", "Cheapest", 74, "center", True), ("usual", "Usual", 64, "center", True)]
+
+    def __init__(self, app, rows, mins):
+        """rows: core.compare_listings'. mins: how old the other sellers' prices are."""
+        super().__init__(app)
+        self.app, self.busy, self.closed, self.note = app, False, False, None
+        self.rows = {core.listing_key(r["slug"], r["of"]): r for r in rows}
+        self.left = [{"slug": r["slug"], "of": r["of"], "was": r["price"], "price": r["new"]} for r in rows]       # what's still to send
+        self.title("Change prices")
+        self.transient(app)
+        self.bind("<Escape>", lambda e: self.close())
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Change your prices on warframe.market", font=ui_font(12, "bold")).pack(anchor="w")
+        self.lbl_say = ttk.Label(body, justify="left", wraplength=540)
+        self.lbl_say.pack(anchor="w", pady=(6, 8))
+        self.tree = app._tree(body, self.COLS, rows=min(14, max(4, len(rows))), sortable=False, copyable=False)
+        money = lambda n: "" if n is None else f"{plat_text(n)}p"
+        for key, r in self.rows.items():
+            self.tree.insert("", "end", iid=key, tags=("odd",) if r["why"] else (), values=(
+                " ".join(x for x in (r["name"], Listings.of_text(r["of"])) if x), money(r["price"]), money(r["new"]), money(r["low"]), money(r["usual"])))
+        app.listings.colors(self.tree)
+        self.old = mins is not None and mins >= Listings.OLD_MINS and f"The other sellers' prices are from {ago(mins)}. Press Check prices first if you want new ones."
+        bar = ttk.Frame(self, padding=(14, 0, 14, 12))
+        bar.pack(fill="x")
+        self.b_go = ttk.Button(bar, style="Accent.TButton", command=self.go)
+        self.b_go.pack(side="left")
+        self.lbl_who = ttk.Label(bar, style="Muted.TLabel")
+        self.lbl_who.pack(side="left", padx=(12, 0))
+        ttk.Button(bar, text="Close", command=self.close).pack(side="right")
+        self.show()
+        style_plain(self, PALETTES[current_mode()])
+        show_window(self, app.winfo_rootx() + max(0, (app.winfo_width() - 580) // 2), app.winfo_rooty() + max(0, (app.winfo_height() - 420) // 3))
+
+    def show(self):
+        """What the button does now, and what to know before you press it."""
+        p, n, account = PALETTES[current_mode()], len(self.left), self.app.market
+        odd = sum(1 for r in self.rows.values() if r["why"])
+        text, color = self.note or (self.old, "orange") if self.note or self.old else \
+            (f"{'One of these is' if odd == 1 else f'{odd} of these are'} far off what it usually goes for (orange).", "orange") if odd else \
+            ("Nothing changes there until you press the button.", "fg")
+        self.lbl_say.config(text=text, foreground=p[color])
+        self.lbl_who.config(text=f"Signed in as {account.name}" if account else "Not signed in")
+        self.b_go.config(text="Sign in…" if account is None else f"Change {n} price{'' if n == 1 else 's'}" if n else "Done",
+                         state="disabled" if self.busy or not n else "normal")
+
+    def go(self):
+        """The button: send what's left, once per press."""
+        account, app = self.app.market, self.app
+        if self.busy or not self.left:
+            return
+        if account is None:
+            SignInDialog(self, app, lambda: self.closed or self.show(), "To change your prices.")
+            return
+        if not app._data:                                # (the item list is still loading)
+            return
+        self.busy, self.note = True, ("Sending them to warframe.market…", "muted")
+        self.show()
+        platform, changes, catalogue = app.cfg["platform"], list(self.left), app._data["catalogue"]
+        items = {it["slug"]: it for it in catalogue}
+
+        def do():
+            with app.listing_lock:
+                got = core.market_change_prices(account, changes, items, platform, lambda d, n: app.q.put(("price_changes", self, d, n)))
+                try:                                     # what's really up there now, for Listings and the marks on your items
+                    if got["done"] and app.is_me(account):
+                        core.market_note_orders(core.market_orders(account, platform), core.load_settings().get("wfm_user", "").strip(), platform, catalogue)
+                except core.MarketError as e:
+                    logger.info("listings after the price change: %s", e.kind)
+                return got
+        app.market_work(do, self.done)
+
+    def sent(self, done, total):
+        if self.busy and not self.closed:
+            self.note = f"Sending them to warframe.market… {done} of {total}", "muted"
+            self.show()
+
+    def done(self, got, problem):
+        """got: core.market_change_prices'."""
+        got = got or {"done": [], "left": [], "problem": problem}
+        self.busy, problem = False, got["problem"]
+        name = lambda c: " ".join(x for x in (self.rows[core.listing_key(c["slug"], c["of"])]["name"], Listings.of_text(c["of"])) if x)
+        settled = [*got["done"], *(c for c, _why in got["left"])]
+        self.left = [c for c in self.left if c not in settled]
+        n = len(got["done"])
+        text = f"Changed {n} price{'' if n == 1 else 's'}." if n or not problem else ""
+        text += "".join(f"\nLeft {name(c)} alone: {why.rstrip('.')}." for c, why in got["left"])
+        if problem:
+            text = f"{text}\n{problem}".strip()
+            if problem.kind == "login":                  # it needs your password again
+                self.app.set_market(None)
+                self.app.market_work(core.market_forget, lambda *_: None)
+        self.note = text, "red" if problem else "orange" if got["left"] else "green"
+        self.app.listings_changed()
+        if self.closed:
+            self.app.v_status.set(text.replace("\n", " "))
+            return
+        for c in got["done"]:
+            self.tree.item(core.listing_key(c["slug"], c["of"]), tags=("good",))
+        self.show()
+
+    def close(self):
+        self.closed = True                               # (what's being sent goes on, and the status line says how it went)
+        self.destroy()
+
+
+class CheckRivenDialog(tk.Toplevel):
+    """Rivens: type in a riven you don't have, for its grades, its rating and what ones like it went for (core.check_riven)."""
+    NONE = "None"
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app, self.job, self.kind, self.filling = app, None, "", False
+        self.reader, self.reading, self.after_read = None, False, None          # reads a picture of a riven, started for the first one
+        self.title("Check a riven")
+        self.transient(app)
+        self.bind("<Escape>", lambda e: self.close())
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.minsize(840, 600)
+        page = ttk.Frame(self, width=880, height=680, padding=14)
+        page.pack(fill="both", expand=True)
+        page.pack_propagate(False)
+        form = self.form = ttk.Frame(page)
+        form.pack(side="left", fill="both", expand=True)
+        ttk.Label(form, text="Check a riven", font=ui_font(12, "bold")).pack(anchor="w")
+        self._line(form, "Someone's selling a riven? Type it in or use a picture of it to see its grades, if it's a good roll, and what ones like "
+                         "it went for.").pack(fill="x", pady=(4, 8))
+        bar = ttk.Frame(form)
+        bar.pack(anchor="w")
+        self.b_pics = []
+        for text, do, tip in (("Paste a screenshot", self.paste, "Copy a screenshot of the riven first (Win+Shift+S, or a picture from Discord), then press this or "
+                                                                 "Ctrl+V. The whole card has to be in it"),
+                              ("Drag a box on screen", self.grab, "Hides Reliquary so you can drag a box around the riven, in game or anywhere else"),
+                              ("Open a picture…", self.open_picture, "A screenshot you saved")):
+            b = ttk.Button(bar, text=text, command=do)
+            b.pack(side="left", padx=(0, 6))
+            Tooltip(b, tip)
+            self.b_pics.append(b)
+        self.lbl_read = self._line(form, "")
+        self.lbl_read.pack(fill="x", pady=(4, 6))
+        grid = ttk.Frame(form)
+        grid.pack(anchor="w")
+        text = lambda row, what: ttk.Label(grid, text=what).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=3)
+        self.v_weapon, self.v_said = tk.StringVar(), tk.StringVar()
+        text(0, "Weapon")
+        self.cb_weapon = ttk.Combobox(grid, textvariable=self.v_weapon, width=26)
+        self.cb_weapon.grid(row=0, column=1, columnspan=2, sticky="w", pady=3)
+        text(1, "All stats at once")
+        self.e_said = ttk.Entry(grid, textvariable=self.v_said, width=34)
+        self.e_said.grid(row=1, column=1, columnspan=2, sticky="w", pady=3)
+        ttk.Label(grid, text="like  cd 100.1 ms 140 fr 87.7 -zoom 68", style="Muted.TLabel").grid(row=2, column=1, columnspan=2, sticky="w", pady=(0, 8))
+        self.stats, self.cbs = [], []
+        for k in range(4):
+            text(3 + k, "Negative" if k == 3 else f"Positive {k + 1}")
+            stat, number = tk.StringVar(value=self.NONE if k > 1 else ""), tk.StringVar()
+            cb = ttk.Combobox(grid, textvariable=stat, state="readonly", width=24)
+            cb.grid(row=3 + k, column=1, sticky="w", padx=(0, 6), pady=3)
+            ttk.Entry(grid, textvariable=number, width=8).grid(row=3 + k, column=2, sticky="w", pady=3)
+            self.stats.append((stat, number))
+            self.cbs.append(cb)
+        self.v_rank, self.v_rolls, self.v_asked = tk.StringVar(value="8"), tk.StringVar(), tk.StringVar()
+        text(7, "Rank")
+        ttk.Combobox(grid, textvariable=self.v_rank, values=[str(n) for n in range(core.RIVEN_MAX_RANK, -1, -1)], state="readonly", width=4).grid(
+            row=7, column=1, sticky="w", pady=(10, 3))
+        text(8, "Rerolls")
+        ttk.Entry(grid, textvariable=self.v_rolls, width=7).grid(row=8, column=1, sticky="w", pady=3)
+        text(9, "They want")
+        box = ttk.Frame(grid)
+        box.grid(row=9, column=1, sticky="w", pady=3)
+        ttk.Entry(box, textvariable=self.v_asked, width=7).pack(side="left")
+        ttk.Label(box, text="plat (if you know)", style="Muted.TLabel").pack(side="left", padx=(6, 0))
+        self.lbl_say = self._line(form, "", font=ui_font(10), style="TLabel")
+        self.lbl_say.pack(fill="x", pady=(14, 0))
+        self.lbl_note = self._line(form, "")
+        self.lbl_note.pack(fill="x", pady=(8, 0))
+        bar = ttk.Frame(form)
+        bar.pack(side="bottom", fill="x")
+        ttk.Button(bar, text="Clear", command=self.clear).pack(side="left")
+        self.pane = CheckedPane(page, app, form)
+        self.pane.sheet = core.riven_rolls()
+        self.v_weapon.trace_add("write", lambda *_: self._weapon_typed())
+        self.v_said.trace_add("write", lambda *_: self._said_typed())
+        for v in (*(v for pair in self.stats for v in pair), self.v_rank, self.v_rolls, self.v_asked):
+            v.trace_add("write", lambda *_: self._later())
+        self.bind("<Control-v>", self._pasted)
+        self.set_kinds(app._riven_kinds)
+        style_plain(self, PALETTES[current_mode()])
+        self.pane.draw()
+        show_window(self)
+        self.cb_weapon.focus_set()
+
+    @staticmethod
+    def _line(parent, text, style="Muted.TLabel", **kw):
+        """A text as wide as the form is beside the riven, so nothing moves when that shows up."""
+        return ttk.Label(parent, text=text, style=style, justify="left", wraplength=420, **kw)
+
+    def set_kinds(self, kinds):
+        """kinds: core.load_riven_kinds' (it comes from warframe.market the first time)."""
+        self.kinds = kinds
+        self.cb_weapon.config(values=sorted(kinds))
+        if not kinds:
+            self.lbl_note.config(text="Getting the list of weapons…" if self.app._kinds_busy else "Couldn't get the list of weapons. Check your internet and open "
+                                      "this again.")
+        elif self.v_weapon.get():
+            self._weapon_typed()
+        else:
+            self.check()
+
+    def _weapon(self):
+        """The weapon that's typed, by its whole name or a start only one has. None: not one yet."""
+        said = " ".join(self.v_weapon.get().lower().split())
+        names = {n.lower(): n for n in self.kinds}
+        fits = [n for k, n in names.items() if k.startswith(said)] if len(said) > 2 else []
+        return names.get(said) or (fits[0] if len(fits) == 1 else None)
+
+    def _weapon_typed(self):
+        said = self.v_weapon.get().strip().lower()
+        weapon = self._weapon()
+        exact = weapon and weapon.lower() == said
+        self.cb_weapon.config(values=sorted(n for n in self.kinds if exact or said in n.lower()))
+        kind = self.kinds.get(weapon, "")
+        if kind != self.kind:
+            self.kind = kind
+            names = core.riven_stat_names(kind) if kind else []
+            for k, ((stat, _n), cb) in enumerate(zip(self.stats, self.cbs)):
+                cb.config(values=([self.NONE] if k > 1 else []) + names)
+                if stat.get() not in (*names, self.NONE, ""):
+                    stat.set(self.NONE if k > 1 else "")
+            if self.v_said.get().strip():
+                self._said_typed()
+        self._later()
+
+    def _said_typed(self):
+        """All stats at once: into the boxes under it."""
+        got = core.riven_said(self.v_said.get(), self.kind or "Rifle")
+        if not got:
+            return
+        lost = [x for x in got if self._is_neg(*x)]
+        good = [x for x in got if x not in lost][:3]
+        for k, (stat, number) in enumerate(self.stats):
+            x = (lost[:1] or [None])[0] if k == 3 else good[k] if k < len(good) else None
+            stat.set(x[0] if x else self.NONE if k > 1 else "")
+            number.set(f"{abs(x[1]):g}" if x else "")
+
+    @staticmethod
+    def _is_neg(stat, number):
+        return number < 0 or stat in core.RIVEN_FACTIONS and number < 1
+
+    def _later(self):
+        if self.job:
+            self.after_cancel(self.job)
+        self.job = self.after(150, self.check)
+
+    def check(self):
+        """What's typed, as far as it's all there."""
+        self.job = None
+        weapon, whole = self._weapon(), lambda v: int(re.sub(r"\D", "", v.get()) or 0)
+        pos, neg, open_ = [], [], []
+        for k, (stat, number) in enumerate(self.stats):
+            if stat.get() in ("", self.NONE):
+                continue
+            try:
+                (neg if k == 3 else pos).append((stat.get(), abs(float(number.get().strip().lstrip("+-−x").rstrip("%").replace(",", ".")))))
+            except ValueError:
+                open_.append(stat.get())
+        say, note, r = [], "", None
+        if not self.kinds:
+            return
+        if not weapon:
+            note = "Pick a weapon." if not self.v_weapon.get().strip() else "Which weapon? Pick one from the list."
+        elif open_ or len(pos) < 2:
+            note = f"Still need the number for {open_[0]}." if open_ else "Now the stats. Use the numbers the riven shows, and set the rank it's at."
+        else:
+            try:
+                r = core.check_riven(weapon, self.kind, pos, neg, int(self.v_rank.get()), whole(self.v_rolls))
+            except ValueError as e:
+                note = str(e)
+        if r:
+            close = core.riven_close(weapon, self.kind, [s for s, _n in pos], [s for s, _n in neg])
+            say = core.riven_says(r, close, whole(self.v_asked))
+            note = "Close ones share 2 or more of its positives. See What sells for each of them. About 1 in 3 might not have sold." if close else ""
+        self.lbl_say.config(text="\n".join(say))
+        self.lbl_note.config(text=note)
+        self.pane.show(r, core.riven_rolls())
+
+    # ----- from a picture
+    def _pasted(self, _e):
+        """Ctrl+V: a picture, unless it's text (that goes in the box you're in)."""
+        try:
+            self.clipboard_get()
+        except tk.TclError:
+            self.paste()
+
+    def paste(self):
+        """The picture on the clipboard."""
+        def lines(reader):
+            fd, path = tempfile.mkstemp(".bmp", "riven")
+            os.close(fd)
+            try:
+                core.paste_picture(path)
+                return reader.read_picture(path, core.RIVEN_PASSES)
+            finally:
+                os.remove(path)
+        self.read(lines)
+
+    def open_picture(self):
+        path = filedialog.askopenfilename(parent=self, title="A screenshot of a riven", filetypes=[("Pictures", "*.png *.jpg *.jpeg *.bmp *.gif")])
+        if path:
+            self.read(lambda reader: reader.read_picture(path, core.RIVEN_PASSES))
+
+    def grab(self):
+        """A part of the screen: everything of Reliquary's goes out of the way, you drag a box, and it comes back once that's read."""
+        if self.reading:
+            return
+        reader = self.reader = self.reader or core.ScreenReader()
+
+        def ready():                                     # (starting takes a second or two: that's while you drag)
+            try:
+                reader.read(0, 0, 10, 10, "2p")
+            except Exception as e:  # noqa: BLE001 - the real look says what's wrong
+                logger.info("riven picture: the reader isn't ready: %s", e)
+        threading.Thread(target=ready, daemon=True, name="riven reader").start()
+        back = self.app.out_of_the_way()
+        self.withdraw()
+
+        def show():
+            back()
+            self.deiconify()
+            self.lift()
+
+        def done(area):
+            if area:                                     # (once the see-through layer is gone too)
+                self.after(120, lambda: self.read(lambda r: r.read(*area, core.RIVEN_PASSES), show))
+            else:
+                show()
+        self.after(300, lambda: AreaPicker(self.app, done, text="Drag a box around the riven, the whole card.      Esc = cancel"))
+
+    def read(self, lines, then=None):
+        """lines(reader) -> what's in the picture, on its own thread; then into the boxes (read_done)."""
+        if self.reading:
+            return
+        self.reading, self.after_read = True, then
+        reader, kinds = self.reader or core.ScreenReader(), self.kinds
+        self.reader = reader
+        for b in self.b_pics:
+            b.config(state="disabled")
+        self.lbl_read.config(text="Reading it…")
+
+        def work():
+            got, why = None, ""
+            try:
+                got = core.riven_in_picture(lines(reader), kinds)
+            except (core.OcrError, RuntimeError) as e:
+                why = str(e)
+            except Exception:  # noqa: BLE001
+                logger.exception("riven picture")
+                why = "Something went wrong while reading that."
+            self.app.q.put(("riven_read", self, got, why))
+        threading.Thread(target=work, daemon=True, name="riven picture").start()
+
+    def read_done(self, got, why):
+        """What was in the picture (core.riven_in_picture's), or why there's nothing."""
+        self.reading, then = False, self.after_read
+        for b in self.b_pics:
+            b.config(state="normal")
+        if then:
+            then()
+        if not got:
+            self.lbl_read.config(text=why or "Couldn't find a riven in that. Get the whole card in there, with all its stats.")
+            return
+        self.v_said.set("")
+        self.v_weapon.set(got["weapon"])
+        for k, (stat, number) in enumerate(self.stats):
+            x = (got["neg"] or [None])[0] if k == 3 else got["pos"][k] if k < len(got["pos"]) else None
+            stat.set(x[0] if x else self.NONE if k > 1 else "")
+            number.set(f"{x[1]:g}" if x else "")
+        self.v_rank.set(str(got["rank"]))
+        self.v_rolls.set("" if got["rolls"] is None else str(got["rolls"]))
+        self.lbl_read.config(text="Got it. Check the numbers against the picture, it can misread one." if got["fits"] else
+                             "Got the stats, but not the weapon. Pick that yourself." if not got["weapon"] else
+                             "Got most of it, but a riven can't have these numbers. Fix the ones that are off.")
+
+    def clear(self):
+        self.lbl_read.config(text="")
+        for v in (self.v_said, self.v_rolls, self.v_asked, *(n for _s, n in self.stats)):
+            v.set("")
+        for k, (stat, _n) in enumerate(self.stats):
+            stat.set(self.NONE if k > 1 else "")
+        self.v_rank.set("8")
+        self.v_weapon.set("")
+        self.cb_weapon.focus_set()
+
+    def close(self):
+        if self.job:
+            self.after_cancel(self.job)
+        self.app.check_dlg = None
+        if self.reader:
+            self.reader.close()
+        self.destroy()
+
+
+class SignInDialog(tk.Toplevel):
+    """Sign in to warframe.market. What you type goes to core.market_sign_in and nowhere else: the password isn't in a variable of the
+    window, and its box is emptied as soon as it's sent."""
+
+    def __init__(self, parent, app, then, note=""):
+        """then(): called once you're signed in. note: why you're asked."""
+        super().__init__(parent)
+        self.app, self.then, self.closed, self.busy = app, then, False, False
+        self.title("Sign in to warframe.market")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.bind("<Escape>", lambda e: self.close())
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Sign in to warframe.market", font=ui_font(12, "bold")).pack(anchor="w")
+        if note:
+            ttk.Label(body, text=note, justify="left", wraplength=400).pack(anchor="w", pady=(6, 0))
+        form = ttk.Frame(body)
+        form.pack(fill="x", pady=(10, 0))
+        form.columnconfigure(1, weight=1)
+        self.e_email, self.e_password = ttk.Entry(form, width=36), ttk.Entry(form, width=36, show="•")
+        for row, (text, e) in enumerate((("Email", self.e_email), ("Password", self.e_password))):
+            ttk.Label(form, text=text).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=3)
+            e.grid(row=row, column=1, sticky="ew", pady=3)
+        self.e_email.bind("<Return>", lambda e: self.e_password.focus_set())
+        self.e_password.bind("<Return>", lambda e: self.sign_in())
+        self.v_keep = tk.BooleanVar(value=False)
+        ttk.Checkbutton(body, text="Stay signed in on this PC", variable=self.v_keep).pack(anchor="w", pady=(8, 0))
+        ttk.Label(body, text="Your password goes straight to warframe.market once, over a secure connection, and never gets saved. If you stay "
+                             "signed in, Windows keeps the sign-in (not your password) encrypted in its Credential Manager. If not, you're signed "
+                             "out when you close Reliquary.", style="Muted.TLabel", justify="left", wraplength=400).pack(anchor="w", pady=(4, 0))
+        self.lbl_say = ttk.Label(body, justify="left", wraplength=400)
+        self.lbl_say.pack(anchor="w", pady=(8, 0))
+        bar = ttk.Frame(self, padding=(14, 0, 14, 14))
+        bar.pack(fill="x")
+        self.b_go = ttk.Button(bar, text="Sign in", style="Accent.TButton", command=self.sign_in)
+        self.b_go.pack(side="left")
+        ttk.Button(bar, text="Cancel", command=self.close).pack(side="right")
+        p = PALETTES[current_mode()]
+        style_plain(self, p)
+        self.lbl_say.config(foreground=p["red"])
+        show_window(self, parent.winfo_rootx() + 60, parent.winfo_rooty() + 60)
+        self.grab_set()
+        self.update_idletasks()
+        exclude_from_capture(self)                       # your email isn't for a stream or a screenshot
+        self.e_email.focus_set()
+
+    def sign_in(self):
+        if self.busy:
+            return
+        email, password, keep, platform = self.e_email.get(), self.e_password.get(), bool(self.v_keep.get()), self.app.cfg["platform"]
+        self.e_password.delete(0, "end")
+        self.busy = True
+        self.b_go.config(state="disabled", text="Signing in…")
+        self.lbl_say.config(text="")
+        self.app.market_work(lambda: core.market_sign_in(email, password, platform, keep), self.done)
+
+    def done(self, account, problem):
+        self.busy = False
+        if self.closed:                                  # cancelled while it was on its way: don't stay signed in
+            if account:
+                platform = self.app.cfg["platform"]
+                self.app.market_work(lambda: core.market_sign_out(account, platform), lambda *_: None)
+            return
+        if problem:
+            self.b_go.config(state="normal", text="Sign in")
+            self.lbl_say.config(text=str(problem))
+            self.e_password.focus_set()
+            return
+        self.app.set_market(account)
+        self.app.v_status.set(f"Signed in to warframe.market as {account.name}" + (
+            ". Windows couldn't save the sign-in, so you'll be signed out when you close Reliquary." if self.v_keep.get() and not account.saved else ""))
+        then, self.then = self.then, None
+        self.close()
+        then()
+
+    def close(self):
+        self.closed = True
+        self.destroy()
+
+
+class ListingDialog(tk.Toplevel):
+    """One item or riven of yours, to list on warframe.market, or to change or take down if it's up already. Nothing is sent before you
+    press the button, which says exactly what it does."""
+    LOW = 0.5                                            # under this much of what it goes for, it asks once more
+    SURE_SECS = 0.7                                      # that second press has to come this long after the first
+
+    def __init__(self, app, row, values, of=None):
+        """row, values: as on the list (App._inv_rows). of: which kind, when it's about a listing you have ({"rank": 5})."""
+        super().__init__(app)
+        self.app, self.row, self.values, self.riven = app, row, values, "pos" in row
+        self.closed, self.busy, self.sure, self.sure_at, self.typed = False, "", None, 0, False
+        self.mine, self.there = None, None               # your listings there (None: not known yet), and this one's
+        self.of, self.asked = of or {}, None             # (asked: the kind the other sellers were looked up for)
+        self.body, self.weapons = None, None             # a riven as it's sent, warframe.market's weapons
+        self.note, self.dead, self.quiet = None, False, False        # (text, color) of what just happened, can't be listed, boxes filled by the app
+        self.title("List on warframe.market")
+        self.resizable(False, False)
+        self.transient(app)
+        self.bind("<Escape>", lambda e: self.close())
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=row["name"], font=ui_font(12, "bold"), wraplength=440, justify="left").pack(anchor="w")
+        self.lbl_what = ttk.Label(body, style="Muted.TLabel", justify="left", wraplength=440)
+        if self.riven:
+            self.lbl_what.pack(anchor="w", pady=(2, 0))
+        form = self.form = ttk.Frame(body)
+        form.pack(anchor="w", pady=(10, 0))
+        self.n_rows = 0
+        self.v_kind, self.choices = {}, {}
+        for key, options in ({} if self.riven else core.market_kinds(row["item"])).items():
+            self._kind(key, options)
+        self.v_price, self.v_count, self.v_show = tk.StringVar(), tk.StringVar(value="1"), tk.BooleanVar(value=True)
+        f = self._line("Price")
+        self.e_price = ttk.Entry(f, textvariable=self.v_price, width=8)
+        self.e_price.pack(side="left")
+        ttk.Label(f, text="platinum" if self.riven else "platinum each").pack(side="left", padx=(6, 0))
+        self.lbl_price = ttk.Label(form, style="Muted.TLabel", justify="left", wraplength=340)
+        self.lbl_price.grid(row=self.n_rows, column=1, sticky="w")
+        self.n_rows += 1
+        if not self.riven:
+            f = self._line("")
+            self.lbl_low = ttk.Label(f, text="", style="Muted.TLabel")
+            self.lbl_low.pack(side="left")
+            self.b_low = ttk.Button(f, command=self.take_low)
+            f = self._line("How many")
+            ttk.Spinbox(f, from_=1, to=core.WFM_QTY_MOST, textvariable=self.v_count, width=6).pack(side="left")
+            self.lbl_have = ttk.Label(f, style="Muted.TLabel")
+            self.lbl_have.pack(side="left", padx=(8, 0))
+            f = self._line("")
+            ttk.Checkbutton(f, text="Buyers can see it right away", variable=self.v_show).pack(side="left")
+        self.lbl_say = ttk.Label(body, justify="left", wraplength=440)
+        self.lbl_say.pack(anchor="w", pady=(10, 0))
+        bar = ttk.Frame(self, padding=(14, 0, 14, 10))
+        bar.pack(fill="x")
+        self.b_go = ttk.Button(bar, style="Accent.TButton", command=self.go)
+        self.b_go.pack(side="left")
+        self.b_down = ttk.Button(bar, text="Take it down", command=self.take_down)
+        ttk.Button(bar, text="Close", command=self.close).pack(side="right")
+        foot = ttk.Frame(self, padding=(14, 0, 14, 12))
+        foot.pack(fill="x")
+        self.lbl_who = ttk.Label(foot, style="Muted.TLabel")
+        self.lbl_who.pack(side="left")
+        link = self.lbl_open = ttk.Label(foot, text="Your warframe.market profile", cursor="hand2", font=ui_font(9))
+        link.pack(side="right")
+        link.bind("<Button-1>", lambda e: self.open_profile())
+        for v in self.v_kind.values():
+            v.trace_add("write", lambda *_: self.kind_changed())
+        for v in (self.v_price, self.v_count, self.v_show):
+            v.trace_add("write", lambda *_: self.edited())
+        self.e_price.bind("<Key>", lambda e: setattr(self, "typed", True), add="+")
+        self.e_price.bind("<Return>", lambda e: self.go())
+        if self.riven and row.get("price"):
+            self.v_price.set(str(row["price"]))
+        self.kind_changed()
+        style_plain(self, PALETTES[current_mode()])
+        link.config(foreground=PALETTES[current_mode()]["link"])
+        show_window(self, app.winfo_rootx() + max(0, (app.winfo_width() - 480) // 2), app.winfo_rooty() + max(0, (app.winfo_height() - 360) // 3))
+        self.e_price.focus_set()
+        self.look()
+
+    def _line(self, text):
+        ttk.Label(self.form, text=text).grid(row=self.n_rows, column=0, sticky="w", padx=(0, 12), pady=3)
+        f = ttk.Frame(self.form)
+        f.grid(row=self.n_rows, column=1, sticky="w", pady=3)
+        self.n_rows += 1
+        return f
+
+    def _kind(self, key, options):
+        """A box for a rank, a kind or a number of stars, filled in only where the app knows which one you have."""
+        text, first = {"rank": "Rank", "subtype": "Kind", "amberStars": "Amber stars in it", "cyanStars": "Cyan stars in it"}[key], None
+        names = {o: str(o).capitalize() for o in options}
+        if key == "rank":
+            have, free, top = self.row.get("ranks") or {}, core.free_copies(self.row), options[-1]
+            options = [o for o in options if o in (0, top, self.of.get("rank")) or have.get(o)]
+            names = {o: ("Unranked" if not o else f"R{o}" + (" (max)" if o == top else "")) + (f", you have {have[o]:,}" if have.get(o) else "")
+                     for o in options}
+            first = max(free or have or {0: 1})
+            first = first if first in options else 0
+        first = self.of[key] if self.of.get(key) in options else first
+        self.choices[key] = {names[o]: o for o in options}
+        v = self.v_kind[key] = tk.StringVar(value="" if first is None else names[first])
+        ttk.Combobox(self._line(text), textvariable=v, values=list(self.choices[key]), state="readonly", width=26).pack(side="left")
+
+    def kind(self):
+        """{"rank": 5}, a value None where nothing's picked yet."""
+        return {key: self.choices[key].get(v.get()) for key, v in self.v_kind.items()}
+
+    def usual(self):
+        """(what this goes for or None, a line about that)"""
+        if self.riven:
+            low = (self.row.get("low") or {}).get("low")
+            return low, f"Trash {self.row['weapon']} rivens go for about {low}p." if low else ""
+        rank, v = self.kind().get("rank"), self.values or {}
+        plat = v.get("max") if rank and rank == self.row.get("max_rank") else None if rank else v.get("price")
+        if plat is None:
+            return None, "No price saved for this one."
+        return plat, f"Goes for about {plat_text(plat)}p" + (" for the cheapest kind." if v.get("variants") else ".")
+
+    def edited(self):
+        """You changed something."""
+        if not self.quiet:
+            self.note = None
+            self.show()
+
+    def _put(self, price, count=None, shown=None):
+        """Fill in the boxes."""
+        self.quiet = True
+        self.v_price.set("" if price is None else str(price))
+        if count is not None:
+            self.v_count.set(str(count))
+            self.v_show.set(bool(shown))
+        self.quiet = False
+
+    def kind_changed(self):
+        """Another rank or kind: its price (unless you typed one), and whether you have that one listed."""
+        plat, about = self.usual()
+        self.lbl_price.config(text=about)
+        self.note = None
+        self.find()
+        if not self.typed and self.there is None and not self.riven:
+            self._put(max(1, int(plat + 0.5)) if plat else None)
+        self.show()
+        self.ask_sellers()
+
+    def ask_sellers(self):
+        """The cheapest one from someone else who's online now, for the kind that's picked."""
+        kind = self.kind()
+        if self.riven or None in kind.values():
+            return
+        slug, key, platform = self.row["slug"], core.listing_key(self.row["slug"], kind), self.app.cfg["platform"]
+        if key == self.asked:
+            return
+        self.asked = key
+        self.b_low.pack_forget()
+        self.lbl_low.config(text="Looking at the other sellers…")
+        names = self.app.market_names()
+        self.app.market_work(lambda: core.fetch_listing_sellers([(slug, kind)], platform, names).get(key), lambda got, _why: self.sellers_in(key, got))
+
+    def sellers_in(self, key, got):
+        if self.closed or key != self.asked:
+            return
+        low = core.cheapest_seller((got or {}).get("asks"), self.usual()[0])[0]
+        amount = self.app.cfg.get("list_amount") or core.LISTING_AMOUNT
+        self.low_price = core.listing_price(low, core.listing_amount(amount))
+        self.lbl_low.config(text="Couldn't look at the other sellers" if got is None else "Nobody else who's online sells it right now" if low is None else
+                            f"Cheapest seller right now: {plat_text(low)}p")
+        if self.low_price:
+            self.b_low.config(text=f"Use {self.low_price}p" + ("" if amount == "same" else f" ({amount})"))
+            self.b_low.pack(side="left", padx=(8, 0))
+
+    def take_low(self):
+        """The cheapest seller's price with your amount on top, into the box."""
+        self.typed = True
+        self.v_price.set(str(self.low_price))
+
+    def find(self):
+        """Your listing of exactly this, if there is one: the boxes take what it says."""
+        was = self.there
+        if self.mine is None:
+            self.there = None
+        elif self.riven:
+            self.there = core.market_riven_of(self.mine, self.body)
+        else:
+            self.there = core.market_order_of(self.mine, self.row["item"], self.kind())
+        now = self.there
+        if now is not None and (was is None or was.get("id") != now.get("id")):
+            if self.riven:
+                self._put(now.get("buyout_price") or now.get("starting_price"))
+            else:
+                self._put(now.get("platinum"), now.get("quantity") or 1, now.get("visible", True))
+
+    @staticmethod
+    def _number(v):
+        text = v.get().strip()
+        return int(text) if re.fullmatch(r"\d{1,9}", text, re.A) else None
+
+    def _filled(self):
+        """(price, how many, visible, the kind): what's in the boxes, None for what isn't a number."""
+        return self._number(self.v_price), 1 if self.riven else self._number(self.v_count), bool(self.v_show.get()), tuple(self.kind().values())
+
+    def low(self, price):
+        """Does the price look like a slip? A riven for less than the weapon's trash price, anything else for under half of what it goes for."""
+        usual = self.usual()[0]
+        return bool(usual and price) and price < usual * (1 if self.riven else self.LOW)
+
+    def _have(self):
+        """How many you have of this, at the rank picked."""
+        rank = self.kind().get("rank")
+        return self.row["have"] if rank is None else self.row["ranks"].get(rank, 0)
+
+    def _tell(self, price, count):
+        """[(text, palette color)]: what to know before you press the button."""
+        there, out = self.there, []
+        if there is not None and not self.riven:
+            out.append((f"You have this listed: {there.get('quantity')} for {there.get('platinum')}p each" + (
+                "." if there.get("visible", True) else ", hidden from buyers."), "fg"))
+        if self.riven and self.row.get("equipped"):
+            out.append(("This riven is in one of your builds.", "orange"))
+        if not self.riven and count and count > self._have():
+            out.append((f"You only have {self._have():,}.", "orange"))
+        if self.low(price):
+            usual = plat_text(self.usual()[0])
+            out.append((f"{price}p is less than a trash one goes for." if self.riven else f"{price}p is way under the {usual}p it goes for.", "orange"))
+        return out
+
+    def show(self):
+        """What the button does now, and anything to know before you press it."""
+        p, there, account = PALETTES[current_mode()], self.there, self.app.market
+        filled = price, count, shown, kind = self._filled()
+        if self.sure != filled:
+            self.sure = None
+        self.lbl_who.config(text=f"Signed in as {account.name}" if account else "Not signed in")
+        if self.riven:
+            r = self.row
+            self.lbl_what.config(text=", ".join(core.riven_at(x, r["rank"]) for x in r["pos"] + r["neg"]) + f"\nThat's at rank {r['rank']}, like yours is now. "
+                                                                                                            f"{r['rolls']} reroll" + ("" if r["rolls"] == 1 else "s") + ". Sells for this price, no bidding.")
+        else:
+            built = self.row.get("built") if self.row["tab"] == "Sets" else 0
+            self.lbl_have.config(text=f"you have {self._have():,}" + (f", {built} of them built" if built else ""))
+        listed_riven = self.riven and there is not None
+        if self.busy:
+            tell = [(self.busy, "muted")]
+        elif self.note:
+            tell = [self.note]
+        elif listed_riven:
+            tell = [("This riven is already on warframe.market. To change or remove it, open your profile there. Reliquary can't do that for rivens "
+                     "yet.", "fg")]
+        elif None in kind:
+            tell = [("Pick the " + " and ".join(k for k, v in (("kind", self.kind().get("subtype", 1)), ("stars", None if None in (
+                self.kind().get("amberStars", 1), self.kind().get("cyanStars", 1)) else 1)) if v is None) + " first.", "fg")]
+        else:
+            tell = self._tell(price, count)
+        self.lbl_say.config(text=" ".join(t for t, _ in tell), foreground=p[tell[-1][1] if tell else "fg"])
+        change = there is not None and not self.riven
+        if change:
+            self.b_down.config(state="disabled" if self.busy else "normal")
+            self.b_down.pack(side="left", padx=(8, 0))
+        else:
+            self.b_down.pack_forget()
+        if not self.busy and not self.dead and (account is None or self.mine is None):
+            self.b_go.config(text="Sign in…" if account is None else "Look again", state="normal")
+            return
+        what = "" if price is None or count is None else f" {count:,} for {price:,}p each" if count > 1 else f" it for {price:,}p"
+        text = "Save the change" if change else "List" + (what or " it")
+        same = change and filled[:3] == (there.get("platinum"), there.get("quantity"), bool(there.get("visible", True)))
+        can = not self.busy and not self.dead and not listed_riven and not same and price and count and None not in kind
+        self.b_go.config(text=f"Yes, {text[:1].lower()}{text[1:]}" if self.sure else text, state="normal" if can else "disabled")
+
+    def _work(self, busy, do, then):
+        self.busy, self.note = busy, None
+        self.show()
+
+        def in_turn():                                   # closed and opened again: the look waits for what's still being sent
+            with self.app.listing_lock:
+                return do()
+        self.app.market_work(in_turn, then)
+
+    def _now(self, account, platform):
+        """Your listings as they are now, from warframe.market. Also what the rest of the app shows as listed. Runs on a thread."""
+        user, same = core.load_settings().get("wfm_user", "").strip(), lambda: self.app.is_me(account)
+        if self.riven:
+            weapons = self.weapons = self.weapons or core.market_riven_weapons(platform)
+            self.body = self.body or core.market_riven(self.row, weapons)
+            mine = core.market_rivens(account, platform)
+            if same():
+                core.market_note_rivens(mine, user, platform, weapons)
+        else:
+            mine = core.market_orders(account, platform)
+            if same() and self.app._data:
+                core.market_note_orders(mine, user, platform, self.app._data["catalogue"])
+        return mine
+
+    def look(self):
+        """What do you have up there now?"""
+        account, platform = self.app.market, self.app.cfg["platform"]
+        if account is None:
+            self.sign_in()
+        else:
+            self._work("Checking what you have on warframe.market…", lambda: self._now(account, platform), self.looked)
+
+    def looked(self, mine, problem):
+        if self.closed:
+            return
+        self.busy = ""
+        if problem:
+            self.failed(problem)
+            return
+        self.mine = mine
+        self.find()
+        self.show()
+
+    def failed(self, problem):
+        """It didn't work: say why. The button is a way to go on from there."""
+        if problem.kind == "login":
+            self.sign_in("warframe.market signed you out, so it needs your password again. Nothing was changed there.")
+            return
+        if problem.kind == "unsure":                     # look first, so nothing goes up twice
+            self.mine = None
+        self.dead = self.riven and self.body is None and problem.kind == "local"
+        self.note = str(problem), "red"
+        self.show()
+
+    def sign_in(self, why=""):
+        self.mine, self.busy, self.note = None, "", None
+        if self.app.market is not None:
+            self.app.set_market(None)
+            self.app.market_work(core.market_forget, lambda *_: None)
+        self.show()
+        SignInDialog(self, self.app, self.look, why)
+
+    def go(self):
+        """The button: list it, or change the listing. Once per press. A price that looks like a slip takes a second one."""
+        if self.busy or self.b_go.cget("state") == "disabled":
+            return
+        if self.app.market is None or self.mine is None:
+            self.look()
+            return
+        filled = price, count, shown, _ = self._filled()
+        now = time.monotonic()
+        if self.low(price) and (self.sure != filled or now - self.sure_at < self.SURE_SECS):       # (a double click or a held Enter is one press)
+            self.sure, self.sure_at = filled, now
+            self.show()
+            return
+        self.sure = None
+        account, platform, there, body, item, kind = self.app.market, self.app.cfg["platform"], self.there, self.body, self.row.get("item"), self.kind()
+        what = (f"{count:,} for {price:,}p each" if count > 1 else f"for {price:,}p") + ("." if shown else ", hidden from buyers.")
+
+        def do():
+            if self.riven:
+                _listing, direct = core.market_list_riven(account, body, price, platform)
+                return f"Listed {what}" if direct else \
+                    "It's up, but warframe.market made it an auction instead of a normal sale. Check it on your profile there."
+            if there is not None:
+                core.market_change_order(account, there, price, count, shown, platform)
+                return f"Changed: {what}"
+            core.market_list_item(account, item, price, count, kind, shown, platform)
+            return f"Listed {what}"
+        self._send("Sending it to warframe.market…", do, account, platform)
+
+    def take_down(self):
+        account, platform, there = self.app.market, self.app.cfg["platform"], self.there
+        if self.busy or there is None or account is None:
+            return
+
+        def do():
+            core.market_remove_order(account, there, platform)
+            return "Taken down. It's not on warframe.market anymore."
+        self._send("Taking it down…", do, account, platform)
+
+    def _send(self, busy, do, account, platform):
+        """do(), then what's really up there now. An answer that got lost is settled by that look, never by sending it again."""
+        def work():
+            try:
+                note = do(), "green"
+            except core.MarketError as e:
+                if e.kind != "unsure":
+                    raise
+                note = f"{e} It might have worked, check what it says here now.", "orange"
+            try:
+                return note, self._now(account, platform)
+            except core.MarketError:                     # (the button is Look again then)
+                return note, None
+        self._work(busy, work, self.sent)
+
+    def sent(self, got, problem):
+        note, mine = got or ((str(problem), "red"), None)
+        self.app.v_status.set(f"{self.row['name']}, warframe.market: {note[0]}")
+        self.app.listings_changed()
+        if self.closed:
+            return
+        self.busy = ""
+        if problem:
+            self.failed(problem)
+            return
+        self.mine, self.there = mine, None
+        self.find()
+        self.note = note
+        self.show()
+
+    def open_profile(self):
+        account = self.app.market
+        if account is not None:                          # its address isn't always your name (core.market_slug)
+            self.app.market_work(lambda: core.market_slug(account, self.app.cfg["platform"]), lambda slug, problem: webbrowser.open(
+                "https://warframe.market/profile/" + urllib.parse.quote(slug or account.name, safe="")))
+
+    def close(self):
+        self.closed = True
+        if self.app.list_dlg is self:
+            self.app.list_dlg = None
+        self.destroy()
+
+
 class LongCheckDialog(tk.Toplevel):
     """Before a price check of more than core.LONG_CHECK seconds: how long it takes, and whether to start.
     Doesn't hold up the rest of the app: the check waits on its own thread (App._ask_first)."""
@@ -2467,7 +6524,7 @@ class LongCheckDialog(tk.Toplevel):
         ttk.Label(body, text=ask["title"], font=ui_font(12, "bold")).pack(anchor="w")
         if ask["text"]:
             ttk.Label(body, text=ask["text"], justify="left", wraplength=520).pack(anchor="w", pady=(6, 0))
-        ttk.Label(body, text="You can keep using Reliquary while it runs. Stop keeps the prices checked so far.",
+        ttk.Label(body, text="You can keep using Reliquary while it runs. If you stop it, you keep the prices it got so far.",
                   style="Muted.TLabel", justify="left", wraplength=520).pack(anchor="w", pady=(6, 0))
         bar = ttk.Frame(self, padding=(14, 0, 14, 14))
         bar.pack(fill="x")
@@ -2480,9 +6537,7 @@ class LongCheckDialog(tk.Toplevel):
             self.buttons.append(b)
         ttk.Button(bar, text="Not now", command=lambda: self.pick(None)).pack(side="right")
         style_plain(self, PALETTES[current_mode()])
-        dark_titlebar(self, current_mode() == "dark")
-        self.geometry(f"+{app.winfo_rootx() + max(0, (app.winfo_width() - 500) // 2)}"
-                      f"+{app.winfo_rooty() + max(0, (app.winfo_height() - 180) // 3)}")
+        show_window(self, app.winfo_rootx() + max(0, (app.winfo_width() - 500) // 2), app.winfo_rooty() + max(0, (app.winfo_height() - 180) // 3))
         self.buttons[0].focus_set()
 
     def pick(self, i):
@@ -2519,11 +6574,26 @@ def work_area(x, y, widget=None):
     return virtual_screen(widget)
 
 
+def show_window(win, x=None, y=None):
+    """A new window, its contents already in it, at that spot (None: the middle of the window it belongs to). It's drawn out of sight
+    first, so it's never seen in another place, empty or with a light title bar."""
+    if sys.platform == "win32":
+        win.geometry("+-20000+-20000")
+    dark_titlebar(win, current_mode() == "dark")
+    if x is None:
+        win.update_idletasks()
+        over = win.master.winfo_toplevel()
+        size = lambda way: max(getattr(win, "winfo_req" + way)() or 0, getattr(win, "winfo_" + way)() or 0)
+        x = (over.winfo_rootx() or 0) + ((over.winfo_width() or 0) - size("width")) // 2
+        y = (over.winfo_rooty() or 0) + max(0, (over.winfo_height() or 0) - size("height")) // 2
+    win.geometry(on_screen(win, x, y))
+
+
 def on_screen(win, x, y, margin=10):
     """'+x+y' moved up / left as needed so the whole window fits on its monitor, above the taskbar."""
     try:
         win.update_idletasks()
-        w, h = int(win.winfo_reqwidth()), int(win.winfo_reqheight())
+        w, h = max(int(win.winfo_reqwidth()), int(win.winfo_width())), max(int(win.winfo_reqheight()), int(win.winfo_height()))
         sx, sy, sw, sh = work_area(x, y, win)
         x = max(sx, min(int(x), sx + sw - w - margin))
         y = max(sy, min(int(y), sy + sh - h - 40))           # 40: the title bar isn't in reqheight
@@ -2552,6 +6622,7 @@ class SettingsDialog(tk.Toplevel):
         self.v_theme = tk.StringVar(value=next(l for l, k in THEME_CHOICES if k == s["theme"]))
         self.v_tips = tk.BooleanVar(value=s.get("show_tips", True))
         self.v_dat = tk.BooleanVar(value=s.get("aleca_dat", False))
+        self.v_log = tk.BooleanVar(value=s.get("log_trades", True))
         self.v_learn = tk.BooleanVar(value=s.get("chat_learn", False))
 
         body = ttk.Frame(self, padding=(10, 10, 10, 4))
@@ -2588,8 +6659,8 @@ class SettingsDialog(tk.Toplevel):
         # --- where what you own comes from
         f = group(left, "AlecaFrame")
         line(f, tick("Read AlecaFrame's saved inventory on this PC", self.v_dat),
-             help="Relics, parts, mods, arcanes and rivens you have, from AlecaFrame's lastData.dat whenever it "
-                  "changes (at loading screens). No token needed. Only as fresh as AlecaFrame's last sync.\n\n"
+             help="Gets your relics, parts, mods, arcanes and rivens from AlecaFrame's lastData.dat every time it changes (at loading screens). You "
+                  "don't need a token for this. It's only as up to date as AlecaFrame's last sync.\n\n"
                   "Sets, Mods, Arcanes, Rivens and Misc need this.")
         r = line(f, "Public token")
         e = ttk.Entry(r, textvariable=self.v_token, width=30, show="•")
@@ -2599,23 +6670,38 @@ class SettingsDialog(tk.Toplevel):
         note(f, "For your trades and stats. In AlecaFrame: Stats tab → Create Public Link → tick 'relics' → "
                 "Generate token. Use the public token, never your userHash.")
         line(f, tick("Sync before every price check on Relics", self.v_auto),
-             help="Gets your relics from AlecaFrame each time you press Check prices on Relics, Mine.")
+             help="Gets your relics from AlecaFrame every time you press Check prices on Relics, Mine.")
         line(f, "Sync stats every", number(self.v_sync), "minutes while open  (0 = off)",
-             help="Gets your trades and stats. Every 30 seconds while Trade Watch looks for buyers, so what you just sold "
-                  "isn't offered again.")
+             help="Gets your trades and stats. While Trade Watch looks for buyers it's every 30 seconds, so it doesn't offer something you just "
+                  "sold.")
+
+        f = group(left, "Warframe")
+        line(f, tick("Read your trades from the game's log", self.v_log),
+             help="Warframe writes your trades to a file on this PC, EE.log. Reliquary only reads it, and only the trades: what was traded, the "
+                  "plat, and the start of the other player's name. It works without AlecaFrame and knows what rank an arcane was. If you use "
+                  "AlecaFrame too, each trade only counts once.\n\n"
+                  "Warframe can take a few minutes to write a trade there. Only works with the game in English.")
 
         f = group(left, "warframe.market")
         line(f, "Your name there", entry(self.v_wfm_user, 24),
-             help="Marks what you have listed, and lets Trade Chat list your rivens and items for sale. Your "
-                  "listings are public, so no password is needed.")
+             help="Shows what you have listed, and lets Trade Chat use your listings. They're public, so you don't need a password.")
+        if core.listing_on():
+            r = line(f)
+            self.lbl_market = ttk.Label(r)
+            self.lbl_market.pack(side="left")
+            self.b_market = ttk.Button(r)
+            self.b_market.pack(side="left", padx=(10, 0))
+            help_icon(r, "You only need this to list your items and rivens from Reliquary. Your password goes to warframe.market once and never "
+                         "gets saved. Signing out signs you out on this PC and on warframe.market.").pack(side="left")
+            self.show_market()
         line(f, "Platform", choice(self.v_platform, [l for l, _ in PLATFORMS]),
-             help="Each platform has its own market and prices. Pick the one your account trades on.")
+             help="Every platform has its own prices. Pick the one you trade on.")
 
         f = group(left, "Reading trade chat")
         r = line(f, tick("Learn from what it sees", self.v_learn),
-                 help="For Trade Watch, Buyers, with the game at 1920x1080.\n\nLearns how letters look from item names and "
-                      "times it is certain of. Lines it isn't sure about are saved so you can say what they are "
-                      "(Check lines). Those have players' names in them. All of it stays on this PC.")
+                 help="For Trade Watch, Buyers, with the game at 1920x1080.\n\n"
+                      "Learns how letters look from item names and times it's sure about. Lines it isn't sure about get saved so you can tell it "
+                      "what they say (Check lines). Those have players' names in them. It all stays on this PC.")
         self.b_lines = ttk.Button(r, command=lambda: ChatLinesDialog(self))
         self.b_lines.pack(side="left", padx=(10, 0))
         self.count_lines()
@@ -2623,19 +6709,17 @@ class SettingsDialog(tk.Toplevel):
         # --- how it looks
         f = group(right, "Look")
         line(f, "Theme", choice(self.v_theme, [l for l, _ in THEME_CHOICES]))
-        line(f, tick("Say what each page is for, under its name", self.v_tips))
+        line(f, tick("Show what each page is for under its name", self.v_tips))
 
         # --- prices
         f = group(right, "Prices")
         refresh = time.strftime("%H:%M", time.localtime(core.steady_rollover() + core.DAY))
         line(f, tick("Include full sets in Prime Parts, All", self.v_sets))
-        line(f, "Skip parts more than", number(self.v_week), "plat under your minimum this week,",
-             help="Only used when prices have to be asked for one by one, which takes a few minutes: parts that were far "
-                  "too cheap lately are skipped then, more than this under your minimum, or under half of it (a third for "
-                  "this month), whichever skips more. One that suddenly jumps is picked up once its saved price "
-                  "gets old.\n\n"
-                  f"Prices are warframe.market's daily figures, so each is checked once a day, after they update "
-                  f"(about {refresh} your time). Fine to leave alone.")
+        line(f, "Skip parts more than", number(self.v_week), "plat under your min this week,",
+             help="Only matters when it has to check prices one by one, which takes a few minutes. It skips parts that were way too cheap lately: "
+                  "more than this under your min, or under half of it (a third for this month). If one suddenly jumps, it gets picked up once its "
+                  f"saved price gets old.\n\nwarframe.market updates its prices once a day (around {refresh} your time), so each one is only checked "
+                  "once a day. You can leave this alone.")
         line(f, "or more than", number(self.v_month), "under it this month")
         line(f, lambda r: ttk.Button(r, text="Forget saved prices", command=self.clear_cache),
              help="The next check gets every price again.")
@@ -2653,9 +6737,8 @@ class SettingsDialog(tk.Toplevel):
             ttk.Label(grid, text=label).grid(row=r, column=c, sticky="w", pady=(6, 0), padx=(0 if c == 0 else 16, 0))
             ttk.Entry(grid, textvariable=self.v_keys[action], width=9).grid(row=r, column=c + 1, sticky="w",
                                                                             padx=(6, 0), pady=(6, 0))
-        help_icon(grid, "The keys in game for Trade Chat's Auto-post, as AutoHotkey writes them: F9, ^F9 = Ctrl+F9, "
-                        "!F9 = Alt+F9, +F9 = Shift+F9, ^q = Ctrl+Q, Numpad1. Change them if they clash with your "
-                        "other scripts, then start auto-post again.").grid(row=2, column=2, sticky="w", padx=(10, 0))
+        help_icon(grid, "The keys for Auto-post in game, the way AutoHotkey writes them: F9, ^F9 = Ctrl+F9, !F9 = Alt+F9, +F9 = Shift+F9, ^q = "
+                        "Ctrl+Q, Numpad1. Change them if they mess with your other scripts, then start auto-post again.").grid(row=2, column=2, sticky="w", padx=(10, 0))
 
         # --- buttons
         b = ttk.Frame(self, padding=(18, 0, 18, 14))
@@ -2665,9 +6748,24 @@ class SettingsDialog(tk.Toplevel):
         ttk.Button(b, text="Save", style="Accent.TButton", command=self.save).pack(side="right", padx=8)
 
         style_plain(self, PALETTES[current_mode()])
-        self.geometry(on_screen(self, app.winfo_rootx() + 80, app.winfo_rooty() + 60))
-        dark_titlebar(self, current_mode() == "dark")
+        show_window(self, app.winfo_rootx() + 80, app.winfo_rooty() + 60)
         self.grab_set()
+
+    def show_market(self):
+        """Who's signed in to warframe.market."""
+        account = self.app.market
+        self.lbl_market.config(text=f"Signed in as {account.name}" + ("" if account.saved else ", until you close Reliquary")
+                               if account else "Not signed in")
+        self.b_market.config(text="Sign out" if account else "Sign in…", command=self.sign_out if account else
+                             lambda: SignInDialog(self, self.app, self.signed_in))
+
+    def signed_in(self):
+        self.v_wfm_user.set(self.v_wfm_user.get() or core.load_settings().get("wfm_user", ""))
+        self.show_market()
+
+    def sign_out(self):
+        self.app.market_sign_out(lambda: self.show_market() if self.winfo_exists() else None)
+        self.show_market()
 
     def count_lines(self):
         n = len(core.chat_lines_to_check())
@@ -2682,6 +6780,7 @@ class SettingsDialog(tk.Toplevel):
         self.v_sync.set(f"{d['stats_sync_min']:g}")
         self.v_auto.set(d["aleca_auto"])
         self.v_dat.set(d["aleca_dat"])
+        self.v_log.set(d["log_trades"])
         self.v_learn.set(d["chat_learn"])
         self.v_theme.set(next(l for l, k in THEME_CHOICES if k == d["theme"]))
         self.v_tips.set(True)
@@ -2690,16 +6789,16 @@ class SettingsDialog(tk.Toplevel):
 
     def clear_cache(self):
         if messagebox.askyesno("Forget saved prices",
-                               "Delete all saved prices? The next check will get every price again.", parent=self):
+                               "Delete all saved prices? The next check gets every price again.", parent=self):
             core.clear_price_cache()
-            self.app.v_status.set("Saved prices cleared - the next check gets everything.")
+            self.app.v_status.set("Saved prices cleared. The next check gets everything.")
 
     def save(self):
         try:
             week, month = float(self.v_week.get()), float(self.v_month.get())
             sync = float(self.v_sync.get())
         except ValueError:
-            messagebox.showerror("Settings", "The plat and minutes boxes need numbers.", parent=self)
+            messagebox.showerror("Settings", "The plat and minutes boxes need to be numbers.", parent=self)
             return
         keys = {a: v.get().strip() for a, v in self.v_keys.items()}
         problem = core.check_autopost_keys(core.autopost_keys(keys))
@@ -2710,6 +6809,7 @@ class SettingsDialog(tk.Toplevel):
         self.app.cfg.update(platform=dict(PLATFORMS)[self.v_platform.get()], include_sets=self.v_sets.get(),
                             week_margin=week, month_margin=month, aleca_auto=self.v_auto.get(),
                             aleca_dat=bool(self.v_dat.get()), chat_learn=bool(self.v_learn.get()),
+                            log_trades=bool(self.v_log.get()),
                             stats_sync_min=sync,
                             theme=dict(THEME_CHOICES)[self.v_theme.get()],
                             autopost_keys={a: k for a, k in keys.items() if k != core.AUTOPOST_KEYS[a]})
@@ -2750,19 +6850,18 @@ class ChatLinesDialog(tk.Toplevel):
         b.pack(fill="x", pady=(10, 0))
         self.b_right = ttk.Button(b, text="That's right", style="Accent.TButton", command=self.right)
         self.b_right.pack(side="left")
-        Tooltip(self.b_right, "Fix the text first if it's wrong. Enter does the same")
+        Tooltip(self.b_right, "If the text is wrong, fix it first. Enter works too")
         self.b_skip = ttk.Button(b, text="Can't tell", command=self.skip)
         self.b_skip.pack(side="left", padx=6)
-        Tooltip(self.b_skip, "Throws this line away")
+        Tooltip(self.b_skip, "Skips this line and deletes it")
         ttk.Button(b, text="Close", command=self.destroy).pack(side="right")
         t = ttk.Button(b, text="Forget everything", command=self.forget)
         t.pack(side="right", padx=6)
-        Tooltip(t, "Deletes the saved lines and what was learned. Reading goes back to how it came")
+        Tooltip(t, "Deletes the saved lines and everything it learned. It goes back to how it was at the start")
         self.bind("<Escape>", lambda e: self.destroy())
         self.show()
         style_plain(self, PALETTES[current_mode()])
-        self.geometry(on_screen(self, settings.winfo_rootx() + 40, settings.winfo_rooty() + 40))
-        dark_titlebar(self, current_mode() == "dark")
+        show_window(self, settings.winfo_rootx() + 40, settings.winfo_rooty() + 40)
         self.grab_set()
 
     def show(self):
@@ -2772,10 +6871,9 @@ class ChatLinesDialog(tk.Toplevel):
         self.img = tk.PhotoImage(master=self, data=core.chat_line_picture(self.line), format="PPM") if lines else ""
         self.pic.config(image=self.img)
         self.v_text.set(core.chat_line_text(self.line) if lines else "")
-        self.lbl.config(text=f"{len(lines)} to check. Not sure about: {'  '.join(core.chat_line_doubts(self.line))}\nIs this what "
-                             f"it says? {core.CHAT_PICTURE} is a picture, like the one after a name. Capitals and signs "
-                             "count." if lines else
-                        "Nothing to check. Lines show up here when Trade Watch, Buyers reads one it isn't sure about.")
+        self.lbl.config(text=f"{len(lines)} to check. Not sure about: {'  '.join(core.chat_line_doubts(self.line))}\nIs this what it says? "
+                             f"{core.CHAT_PICTURE} is a picture, like the one after a name. Capitals and symbols matter." if lines else
+                        "Nothing to check. Lines show up here when Trade Watch reads one it isn't sure about.")
         for w in (self.entry, self.b_right, self.b_skip):
             w.config(state="normal" if lines else "disabled")
         self.settings.count_lines()
@@ -2792,7 +6890,7 @@ class ChatLinesDialog(tk.Toplevel):
             self.show()
 
     def forget(self):
-        if messagebox.askyesno("Forget everything", "Delete the saved lines and what was learned from chat?", parent=self):
+        if messagebox.askyesno("Forget everything", "Delete the saved lines and everything it learned from chat?", parent=self):
             if self.app.trade_watch is not None:
                 self.app.trade_watch.reader.learner = None      # it starts afresh at the next look
             core.forget_chat_lines()
@@ -2813,7 +6911,7 @@ class App(tk.Tk):
         self._open_size()
         self._striped = []              # tables with every other row shaded (_tree)
         self._icon_trees = []           # tables with a picture in front of each row (_tree)
-        self.art = Art(self)
+        self.art, self.drawn_cards, self.small_cards = Art(self), DrawnCards(self), SmallCards(self)
         self._trade_placed = None       # the PanedWindow the Trades page's lower / side pane is in
         self._art_job = None
         self._history_busy, self._history_tried = set(), set()   # price histories being / already fetched
@@ -2828,11 +6926,21 @@ class App(tk.Tk):
         self.riven_worker, self.riven_stop = None, threading.Event()    # trash prices: can take minutes, beside other checks
         core.daily_say["to"] = lambda text: self.q.put(("status", text))
         self.trade_watch = None   # Trade Watch, while it's on
+        self._market = None       # who's signed in to warframe.market: [core.MarketAccount or None] once it was looked up
+        self.list_dlg = None      # the window to list something there, while it's open
+        self.check_dlg = None     # Rivens > Check a riven, while it's open
+        self._riven_kinds, self._kinds_busy = {}, False  # core.load_riven_kinds, once it was needed
+        self._worth_at = None                            # what _note_worth last counted
+        self.listing_lock = threading.Lock()             # one listing request after the other (ListingDialog._work)
         self.sort_state = {}
         self._last_sort = {}  # tree -> (column, numeric, descending): re-applied when a table is refilled
+        self._sort_before = {}                               # tree -> how it was sorted before "Good to sell now" was ticked
+        self._sell_raw, self._sell_got, self._sell_known, self._sell_for = {}, {}, False, None       # _sells
         self.last_params = None
         self._data = None  # in-memory item list + drop tables (see _game_data)
+        self._parts_for, self._parts_of = None, {}   # the same for _set_parts
         self._index_for, self._index = None, {}      # the data _relic_index was built from, and the index
+        self._items_for, self._items_by = None, {}   # the same for _item_of
         self._synced = None        # your relic list: (when, where from, kinds, relics)
         self._lookup_matches = {}  # relic -> matching part names, when Relics > All searched by name
         self._mine_matches = {}    # the same for Relics > Mine
@@ -2862,6 +6970,15 @@ class App(tk.Tk):
         self._build_runs_tab()
         self._build_inv_tab()
         self._build_watch_tab()
+        page = ttk.Frame(self.nb)
+        self.nb.add(page, text="Insights")
+        self.insights = Insights(self, page)
+        page = ttk.Frame(self.nb)
+        self.nb.add(page, text="Planner")
+        self.planner = Planner(self, page)
+        page = ttk.Frame(self.nb)
+        self.nb.add(page, text="Listings")
+        self.listings = Listings(self, page)
         self._build_status()
         self._shown = None              # the page on screen (_where), once _tab_changed has filled it
         self.nb.bind("<<NotebookTabChanged>>", lambda e: self._where() != self._shown and self._tab_changed())
@@ -2881,9 +6998,11 @@ class App(tk.Tk):
         self._dat_mtime, self._dat_busy, self._dat_error = None, False, None
         self._sync_failed = False                        # the last automatic stats sync didn't work
         self.after(2000, self._watch_aleca_dat)
+        self._game_log, self._log_busy, self._log_missed = core.GameLog(), False, False
+        self.after(LOG_CHECK_MS, self._watch_game_log)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._thr_job = None
-        self.long_dlg, self._long_ok = None, False
+        self.long_dlg, self._long_ok, self._all_note = None, False, ""
         self.v_threshold.trace_add("write", lambda *_: self._threshold_typed())
         self._ready = True
         if not self.cfg.get("seen_intro"):
@@ -2917,24 +7036,37 @@ class App(tk.Tk):
         for pane in (self.all_pane, self.mine_pane):
             pane.relics.tag_configure("vaulted", foreground=p["grey"])
             pane.relics.tag_configure("farmable", foreground=p["green"])
-            pane.card.draw()
+            pane.draw()
         self.mine.tag_configure("hit", foreground=p["green"])
         self.mine.tag_configure("unknown", foreground=p["red"])
         self._theme_history(p)
         self._draw_trades()
         self._ranks_soon()
         self.runs.tag_configure("ready", foreground=p["green"])
-        self.chat_msgs.tag_configure("sent", foreground=p["green"], font=ui_font(9, "bold"))
+        self.chat_cards.draw()
+        self.chat_msgs.draw()
         self.runs.tag_configure("refine", foreground=p["orange"])
         self.runs.tag_configure("none", foreground=p["grey"])
         self.run_alts.tag_configure("ready", foreground=p["green"])
         if self.trade_watch is not None:
             self.trade_watch._colour()
             self.trade_watch._draw()
+        self.roll_pane.draw()
+        for cards in self._item_cards.values():
+            cards.draw()
+        self.riven_graph.draw()
+        for pane in self.item_panes.values():
+            pane.draw()
+            pane.graph.draw()
         self.prime_rows.tag_configure("ready", foreground=p["green"])
         self.prime_rows.tag_configure("none", foreground=p["grey"])
         if hasattr(self, "stats_canvas"):
             self._draw_stats()
+        self.insights.tiles.draw()
+        self.insights.draw()
+        self._show_view_page()                           # (their rows have the theme's colours)
+        if self.check_dlg is not None:
+            self.check_dlg.pane.draw()
         self._refresh_tool_buttons()                     # their marks have the theme's colours
         self._nav_pad, self._head_gap = NAV_PAD, HEAD_GAP     # (the styles were just set again)
         self.after_idle(self._fit_side)
@@ -3009,14 +7141,14 @@ class App(tk.Tk):
         self.b_launch = ttk.Button(box, style="Nav.TButton", width=16, command=self.show_launch_menu)
         self.b_launch.pack(side="bottom", fill="x")  # (also packed first: its menu has the tools that don't fit)
         self.tool_bar.pack(fill="x")
-        Tooltip(self.b_launch, "Start your own programs, scripts and websites from here - add them once")
+        Tooltip(self.b_launch, "Start your own programs, scripts and websites from here")
         ttk.Button(low, text="Settings", style="Nav.TButton", command=lambda: SettingsDialog(self)).pack(fill="x")
         self.b_help = ttk.Button(low, text="Help", style="Nav.TButton", command=self.show_quick_start)
         self.b_help.pack(fill="x")
         self.b_sync = ttk.Button(low, text="Sync AlecaFrame", command=self._aleca_now)
         self.b_sync.pack(fill="x", padx=4, pady=(8, 3))
-        Tooltip(self.b_sync, "Gets what you own, your trades and your stats from AlecaFrame. AlecaFrame itself "
-                             "updates at loading screens, so visit your orbiter first.")
+        Tooltip(self.b_sync, "Gets your stuff, trades and stats from AlecaFrame. AlecaFrame only updates at loading screens, so go to your orbiter "
+                             "first.")
         self.lbl_inv = ttk.Label(low, text="", style="SideNote.TLabel")
         self.lbl_inv.pack(fill="x")
         self._nav_pad, self._head_gap = NAV_PAD, HEAD_GAP
@@ -3028,12 +7160,13 @@ class App(tk.Tk):
         s, have, need = self.side, self.side.winfo_height() or 0, self.side.winfo_reqheight() or 0
         rows, tools = len(self.nav) + 3, len(self._tool_btns)
         space = lambda p: 2 * (rows * p + tools * max(0, p - 2))     # (a tool's icon is higher than text, so less around it)
-        need += (len(NAV) + 1) * (HEAD_GAP - self._head_gap) - space(self._nav_pad)          # without any of it
+        saved = lambda gap: (len(NAV) + 1) * (HEAD_GAP - gap + (0 if gap else 3))            # by a smaller space around the groups' names
+        need += saved(self._head_gap) - space(self._nav_pad)     # without any of it
         pad = next((p for p in range(NAV_PAD, 0, -1) if need + space(p) <= have), 0)
-        gap = HEAD_GAP if need + space(pad) <= have else 5       # still too short: the groups closer too
+        gap = next((g for g in (HEAD_GAP, 5) if need + space(pad) - saved(g) <= have), 0)    # still too short: the groups closer too
         if have > 100 and (pad, gap) != (self._nav_pad, self._head_gap):
             self._nav_pad, self._head_gap = pad, gap
-            ttk.Style(s).configure("SideHead.TLabel", padding=(10, gap, 0, 3))
+            ttk.Style(s).configure("SideHead.TLabel", padding=(10, gap, 0, 3 if gap else 0))
             for name in ("Nav", "NavOpen", "NavLive"):
                 ttk.Style(s).configure(f"{name}.TButton", padding=(10, pad))
             ttk.Style(s).configure("Tool.TButton", padding=(6, max(0, pad - 2)))
@@ -3060,7 +7193,7 @@ class App(tk.Tk):
         self.b_mine.pack(side="left")
         self.b_all.pack(side="left")
         Tooltip(self.b_mine, "Only what you have")
-        Tooltip(self.b_all, "Everything there is, whether you have it or not")
+        Tooltip(self.b_all, "Everything, even if you don't have it")
         self._build_head_more()
         # how much the page shows: '60 kinds, 1,073 relics' (one label per tab that has one; _tab_changed swaps them)
         note = lambda: ttk.Label(h, text="", style="Muted.TLabel")
@@ -3085,30 +7218,53 @@ class App(tk.Tk):
         box = self._head_boxes["Relics"] = ttk.Frame(self.head_more)
         b = ttk.Button(box, text="History…", command=self.open_history)
         b.pack(side="left")
-        Tooltip(b, "What changed in your relics each time they updated: bought, cracked, refined, traded")
+        Tooltip(b, "What changed in your relics: bought, cracked, refined, traded")
         b = self.b_mine_more = ttk.Button(box, text="More ▾", command=self._mine_more_menu)
         b.pack(side="left", padx=(6, 0))
-        Tooltip(b, "Share your relics with a friend, compare with theirs, or load a list from a file (no AlecaFrame)")
+        Tooltip(b, "Share your relics with a friend, compare with theirs, or load a list from a file if you don't have AlecaFrame")
         box = self._head_boxes["Relic Runs"] = ttk.Frame(self.head_more)
         b = ttk.Button(box, text="Host a run…", command=lambda: VrcHostDialog(self, []))
         b.pack(side="left")
-        Tooltip(b, "Makes the message for hosting in Vaulted Relic Community (VRC). To host relics, right-click "
-                   "them on Relics")
+        Tooltip(b, "Makes your host message for Vaulted Relic Community (VRC). To host relics, right-click them on Relics")
 
         box = self._head_boxes["Rivens"] = ttk.Frame(self.head_more)
-        b = ttk.Button(box, text="Picture…", command=self.open_riven_picture)
-        b.pack(side="left")
-        Tooltip(b, "Your rivens as one picture with stats, grades and prices, to post where you sell them. Select "
-                   "the ones you want first (Ctrl+click for several), or it takes the list as you filtered it")
+        self._item_views(box, "Rivens")
+        b = ttk.Button(box, text="Check a riven…", command=self.open_check_riven)
+        b.pack(side="left", padx=(10, 0))
+        Tooltip(b, "Someone's selling a riven? Type it in or use a screenshot to see its grades, if it's a good roll, and what ones like it went for")
+        b = ttk.Button(box, text="Picture…", width=8, command=self.open_riven_picture)
+        b.pack(side="left", padx=(6, 0))
+        Tooltip(b, "Your rivens in one picture with stats, grades and prices, to post where you sell them. Pick the ones you want first (Ctrl+click "
+                   "for more than one), or it uses everything in the list")
+        for page in ("Sets", "Mods", "Arcanes"):
+            box = self._head_boxes[page] = ttk.Frame(self.head_more)
+            self._item_views(box, page)
 
         box = self._head_boxes["Trades"] = ttk.Frame(self.head_more)
         self.b_trade_views = {}
-        for view, tip in (("Cards", "Each trade as a card with its picture, under the day it was on"),
-                          ("Table", "Every number in columns. Click a column title to sort"),
-                          (TRADE_BEST, "What brings you the most plat per trade, and what of it you have to sell now")):
+        for view, tip in (("Cards", "Your trades as cards with pictures, day by day"),
+                          ("Table", "Your trades as a list with every number. Click a column title to sort"),
+                          (TRADE_BEST, "What gets you the most plat per trade, and which of those you have to sell now")):
             b = self.b_trade_views[view] = ttk.Button(box, text=view, command=lambda v=view: self.set_trade_view(v))
             b.pack(side="left")
             Tooltip(b, tip)
+
+        self.view_buttons, self.view_help = {}, {}
+        for page, (_key, views, _tips, _help) in VIEW_PAGES.items():
+            box, self.view_buttons[page] = self._head_boxes.setdefault(page, ttk.Frame(self.head_more)), {}
+            for name, tip in views.items():
+                b = self.view_buttons[page][name] = ttk.Button(box, text=name, width=len(name), command=lambda p=page, n=name: self.set_view(p, n))
+                b.pack(side="left")
+                Tooltip(b, tip)
+            self.view_help[page] = help_icon(box, "")
+            self.view_help[page].pack(side="left")
+        box = self._head_boxes["Listings"] = ttk.Frame(self.head_more)       # (only with listing turned on: _update_head)
+        b = ttk.Button(box, text="Pick all", command=lambda: self.listings.pick_all())
+        b.pack(side="left")
+        Tooltip(b, "Picks everything that would get another price, except the ones where that's far off what it goes for")
+        b = self.b_change_prices = ttk.Button(box, text="Change prices…", width=17, command=lambda: self.listings.change())
+        b.pack(side="left", padx=(6, 0))
+        Tooltip(b, "Puts the new price on the ones you picked. You see the old and new prices first, nothing changes before you say so")
 
         box = self._head_boxes["Stats"] = ttk.Frame(self.head_more)
         self.b_stat_pages = {}
@@ -3120,8 +7276,7 @@ class App(tk.Tk):
         box = self._head_boxes["Trade Watch"] = ttk.Frame(self.head_more)
         self.v_watch_own = tk.BooleanVar(value=self.cfg.get("watch_own", False))
         self._tick(box, self.v_watch_own, "In its own window", self._watch_own,
-                   "Takes it out of this page, e.g. for a second screen. Reading and your list go on, and next time it opens "
-                   "the same way").pack_configure(padx=(0, 10))
+                   "Opens it in its own window, like for a second screen. It keeps running, and next time it opens the same way").pack_configure(padx=(0, 10))
         self.b_watch_run = ttk.Button(box, text="Start", command=self.toggle_trade_watch, style="Accent.TButton", width=15)
         self.b_watch_run.pack(side="left")
 
@@ -3168,6 +7323,61 @@ class App(tk.Tk):
         self.nb.select(tab)
         self._tab_changed()
 
+    def set_view(self, page, name):
+        """Insights or Planner: one of its views."""
+        self.cfg[VIEW_PAGES[page][0]] = name
+        self.save_cfg()
+        self._tab_changed()
+
+    def open_relic(self, relic):
+        """A relic on Relics: Mine when you have it, else All."""
+        self.go("Relics")
+        have = any(r["relic"] == relic for r in self.mine_rows)
+        if self._is_mine("Relics") != have:
+            self.set_scope(have)
+        (self.v_mine_filter if have else self.v_lookup).set(relic)
+        if have and not any(r["relic"] == relic for r in self._mine_visible()):
+            good = self.v_mine_good.get()
+            for v, empty in ((self.v_mine_good, False), (self.v_only_worth, False), (self.v_mine_under, ""), (self.v_mine_more, ""),
+                             (self.v_refine, REFINE_FILTERS[0]), (self.v_mine_vaulted, VAULTED_ANY[0])):       # a filter was hiding it
+                v.set(empty)
+            self._good_ticked() if good else self._fill_mine()
+
+    def open_item(self, page, name):
+        """A part, mod or arcane on its own page: Mine when you have it, else All."""
+        self.go(page)
+        have = any(r["name"] == name and r["have"] for r in (self._inv_items or {}).values())
+        if self._is_mine(page) != have:
+            self.set_scope(have)
+        self._find_item(name)
+
+    def _find_item(self, name):
+        """This in Search, without the filters that would hide it."""
+        self.v_inv_find.set(name)
+        self._fill_inv()
+        if self._inv_items and not self._inv_rows:
+            self._inv_hold, good = True, self.v_inv_good.get()       # one refill at the end, not one per filter
+            for k, v in self._inv_vars.items():
+                if k != "find":
+                    v.set(self.INV_ANY[k][0] if k in self.INV_ANY else type(v.get())())
+            self._inv_hold = False
+            self._good_ticked() if good else self._fill_inv()
+
+    def riven_kind(self, weapon):
+        """The riven type of a weapon ('Rifle', 'Melee'...), as far as this PC knows; '' if it doesn't."""
+        return self._riven_kinds.get(weapon) or next((r["type"] for r in core.rivens_you_have() if r["weapon"] == weapon and r.get("type")), "")
+
+    def open_set(self, name, slug):
+        """A set's own page: Sets, All, with this one picked."""
+        self.go("Sets")
+        if self._is_mine("Sets"):
+            self.set_scope(False)
+        self._find_item(name.removesuffix(" Set"))
+        tree = self.inv_trees["Sets"]
+        if tree.exists(slug):
+            tree.selection_set(slug)
+            tree.see(slug)
+
     def _next_page(self, step):
         """Ctrl+Tab / Ctrl+Shift+Tab: the next / previous page."""
         self.go(PAGES[(PAGES.index(self._page()) + step) % len(PAGES)])
@@ -3195,12 +7405,13 @@ class App(tk.Tk):
             self.scope_bar.pack(side="left", padx=(14, 0), after=self.lbl_page)
         else:
             self.scope_bar.pack_forget()
+        more = page in self._head_boxes and (page != "Listings" or core.listing_on())
         for name, box in self._head_boxes.items():
-            if name == page:
+            if name == page and more:
                 box.pack(side="left")
             else:
                 box.pack_forget()
-        if page in self._head_boxes:
+        if more:
             self.head_more.pack(side="right", padx=(0, 8), after=self.run_box)
         else:
             self.head_more.pack_forget()             # (an emptied frame would keep its width)
@@ -3217,6 +7428,12 @@ class App(tk.Tk):
                 text, tip = "", CHAT_TIP_CUSTOM                 # nothing to check
         elif page == "Trades" and self._trade_view() == TRADE_BEST:
             tip = TRADE_TIP_BEST
+        elif page in VIEW_PAGES:
+            view = (self.insights if page == "Insights" else self.planner).view()
+            tip = VIEW_PAGES[page][2][view]
+            self.view_help[page].set(VIEW_PAGES[page][3][view])
+            for name, b in self.view_buttons[page].items():
+                b.config(style="ScopeOn.TButton" if name == view else "Scope.TButton")
         self.lbl_tip.config(text=tip)
         if text:
             self.b_search.config(text=text)
@@ -3247,7 +7464,7 @@ class App(tk.Tk):
         if items:
             m.add_separator()
         else:                                       # first look: say what it's for (greyed, not clickable)
-            m.add_command(label="Nothing here yet - add programs and sites you use often", state="disabled")
+            m.add_command(label="Nothing here yet. Add programs and sites you use a lot", state="disabled")
         m.add_command(label="Add a program or script…", command=self.add_launcher)
         m.add_command(label="Add a website…", command=self.add_website)
         if items:
@@ -3302,6 +7519,7 @@ class App(tk.Tk):
         self.website_win = win
         self._website_add = add
         self._website_vars = (v_url, v_name)
+        show_window(win)
 
     def _save_website(self, address, name=""):
         """Add a website to My tools; False if the address isn't one."""
@@ -3379,8 +7597,8 @@ class App(tk.Tk):
             return
         path = os.path.normpath(path)
         if core.tool_icon(path, 24) is None:
-            return messagebox.showinfo("Reliquary", f"There's no icon in {os.path.basename(path)}. Pick an .ico file, or a "
-                                                    "program that has the icon you want.")
+            return messagebox.showinfo("Reliquary", f"{os.path.basename(path)} doesn't have an icon. Pick an .ico file, or a program that has the "
+                                                    "icon you want.")
         self._set_tool_icon(it, path)
 
     def _set_tool_icon(self, it, path):
@@ -3405,8 +7623,7 @@ class App(tk.Tk):
         style_plain(win, PALETTES[current_mode()])
         body = ttk.Frame(win, padding=10)
         body.pack(fill="both", expand=True)
-        ttk.Label(body, style="Muted.TLabel", text="The order here is the order in the menu. Pinned tools also get "
-                                                   "their own button in the sidebar, under My tools.") \
+        ttk.Label(body, style="Muted.TLabel", text="The menu uses this order. Pinned tools get their own button in the sidebar.") \
             .pack(anchor="w", pady=(0, 6))
         bar = ttk.Frame(body)
         bar.pack(side="bottom", fill="x", pady=(8, 0))
@@ -3425,11 +7642,12 @@ class App(tk.Tk):
         ttk.Button(ren, text="Rename", command=self.tool_rename).pack(side="left")
         self.b_tool_icon = ttk.Button(ren, text="Icon ▾", command=self._organize_icon)
         self.b_tool_icon.pack(side="left", padx=6)
-        Tooltip(self.b_tool_icon, "The picture on its button: its program's own, or another one you choose")
+        Tooltip(self.b_tool_icon, "The icon on its button: its own, or one you pick")
         self.tools_tree = self._tree(body, TOOL_COLS, sortable=False, copyable=False)
         self.tools_tree.bind("<<TreeviewSelect>>", lambda _e: self.v_tool_name.set(
             (self._tool_item() or {}).get("name", "")))
         self._fill_tools(0)
+        show_window(win)
 
     def _fill_tools(self, select=None):
         t = self.tools_tree
@@ -3498,8 +7716,7 @@ class App(tk.Tk):
             self.v_status.set(f"Opened {item['name']}.")
             return
         if not os.path.exists(path):
-            if messagebox.askyesno("Reliquary", f"{item['name']} isn't there any more:\n{path}\n\n"
-                                                "Remove it from My tools?"):
+            if messagebox.askyesno("Reliquary", f"{item['name']} isn't there anymore:\n{path}\n\nRemove it from My tools?"):
                 self.remove_launcher(item)
             return
         try:
@@ -3524,8 +7741,8 @@ class App(tk.Tk):
         frame = ttk.Frame(parent)
         frame.pack(fill="both", expand=True)
         # parts get their type's icon in front, relics their era's (the first column, Tk's tree column)
-        icons = None if groups else "part" if cols in (PART_COLS, LOOKUP_PART_COLS, self.INV_COLS["Prime Parts"]) else \
-            "relic" if cols in (RELIC_COLS, MINE_COLS, LOOKUP_COLS) else None
+        icons = None if groups else "part" if cols in (PART_COLS, LOOKUP_PART_COLS, SOON_COLS, self.INV_COLS["Prime Parts"]) else \
+            "relic" if cols in (RELIC_COLS, MINE_COLS, LOOKUP_COLS, STOCK_COLS) else None
         blanks = [f"~{n}" for n in range(sum(c[3] == "w" and not c[4] for c in cols))] + ["~end"]       # (_spaced)
         t = ttk.Treeview(frame, columns=[c[0] for c in cols] + blanks,
                          show="tree headings" if groups or icons else "headings",
@@ -3541,7 +7758,7 @@ class App(tk.Tk):
         t._heads = {c[0]: c[1] for c in cols}
         t._numeric = {c[0] for c in cols if c[4]}
         for cid, head, w, anchor, numeric in cols:
-            anchor = "e" if numeric else anchor          # numbers line up on the right, easier to compare
+            anchor = "e" if numeric and anchor != "w" else anchor        # numbers line up on the right, easier to compare
             cmd = (lambda tr=t, c=cid, n=numeric: self._sort(tr, c, n)) if sortable else ""
             # heading uses the same alignment as its values, so titles sit right above their column:
             # short values are centred, long names ("w") are left-aligned with a left-aligned title
@@ -3562,7 +7779,7 @@ class App(tk.Tk):
         t.pack(side="left", fill="both", expand=True)
         t._col_ids = [c[0] for c in cols]
         t._want = {c[0]: c[2] for c in cols}             # the widths above, or what you dragged them to
-        t._text = {c[0] for c in cols if c[3] == "w" and not c[4]}
+        t._text = {c[0] for c in cols if c[3] == "w"}
         t._left = set(t._text)                           # (_text is without the ones you dragged)
         t._show = t._col_ids                             # the columns the page wants (_show_cols)
         t.configure(displaycolumns=t._show)
@@ -3652,6 +7869,8 @@ class App(tk.Tk):
         if whole < 200:                              # not on screen yet
             return
         cols, spare = list(tree._show), [c for c in tree._give_way if c in tree._show]
+        if "sell" in cols:                           # then why it's good to sell matters more than these
+            spare += [c for c in reversed(cols[1:]) if c not in spare and c not in ("sell", "spare", "price", "best", "int", "low")]
         while True:
             room = whole - NUM_GAP * (len(self._spaced(tree, cols)) - len(cols))
             soft = [c for c in cols if c in tree._text] or cols       # a table of numbers only: all of them
@@ -3755,13 +7974,22 @@ class App(tk.Tk):
         ttk.Label(f, text="Worth at least").pack(side="left")
         sp = f.least = ttk.Spinbox(f, from_=5, to=10000, increment=5, textvariable=least, width=5)
         sp.pack(side="left", padx=(6, 4))
-        Tooltip(sp, f"Only what sells for this or more. Empty = everything.{note}\n{STEADY_HELP}")
+        Tooltip(sp, f"Only shows what sells for this or more. Empty = everything.{note}\n{STEADY_HELP}")
         ttk.Label(f, text="under").pack(side="left", padx=(2, 0))
         e = ttk.Entry(f, textvariable=under, width=5)
         e.pack(side="left", padx=(6, 4))
-        Tooltip(e, "Only what sells for less than this. Empty = no limit.\nIf it's the first number or less, you see "
-                   "everything under it and the first doesn't count.")
+        Tooltip(e, "Only shows what sells for less than this. Empty = no limit.\nIf it's lower than the first number, the first one doesn't count.")
         ttk.Label(f, text="plat").pack(side="left")
+        return f
+
+    def _copies_box(self, bar, more, tip="e.g. 5 = you have 6 or more", show=True):
+        """'More than [  ] copies', the same on every page: an empty box doesn't count."""
+        f = bar.box(show)
+        ttk.Label(f, text="More than").pack(side="left")
+        e = ttk.Entry(f, textvariable=more, width=4)
+        e.pack(side="left", padx=(6, 4))
+        Tooltip(e, tip)
+        ttk.Label(f, text="copies").pack(side="left")
         return f
 
     def _minimum_box(self, bar, on, under, show=True):
@@ -3788,7 +8016,7 @@ class App(tk.Tk):
             on.set(bool(text))
             busy.clear()
         least.trace_add("write", typed)
-        f = self._worth_box(bar, least, under, " Relics and Prime Parts share this number", show)
+        f = self._worth_box(bar, least, under, " Relics and Prime Parts use the same number", show)
         f.least.bind("<Return>", lambda e: self.start())
         for v in (self.v_threshold, on):
             v.trace_add("write", follow)
@@ -3815,22 +8043,23 @@ class App(tk.Tk):
         left = ttk.Frame(pw)
         self.v_filter = tk.StringVar()
         self.v_filter.trace_add("write", lambda *_: self._fill_parts())
-        bar = self._list_bar(left, PART_HELP, self.v_filter, "Part of a name. Finds parts under your minimum too (grey)")
+        bar = self._list_bar(left, PART_HELP, self.v_filter, "Type part of a name. Finds parts under your min too (grey)")
         self.v_parts_vaulted = tk.StringVar(value=VAULTED_ANY[0])
         self._pick(bar, self.v_parts_vaulted, VAULTED_ANY, self._fill_parts,
-                   "Not vaulted = at least one relic with it still drops")
+                   "Not vaulted = you can still farm at least one relic that has it")
         self.v_parts_under = tk.StringVar(value="")
         self.v_parts_worth = tk.BooleanVar(value=True)     # False: the box is empty, so it's every part
         for v in (self.v_parts_under, self.v_parts_worth):
             v.trace_add("write", lambda *_: self._fill_parts())
         self._minimum_box(bar, self.v_parts_worth, self.v_parts_under)
         self.parts = self._tree(left, PART_COLS)
-        self.parts.bind("<<TreeviewSelect>>", lambda e: self._fill_relics())
+        self.parts.bind("<<TreeviewSelect>>", lambda e: self.all_pane.picked() if self.parts.selection() else self._fill_relics())
         self.parts.bind("<Double-1>", self._open_market)
         pw.add(left, weight=1)
 
         self.v_hide_vaulted = tk.BooleanVar(value=False)
-        self.all_pane = PartPane(pw, self)
+        self.all_pane = PartPane(pw, self, self.v_filter, self._fill_relics)
+        self.all_pane.tree = self.parts
 
     def _build_mine_tab(self):
         """Relics > Mine: every relic you own."""
@@ -3840,30 +8069,31 @@ class App(tk.Tk):
         self.v_mine_filter = tk.StringVar()
         self.v_mine_filter.trace_add("write", lambda *_: self._fill_mine())
         bar = self._list_bar(
-            top, "Every relic you own, as of the last sync. Saved prices show straight away; Check prices gets "
-                 "live ones.\n\n"
+            top, "Every relic you have, as of the last sync. You see the saved prices, Check prices gets live ones.\n\n"
                  "Int / Exc / Flaw / Rad = how many you have at each refinement.\n\n"
-                 "Worth at least = only relics whose best part sells for that much. Empty it to see them all, "
-                 "the ones worth it in green.\n\n"
-                 "Avg/crack = what one crack is worth on average: every part's price x its drop "
-                 "chance, added up. A Rare part only drops 2% of the time from an Intact relic "
-                 "(10% Radiant), so a relic with a 50p Rare can be worth less per crack than one "
-                 "with a 30p Common. Compare Avg/crack with Avg Rad to see whether refining "
-                 "is worth the Void Traces.\n\n"
-                 f"{core.THIN_NOTE}. An * on Avg/crack means at least one part's price was thin.",
+                 "Worth at least = only shows relics with a part worth that much. Empty it to see all of them, the ones worth it are green.\n\n"
+                 "Avg/crack = what you get on average from cracking one. A Rare part only drops 2% of the time from an Intact relic (10% Radiant), "
+                 "so a relic with a 50p Rare can get you less per crack than one with a 30p Common. Compare Avg/crack with Avg Rad to see if it's "
+                 f"worth spending the void traces.\n\n{core.THIN_NOTE}. An * on Avg/crack means at least one of the parts has one.\n\n"
+                 f"{SELL_HELP_RELICS}",
             self.v_mine_filter, SEARCH_TIP + "\n"
             "Add:  >30 = best part 30p+  ·  int / exc / flaw / rad  ·  vaulted / unvaulted / resurgence\n"
             "e.g.  lith >30 rad")
         self.v_refine = tk.StringVar(value=REFINE_FILTERS[0])
         self._pick(bar, self.v_refine, REFINE_FILTERS, self._fill_mine,
-                   "Only relics you have at least one of at this refinement")
+                   "Only relics you have at this refinement")
         self.v_mine_vaulted = tk.StringVar(value=VAULTED_ANY[0])
         self._pick(bar, self.v_mine_vaulted, VAULTED_ANY, self._fill_mine)
         self.v_only_worth = tk.BooleanVar(value=True)      # what you want most of the time (False: the box is empty)
-        self.v_mine_under = tk.StringVar(value="")
-        for v in (self.v_mine_under, self.v_only_worth):
+        self.v_mine_under, self.v_mine_more = tk.StringVar(value=""), tk.StringVar(value="")
+        for v in (self.v_mine_under, self.v_mine_more, self.v_only_worth):
             v.trace_add("write", lambda *_: self._fill_mine())
         self._minimum_box(bar, self.v_only_worth, self.v_mine_under)
+        # d, Dec 24: "it'd be good to have an option for "more than x copies" in the my relics tab too"
+        self._copies_box(bar, self.v_mine_more, "e.g. 5 = you have 6 or more. With a refinement picked it only counts those")
+        self.v_mine_good = tk.BooleanVar(value=False)
+        self._tick(bar, self.v_mine_good, SELL, on_change=self._good_ticked,
+                   tip="Only relics that are selling high right now, best first. The ⓘ says how it picks them")
         self.v_show_inside, attach = self._inside_box(bar, "mine_inside", False, self._fill_contents)
 
         self.mine = self._tree(top, MINE_COLS, multi=True)
@@ -3873,7 +8103,7 @@ class App(tk.Tk):
 
         bot = self.mine_bot = ttk.Frame(tab)
         self.mine_pw = tab
-        self.lbl_contents = ttk.Label(bot, text="Click a relic to see everything in it", font=ui_font(10, "bold"))
+        self.lbl_contents = ttk.Label(bot, text="Click a relic to see what's in it", font=ui_font(10, "bold"))
         self.lbl_contents.pack(anchor="w", pady=4)
         self.contents = self._tree(bot, LOOKUP_PART_COLS, rows=6)
         self.contents.bind("<Double-1>", self._open_content_part)
@@ -3887,22 +8117,16 @@ class App(tk.Tk):
         top = ttk.Frame(tab)
         self.v_lookup = tk.StringVar()
         bar = self._list_bar(
-            top, "Thinking of buying a relic? Search for it. Type a relic code to see every relic with that code "
-                 "(Lith C6, Meso C6, ...), or a full name for just one.\n\n"
-                 "Or search by part / frame / weapon name: 'chroma' lists every relic with a Chroma "
-                 "Prime part ('Matches' shows which), 'chroma systems' narrows it, 'axi chroma' keeps "
-                 "only Axi relics.\n\n"
-                 "It searches as you type. Saved prices show instantly; any older than 2 hours are then "
-                 "checked live and update in place - watch the 'Checked' column. Check prices gets all of them "
-                 "live.\n\n"
-                 "Avg/crack is what one crack is worth on average - a good guide to what the relic itself is worth "
-                 "paying for.\n\n"
-                 "Pay up to = the most you can pay per relic (and for 6) and still have a Good deal "
-                 "(same rule as on Trades). Mostly the best part - 24p of best part for every 3p "
-                 "you pay. A third depends on the average per crack vs a typical relic with that best "
-                 "part: two good parts or a good common -> a bit more, one good part and junk -> a bit "
-                 "less. Never more than the average per crack.\n\n"
-                 f"{core.THIN_NOTE}.", self.v_lookup, SEARCH_TIP)
+            top, "Thinking about buying a relic? Search for it. Type a code to see every relic with that code (Lith C6, Meso C6, ...), or the full "
+                 "name for just one.\n\nYou can also search for a part, frame or weapon: 'chroma' shows every relic with a Chroma Prime part "
+                 "('Matches' says which), 'chroma systems' only the ones with systems, 'axi chroma' only Axi relics.\n\n"
+                 "It searches while you type. You see the saved prices first, and anything older than 2 hours gets checked live (watch the "
+                 "'Checked' column). Check prices gets all of them live.\n\n"
+                 "Avg/crack = what you get on average from cracking one. That's a good guide for what the relic is worth.\n\n"
+                 "Pay up to = the most you can pay per relic (and for 6) and still get a Good deal, same rule as on Trades. It's mostly about the "
+                 "best part: 24p of best part for every 3p you pay. A third of it is the average per crack compared to other relics with the same "
+                 "best part. Two good parts or a good common = a bit more, one good part and junk = a bit less. It's never more than the average "
+                 f"per crack.\n\n{core.THIN_NOTE}.", self.v_lookup, SEARCH_TIP)
         e = self.lookup_entry = bar.entry
         e.bind("<Return>", lambda ev: self._lookup_now())
         self._lookup_job, self._last_lookup_query, self._worker_kind = None, None, None
@@ -3915,7 +8139,7 @@ class App(tk.Tk):
         tab.add(top, weight=3)
 
         bot = ttk.Frame(tab)
-        self.lbl_lookup_parts = ttk.Label(bot, text="Click a relic to see everything in it", font=ui_font(10, "bold"))
+        self.lbl_lookup_parts = ttk.Label(bot, text="Click a relic to see what's in it", font=ui_font(10, "bold"))
         self.lbl_lookup_parts.pack(anchor="w", pady=4)
         self.lookup_parts = self._tree(bot, LOOKUP_PART_COLS, rows=6)
         self.lookup_parts.bind("<Double-1>", self._open_lookup_part)
@@ -4001,20 +8225,14 @@ class App(tk.Tk):
         self.v_hist_filter.trace_add("write", lambda *_: self._fill_history())
         ttk.Entry(bar, textvariable=self.v_hist_filter, width=20).pack(side="left", padx=4)
         ttk.Label(bar, text="e.g.  A1   ·   Axi   ·   cracked   ·   traded", style="Muted.TLabel").pack(side="left", padx=8)
-        help_icon(bar, "Every time your relic list updates (Sync AlecaFrame or a relic list file), "
-                       "each relic that changed gets a row.\n\n"
-                       "Bought 30 → +30. Used in a run → −1. Refined (AlecaFrame only) → 0 with e.g. "
-                       "'refined: Radiant +1, Intact −1'.\n\n"
-                       "What happened: changes that match a trade AlecaFrame recorded since the last update "
-                       "are 'Traded'; other gains are 'Reward' (mission rewards, relic packs, ...) and other "
-                       "losses 'Cracked'. Needs your AlecaFrame token in Settings so trades are known - "
-                       "without it every purchase looks like a reward. One update can mix runs and trades, "
-                       "e.g. 'Traded +6, Reward +2'.\n\n"
-                       "Rows from the same update share a background shade. Click a column title to sort; "
-                       "search to see one relic's history.\n\n"
-                       "Best part = Steady price of the most valuable part in that relic. "
-                       "Click a row to see every part; prices older than 2 hours are refreshed live.\n\n"
-                       "AlecaFrame only updates at loading screens, so visit your orbiter before you sync.") \
+        help_icon(bar, "Every time your relics update (Sync AlecaFrame or a relic list file), each relic that changed gets a row.\n\n"
+                       "Bought 30 → +30. Used in a run → −1. Refined (AlecaFrame only) → 0 with something like 'refined: Radiant +1, Intact −1'.\n\n"
+                       "What happened: 'Traded' if it matches one of your trades in AlecaFrame. Anything else you got is 'Reward' (missions, relic "
+                       "packs, ...) and anything else you lost is 'Cracked'. It needs your AlecaFrame token in Settings to know your trades, "
+                       "without it everything you buy looks like a reward. One update can have both, like 'Traded +6, Reward +2'.\n\n"
+                       "Rows from the same update have the same background. Click a column title to sort, or search to see one relic's history.\n\n"
+                       "Best part = Steady price of the best part in that relic. Click a row to see every part. Prices older than 2 hours get "
+                       "checked again.\n\nAlecaFrame only updates at loading screens, so go to your orbiter before you sync.") \
             .pack(side="left")
         ttk.Button(bar, text="Close", command=close).pack(side="right")
         ttk.Button(bar, text="Export CSV", command=self._export_history).pack(side="right", padx=4)
@@ -4026,7 +8244,7 @@ class App(tk.Tk):
         tab.add(top, weight=3)
 
         bot = ttk.Frame(tab)
-        self.lbl_hist_parts = ttk.Label(bot, text="Click a row to see the parts in that relic", font=ui_font(10, "bold"))
+        self.lbl_hist_parts = ttk.Label(bot, text="Click a row to see what's in that relic", font=ui_font(10, "bold"))
         self.lbl_hist_parts.pack(anchor="w", pady=4)
         self.hist_parts = self._tree(bot, LOOKUP_PART_COLS, rows=6)
         self.hist_parts.bind("<Double-1>", self._open_history_part)
@@ -4034,32 +8252,33 @@ class App(tk.Tk):
         self._hist_part_row = None
         self._theme_history(PALETTES[current_mode()])
         style_plain(win, PALETTES[current_mode()])
-        dark_titlebar(win, current_mode() == "dark")
         self._fill_history()
+        show_window(win)
 
     def _build_stats_tab(self):
         tab = self.stats_page = ttk.Frame(self.nb)
         self.nb.add(tab, text="Stats")
         reset = time.strftime("%H:%M", time.localtime(time.time() // core.STAT_DAY * core.STAT_DAY))
         bar = self._stat_bar = self._list_bar(
-            tab, "What you have and how it changed, from the history AlecaFrame records while you play.\n\n"
-                 "Each box: what you have now and the change in the period you picked. Relics opened and Trades: how many in that "
-                 "period. Click one for its graph (or use the Left and Right keys).\n\n"
-                 "Gained = every increase added up. Used = every decrease added up. Net = the two together.\n"
-                 "Gained / used shows them per day (per hour for 24 h, per week or month over a long time).\n"
-                 "'Days before' = the same number of days just before this period.\n"
-                 "Where from (Platinum) = what you sold for plat and what you spent it on, from your trades. Not from trades = "
-                 "the rest: the game's market, plat you bought, and what AlecaFrame hasn't seen yet (it looks at loading "
-                 "screens).\n\n"
-                 "Trades left: you get as many a day as your mastery rank, founders 2 more. If you once did more than your rank "
-                 "allows, that number counts.\n\n"
-                 f"Week (top right) = one week at a glance, from Monday's reset ({reset} your time) like the game's own week. "
-                 "The small number in a box = the week before, up to the same day and hour.\n\n"
-                 f"A day here runs from the game's daily reset to the next, {reset} your time. 7 days = today and the 6 days "
-                 "before it.\n\n"
-                 "AlecaFrame keeps about one point a day, so Reliquary also saves a snapshot every time it "
-                 "syncs (Sync AlecaFrame, and automatically every 15 minutes while it's open - "
-                 "change in Settings). More snapshots = more detail within a day.")
+            tab, "What you have and how it changed, from what AlecaFrame records while you play.\n\n"
+                 "Each box shows what you have now and how much it changed in the time you picked. Relics opened and Trades show how many you did "
+                 "in that time. Click a box for its graph (or use the Left and Right keys).\n\n"
+                 "Gained = everything that came in. Used = everything that went out. Net = the difference.\nGained / used shows that per day (per "
+                 "hour for 24 h, per week or month if it's a long time).\n'Days before' = the same number of days right before this.\nWhere from "
+                 "(Platinum) = what you sold and what you spent your plat on, from your trades. Not from trades = everything else: the in game "
+                 "market, plat you bought, and stuff AlecaFrame hasn't seen yet (it looks at loading screens).\n\n"
+                 "Kuva comes from AlecaFrame's saved inventory (tick it in Settings) and starts from the first time Reliquary read it. AlecaFrame "
+                 "doesn't keep a history for it.\n\nTrades left: you get as many a day as your mastery rank, 2 more if you're a founder. If you "
+                 "ever did more than your rank allows, it uses that number.\n\n"
+                 f"Week (top right) = one week at a glance, starting at Monday's reset ({reset} your time) like in game. The small number in a box "
+                 "is the week before, up to the same day and hour.\n\n"
+                 "Worth (top right) = what everything you could sell goes for. If you have more of something than people buy in a month, only that many count, "
+                 "nobody's buying 5,000 of the same mod. Stuff in a build doesn't count, a set counts as its parts, a relic as what cracking it gets you on "
+                 "average, and a riven as its weapon's trash price, even if yours is a good roll. It's saved once a day from now on. Goal = when you'll have "
+                 "that much plat if you keep going like the last 30 days.\n\n"
+                 f"A day goes from daily reset to daily reset, {reset} your time. 7 days = today and the 6 days before it.\n\n"
+                 "AlecaFrame only saves about one point a day, so Reliquary saves its own every time it syncs (Sync AlecaFrame, or by itself every "
+                 "15 minutes while it's open, change it in Settings).")
         labels = [l for _k, l, _t in core.STAT_FIELDS]
         keep = lambda name, among, first: self.cfg.get(name) if self.cfg.get(name) in among else first
         self.v_stat = tk.StringVar(value=keep("stat", labels, labels[0]))
@@ -4089,6 +8308,7 @@ class App(tk.Tk):
         Tooltip(self.b_week_back, "The week before")
         Tooltip(self.b_week_next, "The week after")
         self.week_tiles, self.stat_week = StatTiles(tab, self._week_picked, plain=True), StatWeek(tab, self)
+        self.worth_tiles, self.stat_worth, self.goal_dlg = StatTiles(tab, self._worth_picked, plain=True), StatWorth(tab, self), None
         self.stat_tiles = StatTiles(tab, lambda name: self._set_stat("stat", name))
         self.stat_sum = TradeSummary(tab, self)
         self.stats_canvas = tk.Canvas(tab, highlightthickness=0, height=160)
@@ -4105,46 +8325,33 @@ class App(tk.Tk):
         page = ttk.Frame(self.nb)
         self.nb.add(page, text="Trades")
         bar = self._list_bar(
-            page, "Every trade AlecaFrame recorded, ranked by what warframe.market's price was on that day.\n\n"
-                 "Market = the Steady price (7-day average of completed sales) of what you sold or bought, on the day of the "
-                 "trade. vs market = how far over or under it the trade was.\n"
-                 "Selling: under the market price = Bad, at it = OK, "
-                 f"{core.RATE_GOOD[0]:.0%} over (and {core.RATE_GOOD[1]}p) = Good, "
-                 f"{core.RATE_GREAT[0]:.0%} over (and {core.RATE_GREAT[1]}p) = Great. Buying is the other way round: "
-                 "over the market price is Bad, half price is as good as selling for double.\n\n"
-                 "•  All the parts of a set together count as the set.\n"
-                 "•  Several things in one trade are added up. So is anything you got or gave besides plat, at its own "
-                 "market price.\n"
-                 "•  AlecaFrame doesn't say an arcane's rank: it counts as unranked or maxed, whichever is nearer "
-                 "to what was paid.\n"
-                 "•  An Ayatan you gave along with something else is a present: it doesn't count. On its own it does.\n"
-                 "•  Rivens have no Steady price, so a trade with one gets no rank.\n"
-                 "•  '?' = no price saved for that day: press Check prices. warframe.market only goes back 90 days.\n"
-                 "•  * = fewer than 3 sales that week.\n\n"
-                 "Relic trades (you got relics and nothing else) are ranked by what's inside, at today's prices:\n"
-                 "Paid/relic = what you gave (plat, plus parts at their price) ÷ relics you got.\n"
-                 "Best part = price of the most valuable part in the relic.\n"
-                 "Avg/crack and Avg Rad = average plat per crack at Intact and Radiant.\n"
-                 "(Several kinds of relic in one trade: Best part shows the top one; the rank uses each relic's "
-                 "best part averaged by count, so 1 good relic in 6 doesn't rate like 6. Averages are "
-                 "weighted by count too.)\n"
-                 "The rank is mostly the best part's price vs what you paid per relic (a third from the average "
-                 "per crack vs a typical relic, so two good parts or a good common count too). At 3p a relic "
-                 "(6 for 18p): best part 14p or less = Bad, 24p+ = Good, 33p+ = Great, in between = OK - "
-                 "scaled to what you actually paid (at 6p each you'd need 48p+ for Good). One level lower "
-                 "if the average per crack (Radiant, or Intact if higher) is below what you paid.\n\n"
-                 "Several trades with the same person, each within 30 minutes of the last, are one row, "
-                 "ranked as one deal (Axi C11 x12). The single trades are beside the cards, or under ▸ in the table. "
-                 "Relic trades together with others: only the single ones have a rank.\n\n"
-                 "Cards / Table (top right) changes how the page looks. Both show the same trades.\n\n"
-                 "Best sellers (top right): what you sold for plat, the most plat per trade first. You only get so many trades "
-                 "a day.\n"
-                 "•  Usually for = the middle one of what a trade with it brought you. All the parts of a set count as the set. "
-                 "Different things in one trade share its plat by their price that day. An Ayatan next to something else is a "
-                 "present and counts for nothing, and what you gave away without plat isn't a sale.\n"
-                 "•  You have = the ones you could sell now, not in a build, at that rank.\n"
-                 "•  + puts it in a WTS message on Trade Chat, under Custom messages. Nothing is posted by that, unless "
-                 "auto-post is already running with those messages.")
+            page, "Every trade AlecaFrame recorded, rated by what the price on warframe.market was that day.\n\n"
+                  "Market = the Steady price (7 day average) of what you sold or bought, on the day of the trade. vs market = how far over or under "
+                  f"that you were.\nSelling: under market = Bad, at market = OK, {core.RATE_GOOD[0]:.0%} over (and {core.RATE_GOOD[1]}p) = Good, "
+                  f"{core.RATE_GREAT[0]:.0%} over (and {core.RATE_GREAT[1]}p) = Great. Buying is the other way around: paying over market is Bad, "
+                  "and paying half is as good as selling for double.\n\n"
+                  "•  If you trade all the parts of a set, it counts as the set.\n•  If there's more than one thing in a trade, they're added up. "
+                  "Stuff you got or gave besides plat counts too, at its own market price.\n•  AlecaFrame doesn't say what rank an arcane was, so "
+                  "it counts as unranked or maxed, whichever is closer to what was paid.\n•  An Ayatan you gave along with something else counts as "
+                  "a gift, so it's ignored. By itself it counts.\n•  Rivens don't have a Steady price, so trades with one don't get a rating.\n•  "
+                  "'?' = no price saved for that day. Press Check prices. warframe.market only goes back 90 days.\n•  * = less than 3 sales that "
+                  "week.\n\nRelic trades (you only got relics) are rated by what's inside, at today's prices:\nPaid/relic = what you gave (plat, "
+                  "plus parts at their price) ÷ how many relics you got.\nBest part = price of the best part in the relic.\nAvg/crack and Avg Rad = "
+                  "average plat per crack at Intact and Radiant.\n(If there's more than one kind of relic in a trade, Best part shows the top one. "
+                  "The rating uses the average, so 1 good relic in 6 doesn't count like 6 good ones.)\nThe rating is mostly the best part's price "
+                  "vs what you paid per relic. A third of it is the average per crack compared to other relics like it, so two good parts or a good "
+                  "common help too. At 3p a relic (6 for 18p): best part 14p or less = Bad, 24p+ = Good, 33p+ = Great, in between = OK. If you paid "
+                  "more it scales up (at 6p each you'd need 48p+ for Good). It's one step lower if the average per crack (Radiant, or Intact if "
+                  "that's higher) is less than what you paid.\n\n"
+                  "If you trade with the same person a few times, each within 30 minutes of the last, it's one row and rated as one deal (Axi C11 "
+                  "x12). The single trades are next to the cards, or under ▸ in the table. If relic trades are mixed with others, only the single "
+                  "ones get a rating.\n\nCards / Table (top right) changes how the page looks. They show the same trades.\n\n"
+                  "Best sellers (top right): what you sold, the most plat per trade first. You only get so many trades a day.\n•  Usually for = "
+                  "what a trade with it typically got you. All the parts of a set count as the set. If there's more than one thing in a trade, the "
+                  "plat is split by their price that day. An Ayatan next to something else is a gift and doesn't count, and neither does stuff you "
+                  "gave away for no plat.\n•  You have = what you could sell right now, not in a build, at that rank.\n•  + puts it in a WTS "
+                  "message on Trade Chat, under Custom messages. That doesn't post anything, unless auto-post is already running with those "
+                  "messages.")
         self.v_trade_show = tk.StringVar(value=TRADE_SHOW[0])
         self._pick(bar, self.v_trade_show, TRADE_SHOW, self._fill_trades, label="Show")
         self.v_trade_range = tk.StringVar(value="Last 30 days")
@@ -4163,7 +8370,7 @@ class App(tk.Tk):
                 b.pack(side="left")
         self._best_boxes = [f, bar.box(show=False)]
         self.v_best_have = tk.BooleanVar(value=self.cfg.get("best_have", False))
-        self._tick(self._best_boxes[1], self.v_best_have, "Only what I have to sell now", self._best_have_changed)
+        self._tick(self._best_boxes[1], self.v_best_have, "Only what I can sell now", self._best_have_changed)
         self._best_shown = None                          # what the list was made for: another period starts at the top
         self.trade_sum = TradeSummary(page, self)
         self.lbl_trades = ttk.Label(page, text="", font=ui_font(10, "bold"))
@@ -4186,7 +8393,7 @@ class App(tk.Tk):
         self.trades.bind("<<TreeviewSelect>>", lambda e: self._trade_view() == "Table" and self._on_trade_select())
 
         bot = self._trade_pane = ttk.Frame(tab)
-        self.trade_detail = TradeDetail(bot, self, self._pick_trade)
+        self.trade_detail = TradeDetail(bot, self, self._pick_trade, self._pick_relic)
         pbar = self._trade_part_bar = ttk.Frame(bot)
         self.lbl_trade_parts = ttk.Label(pbar, text="Click a trade to see what it was worth",
                                          font=ui_font(10, "bold"))
@@ -4238,7 +8445,7 @@ class App(tk.Tk):
         self._trade_bar.show(self._best_boxes if best else
                              [b for b in self._trade_boxes if cards or b is not self._trade_sort_box])
         for w in (self.best.frame, self.trade_sum.cv, self.lbl_trades, self.trade_cards.frame, self.trades.box,
-                  self.trade_detail.cv, self._trade_part_bar, self.trade_parts.box):
+                  self.trade_detail.frame, self._trade_part_bar, self.trade_parts.box):
             w.pack_forget()
         if self._trade_placed:
             self._trade_placed.forget(pane)
@@ -4249,7 +8456,7 @@ class App(tk.Tk):
         if cards:
             self.trade_sum.cv.pack(fill="x", pady=(0, 8), before=rows)
             self.trade_cards.frame.pack(fill="both", expand=True)
-            self.trade_detail.cv.pack(fill="x", padx=(6, 0))
+            self.trade_detail.frame.pack(fill="x", padx=(6, 0))
         else:
             self.lbl_trades.pack(anchor="w", pady=(0, 6), before=rows)
             self.trades.box.pack(fill="both", expand=True)
@@ -4280,42 +8487,45 @@ class App(tk.Tk):
     INV_COLS = {
         "Mods": [("name", "Mod", 230, "w", False), ("have", "Have", 50, "center", True),
                  ("ranks", "Ranks", 120, "w", False), ("equip", "In use", 52, "center", True),
-                 ("spare", "Spare", 52, "center", True), ("price", "R0 p", 56, "center", True),
+                 ("spare", "Spare", 100, "center", True), ("one", "Best copy", 74, "center", True), ("price", "R0 p", 56, "center", True),
                  ("max", "Max p", 56, "center", True), ("sold", "Sold/wk", 62, "center", True),
-                 ("worth", "Worth", 62, "center", True), ("spare_worth", "Spare worth", 80, "center", True),
+                 ("total", "All copies", 78, "center", True), ("spare_worth", "Spare worth", 80, "center", True),
                  ("listed", "Listed", 52, "center", False)],
         "Sets": [("name", "Set", 220, "w", False), ("parts", "Parts", 56, "center", True),
                  ("complete", "Full sets", 62, "center", True), ("built", "Built", 46, "center", True),
                  ("mastered", "Mastered", 66, "center", False), ("spare", "Spare", 52, "center", True),
                  ("price", "Set p", 56, "center", True), ("parts_total", "Parts p", 60, "center", True),
-                 ("sell_as", "Sell as", 58, "center", False), ("missing", "Missing p", 70, "center", True),
+                 ("sell_as", "Sell as", 58, "center", False), ("missing", "Missing p", 70, "center", True), ("total", "All full sets", 88, "center", True),
                  ("ducats", "Ducats", 56, "center", True), ("ppd", "p/ducat", 60, "center", True),
-                 ("vaulted", "Vaulted", 62, "center", False), ("sold", "Sold/wk", 62, "center", True),
+                 ("vaulted", "Vaulted", 62, "center", False), LATER_COL, ("sold", "Sold/wk", 62, "center", True),
                  ("spare_worth", "Spare worth", 80, "center", True), ("listed", "Listed", 52, "center", False)],
         "Prime Parts": [("name", "Part", 250, "w", False), ("have", "Have", 50, "center", True),
                         ("spare", "Spare", 52, "center", True), ("price", "Price", 56, "center", True),
                         ("sold", "Sold/wk", 62, "center", True), ("worth", "Worth", 62, "center", True),
                         ("spare_worth", "Spare worth", 80, "center", True), ("ducats", "Ducats", 56, "center", True),
                         ("ppd", "p/ducat", 60, "center", True), ("vaulted", "Vaulted", 78, "center", False),
-                        ("listed", "Listed", 52, "center", False)],
+                        LATER_COL, ("listed", "Listed", 52, "center", False)],
         "Misc": [("name", "Item", 250, "w", False), ("have", "Have", 50, "center", True),
                  ("spare", "Spare", 52, "center", True), ("price", "Price", 56, "center", True),
                  ("sold", "Sold/wk", 62, "center", True), ("worth", "Worth", 62, "center", True),
                  ("spare_worth", "Spare worth", 80, "center", True), ("listed", "Listed", 52, "center", False)],
     }
-    INV_COLS["Rivens"] = [("name", "Riven", 180, "w", False), ("shape", "+/-", 46, "center", False),
-                          ("pos", "Positives (at R8)", 450, "w", False), ("neg", "Negative", 170, "w", False),
-                          ("rolls", "Rerolls", 62, "center", True), ("low", "Trash p", 60, "center", True),
-                          ("listed", "Listed p", 62, "center", True), ("type", "Type", 62, "center", False),
+    INV_COLS["Rivens"] = [("name", "Riven", 165, "w", False), ("rate", "Rating", 60, "center", False),
+                          ("shape", "+/-", 46, "center", False), ("pos", "Positives (at R8)", 335, "w", False), ("neg", "Negative", 145, "w", False),
+                          ("rolls", "Rerolls", 62, "center", True), ("low", "Trash price", 88, "center", True), ("sold", "Sold price", 82, "center", True),
+                          ("listed", "Listed price", 92, "center", True), ("type", "Type", 62, "center", False),
                           ("rank", "Rank", 44, "center", True), ("mr", "MR", 36, "center", True),
                           ("polarity", "Polarity", 66, "center", False), ("equip", "In use", 50, "center", False)]
     INV_COLS["Arcanes"] = [("name", "Arcane", 230, "w", False)] + INV_COLS["Mods"][1:]
+    for _cols in INV_COLS.values():                      # only shown while you look for it (_sell_on)
+        _cols.append(SELL_COL)
     INV_TABS = core.ITEM_TABS + ["Rivens", "Prime Parts"]     # in the order they're built
     # columns left out first when the window is too narrow (like GIVE_WAY)
-    INV_GIVE_WAY = {"Sets": ("listed", "ppd", "sell_as", "ducats", "built", "parts_total"),
-                    "Prime Parts": ("ppd", "listed", "ducats", "worth", "vaulted", "sold", "spare_worth"),
-                    "Mods": ("listed", "sold", "equip"), "Arcanes": ("listed", "sold", "equip"), "Misc": ("listed",),
-                    "Rivens": ("type", "polarity", "mr", "rank", "equip", "shape")}
+    INV_GIVE_WAY = {"Sets": ("listed", "ppd", "total", "sell_as", "ducats", "built", "parts_total", "spare_worth", "later", "sold", "complete", "missing"),
+                    "Prime Parts": ("ppd", "listed", "ducats", "worth", "vaulted", "later", "sold", "spare_worth"),
+                    "Mods": ("listed", "sold", "equip", "ranks", "spare_worth"),
+                    "Arcanes": ("listed", "sold", "equip", "ranks", "spare_worth"), "Misc": ("listed",),
+                    "Rivens": ("type", "polarity", "mr", "rank", "equip", "shape", "rolls", "sold", "neg", "listed")}
     # how each list's empty page calls what's on it
     INV_NAMES = {"Prime Parts": "prime parts", "Sets": "sets", "Mods": "mods", "Arcanes": "arcanes", "Rivens": "rivens",
                  "Misc": "other items"}
@@ -4323,39 +8533,72 @@ class App(tk.Tk):
                "mastered": ["Mastered or not", "Mastered", "Not mastered"],
                "listed": ["Listed or not", "Listed", "Not listed"]}
     # the filters each list has, in the order they're shown
-    INV_FILTERS = {"Prime Parts": ("vaulted", "worth", "listed", "more", "spares"),
-                   "Sets": ("vaulted", "prime", "mastered", "listed", "min", "complete", "spares"),
-                   "Mods": ("listed", "min", "more", "spares"), "Arcanes": ("listed", "min", "more", "spares"),
-                   "Misc": ("listed", "min", "more", "spares"),
-                   "Rivens": ("has", "neg", "shape", "clear", "listed", "min", "spares")}
+    INV_FILTERS = {"Prime Parts": ("vaulted", "worth", "listed", "more", "spares", "good"),
+                   "Sets": ("vaulted", "prime", "mastered", "listed", "min", "complete", "spares", "good"),
+                   "Mods": ("listed", "min", "more", "spares", "good"), "Arcanes": ("listed", "min", "more", "spares", "good"),
+                   "Misc": ("listed", "min", "more", "spares", "good"),
+                   "Rivens": ("rate", "has", "neg", "shape", "clear", "listed", "min", "unequipped", "good")}
+    # what each list's cards can be sorted by: {column: what Sort by calls it}, the first one to start with (the table: any column
+    # title). d, Dec 23: "the sort by options are a bit vague", and the three ways to rank mods: one copy, all copies, how many
+    # d, Dec 24: "there's too many options in here. try to simplify". So only these: the tick does what's good to sell, and the table
+    # still sorts by every column. And on mods: "price of my best copy is likely max rank. just make one for max rank, one for unranked"
+    CARD_SORTS = {"Rivens": {"name": "Name (A to Z)", "rate": "Rating", "low": "Trash price", "sold": "Sold price",
+                             "listed": "Listed price", "rolls": "Rerolls"},
+                  "Sets": {"price": "Price", "later": "Likely change in 6 months", "missing": "Cheapest to finish",
+                           "spare_worth": "Your spares added up", "sold": "Sold per week", "name": "Name (A to Z)"},
+                  "Mods": {"max": "Price at max rank", "price": "Price unranked (R0)", "total": "All your copies added up",
+                           "have": "How many you have", "sold": "Sold per week", "name": "Name (A to Z)"}}
+    CARD_SORTS["Arcanes"] = CARD_SORTS["Mods"]
+    SORT_UP = ("missing",)                               # numbers where the lowest is the best
     INV_HELP = {
-        "Prime Parts": "The prime parts you have. Click one for its price history and the relics that drop it.\n\n"
-                       "p/ducat = plat per ducat: a low one is better given to Baro than sold.",
-        "Sets": "Parts = kinds of part you have of all. Full sets = sets your parts make. Built = made in the foundry. "
-                "Sell as = set or parts, whichever pays more. Missing p = plat for the parts you lack. "
-                "Click ▸ to see the parts.\n\nMastered = maxed rank on the built item.",
-        "Mods": "Mods are priced at R0 and at max rank. In use = copies sitting in a build.",
-        "Arcanes": "Arcanes are priced at R0 and at max rank. In use = copies in a build.",
-        "Misc": "Everything else you have that warframe.market trades: weapon and companion parts, Ayatans, fish, gems "
-                "and so on. Fish sizes and Ayatan stars: the cheapest one's price.",
-        "Rivens": "Your unveiled ones, stats as they are at R8. S to F after a stat = how good its "
-                  "roll is, out of what that stat can be: S is within 0.5% of the top, B is the middle, F is "
-                  "the bottom. For a negative, S is the smallest it can be.\n\n"
-                  "Trash p = the least anyone online asks for a riven of that weapon, whatever the stats (* = only "
-                  "sellers who are offline). Check prices gets yesterday's for all weapons at once; right-click a riven to look "
-                  "it up now.\n\nListed p = what you ask on warframe.market (your name in Settings), from your profile as "
-                  "it is when you press Check prices.\n\nDouble-click: that weapon's rivens on warframe.market."}
-    INV_HELP_ALL = ("\n\nWhat you have comes from AlecaFrame's saved inventory (Settings, AlecaFrame) and updates "
-                    "when AlecaFrame saves it. Prices are the 7 day avg of sales.\n\n"
-                    "Worth / Spare worth count at most a week of sales: 300 Serrations at 3p that sell 1 a week "
-                    "are worth 3p. Spare = copies past the ones you keep: 1, or how many sit in builds. For sets, past "
-                    "the one you'd build (none if it's built or mastered).")
+        "Prime Parts": "The prime parts you have. Click one for its price history and which relics drop it.\n\n"
+                       "p/ducat = plat per ducat. If it's low, give it to Baro instead of selling it.\n\n" + LATER_HELP,
+        "Sets": "Parts = how many of the set's parts you have. Full sets = how many sets you can make. Built = made in the foundry. Sell as = set "
+                "or parts, whichever gets you more. Missing p = how much plat the parts you still need cost.\n\n"
+                "Click a set for its parts and price history. Hover over a day to see its price, what the parts cost and how many sold. ▸ shows the "
+                "parts in the list too. The × next to the list closes it so you can see more columns.\n\n"
+                "Mastered = you maxed it.\n\n" + LATER_HELP,
+        "Mods": "Mods have a price for R0 (unranked) and for max rank. In use = how many are in a build. Best copy = what one is worth at the best "
+                "rank you have.\n\nClick a mod's picture for a big one and what it does at every rank.\n\n"
+                "Click a mod for its price history. The two buttons over the graph switch between unranked and max rank. Hover over a day to see "
+                "its price and how many sold. The × next to the list closes it so you can see more columns.",
+        "Arcanes": "Arcanes have a price for R0 (unranked) and for max rank. In use = how many are in a build. Best copy = what one is worth at the "
+                   "best rank you have.\n\nClick an arcane's picture for a big one and what it does at every rank.\n\n"
+                   "Click an arcane for its price history. The two buttons over the graph switch between unranked and max rank. Hover over a day to "
+                   "see its price and how many sold. The × next to the list closes it so you can see more columns.",
+        "Misc": "Everything else you have that sells on warframe.market: weapon and companion parts, Ayatans, fish, gems and so on. For fish sizes "
+                "and Ayatan stars it shows the price of the cheapest one.",
+        "Rivens": "List / Cards (top right) changes how the page looks.\n\n"
+                  "Your unveiled rivens, with stats at R8. The S to F after a stat = how good that roll is: S is within 0.5% of the best it can be, "
+                  "B is the middle, F is the bottom. For a negative, S is the smallest it can be.\n\n"
+                  "Rating = how good the riven is, going by a public sheet of good rolls. God = the 3 best positives and a harmless negative, Top = "
+                  "everything on it fits, Good = the 2 main positives, Decent = 2 that go together, Unclear = the sheet can't say, Trash? = barely "
+                  "anything on it helps, or the negative hurts what matters most. It's only a guide, plenty of good mixes aren't on the sheet. If "
+                  "the panel shows builds for the weapon, it goes by how much damage the riven does in the build it fits best: God = 97% of the "
+                  "best roll or more, with a negative, Top = 90%, Good = 80%, Decent = less, but on the list. If the negative isn't harmless it "
+                  "drops a tier. Use Any rating above the list to only show one kind.\n\n"
+                  "You can add your own good rolls with Add your own next to Best rolls, and pick what they count as. Yours go before the sheet. "
+                  "Under them are the rolls from a second sheet, just to compare. Those don't change the rating.\n\n"
+                  "What sells, next to Best rolls = the most expensive rivens for that weapon that probably sold on warframe.market, and the stats "
+                  "most of them had. Some of those listings might have just been taken down, probably about 1 in 3. What sells isn't always what's "
+                  "strongest. Closest to this one = the ones that share at least 2 positives with yours.\n\nCheck a riven (top right) = type in one that "
+                  f"someone's selling to see the same things for it.\n\nTrash price = what an unrolled riven for that weapon goes for, going by the {core.RIVEN_ASKS} cheapest from "
+                  "sellers who are online (* = only offline ones). Check prices gets yesterday's for all weapons at once. Right-click a riven to "
+                  "look it up right now.\n\nSold price = what unrolled ones really sold for last week, from Warframe itself. Updates every Monday.\n"
+                  "\nClick a riven for its weapon's price history.\n\n"
+                  "Listed price = what you're asking on warframe.market (your name in Settings). Check prices updates it.\n\n"
+                  "Double-click to see that weapon's rivens on warframe.market."}
+    INV_HELP_ALL = ("\n\nWhat you have comes from AlecaFrame's saved inventory (Settings, AlecaFrame) and updates when AlecaFrame saves it. Prices "
+                    "are the 7 day avg of sales.\n\nWhat your copies or spares are worth is just all of them times the price, so 300 Serrations at "
+                    "3p are 900p, even if they'd take forever to sell (Sold/wk says how fast). 30 R0 spare = 30 unranked ones you can sell. Spare = "
+                    "extras you don't need: it keeps 1, or as many as you have in builds. For arcanes nothing is spare until you have a maxed one. "
+                    "For sets it keeps the one you'd build (or none if you already built or mastered it).\n\n" + SELL_HELP)
 
     def _build_inv_tab(self):
         tab = ttk.Frame(self.nb)
         self.nb.add(tab, text="Inventory")
         self.v_inv_find = tk.StringVar()
-        bar = self._list_bar(tab, self.INV_HELP["Mods"], self.v_inv_find, "Part of a name")
+        bar = self._list_bar(tab, self.INV_HELP["Mods"], self.v_inv_find, "Type part of a name")
         self._inv_help = bar.help
         self.v_inv = {key: tk.StringVar(value=values[0]) for key, values in self.INV_ANY.items()}
         self.v_inv_more, self.v_inv_min, self.v_inv_under = (tk.StringVar(value="") for _ in range(3))
@@ -4369,22 +8612,30 @@ class App(tk.Tk):
                 "mastered": "Maxed rank on the built item (affinity from AlecaFrame's file)",
                 "listed": "Your warframe.market sell orders, loaded with Check prices (your name in Settings)"}.get(key))
         boxes["min"] = self._worth_box(bar, self.v_inv_min, self.v_inv_under,
-                                       " Mods and arcanes: the max rank price counts too", show=False)
-        f = boxes["more"] = bar.box(show=False)
-        ttk.Label(f, text="More than").pack(side="left")
-        e = ttk.Entry(f, textvariable=self.v_inv_more, width=4)
-        e.pack(side="left", padx=(6, 4))
-        Tooltip(e, "e.g. 5 = you have 6 or more")
-        ttk.Label(f, text="copies").pack(side="left")
+                                       " For mods and arcanes the max rank price counts too", show=False)
+        boxes["more"] = self._copies_box(bar, self.v_inv_more, show=False)
         for key, var, text, tip in (
-                ("complete", self.v_inv_complete, "Full sets only", "You have the parts for at least one"),
-                ("spares", self.v_inv_spares, "Spares only", "Copies past the ones you keep: 1, or how many sit in "
-                 "builds. Sets: past the one you'd build, none if built or mastered. Rivens: not in a build")):
+                ("complete", self.v_inv_complete, "Full sets only", "You have the parts for at least one full set"),
+                ("spares", self.v_inv_spares, "Spares only", "Extras you don't need. It keeps 1 (a maxed one for arcanes), or as many as you have "
+                                                             "in builds. For sets it keeps the one you'd build, or none if you already built or "
+                                                             "mastered it"),
+                ("unequipped", self.v_inv_spares, "Not in a build", "Hides rivens you're using in a build")):
             boxes[key] = bar.box(show=False)
             self._tick(boxes[key], var, text, tip=tip)
+        self.v_inv_good = tk.BooleanVar(value=False)
+        boxes["good"] = bar.box(show=False)
+        self._tick(boxes["good"], self.v_inv_good, SELL, on_change=self._good_ticked, tip=SELL_TIP)
         self.v_inv_worth = tk.BooleanVar(value=False)
         boxes["worth"] = self._minimum_box(bar, self.v_inv_worth, self.v_inv_under, show=False)
         self._build_riven_filters(bar)
+        f = boxes["sort"] = bar.box(show=False)          # only with cards, which have no column titles to click
+        self.v_card_sort = tk.StringVar()
+        self.cb_card_sort = self._pick(f, self.v_card_sort, [""], lambda: self._sort_cards(), width=27, label="Sort by")
+        self.b_card_sort = ttk.Button(f, text="▲", width=2, style="Ghost.TButton", command=lambda: self._sort_cards(turn=True))
+        self.b_card_sort.pack(side="left", padx=(4, 0))
+        Tooltip(self.b_card_sort, "The other way around")
+        self._look, self._effects_busy = None, False     # the big picture (LookView), are the effects being downloaded?
+        self._item_cards, self.item_panes = {}, {}       # list -> its ListCards, its ItemPane
         self.inv_nb = ttk.Notebook(tab, style="Pages.TNotebook")
         self.inv_nb.pack(fill="both", expand=True)
         self.inv_trees = {}
@@ -4394,26 +8645,384 @@ class App(tk.Tk):
                 page = ttk.PanedWindow(self.inv_nb, orient="horizontal")
                 f = ttk.Frame(page)
                 page.add(f, weight=1)
-                self.mine_pane = PartPane(page, self)
+                self.mine_pane = PartPane(page, self, self.v_inv_find, self._fill_mine_relics)
             self.inv_nb.add(page, text=name)
             t = self._tree(f, self.INV_COLS[name], groups=(name == "Sets"), multi=True, give_way=self.INV_GIVE_WAY[name])
             t._inv = True
             t.bind("<Double-1>", lambda e, tr=t: self._inv_open(tr))
             self.inv_trees[name] = t
-            if name in ("Mods", "Arcanes"):              # what yours are worth, not what a maxed one would be
-                self._last_sort[str(t)] = "worth", True, True
-                self.sort_state[str(t), "worth"] = False
+            if name == "Rivens":
+                self.roll_pane = RivenPane(f, self, t.master)
+                self.riven_graph = self.roll_pane.graph
+                self._riven_auto = None                  # the row picked for you, not by you
+                t.bind("<ButtonRelease-1>", lambda e: setattr(self, "_riven_auto", None), add="+")
+                t.bind("<<TreeviewSelect>>", lambda e: self._show_riven_graph())
+                self._item_cards[name] = ListCards(self, t, self._riven_card, 284, 156)
+            if name in self.ITEM_IN_PANE:
+                self.item_panes[name] = ItemPane(f, self, t.master, name)
+                t.bind("<<TreeviewSelect>>", lambda e, n=name: self._item_picked(n))
+                t.bind("<Button-1>", lambda e, tr=t: setattr(tr, "_auto", None), add="+")
+                t.bind("<Control-Button-1>", lambda e, tr=t: self._drop_auto(tr, e), add="+")
+                self._item_cards[name] = ListCards(self, t, self._set_card if name == "Sets" else self._ranked_card, 290, 104)
+            if name in self.ITEM_IN_PANE:
+                first = next(iter(self.CARD_SORTS[name]))
+                self._last_sort[str(t)] = first, True, True
+                self.sort_state[str(t), first] = False
         self.inv_trees["Rivens"]._text.discard("neg")    # one stat always fits: only the positives give way
-        self.inv_trees["Prime Parts"].bind("<<TreeviewSelect>>", lambda e: self._fill_mine_relics())
+        self.mine_pane.tree = mine = self.inv_trees["Prime Parts"]
+        mine.bind("<<TreeviewSelect>>", lambda e: self.mine_pane.picked() if mine.selection() else self._fill_mine_relics())
+        self._roll_sheet = {}                        # the saved sheet of good rolls (_fill_rivens)
+        self._rows_on = None                         # the list _inv_rows is for
         self._inv_items, self._inv_rows, self._inv_vaulted, self._inv_ts = None, {}, {}, None
         self._inv_prices = {}                        # the saved prices the list shows
+        self._dates_for, self._prime_dates = None, None      # (App._dates)
         self._inv_vars = {"find": self.v_inv_find, "more": self.v_inv_more, "min": self.v_inv_min,
                           "under": self.v_inv_under, **self.v_inv,
-                          "complete": self.v_inv_complete, "spares": self.v_inv_spares, "worth": self.v_inv_worth}
+                          "complete": self.v_inv_complete, "spares": self.v_inv_spares, "worth": self.v_inv_worth,
+                          "good": self.v_inv_good}
         self._inv_filters = {}                       # list -> what its filters were set to (kept while it's open)
         self._inv_page, self._inv_hold = None, False
         for v in [*self._inv_vars.values(), self.v_inv_owned]:
             v.trace_add("write", lambda *_: None if self._inv_hold else self._fill_inv())
+        for page in self._item_cards:
+            self._place_item_view(page)
+
+    # ----- an Items list as a list or as cards (ListCards)
+    def _item_view(self, page):
+        """'Cards' or 'List' (remembered for each page). Cards to start with: d, Dec 23."""
+        return "List" if page not in self._item_cards or (self.cfg.get("item_look") or {}).get(page) == "List" else "Cards"
+
+    def _item_views(self, box, page):
+        """The List / Cards switch, in the page's box at the top right."""
+        self.b_item_views = self.__dict__.get("b_item_views") or {}
+        for view, tip in (("List", "A list with every number. Click a column title to sort"),
+                          ("Cards", "Cards with pictures")):
+            b = self.b_item_views[page, view] = ttk.Button(box, text=view, command=lambda v=view: self.set_item_view(page, v))
+            b.pack(side="left")
+            Tooltip(b, tip)
+
+    def set_item_view(self, page, view):
+        if view != self._item_view(page):
+            self.cfg["item_look"] = {**(self.cfg.get("item_look") or {}), page: view}
+            self.save_cfg()
+            self._place_item_view(page)
+
+    def _place_item_view(self, page):
+        view = self._item_view(page)
+        for name in ("List", "Cards"):
+            self.b_item_views[page, name].config(style="ScopeOn.TButton" if name == view else "Scope.TButton")
+        self._item_cards[page].turn(view == "Cards")
+        self._show_card_sort(self.inv_trees[page])
+        if page == self._inv_page:
+            self._show_inv_filters()
+
+    def _show_card_sort(self, tree):
+        """The Sort by box says how this list is sorted."""
+        page = next((p for p in self._item_cards if self.inv_trees[p] is tree), None)
+        if page is None or page != (self._inv_page or page):
+            return
+        names = self.CARD_SORTS[page]
+        col, _numeric, rev = self._last_sort.get(str(tree)) or (next(iter(names)), False, False)
+        self.cb_card_sort.config(values=list(names.values()))
+        self.v_card_sort.set("Name (Z to A)" if col == "name" and rev else names.get(col) or tree._heads[col])
+        self.b_card_sort.config(text="▼" if rev else "▲")
+
+    def _sort_cards(self, turn=False):
+        """You picked what to sort the cards by, or (turn) the other direction."""
+        page = self._inv_page
+        tree = self.inv_trees[page]
+        was = self.v_card_sort.get().replace("(Z to A)", "(A to Z)")
+        last = self._last_sort.get(str(tree)) or (next(iter(self.CARD_SORTS[page])), False, False)
+        col = last[0] if turn else next((c for c, name in self.CARD_SORTS[page].items() if name == was), last[0])
+        numeric = col in tree._numeric
+        rev = not last[2] if turn else numeric and col not in self.SORT_UP
+        self.sort_state[str(tree), col] = not rev
+        self._last_sort[str(tree)] = col, numeric, rev
+        self._item_columns(page) if page in self.item_panes else self._riven_columns()
+        self._apply_sort(tree, col, numeric, rev)
+
+    # on the pane while that's open, so the list has room
+    ITEM_IN_PANE = {"Sets": ("built", "mastered", "parts_total", "ducats", "ppd", "vaulted", "listed"),
+                    "Mods": ("ranks", "equip", "listed"), "Arcanes": ("ranks", "equip", "listed")}
+
+    def _item_columns(self, page):
+        tree, pane = self.inv_trees[page], self.item_panes[page]
+        shown = pane.row is not None and not pane.closed
+        self._show_cols(tree, [c for c in tree._col_ids if not (shown and c in self.ITEM_IN_PANE[page]) and (c != "sell" or self._sell_on(tree))])
+
+    # ----- what's good to sell now (core.sell_signal)
+    def _sell_on(self, tree):
+        """Are you looking for what's good to sell in this list? By the tick or by how it's sorted."""
+        ticked = self.v_mine_good if tree is self.mine else self.v_inv_good
+        return bool(ticked.get()) or (self._last_sort.get(str(tree)) or ("",))[0] == "sell"
+
+    def _good_ticked(self):
+        """The tick: only those, the best first. Off again: the list's own order."""
+        tree = self.mine if self._tab() == TAB_MINE else self.inv_trees[self._inv_sub()]
+        now, was = self._last_sort.get(str(tree)), self._sort_before.pop(str(tree), None)
+        if self._sell_on(tree) and (now or ("",))[0] != "sell":
+            self._sort_before[str(tree)] = now
+            self._last_sort[str(tree)] = "sell", True, True
+            self.sort_state[str(tree), "sell"] = False
+        elif now and now[0] == "sell":
+            first = next(iter(self.CARD_SORTS.get(self._inv_page) or ("name",))) if tree is not self.mine else "relic"
+            self._last_sort[str(tree)] = was or (first, first in tree._numeric, first in tree._numeric)
+        self._fill_mine() if tree is self.mine else self._fill_inv()
+
+    def _sells(self):
+        """{slug, or (relic's name,): core.sell_signal} of what you can spare. When prices or your things changed it's worked out again on a
+        thread, and the list refilled when that's done; until then this gives the last one."""
+        d, items = self._data, self._inv_items
+        relics = {r["relic"]: (self._inv_detail.get(r["relic"]) or {"Intact": r["qty"]}).get("Intact", 0) for r in self.mine_rows}
+        if d is None:
+            return self._sell_got
+        stamp = [os.path.getmtime(f) if os.path.exists(f) else 0 for f in (core.CACHE_FILE, core.DAILY_DB)]
+        seen = self._sell_for
+        if seen and seen[0] is items and seen[1:] == (relics, stamp):
+            return self._hold_back()
+        self._sell_for = (items, relics, stamp)
+        platform, catalogue = self.cfg["platform"], d["catalogue"]
+        rows = [dict(r) for r in (items or {}).values()]
+
+        def work():
+            got = {}
+            try:
+                if platform == "pc":
+                    core.keep_weeks(catalogue)
+                by_name = {core.name_of(it).removesuffix(" Relic"): it for it in catalogue if "relic" in (it.get("tags") or [])}
+                wanted = core.sell_wanted(rows, core.load_cache(platform))
+                got = core.best_sells(core.sell_signals(platform, wanted))
+                got.update(core.sell_signals(platform, [((name,), by_name[name], 0, None, n) for name, n in relics.items() if n and name in by_name]))
+            except Exception:  # noqa: BLE001 - the lists work without it
+                logger.exception("good to sell")
+            self.q.put(("sells", got))
+        threading.Thread(target=work, daemon=True, name="good to sell").start()
+        return self._hold_back()
+
+    def _hold_back(self):
+        """self._sell_got, from what _sells worked out: what Varzia sells next is good to sell now (core.soon_signal), what's projected to go up
+        never is (core.hold_signal)."""
+        cache, items, sets = None, self._inv_items or {}, {}
+
+        def set_rises(slug):
+            nonlocal cache
+            name = f"{core.prime_key(slug)}_prime_set"
+            if name not in sets:
+                cache = cache or core.load_cache(self.cfg["platform"])
+                price = core.item_price(cache.get(name))
+                sets[name] = core.rises_to(self.long_term(name, price, items.get(slug, {}).get("vaulted")), price) is not None
+            return sets[name]
+        self._sell_got = got = dict(self._sell_raw)
+        for slug, sig in self._sell_raw.items():
+            soon = slug in items and core.varzia_soon(slug, items[slug].get("vaulted"))
+            if soon:
+                got[slug] = core.soon_signal(sig, soon, slug.endswith("_set"))
+            elif slug in items and core.prime_key(slug) and sig["usual"] is not None:
+                guess = self.long_term(slug, sig["usual"] + sig["over"], items[slug].get("vaulted"))
+                got[slug] = core.hold_signal(sig, guess, not slug.endswith("_set") and set_rises(slug))
+        return got
+
+    def _sells_ready(self, got):
+        self._sell_raw, self._sell_known = got, True
+        self._hold_back()
+        tab = self._tab()
+        if tab == TAB_MINE and self._sell_on(self.mine):
+            self._fill_mine()
+        elif tab == TAB_INV and self._inv_sub() != "Rivens":
+            page = self._inv_sub()
+            if self._sell_on(self.inv_trees[page]):
+                self._fill_inv()
+            elif page in self.item_panes:
+                self.item_panes[page].draw()
+
+    @staticmethod
+    def _sell_order(sig, copies=1):
+        """Where it goes in the list: the ones at their top first (those got cheaper most often), each by plat over the usual price (relics:
+        with six in a trade), then the ones that have come down from it, then the rest, what's low now last."""
+        return float("-inf") if not sig else sig["over"] * copies + 1e6 * sig["top"] if sig["good"] else -1 + min(0, sig["pct"] or 0) / 1000
+
+    def _parts_of_set(self, slug):
+        """The items a set is made of."""
+        d = self._data
+        if d is not self._parts_for:
+            self._parts_for, self._parts_of = d, core.all_set_parts(d["catalogue"])
+        return self._parts_of.get(slug, [])
+
+    def _set_parts(self, r):
+        """[(part as in a set's row, its item)]"""
+        items = {it["slug"]: it for it in self._parts_of_set(r["slug"])}
+        return [(p, items[p["slug"]]) for p in r.get("parts") or [] if p["slug"] in items]
+
+    def _item_picked(self, page):
+        """You clicked something on Sets, Mods or Arcanes: the pane shows it. A part in an opened set: that set."""
+        tree, pane = self.inv_trees[page], self.item_panes[page]
+        sel = tree.selection()
+        iid = tree.focus() if tree.focus() in sel else sel[0] if sel else None         # several: the one clicked last
+        if iid is not None and iid not in self._inv_rows:
+            iid = tree.parent(iid)
+        if self._rows_on != page or iid not in self._inv_rows:
+            return
+        pane.closed = False
+        if self._inv_rows[iid][0] is not pane.row:
+            pane.show(*self._inv_rows[iid])
+        self._item_columns(page)
+
+    @staticmethod
+    def _drop_auto(tree, e=None):
+        """Ctrl+click adds to what you picked, not to the row that was picked for you. The pane shows the one you clicked."""
+        if e is not None:                                # (Tk moves its focus only on a plain click)
+            tree.focus(tree.identify_row(e.y))
+        if vars(tree).get("_auto") and tuple(tree.selection()) == (tree._auto,):
+            tree.selection_set(())
+        tree._auto = None
+
+    def _fill_item_page(self, page):
+        """The list, then the pane beside it: what you had there, else the list's first one."""
+        tree, pane = self.inv_trees[page], self.item_panes[page]
+        sel, was = [i for i in tree.selection() if i in self._inv_rows], pane.row
+        self._fill_inv_list()
+        ids = tree.get_children("")
+        keep = [i for i in sel if i in self._inv_rows]
+        pick = keep[0] if keep else was["slug"] if was and was["slug"] in ids else ids[0] if ids else None
+        if pick and was and was["slug"] in keep:
+            pick = was["slug"]
+        if pick and not pane.closed:
+            if not keep:
+                tree._auto = pick
+            tree.selection_set(keep or (pick,))
+        pane.show(*(self._inv_rows[pick] if pick else (None,)))
+        self._item_columns(page)
+
+    def _card_sorted(self, page):
+        """The column the list is sorted by."""
+        return (self._last_sort.get(str(self.inv_trees[page])) or ("",))[0]
+
+    def _card_top(self, cv, p, r, price, what, x, y, w, h, dim=False):
+        """The top of a set's, mod's or arcane's card: its picture, name and price. what: what that price is for ('R10', 'all 30').
+        dim: you don't have one like that. Returns where the text starts and ends."""
+        left, right = x + 86, x + w - 14
+        item_picture(cv, self, p, self._item_face(it=r["item"]), x + 44, y + h / 2, 64)
+        end = right
+        if price is not None:
+            i = cv.create_text(right, y + 10, text=plat_text(price) + "p", anchor="ne", font=ui_font(12, "bold"),
+                               fill=p["muted"] if dim else price_colour(p, price))
+            end = (cv.bbox(i) or (right,))[0] - 8
+            if what:
+                i = cv.create_text(end + 3, y + 13, text=what, anchor="ne", font=ui_font(9), fill=p["muted"])
+                end = (cv.bbox(i) or (end,))[0] - 8
+        name = r["name"].removesuffix(" Set") if r["tab"] == "Sets" else r["name"]
+        cv.create_text(left, y + 11, text=clip(cv, name, ui_font(10, "bold"), end - left), anchor="nw", font=ui_font(10, "bold"), fill=p["fg"])
+        return left, right
+
+    def _card_low(self, cv, p, r, v, left, right, y, e):
+        """The bottom of the card: your spares on the left and what they're worth together, on the right how its price moves (e: the
+        saved price), or what the cards are sorted by when nothing else on it says that."""
+        end, col, trend = left, self._card_sorted(r["tab"]), core.price_trend(e)
+        if v["spare"]:
+            worth = f", {plat_text(v['spare_worth'])}p" if v["spare_worth"] else ""
+            texts = [f"{core.spare_text(v)} spare{worth}", f"{core.spare_text(v)} spare", f"{v['spare']:,} spare"]
+            text = next((t for t in texts if clip(cv, t, ui_font(9, "bold"), right - left - 16) == t), texts[-1])
+            end = rank_pill(cv, p, left, y, text, p["field"], color=p["green"]) + 8
+        elif core.to_max_text(r, v):
+            end = rank_pill(cv, p, left, y, core.to_max_text(r, v), p["field"], color=p["muted"]) + 8
+        notes = [f"{v['sold'] or 0:,} sold a week", f"{v['sold'] or 0:,} sold"] if col == "sold" else \
+            [f"{r.get('ducats') or 0} ducats"] if col == "ducats" else [f"{trend_text(trend)} in 2 wk", trend_text(trend)] if trend else [""]
+        notes = [clip(cv, n, ui_font(9), right - end) for n in notes]            # the longest that fits
+        cv.create_text(right, y, text=next((n for n in notes if not n.endswith("…")), ""), anchor="e", font=ui_font(9), fill=p["muted"])
+
+    def _card_second(self, cv, p, r, text, left, end, y):
+        """The card's third line: text, or, sorted by what they may go for later, that; or, on a list that's about what to sell now, why this one is (or how it compares)."""
+        sig = self._sell_got.get(r["slug"]) if self._sell_on(self.inv_trees[self._inv_list_of(r)]) else None
+        lines = [core.sell_text(sig, always=True), sig["why"]] if sig else [text]
+        if r["tab"] == "Sets" and self._card_sorted("Sets") == "later":
+            cell = self._later_cell(r, core.item_price(self._inv_prices.get(r["slug"])))[0]
+            lines = [f"{cell} in 6 months" if cell[:1].isdigit() else cell and f"In 6 months: {cell}", cell]
+        lines = [clip(cv, line, ui_font(9), end - left) for line in lines]       # the longest that fits
+        cv.create_text(left, y, text=next((n for n in lines if not n.endswith("…")), lines[-1]), anchor="nw", font=ui_font(9),
+                       fill=p["green" if sig and sig["good"] else "muted"])
+
+    def _set_card(self, cards, p, iid, x, y, w, h, back):
+        """One set's card: its price, how far you are with its parts, and your spares."""
+        cv, (r, v) = cards.cv, self._inv_rows[iid]
+        whole = self._card_sorted("Sets") == "total" and v["total"] is not None
+        left, right = self._card_top(cv, p, r, v["total" if whole else "price"], f"all {r['complete']:,}" if whole else "", x, y, w, h)
+        parts, n = r.get("parts") or [], r.get("complete") or 0
+        got, lack = sum(q["have"] >= q["need"] for q in parts), v.get("missing")
+        first = f"{n} full set" + ("" if n == 1 else "s") if n else f"{got} of {len(parts)} parts" if got else "" if r["built"] else "You have none"
+        cv.create_text(left, y + 34, text=clip(cv, "  ·  ".join(b for b in (first, "built" if r["built"] else "", "mastered" if r["mastered"] else "",
+                                                                          "listed" if v["listed"] else "") if b), ui_font(9), right - left),
+                       anchor="nw", font=ui_font(9), fill=p["fg" if n or got else "muted"])
+        apart = v.get("parts_total")
+        second = f"{plat_text(lack)}p to finish it" if any(q["have"] for q in parts) and lack else f"{plat_text(apart)}p as parts" if apart else ""
+        end = self._sell_pill(cv, p, iid, right, y + 57, v["listed"]) if self._can_list(r) else right
+        self._card_second(cv, p, r, second, left, end, y + 52)
+        self._card_low(cv, p, r, v, left, right, y + h - 19, self._inv_prices.get(r["slug"]))
+
+    def _ranked_card(self, cards, p, iid, x, y, w, h, back):
+        """One mod's or arcane's card: a price that says whose it is (at the rank the cards are sorted by, or else your best copy's),
+        the prices at both ranks, and your spares."""
+        cv, (r, v) = cards.cv, self._inv_rows[iid]
+        top = r.get("max_rank")
+        col = self._card_sorted(r["tab"])
+        col = col if col in ("price", "max", "total") and (v[col] is not None or col != "total") and (top or col != "max") else "one"
+        rank = top if col == "max" else 0 if col == "price" else v["one_rank"]
+        sig = self._sell_got.get(r["slug"]) if self._sell_on(self.inv_trees[r["tab"]]) else None
+        if sig and top:                                  # the price of the one to sell
+            col, rank = "max" if sig["rank"] else "price", sig["rank"]
+        # d, Dec 23: "sorting my max rank price and it says I have 3 spare I thought that meant 3 max rank"
+        lack = bool(top and r["have"] and col in ("price", "max") and not r["ranks"].get(rank))
+        what = f"all {r['have']:,}" if col == "total" else f"no R{rank}" if lack else f"R{rank}" if top else ""
+        left, right = self._card_top(cv, p, r, v[col], what, x, y, w, h, dim=lack)
+        have = core.rank_text(r["ranks"], top) if r["have"] and top else f"You have {r['have']}" if r["have"] else "You have none"
+        cv.create_text(left, y + 34, text=clip(cv, have + (f"  ·  {r['equipped']} in a build" if r["equipped"] else ""), ui_font(9), right - left),
+                       anchor="nw", font=ui_font(9), fill=p["fg" if r["have"] else "muted"])
+        price = lambda plat: "?" if plat is None else plat_text(plat) + "p"
+        second = f"R0 {price(v['price'])}  ·  R{top} {price(v['max'])}" if top else ""
+        end = self._sell_pill(cv, p, iid, right, y + 57, v["listed"]) if self._can_list(r) else right
+        self._card_second(cv, p, r, second, left, end, y + 52)
+        e = self._inv_prices.get(r["slug"]) or {}
+        self._card_low(cv, p, r, v, left, right, y + h - 19, (e.get("max") or {}) if top and rank == top else e)
+
+    def _riven_card(self, cards, p, iid, x, y, w, h, back):
+        """One riven's card: its name and what you ask, its card as in the game (click it for the big one), a line per stat with its
+        grade, then its rating. The weapon's trash price is at the bottom and says so: d, Dec 23: "this shows the trash price like it's the price of the riven"."""
+        cv, r = cards.cv, self._inv_rows[iid][0]
+        low, left, right = r["low"] or {}, x + 14, x + w - 14
+        end, symbol = right, polarity_picture(self, r["polarity"], p["muted"])
+        if symbol:                                       # d, Dec 23: "can we add a symbol for the polarity in the top right"
+            cv.create_image(right - 9, y + 19, image=symbol, tags=("say:" + r["polarity"],))
+            end = right - 26
+        if r["price"]:
+            i = cv.create_text(end, y + 10, text=f"{r['price']:,}p", anchor="ne", font=ui_font(12, "bold"), fill=p["fg"])
+            end = (cv.bbox(i) or (end,))[0] - 5
+        if r["price"] or r.get("listed"):
+            say = "you ask" if r["price"] else "listed"
+            if r["price"] and end - left - 8 - text_width(cv, say, ui_font(9)) < text_width(cv, r["name"], ui_font(10, "bold")):
+                say = "ask"                              # (more room for a long name)
+            i = cv.create_text(end, y + 13, text=say, anchor="ne", font=ui_font(9), fill=p["muted"])
+            end = (cv.bbox(i) or (end,))[0] - 8
+        name, font = fitted(cv, r["name"], 10, end - left, "bold")
+        cv.create_text(left, y + 11, text=name, anchor="nw", font=font, fill=p["fg"])
+        picture = self.small_cards.get(r, p["field"])
+        if picture is not None:
+            cv.create_image(x + 12, y + 34, image=picture, anchor="nw")
+        many = len(r["pos"] + r["neg"])
+        stat_rows(cv, p, r, x + 12 + SmallCards.WIDE + 8, y + 34 + (SmallCards.HIGH - 21 * many) / 2, x + w - 6, 21, 9, back)
+        end, rate = left, r.get("rate")
+        if rate:
+            end = rank_pill(cv, p, left, y + h - 19, rate, p["field"], color=p[RIVEN_RANK_COLORS.get(rate, "fg")]) + 8
+        trash = f" {star(low['low'], low.get('offline'))}p" if low.get("low") else ""
+        sig = r.get("sell") if self._sell_on(self.inv_trees["Rivens"]) else None
+        used = "in a build" if r["equipped"] else ""
+        lines = [f"trash price{trash}, {sig['why']}", f"trash{trash}, {sig['why']}", sig["why"]] if sig and trash else [
+            "  ·  ".join(f for f in facts if f) for facts in ((trash and "trash price" + trash, used, rolls_text(r["rolls"])),
+                                                              (trash and "trash" + trash, used, rolls_text(r["rolls"])),
+                                                              (trash and "trash" + trash, rolls_text(r["rolls"])), (rolls_text(r["rolls"]),))]
+        if self._can_list(r):
+            right = self._sell_pill(cv, p, iid, right, y + h - 19, r["price"] or r.get("listed"), riven=True)
+        lines = [fitted(cv, line, 9, right - end) for line in lines]             # the longest that fits
+        text, font = next((n for n in lines if not n[0].endswith("…")), lines[-1])
+        cv.create_text(right, y + h - 19, text=text, anchor="e", font=font, fill=p["green" if sig and sig["good"] else "muted"])
 
     def _inv_open_page(self, page, mine):
         """Show one of this tab's lists, with the filters it has, set the way you left them."""
@@ -4427,31 +9036,49 @@ class App(tk.Tk):
         self._inv_hold = False
         self._inv_page = page
         self._show_inv_filters()
-        self._inv_help.set(self.INV_HELP[page] + self.INV_HELP_ALL)
+        self._inv_help.set(self.INV_HELP[page] + (self.INV_HELP_ALL if page != "Rivens" else
+                                                  self.INV_HELP_ALL.replace(SELL_HELP, SELL_HELP_RIVENS)))
         self.inv_nb.select(self.INV_TABS.index(page))
 
     def _show_inv_filters(self):
         page = self._inv_page
         keys = ("find",) + self.INV_FILTERS.get(page, ())
-        picked = {v.get() for v in [*self.v_riven_stats, self.v_riven_neg, self.v_riven_shape]} \
+        picked = {v.get() for v in [*self.v_riven_stats, self.v_riven_neg, self.v_riven_shape, self.v_riven_rate]} \
             - set(self.RIVEN_ANY.values())
+        if not core.riven_rolls():                   # nothing has a rating without the sheet or a roll of your own
+            keys = tuple(k for k in keys if k != "rate")
+        on = [v.get() != self.RIVEN_ANY["stat"] for v in self.v_riven_stats]
+        for n in (1, 2):
+            if on[n - 1] or any(on[n:]):
+                self._riven_stat_boxes[n].pack(side="left", padx=(6, 0))
+            else:
+                self._riven_stat_boxes[n].pack_forget()
+        if self._item_view(page) == "Cards":
+            keys += ("sort",)
+            self._show_card_sort(self.inv_trees[page])   # (each list has its own ways to sort)
         self.inv_bar.show([self._inv_boxes[k] for k in keys if k != "clear" or picked])
 
-    RIVEN_ANY = {"stat": "Any stat", "neg": "Any negative", "shape": "Any +/-"}
+    RIVEN_ANY = {"stat": "Any stat", "neg": "Any negative", "shape": "Any +/-", "rate": "Any rating"}
 
     def _build_riven_filters(self, bar):
         """'Has' up to three stats (a riven needs all of them), the negative, and 2p / 2p1n / 3p / 3p1n."""
         self.v_riven_stats = [tk.StringVar(value=self.RIVEN_ANY["stat"]) for _ in range(3)]
         self.v_riven_neg = tk.StringVar(value=self.RIVEN_ANY["neg"])
         self.v_riven_shape = tk.StringVar(value=self.RIVEN_ANY["shape"])
+        self.v_riven_rate = tk.StringVar(value=self.RIVEN_ANY["rate"])
+        rate = self._inv_boxes["rate"] = bar.box(show=False)
+        self._pick(rate, self.v_riven_rate, [self.RIVEN_ANY["rate"]] + core.RIVEN_RANKS,
+                   tip="How good the roll is, going by the sheet of best rolls. The ⓘ says what each one means")
         has = self._inv_boxes["has"] = bar.box(show=False)
-        self.cb_riven_stats = []
+        self.cb_riven_stats, self._riven_stat_boxes = [], []
         for n, v in enumerate(self.v_riven_stats):
             f = ttk.Frame(has)
-            f.pack(side="left", padx=(0 if n == 0 else 6, 0))
+            self._riven_stat_boxes.append(f)
+            if n == 0:                                   # the next one comes once you've picked a stat (_show_inv_filters)
+                f.pack(side="left")
             self.cb_riven_stats.append(self._pick(
                 f, v, [self.RIVEN_ANY["stat"]], width=18, label="" if n else "Has",
-                tip="Positive stats. Pick more than one: only rivens with all of them"))
+                tip="Positive stats. If you pick more than one, it only shows rivens that have all of them"))
         neg = self._inv_boxes["neg"] = bar.box(show=False)
         self.cb_riven_neg = self._pick(neg, self.v_riven_neg, [self.RIVEN_ANY["neg"]], width=18)
         shape = self._inv_boxes["shape"] = bar.box(show=False)
@@ -4460,8 +9087,8 @@ class App(tk.Tk):
         clear = self._inv_boxes["clear"] = bar.box(show=False)
         b = ttk.Button(clear, text="Clear", style="Ghost.TButton", width=5, command=self._clear_riven_filters)
         b.pack(side="left")
-        Tooltip(b, "Any stat, any negative, any +/- again")
-        for v in [*self.v_riven_stats, self.v_riven_neg, self.v_riven_shape]:
+        Tooltip(b, "Clears all the riven filters")
+        for v in [*self.v_riven_stats, self.v_riven_neg, self.v_riven_shape, self.v_riven_rate]:
             v.trace_add("write", lambda *_: (self._show_inv_filters(), self._fill_inv()))
 
     def _clear_riven_filters(self):
@@ -4469,6 +9096,7 @@ class App(tk.Tk):
             v.set(self.RIVEN_ANY["stat"])
         self.v_riven_neg.set(self.RIVEN_ANY["neg"])
         self.v_riven_shape.set(self.RIVEN_ANY["shape"])
+        self.v_riven_rate.set(self.RIVEN_ANY["rate"])
 
     def _rivens_shown(self, rivens):
         """Your rivens that pass the filters."""
@@ -4477,15 +9105,18 @@ class App(tk.Tk):
         neg, shape, listed = self.v_riven_neg.get(), self.v_riven_shape.get(), self.v_inv["listed"].get()
         lo, hi = worth_range(self._inv_int(self.v_inv_min), self._inv_int(self.v_inv_under))
         worth = lambda r: r["price"] or (r["low"] or {}).get("low")
+        rate = self.v_riven_rate.get()
         out = []
         for r in rivens:
-            text = " ".join([r["name"], r["type"]] + [x["text"] for x in r["pos"] + r["neg"]]).lower()
+            text = " ".join([r["name"], r["type"], r.get("rate") or ""] + [x["text"] for x in r["pos"] + r["neg"]]).lower()
             if (all(w in text for w in find) and want <= {x["stat"] for x in r["pos"]}
                     and (neg == self.RIVEN_ANY["neg"] or neg in [x["stat"] for x in r["neg"]])
                     and (shape == self.RIVEN_ANY["shape"] or shape == core.riven_shape(r))
+                    and (rate == self.RIVEN_ANY["rate"] or rate == r.get("rate"))
                     and (listed == self.INV_ANY["listed"][0] or (listed == "Listed") == bool(r.get("listed")))
                     and (lo is None or (worth(r) or 0) >= lo) and (hi is None or (worth(r) or hi) < hi)
-                    and not (self.v_inv_spares.get() and r["equipped"])):
+                    and not (self.v_inv_spares.get() and r["equipped"])
+                    and (not self.v_inv_good.get() or (r.get("sell") or {}).get("good"))):
                 out.append(r)
         return out
 
@@ -4494,62 +9125,233 @@ class App(tk.Tk):
         tree = self.inv_trees["Rivens"]
         rivens = lambda ids: [self._inv_rows[i][0] for i in ids if i in self._inv_rows and "pos" in self._inv_rows[i][0]]
         sel = set(tree.selection())
-        picked = rivens(i for i in tree.get_children("") if i in sel)
+        picked = rivens(i for i in tree.get_children("") if i in sel and i != self._riven_auto)
         shown = rivens(tree.get_children(""))
         if not shown:
-            return messagebox.showinfo("Rivens as a picture", "No rivens in the list. Clear the filters, or press "
-                                                              "Sync AlecaFrame if it's empty.")
+            return messagebox.showinfo("Rivens as a picture", "No rivens in the list. Clear the filters, or press Sync AlecaFrame if you don't see "
+                                                              "any.")
         out = picked or [r for r in shown if not r["equipped"]] or shown
         most, n = core.RIVEN_PICTURE_MAX, len(out)
         note = f"{n} selected" if picked else f"{n} in the list" + (
-            f" ({len(shown) - n} in a build left out)" if n < len(shown) else "")
+            f" (left out {len(shown) - n} in a build)" if n < len(shown) else "")
         if n > most:
-            note += f": showing the first {most}, a picture's limit"
+            note += f": only the first {most} fit in a picture"
         if not picked and n > 1:
-            note += ". To choose, select rivens in the list first (Ctrl+click for several)"
+            note += ". To pick your own, select rivens in the list first (Ctrl+click for more than one)"
         return RivenPictureDialog(self, out, note + ".")
 
+    def open_check_riven(self):
+        """The window for a riven you don't have."""
+        self._get_riven_kinds()
+        if self.check_dlg is None:
+            self.check_dlg = CheckRivenDialog(self)
+        else:
+            self.check_dlg.lift()
+        return self.check_dlg
+
+    def _get_riven_kinds(self):
+        """Every riven weapon's type, in the background ('riven_kinds' when it's here)."""
+        if self._riven_kinds or self._kinds_busy:
+            return
+        self._kinds_busy, platform = True, self.cfg["platform"]
+        threading.Thread(target=lambda: self.q.put(("riven_kinds", core.load_riven_kinds(platform))), daemon=True).start()
+
+    def open_my_rolls(self, r):
+        """Your own good rolls for this riven's weapon."""
+        if self.__dict__.get("rolls_dlg"):
+            self.rolls_dlg.close()
+        self.rolls_dlg = MyRollsDialog(self, r)
+        return self.rolls_dlg
+
+    def my_rolls_changed(self):
+        """You added, changed or removed one: the ratings again."""
+        if self.check_dlg is not None:
+            self.check_dlg.check()
+        if self._inv_tab_active() and self._inv_sub() == "Rivens":
+            self._show_inv_filters()                     # (Any rating comes with the first one)
+            self._fill_inv()
+
+    # ----- listing on warframe.market (core.listing_on)
+    @property
+    def market(self):
+        """The core.MarketAccount you're signed in with, or None."""
+        if self._market is None:
+            self._market = [core.market_saved_account()]
+        return self._market[0]
+
+    def set_market(self, account):
+        self._market = [account]
+        if account and not core.load_settings().get("wfm_user", "").strip():
+            core.save_settings(wfm_user=account.name)            # so your listings are marked, as with the name typed in Settings
+
+    def market_work(self, do, then):
+        """do() on its own thread, then then(what it gave, None) or then(None, the core.MarketError) here."""
+        def work():
+            try:
+                got = do(), None
+            except core.MarketError as e:
+                got = None, e
+            except Exception as e:  # noqa: BLE001 - only the kind goes in the log: the text could have what you typed in it
+                where = traceback.extract_tb(e.__traceback__)[-1]
+                logger.error("warframe.market account: %s in %s, line %s", type(e).__name__, where.name, where.lineno)
+                got = None, core.MarketError("unsure", f"Something went wrong ({type(e).__name__}). Check warframe.market before you try again.")
+            self.q.put(("market", then, *got))
+        threading.Thread(target=work, daemon=True, name="warframe.market account").start()
+
+    def market_sign_out(self, then=None):
+        """Forget the sign-in on this PC, and end it on warframe.market."""
+        account, platform = self.market, self.cfg["platform"]
+        if account is None:
+            return
+        self.set_market(None)
+
+        def done(ended, problem):
+            self.v_status.set("Signed out of warframe.market." if ended else
+                              f"Signed out on this PC, but Windows still has the sign-in saved: {problem}" if problem else
+                              "Signed out on this PC. warframe.market didn't confirm it, so you might still be signed in there until it runs out.")
+            if then:
+                then()
+        self.market_work(lambda: core.market_sign_out(account, platform), done)
+
+    def _can_list(self, row):
+        """Is this something to list: yours, and is listing turned on?"""
+        return core.listing_on() and row is not None and not row.get("theirs") and ("pos" in row or row.get("have", 0) > 0)
+
+    def open_listing(self, iid):
+        """The window to put a row of the list on screen up for sale on warframe.market. Signs in first if needed."""
+        row, values = self._inv_rows.get(iid) or (None, None)
+        return self._open_listing(row, values)
+
+    def _open_listing(self, row, values, of=None):
+        if not self._can_list(row):
+            return None
+        if self.list_dlg is not None:
+            self.list_dlg.close()
+        if self.market is None:
+            return SignInDialog(self, self, lambda: self._listing_window(row, values, of))
+        return self._listing_window(row, values, of)
+
+    def open_listing_for(self, slug, of):
+        """The same for one of your listings: {"rank": 5}... of an item. False when it isn't in what you have."""
+        self._inv_all_rows()
+        row = (self._inv_items or {}).get(slug)
+        if not self._can_list(row):
+            return False
+        return self._open_listing(row, core.item_values(row, core.load_cache(self.cfg["platform"])), of)
+
+    def open_listing_of(self, row):
+        """The same, for the row a pane beside the list shows."""
+        return self.open_listing(next((i for i, (r, _v) in self._inv_rows.items() if r is row), None))
+
+    def _listing_window(self, row, values, of=None):
+        self.list_dlg = ListingDialog(self, row, values, of)
+        return self.list_dlg
+
+    def listings_changed(self):
+        """You listed, changed or removed something: what's marked as listed, again."""
+        if self._inv_tab_active():
+            self._fill_inv()
+        elif self._tab() == TAB_LISTINGS:
+            self.listings.show()
+
+    def _sell_pill(self, cv, p, iid, right, y, listed, riven=False):
+        """The Sell button on a card, its right end at `right` -> where it starts."""
+        text = "Sell…" if not listed else "Listed…" if riven else "Edit listing…"
+        w = text_width(cv, text, ui_font(9, "bold")) + 16
+        rank_pill(cv, p, right - w, y, text, p["field"], tags=("sell:" + iid, "say:" + (
+            "List it on warframe.market" if not listed else "It's on warframe.market already. Change or remove it there" if riven else
+            "Change or remove your warframe.market listing")), color=p["accent"])
+        return right - w - 8
+
+    def _show_riven_graph(self):
+        """You clicked a riven: the pane shows it."""
+        tree = self.inv_trees["Rivens"]
+        sel = [i for i in tree.selection() if i in self._inv_rows and "pos" in self._inv_rows[i][0]]
+        if sel:
+            if list(sel) != [self._riven_auto]:
+                self._riven_auto = None
+            self.roll_pane.closed = False
+            if self._inv_rows[sel[0]][0] is not self.roll_pane.riven:
+                self.roll_pane.show(self._inv_rows[sel[0]][0], self._roll_sheet)
+            self._riven_columns()
+
+    # on the pane while that's open, so the list has room
+    RIVEN_IN_PANE = ("shape", "type", "rank", "mr", "polarity", "equip")
+
+    def _riven_columns(self):
+        tree, pane = self.inv_trees["Rivens"], self.roll_pane
+        shown = pane.riven is not None and not pane.closed
+        self._show_cols(tree, [c for c in tree._col_ids if not (shown and c in self.RIVEN_IN_PANE)
+                               and (c != "rate" or self._roll_sheet) and (c != "sell" or self._sell_on(tree))])
+
+    @staticmethod
+    def _rivens_to_sell(rivens):
+        """Put core.riven_sell in the rows that aren't in a build."""
+        for r in rivens:
+            low = r["low"] or {}
+            r["sell"] = None if r["equipped"] else core.riven_sell(core.riven_history(low.get("slug") or core.riven_slug(r["weapon"])), low.get("low"))
+        return rivens
+
     def _fill_rivens(self, tree):
-        rivens = [r for r in core.rivens_you_have() if "pos" in r]
+        rivens = self._rivens_to_sell([r for r in core.rivens_you_have() if "pos" in r])
+        sheet = self._roll_sheet = core.riven_rolls()
+        if sheet:
+            for r in rivens:
+                r["rate"] = core.riven_rating(r, sheet)["rank"]
         stats = lambda key: sorted({x["stat"] for r in rivens for x in r[key]})
         for cb in self.cb_riven_stats:
             cb.config(values=[self.RIVEN_ANY["stat"]] + stats("pos"))
         self.cb_riven_neg.config(values=[self.RIVEN_ANY["neg"]] + stats("neg"))
-        self._inv_rows = {}
+        self._inv_rows, tree._sell = {}, {}
         shown = self._rivens_shown(rivens)
+        short = lambda stats: re.sub(r"(\d)\.\d(?=%)", r"\1", core.riven_stats(stats))      # (to the decimal in the pane)
         for i, r in enumerate(shown):
             low = r["low"] or {}
-            cells = {"name": r["name"], "type": r["type"], "shape": core.riven_shape(r),
-                     "pos": core.riven_stats(r["pos"]), "neg": core.riven_stats(r["neg"]),
+            cells = {"name": r["name"], "type": r["type"], "rate": r.get("rate", ""), "shape": core.riven_shape(r),
+                     "pos": short(r["pos"]), "neg": short(r["neg"]),
                      "rolls": r["rolls"], "rank": r["rank"], "mr": r["mr"] or "", "polarity": r["polarity"],
                      "equip": "✓" if r["equipped"] else "", "listed": r["price"] or ("✓" if r.get("listed") else ""),
-                     "low": star(low["low"], low.get("offline")) if low.get("low") else ""}
-            self._inv_rows[f"r{i}"] = (r, None)
+                     "low": star(low["low"], low.get("offline")) if low.get("low") else "", "sold": low.get("sold") or "",
+                     "sell": core.sell_text(r["sell"])}
+            self._inv_rows[f"r{i}"], tree._sell[f"r{i}"] = (r, None), self._sell_order(r["sell"])
             tree.insert("", "end", iid=f"r{i}", values=[cells[c] for c in tree._col_ids])
         self._reapply_sort(tree)
-        self._set_empty(tree, "" if shown else "No rivens match the filters" if rivens else "No unveiled rivens")
+        self._set_empty(tree, "" if shown else "No rivens match the filters" if rivens and not self.v_inv_good.get() else
+                        "Nothing here is good to sell right now" if rivens else "No unveiled rivens")
+        # the pane keeps the riven you had there (its prices may be new), else the list's first one
+        pane, was, ids = self.roll_pane, self.roll_pane.riven, tree.get_children("")
+        key = lambda r: r.get("id") or (r["weapon"], r["name"], r["mr"])
+        same = next((i for i in ids if was and key(self._inv_rows[i][0]) == key(was)), None)
+        pick = same or (ids[0] if ids else None)
+        if pick and not pane.closed:
+            if not same or self._riven_auto:
+                self._riven_auto = pick
+            tree.selection_set((pick,))
+            if same:
+                tree.see(pick)
+        pane.show(self._inv_rows[pick][0] if pick else None, sheet)
+        self._riven_columns()
         n = f"{len(shown)} of {len(rivens)}" if len(shown) != len(rivens) else f"{len(rivens)}"
         on_sale = [r["price"] for r in shown if r["price"]]
         self.lbl_inv_total.config(text=f"{n} rivens" + (f"  ·  {len(on_sale)} listed for {sum(on_sale):,}p" if on_sale else ""))
 
-    def _run_riven_prices(self, shown, live=False):
+    def _run_riven_prices(self, shown, live=False, lead=""):
         """What you list yours at (always from your profile), and each weapon's trash price: from the daily file, or looked up
-        now with `live`. On its own thread (riven_worker): lookups can take minutes."""
+        now with `live`. On its own thread (riven_worker): lookups can take minutes. lead: goes before what it says at the end."""
         t0 = time.time()
         say = lambda text: self.q.put(("riven_status", text))
 
         def ask(n):
             secs = n * core.RIVEN_LOWS_DELAY
             if secs > core.LONG_CHECK:
-                self._ask_first(f"This takes {how_long(secs)}", f"{n:,} weapons to look up on warframe.market, which allows "
-                                "10 riven searches a minute. You can check other prices meanwhile.",
+                self._ask_first(f"This takes {how_long(secs)}", f"{n:,} weapons to look up. warframe.market only allows 10 riven searches a minute. "
+                                                                "You can still check other prices while it runs.",
                                 [f"Check {n:,} weapons"], self.riven_stop)
         try:
             user = core.load_settings().get("wfm_user", "").strip()
             if user:
-                say(f"Loading {user}'s rivens from warframe.market...")
                 try:
-                    core.fetch_my_rivens(user, self.cfg["platform"])
+                    self._get_my_rivens(user)
                 except Exception as e:  # noqa: BLE001 - trash prices still worth checking
                     logger.warning("rivens not loaded: %s", e)
 
@@ -4562,24 +9364,47 @@ class App(tk.Tk):
             days = [lows[w]["day"] for w in {r["weapon"] for r in shown} if (lows.get(w) or {}).get("day") is not None]
             if live and n == 1:
                 low = lows[shown[0]["weapon"]]
-                note = f"{shown[0]['weapon']}: " + (f"{low['low']}p is the least anyone {'offline' if low['offline'] else 'online'} "
-                                                    "asks now." if low["low"] else "nobody sells one now.")
+                note = f"{shown[0]['weapon']}: " + (f"trash price is {low['low']}p right now, the cheapest one is {low['cheap']}p"
+                                                    + (" (only offline sellers)." if low["offline"] else ".")
+                                                    if low["low"] else "nobody's selling a trash one right now.")
             elif days and not live:
                 noon = (max(days) + 0.5) * core.DAY                # (its own day in any time zone)
-                note = f"Rivens: trash prices from {self._day_name(noon)}, your own listings from now."
-                note = note if user else note.replace(", your own listings from now", "")
+                note = f"Rivens: trash prices from {self._day_name(noon)}, your own listings are up to date."
+                note = note if user else note.replace(", your own listings are up to date", "")
             else:
-                note = f"Rivens: trash price checked for {n} weapons." if n else \
-                    f"Rivens: trash prices are under {core.RIVEN_LOWS_AGE // 3600} hours old."
+                note = f"Rivens: checked trash prices for {n} weapons." if n else \
+                    f"Rivens: trash prices are less than {core.RIVEN_LOWS_AGE // 3600} hours old."
         except core.Stopped as e:
-            note = str(e) or "Rivens: stopped, prices so far are saved."
+            note = str(e) or "Rivens: stopped. The prices it got so far are saved."
         except Exception as e:  # noqa: BLE001
             logger.exception("riven prices failed")
             note = f"Riven prices stopped: {e}"
-        self.q.put(("rivens_priced", note))
+        self.q.put(("rivens_priced", f"{lead} {note}".strip()))
 
     def _inv_sub(self):
         return self.INV_TABS[self.inv_nb.index(self.inv_nb.select())] if self.inv_nb.select() else "Mods"
+
+    def _dates(self):
+        """core.track_primes: when primes came out, were vaulted and left Varzia. Once for each item list that's loaded."""
+        d = self._data
+        if d is not self._dates_for:
+            vaulted = self._inv_vaulted or (core.inv_vaulted(d["catalogue"], d["relic_data"]) if d.get("relic_data") else {})
+            self._dates_for, self._prime_dates = d, core.track_primes(vaulted, core.load_cache(self.cfg["platform"]))
+        return self._prime_dates
+
+    def long_term(self, slug, price, vaulted):
+        """core.long_term for a prime part or set; None when there's nothing to say."""
+        return core.long_term(slug, price, vaulted, self._dates()) if self._data and self.cfg["platform"] == "pc" else None
+
+    def show_projected(self, on):
+        """The switch over a price graph: draw the projected price? For every graph, and remembered."""
+        self.cfg["graph_ahead"] = on
+        self.save_cfg()
+        for graph in (self.all_pane.card, self.mine_pane.card, self.item_panes["Sets"].graph):
+            graph.draw()
+
+    def _later_cell(self, r, price):
+        return core.long_cell(self.long_term(r["slug"], price, r["vaulted"]), price)
 
     def _inv_int(self, var):
         try:
@@ -4601,6 +9426,7 @@ class App(tk.Tk):
             self._inv_vaulted = vaulted
         rows = dict(self._inv_items)
         if not self.v_inv_owned.get():
+            counts = core.saved_part_counts()
             for it in d["catalogue"]:
                 tags = set(it.get("tags") or [])
                 if it["slug"] in rows or "relic" in tags:
@@ -4611,6 +9437,8 @@ class App(tk.Tk):
                                     "mastered": False if tab == "Sets" else None, "prime": "prime" in tags,
                                     "vaulted": self._inv_vaulted.get(it["slug"], it.get("vaulted")),
                                     "ducats": it.get("ducats"), "max_rank": it.get("maxRank"), "item": it}
+                if tab == "Sets":                        # (what its parts go for; you have none of them)
+                    core._fill_set(rows[it["slug"]], self._parts_of_set(it["slug"]), self._inv_items, counts)
         return rows
 
     @staticmethod
@@ -4629,8 +9457,12 @@ class App(tk.Tk):
         pick = {k: v.get() for k, v in self.v_inv.items()}
         yes = lambda key, flag: (key not in has or pick[key] == self.INV_ANY[key][0] or flag is None
                                  or (pick[key] == self.INV_ANY[key][1]) == bool(flag))
-        out = []
+        good = self._sells() if self.v_inv_good.get() else None
+        out, self._inv_held = [], 0
         for r in rows.values():
+            sig = good and good.get(r["slug"]) or {}
+            if good is not None and not sig.get("good") and not sig.get("was"):
+                continue
             if self._inv_list_of(r) != sub or (find and find not in r["name"].lower()):
                 continue
             if self.v_inv_owned.get() and not r.get("owned", r["have"]):   # a set: any part of it, or built
@@ -4649,11 +9481,22 @@ class App(tk.Tk):
                 continue
             if self.v_inv_spares.get() and not v["spare"]:
                 continue
+            if sig.get("was"):                           # at a high, but projected to go up: not now
+                self._inv_held += 1
+                continue
             out.append((r, v))
         return out
 
     def _fill_inv(self):
         if "inv_nb" not in self.__dict__:
+            return
+        self._fill_inv_page()
+        if self._inv_sub() in self._item_cards:
+            self._item_cards[self._inv_sub()].fill()
+
+    def _fill_inv_page(self):
+        if self._inv_sub() in self.item_panes:
+            self._fill_item_page(self._inv_sub())
             return
         if self._inv_sub() != "Prime Parts":
             self._fill_inv_list()
@@ -4661,12 +9504,14 @@ class App(tk.Tk):
         tree = self.inv_trees["Prime Parts"]             # the part you clicked stays picked, for the card beside it
         sel = tree.selection()
         self._fill_inv_list()
-        keep = [i for i in sel if tree.exists(i)] or tree.get_children("")[:1]     # like All: else the top one
+        aside = self.mine_pane.aside()                   # (a part you opened from a relic, that isn't in the list)
+        keep = [i for i in sel or [aside] * bool(aside) if tree.exists(i)] or ([] if aside else tree.get_children("")[:1])     # like All: else the top one
         tree.selection_set(keep)
         self._fill_mine_relics()
 
     def _fill_inv_list(self):
         sub, tree = self._inv_sub(), self.inv_trees[self._inv_sub()]
+        self._inv_rows, self._rows_on = {}, sub          # (one list's rows at a time)
         tree.delete(*tree.get_children())
         self.lbl_inv_total.config(text="")
         if not self.cfg.get("aleca_dat"):
@@ -4689,16 +9534,21 @@ class App(tk.Tk):
             return
         cache = self._inv_prices = core.load_cache(self.cfg["platform"])
         listed = {x.get("slug") for x in (core.load_my_listings().get("items") or [])}
-        self._inv_rows = {}
+        self._inv_rows, tree._sell, sells = {}, {}, self._sells()
+        later = tree._later = {}
         fmt = lambda x: "" if x is None else (f"{x:g}" if isinstance(x, float) else x)
+        lot = lambda x: str(round(x)) if x and x >= 100 else fmt(x)       # what many copies are worth: whole plat
+        spare_cell = lambda v: "" if not v["spare"] else core.spare_text(v) if len(v.get("spares") or ()) < 2 else \
+            f"{v['spare']:,} ({core.spare_text(v)})"         # (the number first: it's sorted by that)
         tick = lambda x: "✓" if x else ""
         shown = sorted(self._inv_shown(sub, rows, cache, listed), key=lambda rv: -(rv[1]["best"] or 0))
         for r, v in shown:
             self._inv_rows[r["slug"]] = (r, v)
             cells = {"name": r["name"], "have": r["have"], "ranks": core.rank_text(r["ranks"], r["max_rank"]),
-                     "equip": r["equipped"] or "", "spare": v["spare"] or "", "price": fmt(v["price"]),
-                     "max": fmt(v.get("max")), "sold": fmt(v["sold"]), "worth": fmt(v.get("worth")),
-                     "spare_worth": fmt(v["spare_worth"]) if v["spare"] else "", "listed": tick(v["listed"]),
+                     "equip": r["equipped"] or "", "spare": spare_cell(v), "price": fmt(v["price"]),
+                     "max": fmt(v.get("max") if r["max_rank"] else v["price"]),       # (no ranks: its one price, or it'd sort last)
+                     "sold": fmt(v["sold"]), "worth": lot(v["total"]), "one": fmt(v["one"]),
+                     "total": lot(v["total"]), "spare_worth": lot(v["spare_worth"]) if v["spare"] else "", "listed": tick(v["listed"]),
                      "ducats": fmt(r.get("ducats")), "ppd": fmt(v["ppd"]),
                      "vaulted": vaulted_text(r["vaulted"] or False) if r["prime"] else "",
                      "parts": (f"{sum(1 for p in r.get('parts') or [] if p['have'] >= p['need'])}/"
@@ -4706,7 +9556,11 @@ class App(tk.Tk):
                      "complete": r.get("complete") or "", "built": r["built"] or "",
                      "mastered": {True: "✓", False: "", None: ""}[r["mastered"]],
                      "parts_total": fmt(v.get("parts_total")), "sell_as": v.get("sell_as", ""),
-                     "missing": fmt(v.get("missing")) if v.get("missing") else ""}
+                     "missing": fmt(v.get("missing")) if v.get("missing") else "",
+                     "sell": core.sell_text(sells.get(r["slug"]), r.get("max_rank"))}
+            tree._sell[r["slug"]] = self._sell_order(sells.get(r["slug"]))
+            if "later" in tree._col_ids and r["prime"]:
+                cells["later"], later[r["slug"]] = self._later_cell(r, v["price"])
             if v.get("variants"):
                 cells["price"] = f"{cells['price']}*" if cells["price"] != "" else ""
             iid = r["slug"]
@@ -4719,9 +9573,49 @@ class App(tk.Tk):
                         "missing": fmt(round(pp * (p["need"] - p["have"]), 1)) if short else ""}
                 tree.insert(iid, "end", values=[part.get(c, "") for c in tree._col_ids])
         self._reapply_sort(tree)
-        self._set_empty(tree, "" if shown else "Nothing matches the filters")
+        if sub not in self.item_panes:
+            self._show_cols(tree, [c for c in tree._col_ids if c != "sell" or self._sell_on(tree)])
+        self._set_empty(tree, "" if shown else "Nothing matches the filters" if not self.v_inv_good.get() else
+                        "Nothing here is good to sell right now" if self._sell_known else "Looking at old prices…")
         spare = sum(v["spare_worth"] or 0 for r, v in shown)
-        self.lbl_inv_total.config(text=f"{len(shown):,} shown" + (f"  ·  spares worth {round(spare):,}p" if spare else ""))
+        self.lbl_inv_total.config(text=f"{len(shown):,} shown" + (f"  ·  spares worth {round(spare):,}p" if spare else "") +
+                                  (f"  ·  {self._inv_held} to hold, projected to go up" if self._inv_held else ""))
+
+    def look_at(self, row):
+        """A mod's or arcane's picture was clicked: the big one, and what it does. Or a riven's card."""
+        if not row or "pos" not in row and row.get("tab") not in ("Mods", "Arcanes"):
+            return
+        if "pos" not in row and not core.item_effect(row["item"]):               # a new one, maybe
+            self._get_effects(core.DAY)
+        if self._look is None:
+            self._look = LookView(self)
+        self._look.open(row)
+
+    def get_big(self, row):
+        """The mouse rests on its picture: have the big one ready for a click."""
+        if self._look is None:
+            self._look = LookView(self)
+        self._look.settled(row)
+
+    def _get_effects(self, max_age=7 * core.DAY):
+        """What mods and arcanes do, from Warframe's public files, in the background if the ones here are older than that."""
+        if self._effects_busy:
+            return
+        self._effects_busy = True
+
+        def work():
+            core.load_item_effects(max_age)
+            self._effects_busy = False
+            self.q.put(("effects_ready",))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _effects_landed(self):
+        for name in ("Mods", "Arcanes"):
+            if self.item_panes[name].row:
+                self.item_panes[name].draw()
+        if self._look is not None and self._look.row:
+            self._look.draw()
+            self._look.place_it()
 
     def _inv_open(self, tree):
         sel = tree.selection()
@@ -4739,14 +9633,14 @@ class App(tk.Tk):
         lines = [core.riven_link(r) for r, _ in picked if not r["equipped"]] if rivens else \
             [core.wts_line(r, v) for r, v in picked if v["spare"]]
         if not lines:
-            self.v_status.set("No spares in what you picked - nothing to sell.")
+            self.v_status.set("No spares in what you picked, so nothing to sell.")
             return
         msgs = self._replace_custom(lines, "WTS", core.RIVEN_MAX_LINKS if rivens else 0, prices)
         if msgs is None:
             return
         left = len(picked) - len(lines)
         self.v_status.set(f"WTS: {len(lines)} items in {len(msgs)} message{'s' if len(msgs) != 1 else ''}"
-                          + (f", {left} with no spares left out." if left else "."))
+                          + (f", left out {left} with no spares." if left else "."))
 
     def _inv_check_prices(self):
         if self._busy() or self._inv_sub() == "Rivens" and self._rivens_busy():
@@ -4756,25 +9650,28 @@ class App(tk.Tk):
             return
         rows = self._inv_all_rows()
         if rows is None:
-            self.v_status.set("Item list still loading - try again in a moment.")
+            self.v_status.set("Still loading the item list, try again in a sec.")
             self.preload_in_background()
             return
         if self._inv_sub() == "Rivens":
-            shown = self._rivens_shown([r for r in core.rivens_you_have() if "pos" in r])
-            self._start_riven_prices(shown)
+            shown = self._rivens_shown(self._rivens_to_sell([r for r in core.rivens_you_have() if "pos" in r]))
+            self._begin()                                 # all prices first, then the lookups on their own thread
+            self.worker = threading.Thread(target=self._check_all, args=(lambda: self.q.put(("rivens_next", shown)),), daemon=True)
+            self.worker.start()
             return
         cache = core.load_cache(self.cfg["platform"])
         listed = {x.get("slug") for x in (core.load_my_listings().get("items") or [])}
-        shown = [r for r, v in self._inv_shown(self._inv_sub(), rows, cache, listed)]
+        # (the parts of sets you have nothing of are left to Prime Parts: one by one they'd take minutes)
+        shown = [r if r.get("owned", True) else {**r, "parts": []} for r, v in self._inv_shown(self._inv_sub(), rows, cache, listed)]
         self._begin()
-        self.worker = threading.Thread(target=self._run_inv_prices, args=(shown,), daemon=True)
+        self.worker = threading.Thread(target=self._check_all, args=(self._run_inv_prices, shown), daemon=True)
         self.worker.start()
 
-    def _start_riven_prices(self, rivens, live=False):
+    def _start_riven_prices(self, rivens, live=False, lead=""):
         if self._rivens_busy():
             return
         self.riven_stop.clear()
-        self.riven_worker = threading.Thread(target=self._run_riven_prices, args=(rivens, live), daemon=True)
+        self.riven_worker = threading.Thread(target=self._run_riven_prices, args=(rivens, live, lead), daemon=True)
         self.riven_worker.start()
         self._show_stop()
 
@@ -4783,23 +9680,22 @@ class App(tk.Tk):
         try:
             platform = self.cfg["platform"]
             user = core.load_settings().get("wfm_user", "").strip()
-            if user:
-                log(f"Loading {user}'s listings...")
-                try:
-                    core.fetch_my_listings(user, platform, self._data["catalogue"])
-                except Exception as e:  # noqa: BLE001 - prices still worth checking
-                    logger.warning("listings not loaded: %s", e)
+            try:
+                self._get_my_listings(user, self._data["catalogue"])
+            except Exception as e:  # noqa: BLE001 - prices still worth checking
+                logger.warning("listings not loaded: %s", e)
             cache = core.load_cache(platform)
             todo, left = self._pick_prices(core.items_to_price(shown, cache, self._data["catalogue"]), cache)
-            log(f"{self._checked}: checking {len(todo)} prices...")
+            if todo:
+                log(f"{self._checked}: checking {len(todo)} prices...")
             t0 = time.time()
             core.fetch_prices(todo, platform, cache, progress=lambda d, n: self.q.put(("progress", d, n, t0)),
                               stop=self.stop_evt, by="steady", split=True)
             self.q.put(("inv_priced",))
-            self.q.put(("status", f"{self._checked}: {len(todo)} prices checked.{left}"))
+            self.q.put(("status", f"{self._checked}: {len(todo)} prices checked.{left}" if todo else ""))
         except core.Stopped as e:
             self.q.put(("inv_priced",))
-            self.q.put(("status", str(e) or "Stopped - prices so far are saved."))
+            self.q.put(("status", str(e) or "Stopped. The prices it got so far are saved."))
         except Exception as e:  # noqa: BLE001
             logger.exception("inventory prices failed")
             self.q.put(("status", f"Couldn't check prices: {e}"))
@@ -4819,34 +9715,22 @@ class App(tk.Tk):
         self.runs_text.pack(fill="x", pady=(4, 0))
         self.runs_text.bind("<<Modified>>", lambda e: self._runs_modified())
         bar = self._list_bar(
-            tab, "Paste hosts' messages from Discord LFG channels, e.g.\n"
-                 "   Mira hosts: Axi N14 4b4 Flawless (20+ Cycles) 2/4\n"
-                 "   :Gem:-Mira hosts: Axi B10 4b4 Radiant (20+ Cycles) 3/4\n"
-                 "or type what you see in the game's recruiting chat:\n"
-                 "   Mira: H [Axi A10 Relic] rad 3/4      (H = hosting)\n"
-                 "   LF [Axi C11 Relic] int                (looking for a squad)\n"
-                 "No squad size = just them (1/4).\n"
-                 "Each line becomes a run: relic, refinement, method, cycles and free slots. Mixed "
-                 "messages work: 'Neo H5, Hydroid 4b4r' = Neo H5 plus every relic with Hydroid parts, "
-                 "4b4 Radiant (4b4r / 2b2f = method + refinement).\n\n"
-                 "Or paste a list of Primes (short names work):\n"
-                 "   Vaub, Limbo, Nek, Chroma, Oberon, Garuda, Khora, Boar & Vectis\n"
-                 "to see the relics with their parts - 65+ or 100 ducat parts only, for ducat runs "
-                 "- with the ducats and how many of each relic you own.\n\n"
-                 "You have = your relics of that kind by refinement (from Relics).\n"
-                 "What to do: Ready = enough at the run's refinement for every cycle (one relic per "
-                 "cycle). Refine = some need refining up first - with the void traces it takes "
-                 "(Exceptional 25, Flawless 50, Radiant 100 from Intact; the highest ones you have are "
-                 "used first, they're cheaper). Relics can't be refined down.\n\n"
-                 "Most valuable part / Price / Avg/crack (at the run's refinement) are Steady prices.\n\n"
-                 "Missions = how many missions the run takes: a cycle ends when everyone has used their "
-                 "relic, so 4b4 is 1 mission a cycle, 2b2 is 2, 1b1 is 4. You use one relic a cycle "
-                 "either way.\n\n"
-                 "Show what's inside, then click a run: what its relic contains (rarity, chances, price, ducats) "
-                 "and, beside it, other relics that drop the same most valuable part, with how many "
-                 "you own.\n\n"
-                 "Green = ready, orange = refine first, grey = can't do it: not enough relics for every cycle (even "
-                 "refining), only higher refinements, or don't own.")
+            tab, "Paste hosts' messages from Discord LFG channels, e.g.\n   Mira hosts: Axi N14 4b4 Flawless (20+ Cycles) 2/4\n   :Gem:-Mira hosts: "
+                 "Axi B10 4b4 Radiant (20+ Cycles) 3/4\nor type what you see in recruiting chat in game:\n   Mira: H [Axi A10 Relic] rad 3/4      "
+                 "(H = hosting)\n   LF [Axi C11 Relic] int                (looking for a squad)\nNo squad size = just them (1/4).\nMixed messages "
+                 "work too: 'Neo H5, Hydroid 4b4r' = Neo H5 plus every relic with Hydroid parts, 4b4 Radiant (4b4r / 2b2f = method + refinement).\n"
+                 "\nOr paste a list of primes (short names work):\n   Vaub, Limbo, Nek, Chroma, Oberon, Garuda, Khora, Boar & Vectis\nto see which "
+                 "relics have their parts, how many ducats they're worth and how many of each relic you have. For ducat runs you can show only 65+ "
+                 "or 100 ducat parts.\n\nYou have = how many of that relic you have, by refinement (from Relics).\nWhat to do: Ready = you have "
+                 "enough at the run's refinement for every cycle (one relic per cycle). Refine = you need to refine some first, and how many void "
+                 "traces that takes (Exceptional 25, Flawless 50, Radiant 100 from Intact). It uses your highest ones first because that's cheaper. "
+                 "You can't refine down.\n\nBest part / Price / Avg/crack (at the run's refinement) are Steady prices.\n\n"
+                 "Missions = how many missions the run takes. A cycle is over when everyone has used their relic, so 4b4 is 1 mission a cycle, 2b2 "
+                 "is 2, 1b1 is 4. You use one relic a cycle either way.\n\n"
+                 "Tick Show what's inside and click a run to see what the relic has (rarity, chances, price, ducats), and other relics that drop "
+                 "the same best part and how many you have.\n\n"
+                 "Green = ready, orange = refine first, grey = can't do it: you don't have enough for every cycle (even if you refine), only have "
+                 "higher refinements, or don't have any.")
         self.v_runs_hide_full = tk.BooleanVar(value=True)
         self.v_runs_hide_none = tk.BooleanVar(value=False)
         for var, text in ((self.v_runs_hide_full, "Hide full runs (4/4)"),
@@ -4857,7 +9741,7 @@ class App(tk.Tk):
         self.v_runs_ducats = tk.StringVar(value=next(iter(DUCAT_CHOICES)))
         ducats = bar.box(show=False)                         # a pasted list of Primes has one filter of its own
         self._pick(ducats, self.v_runs_ducats, list(DUCAT_CHOICES), label="Parts worth",
-                   tip="Which parts of the pasted Primes count (ducat runs want 65 / 100)")
+                   tip="Which parts of the primes you pasted count (ducat runs want 65 / 100)")
         self.runs_bar, self._runs_boxes, self._primes_boxes = bar, bar.items[:], [bar.items[1], ducats]
         self.v_runs_ducats.trace_add("write", lambda *_: self._fill_primes())
         self.runs = self._tree(tab, RUN_COLS)
@@ -4873,12 +9757,12 @@ class App(tk.Tk):
         left, right = ttk.Frame(bot), ttk.Frame(bot)
         bot.add(left, weight=3)
         bot.add(right, weight=2)
-        self.lbl_run_parts = ttk.Label(left, text="Click a run to see what its relic contains",
+        self.lbl_run_parts = ttk.Label(left, text="Click a run to see what's in its relic",
                                        font=ui_font(10, "bold"))
         self.lbl_run_parts.pack(anchor="w", pady=4)
         self.run_parts = self._tree(left, LOOKUP_PART_COLS, rows=6)
         self.run_parts.bind("<Double-1>", self._open_run_part)
-        self.lbl_run_alts = ttk.Label(right, text="Click a run to see other relics with its most valuable part",
+        self.lbl_run_alts = ttk.Label(right, text="Click a run to see other relics with its best part",
                                       font=ui_font(10, "bold"))
         self.lbl_run_alts.pack(anchor="w", pady=4)
         self.run_alts = self._tree(right, RUN_ALT_COLS, rows=6)
@@ -4948,7 +9832,7 @@ class App(tk.Tk):
             owned_alts = sum(1 for a in alts or [] if a["own"])
             alts_text = "" if alts is None else ("none" if not alts else
                                                  f"{len(alts)} relic{'s' if len(alts) > 1 else ''}"
-                                                 + (f" · you own {owned_alts}" if owned_alts else ""))
+                                                 + (f" · you have {owned_alts}" if owned_alts else ""))
             tag = {"ready": "ready", "refine": "refine"}.get(plan["status"], "none")
             self.runs.insert("", "end", iid=f"r{i}", tags=(tag,), values=(
                 run["host"], f"Traces {run['traces']}" if run.get("traces") else
@@ -4966,8 +9850,8 @@ class App(tk.Tk):
         ready = sum(1 for _i, _r, p, _h in shown if p["status"] == "ready")
         self.lbl_runs.config(text=(f"{len(shown)} run(s): {ready} ready" + (f"   ·   {hidden} hidden" if hidden else ""))
                              if self._runs else "")
-        self._set_empty(self.runs, "" if shown else "No runs left to show\nThe ticks above hide the others" if self._runs else
-                        "No runs yet\nPaste hosts' messages above, or a list of Primes to find their relics")
+        self._set_empty(self.runs, "" if shown else "Nothing to show\nThe ticks above are hiding the rest" if self._runs else
+                        "No runs yet\nPaste hosts' messages above, or a list of primes to find their relics")
         self._fill_primes()
 
     def _fill_primes(self):
@@ -4985,7 +9869,7 @@ class App(tk.Tk):
         data = self._prime_data
         if not data:
             self.lbl_runs.config(text="")
-            self._set_empty(self.prime_rows, f"Press {CHECK} to find the relics for these Primes")
+            self._set_empty(self.prime_rows, f"Press {CHECK} to find the relics for these primes")
             return
         min_ducats = DUCAT_CHOICES[self.v_runs_ducats.get()]
         totals, detail = core.current_inventory()[:2]
@@ -5000,11 +9884,11 @@ class App(tk.Tk):
                 r["relic"], r["own"] or "", self._have_text(detail.get(r["relic"], {})), parts,
                 r["ducats"] if r["ducats"] is not None else "", vaulted_text(r["vaulted"])))
         self._reapply_sort(self.prime_rows)
-        self._set_empty(self.prime_rows, "" if shown else "You have none of these relics" if rows else "No relics with their parts")
+        self._set_empty(self.prime_rows, "" if shown else "You don't have any of these relics" if rows else "No relics with their parts")
         owned = sum(1 for r in rows if r["own"])
-        note = f"   ·   not recognised: {', '.join(self._primes_unknown)}" if self._primes_unknown else ""
-        self.lbl_runs.config(text=f"{', '.join(self._primes) or 'No Primes recognised'}: {len(rows)} relic(s) with "
-                                  f"{'parts' if not min_ducats else f'{min_ducats}+ ducat parts'}, you own {owned}"
+        note = f"   ·   didn't get: {', '.join(self._primes_unknown)}" if self._primes_unknown else ""
+        self.lbl_runs.config(text=f"{', '.join(self._primes) or NO_PRIMES}: {len(rows)} relic(s) with "
+                                  f"{'parts' if not min_ducats else f'{min_ducats}+ ducat parts'}, you have {owned}"
                                   + (f" (showing those)" if hide else "") + note)
 
     @staticmethod
@@ -5031,7 +9915,7 @@ class App(tk.Tk):
         self.run_parts.delete(*self.run_parts.get_children())
         sel = self.runs.selection()
         if not sel or not sel[0].startswith("r"):
-            self.lbl_run_parts.config(text="Click a run to see what its relic contains")
+            self.lbl_run_parts.config(text="Click a run to see what's in its relic")
             return
         run, r = self._runs[int(sel[0][1:])], self._selected_run_row()
         if not r:
@@ -5048,13 +9932,13 @@ class App(tk.Tk):
         self.run_alts.delete(*self.run_alts.get_children())
         sel = self.runs.selection()
         if not sel or not sel[0].startswith("r"):
-            self.lbl_run_alts.config(text="Click a run to see other relics with its most valuable part")
+            self.lbl_run_alts.config(text="Click a run to see other relics with its best part")
             return
         run = self._runs[int(sel[0][1:])]
         best = (self._run_info.get(run["relic"]) or {}).get("best")
         alts = self._run_alts.get(run["relic"])
         if not best or alts is None:
-            self.lbl_run_alts.config(text=f"{run['relic']}: press  {CHECK}  to price it first")
+            self.lbl_run_alts.config(text=f"{run['relic']}: press  {CHECK}  first to get prices")
             return
         detail = self._inv_detail or {}
         self.lbl_run_alts.config(text=f"{best} is also in {len(alts)} other relic{'s' if len(alts) != 1 else ''}"
@@ -5096,95 +9980,119 @@ class App(tk.Tk):
             missing = len({r["relic"] for r in runs if r["relic"] and r["relic"] not in contents})
             self.q.put(("runs_done", rows, missing, alts))
         except core.Stopped as e:
-            self.q.put(("status", str(e) or "Stopped - some prices shown are saved ones."))
+            self.q.put(("status", str(e) or "Stopped. Some prices here are saved ones."))
             self.q.put(("idle",))
         except Exception as e:  # noqa: BLE001
             logger.exception("relic runs failed")
             self.q.put(("error", str(e)))
 
     def _build_chat_tab(self):
-        tab = ttk.PanedWindow(self.nb, orient="vertical")
+        """Pick a list at the top; under it what goes in (left) and the messages it makes (right)."""
+        tab = ttk.Frame(self.nb)
         self.nb.add(tab, text="Trade Chat")
-        top = ttk.Frame(tab)
-        bar = self.chat_bar = self._list_bar(top, CHAT_HELP)
-        self.v_chat_kind = tk.StringVar(value=core.CHAT_KINDS[0])
-        self.v_chat_kind.trace_add("write", lambda *_: (self._chat_kind_changed(), self._update_head()))
+        kind = self.cfg.get("chat_kind")
+        self.v_chat_kind = tk.StringVar(value=kind if kind in core.CHAT_KINDS else core.CHAT_KINDS[0])
         self.v_chat_min = tk.IntVar(value=self.cfg["threshold"])
         self.v_chat_type = tk.StringVar(value=core.CHAT_TYPES[0])
         self.v_chat_vaulted = tk.StringVar(value=core.CHAT_VAULTED[0])
         self.v_chat_popular = tk.BooleanVar(value=False)
         self.v_chat_popular_min = tk.IntVar(value=core.POPULAR_MIN_SELLERS)
-        self.v_listing_show = tk.StringVar(value=core.LISTING_SHOW[0])      # My items for sale: what to show,
-        self.v_listing_type = tk.StringVar(value=core.LISTING_TYPES[0])     # and which type
+        self.v_listing_show = tk.StringVar(value=core.LISTING_SHOW[0])      # the listings: which
         self.v_chat_order = tk.StringVar(value=core.CHAT_ORDERS[0])
-        boxes = self._chat_boxes = {k: bar.box(show=False) for k in ("list", "min", "type", "vaulted", "popular",
-                                                                     "show", "kind", "order")}
-        self._pick(boxes["list"], self.v_chat_kind, core.CHAT_KINDS, label="List")
-        self.lbl_chat_min = ttk.Label(boxes["min"], text="at least")
+
+        pick = ttk.Frame(tab)
+        pick.pack(fill="x", pady=(6, 10))
+        help_icon(pick, CHAT_HELP).pack(side="right")
+        self.b_chat_lists = {}
+        for name, kinds, tip in CHAT_LISTS:
+            b = self.b_chat_lists[name] = ttk.Button(pick, text=name, command=lambda k=kinds: self._chat_list(k))
+            b.pack(side="left", padx=(16, 0) if kinds[0] == core.LISTINGS_KIND else 0)
+            Tooltip(b, tip)
+
+        body = self.chat_body = ttk.Frame(tab)
+        body.pack(fill="both", expand=True)
+        left, right = self.chat_left, self.chat_right = ttk.Frame(body), ttk.Frame(body)
+        self._chat_stacked = None
+        body.bind("<Configure>", lambda e: self._chat_place(e.width, e.height))
+
+        # ----- left: what goes in the messages
+        head = self.chat_left_head = ttk.Frame(left, height=36)
+        head.pack(fill="x")
+        head.pack_propagate(False)
+        b = self.b_chat_all = ttk.Button(head, text="", style="Ghost.TButton", command=self._chat_all)
+        b.pack(side="right")
+        Tooltip(b, "Untick everything so you can pick just a few, or tick it all again")
+        self.lbl_chat = ttk.Label(head, text="", font=ui_font(11, "bold"))
+        self.lbl_chat.pack(side="left")
+        self.lbl_chat_note = ttk.Label(head, text="", style="Muted.TLabel")
+        self.lbl_chat_note.pack(side="left", padx=(10, 0), pady=(2, 0))
+        bar = self.chat_bar = self._list_bar(left, "")
+        bar.pack(pady=(2, 8))
+        boxes = self._chat_boxes = {k: bar.box(show=False) for k in ("sets", "show", "min", "order", "type", "vaulted",
+                                                                     "popular", "more")}
+        self.v_chat_sets = tk.StringVar(value=CHAT_PARTS[0])
+        self._pick(boxes["sets"], self.v_chat_sets, CHAT_PARTS, width=9,
+                   on_change=lambda: self.v_chat_kind.set("Prime sets" if self.v_chat_sets.get() == CHAT_PARTS[1] else "Prime parts"))
+        self.v_chat_show = tk.StringVar(value=CHAT_MY_ITEMS[0])
+        self._pick(boxes["show"], self.v_chat_show, CHAT_MY_ITEMS, self._chat_show_picked)
+        self.lbl_chat_min = ttk.Label(boxes["min"], text="")
         self.lbl_chat_min.pack(side="left")
         ttk.Spinbox(boxes["min"], from_=0, to=10000, increment=5, textvariable=self.v_chat_min, width=5) \
             .pack(side="left", padx=(6, 4))
         ttk.Label(boxes["min"], text="plat").pack(side="left")
+        self.cb_chat_order = self._pick(boxes["order"], self.v_chat_order, core.CHAT_ORDERS, width=16)
         self._pick(boxes["type"], self.v_chat_type, core.CHAT_TYPES)
         self._pick(boxes["vaulted"], self.v_chat_vaulted, core.CHAT_VAULTED)
-        self._tick(boxes["popular"], self.v_chat_popular, "Popular", tip="For each part: the relic with the most "
-                   "trades in 90 days and the one with the most sellers on warframe.market. Relics under the min "
-                   "sellers are left out. Needs Check prices.")
+        self._tick(boxes["popular"], self.v_chat_popular, "Popular", tip="Only shows the easiest relics to find for each part: the one with the "
+                                                                         "most trades in 90 days and the one with the most sellers on "
+                                                                         "warframe.market. Leaves out relics under the min sellers. You need to "
+                                                                         "press Check prices first.")
         sp = ttk.Spinbox(boxes["popular"], from_=0, to=100, increment=1, textvariable=self.v_chat_popular_min, width=3)
         sp.pack(side="left", padx=(4, 4))
-        Tooltip(sp, f"Min sellers. Under {core.POPULAR_MIN_SELLERS} is hard to find.")
+        Tooltip(sp, f"Min sellers. Under {core.POPULAR_MIN_SELLERS} it gets hard to find.")
         ttk.Label(boxes["popular"], text="sellers").pack(side="left")
-        self._pick(boxes["show"], self.v_listing_show, core.LISTING_SHOW)
-        self._pick(boxes["kind"], self.v_listing_type, core.LISTING_TYPES)
-        self.cb_chat_order = self._pick(boxes["order"], self.v_chat_order, core.CHAT_ORDERS, width=18)
+        self.b_chat_filters = ttk.Button(boxes["more"], style="Ghost.TButton", command=self._chat_more_filters)
+        self.b_chat_filters.pack(side="left")
         self._chat_mode = "items"
         self._chat_kind = None        # the list whose Start / Between / End / order / Add prices are shown
 
-        head = self.chat_head = ttk.Frame(top)
-        head.pack(fill="x", pady=(0, 4))
-        self.chat_out_box = ttk.Frame(head)                  # Leave out / Put all back: not for Custom messages
-        self.chat_out_box.pack(side="right")
-        self.b_chat_back = ttk.Button(self.chat_out_box, text="Put all back", command=self._chat_put_back)
-        b = self.b_chat_out = ttk.Button(self.chat_out_box, text="Leave out selected", command=self._chat_leave_out)
-        b.pack(side="right")
-        Tooltip(b, "Drops the items you selected from the messages (Ctrl / Shift + click for several; Delete works too)")
-        self.lbl_chat = ttk.Label(head, text="", font=ui_font(10, "bold"))
-        self.lbl_chat.pack(side="left")
-        self.chat_items = self._tree(top, CHAT_ITEM_COLS, multi=True)
-        self.chat_items.bind("<Delete>", lambda e: self._chat_leave_out())
-        # Custom messages: your own text, one message per line (shown instead of the item table)
-        self.chat_custom_box = ttk.Frame(top)
-        ttk.Label(self.chat_custom_box, style="Muted.TLabel",
-                  text="One message per line, sent exactly as you type it. [Item names] in brackets become links "
-                       "in game (each counts as 6 extra characters).").pack(anchor="w", pady=(0, 4))
-        self.chat_custom = tk.Text(self.chat_custom_box, height=8, wrap="word", undo=True)
+        # the rows as a table: never on screen, but the right-click menu and Export CSV go by it
+        self.chat_items = self._tree(left, CHAT_ITEM_COLS, multi=True)
+        self.chat_items.box.pack_forget()
+        self.chat_cards = ChatCards(left, self)
+        # Custom messages: your own text, one message per line (instead of the cards)
+        self.chat_custom_box = ttk.Frame(left)
+        note = ttk.Label(self.chat_custom_box, style="Muted.TLabel", text="One message per line. [Item names] turn into links in game. Untick a "
+                                                                          "message on the right to save it for later.")
+        note.pack(fill="x", pady=(4, 8))
+        note.bind("<Configure>", lambda e: note.config(wraplength=max(200, e.width - 4)))
+        self.chat_custom = tk.Text(self.chat_custom_box, width=20, height=8, wrap="word", undo=True, font=ui_font(10), padx=10,
+                                   pady=8, spacing3=6)
         self.chat_custom.pack(fill="both", expand=True)
         self.chat_custom.insert("1.0", self.cfg.get("chat_custom", ""))
         self.chat_custom.edit_modified(False)
         self.chat_custom.bind("<<Modified>>", lambda e: self._chat_custom_changed())
-        tab.add(top, weight=3)
 
-        bot = ttk.Frame(tab)
-        mbar = ttk.Frame(bot)
-        mbar.pack(fill="x", pady=4)
-        self.lbl_chat_msgs = ttk.Label(mbar, text="Messages", font=ui_font(10, "bold"))
-        self.lbl_chat_msgs.pack(side="left")
-        b = ttk.Button(mbar, text="Auto-post…", command=self._chat_autopost)
-        b.pack(side="right", padx=(6, 0))
-        Tooltip(b, "Type these messages into Warframe's trade chat for you with AutoHotkey: one key sends the "
-                   "next one, another posts automatically every ~2 minutes while you watch (keys in Settings).")
-        b = ttk.Button(mbar, text="Copy next", command=self._chat_copy_next, style="Accent.TButton")
+        # ----- right: the messages
+        head = ttk.Frame(right, height=36)
+        head.pack(fill="x")
+        head.pack_propagate(False)
+        self.lbl_chat_msgs = ttk.Label(head, text="", font=ui_font(11, "bold"))
+        b = ttk.Button(head, text="Copy next", command=self._chat_copy_next, style="Accent.TButton")
         b.pack(side="right")
-        Tooltip(b, "Copies the first message, then the second, ... Double-click any message to copy that one.")
+        Tooltip(b, "Copies the first message, then the second, and so on. Or click any message to copy that one.")
+        b = ttk.Button(head, text="Auto-post…", command=self._chat_autopost)
+        b.pack(side="right", padx=(0, 6))
+        Tooltip(b, "Posts these messages in trade chat for you with AutoHotkey. One key sends the next one, another posts by itself every ~2 "
+                   "minutes while you watch (change the keys in Settings).")
+        self.lbl_chat_msgs.pack(side="left")
         # how the messages are written; what you set once, if ever, is under More options
-        opts = self.chat_opts = self._list_bar(bot, CHAT_MSG_HELP)
-        opts.pack(pady=(0, 6))
+        opts = self.chat_opts = self._list_bar(right, "")
+        opts.pack(pady=(2, 8))
         self.v_chat_start, self.v_chat_end = tk.StringVar(value="WTB"), tk.StringVar(value="")
         self.v_chat_sep = tk.StringVar(value="")
         self.v_chat_prices = tk.BooleanVar(value=False)
         self.v_chat_short = tk.BooleanVar(value=False)
-        self.v_chat_len = tk.IntVar(value=core.CHAT_MAX_LEN)
-        self.v_chat_links = tk.IntVar(value=0)
         self.v_chat_fill = tk.BooleanVar(value=self.cfg.get("chat_fill", True))
 
         def entry(label, var, width, tip=None, show=True):
@@ -5195,14 +10103,15 @@ class App(tk.Tk):
             if tip:
                 Tooltip(e, tip)
             return f
-        self._chat_opts = [entry("Start with", self.v_chat_start, 8),
-                           entry("End with", self.v_chat_end, 24, "e.g. a price for all of them: 6:15p = 15p for any 6")]
+        self._chat_opts = [entry("Start", self.v_chat_start, 7, "e.g. WTB or WTS"),
+                           entry("End", self.v_chat_end, 10, "e.g. one price for all of them: 6:15p = 15p for any 6")]
         f = opts.box()
-        self._tick(f, self.v_chat_prices, "Add prices")
+        self._tick(f, self.v_chat_prices, "Add prices", tip="Relics: your 'up to' price. Sets and parts: what they sell for. Your own listings: "
+                                                            "what you're asking")
         self._chat_opts.append(f)
         f = self.chat_short_box = opts.box()                 # relics only
-        self._tick(f, self.v_chat_short, "Short names", tip="Lith C3,C4,C8 Meso C4,K4 instead of [Lith C3 Relic] "
-                   "[Lith C4 Relic]... Many more relics fit in one message, but they aren't links in game.")
+        self._tick(f, self.v_chat_short, "Short names", tip="Lith C3,C4,C8 Meso C4,K4 instead of [Lith C3 Relic] [Lith C4 Relic]... Fits a lot more "
+                                                            "relics in one message, but they won't be links in game.")
         self._chat_opts.append(f)
         f = opts.box()
         self.b_chat_more = ttk.Button(f, style="Ghost.TButton",
@@ -5210,44 +10119,60 @@ class App(tk.Tk):
         self.b_chat_more.pack(side="left")
         self._chat_opts.append(f)
         self._chat_opts_more = [
-            entry("Between items", self.v_chat_sep, 5, "e.g. | for '[A] 500p | [B] 200p'. Empty = just a space.", False),
-            entry("Max length", self.v_chat_len, 5, show=False),
-            entry("Max links", self.v_chat_links, 4, "Most links in one message (0 = as many as fit). Lower it if the "
-                  "game won't send messages with many links.", False)]
+            entry("Between items", self.v_chat_sep, 5, "e.g. | for '[A] 500p | [B] 200p'. Empty = just a space.", False)]
         f = opts.box(show=False)
-        self._tick(f, self.v_chat_fill, "Fill last message", tip="When a list needs several messages, top up the last "
-                   "one with items from the start of the list - 6 rivens at 5 a message: 1-5, then 6 + 1-4.")
+        self._tick(f, self.v_chat_fill, "Fill last message", tip="If the last message has room left, fill it with items from the start of the list. "
+                                                                 "Like 6 rivens at 5 a message: 1-5, then 6 + 1-4.")
         self._chat_opts_more.append(f)
         f = self.chat_custom_opts = opts.box(show=False)     # Custom messages: the only option that applies
         self.v_custom_prices = tk.BooleanVar(value=False)
         self.cb_custom_prices = self._tick(f, self.v_custom_prices, "Add prices", self._custom_prices_ticked,
-                                           tip="Untick to leave out the prices after the [items]. Tick to put them back.")
-        self._chat_more(self.cfg.get("chat_more", False))
-        self.chat_msgs = self._tree(bot, CHAT_MSG_COLS, sortable=False)
-        self.chat_msgs.tag_configure("over", foreground="#d9534f")
-        self.chat_msgs.bind("<Double-1>", lambda e: self._chat_copy_selected())
-        self.lbl_chat_last = ttk.Label(bot, text="", style="Muted.TLabel", wraplength=900, justify="left")
-        self.lbl_chat_last.pack(anchor="w", pady=(4, 0))     # auto-post: the last message it sent
-        tab.add(bot, weight=2)
+                                           tip="Untick to take out the prices after the [items]. Tick to put them back.")
+        self.lbl_chat_last = ttk.Label(right, text="", style="Muted.TLabel", justify="left")     # auto-post: what it sent last
+        right.bind("<Configure>", lambda e: self.lbl_chat_last.config(wraplength=max(200, e.width - 8)))
+        self.chat_msgs = ChatMessages(right, self)
+        self.chat_msgs.frame.pack(fill="both", expand=True)
 
-        self._load_chat_list(self.v_chat_kind.get())     # before the traces: nothing to refill yet
-        self._show_chat_filters()
-        for v in (self.v_chat_kind, self.v_chat_min, self.v_chat_type, self.v_chat_vaulted, self.v_chat_order,
-                  self.v_chat_popular, self.v_chat_popular_min, self.v_listing_show, self.v_listing_type,
-                  self.v_chat_start, self.v_chat_sep, self.v_chat_end, self.v_chat_prices, self.v_chat_len,
-                  self.v_chat_links, self.v_chat_fill, self.v_chat_short):
-            v.trace_add("write", lambda *_: self._fill_chat())
         self._chat_excluded = set()   # chat_key()s of the rows left out of the messages
-        self._chat_keys = {}          # table row -> its chat_key
+        self._chat_aside = set()      # those of them that were left out when a page sent its list: they come last
+        self._chat_keys = {}          # card -> its chat_key
         self._autopost_live = False   # once the auto-post script is started, keep its message file current
         self._autopost_last = None    # the last message it sent (core.read_autopost_last)
         self._chat_messages = []
+        self._chat_copied = set()     # the messages you copied since the first one
         self._chat_next = 0
+        self._chat_loading = True     # several choices change at once: fill the page after the last one
+        self._chat_kind_changed()
+        self.v_chat_kind.trace_add("write", lambda *_: (self._chat_kind_changed(), self._update_head()))
+        for v in (self.v_chat_min, self.v_chat_type, self.v_chat_vaulted, self.v_chat_order,
+                  self.v_chat_popular, self.v_chat_popular_min, self.v_listing_show,
+                  self.v_chat_start, self.v_chat_sep, self.v_chat_end, self.v_chat_prices,
+                  self.v_chat_fill, self.v_chat_short):
+            v.trace_add("write", lambda *_: self._fill_chat())
+        self._chat_loading = False
+
+    def _chat_place(self, w, h):
+        """The two halves beside each other, or over each other in a tall, narrow window."""
+        stacked = w < 1000 and h >= 850
+        if w < 200 or stacked == self._chat_stacked:
+            return
+        self._chat_stacked = stacked
+        body, gap = self.chat_body, 14
+        for n in (0, 1):
+            body.columnconfigure(n, weight=0 if stacked and n else 1, uniform="" if stacked else "half", minsize=0)
+            body.rowconfigure(n, weight=0 if n and not stacked else 1, uniform="half" if stacked else "", minsize=0)
+        self.chat_left.grid(row=0, column=0, sticky="nsew", padx=(0, 0 if stacked else gap), pady=(0, gap if stacked else 0))
+        self.chat_right.grid(row=int(stacked), column=int(not stacked), sticky="nsew")
 
     # ---------- Stats ----------
 
     def _stat_choice(self):
         return next(f for f in core.STAT_FIELDS if f[1] == self.v_stat.get())
+
+    @staticmethod
+    def _stat_fields(points):
+        """The stats that get a box. Kuva only once it's known: it takes AlecaFrame's saved inventory."""
+        return [f for f in core.STAT_FIELDS if f[0] != "kuva" or core.stat_series(points, "kuva")]
 
     def _maybe_refresh_stats(self):
         """Opening Stats: fetch fresh data if it's been over 30 min and nothing else is running."""
@@ -5272,7 +10197,7 @@ class App(tk.Tk):
         try:
             stats = core.fetch_aleca_stats(tok)
             self.q.put(("stats", stats))
-            self.q.put(("status", f"Got {len(stats['points'])} data points from AlecaFrame."))
+            self.q.put(("status", f"Got your stats from AlecaFrame ({len(stats['points'])} data points)."))
             self.q.put(("idle",))
         except Exception as e:  # noqa: BLE001
             logger.exception("AlecaFrame stats failed")
@@ -5287,7 +10212,7 @@ class App(tk.Tk):
             logger.warning("stats sync skipped: %s", e)
 
     def _set_stat(self, what, value):
-        """A box, a period, what the graph shows or Graphs / Week was clicked: 'stat', 'stat_range', 'stat_view' or
+        """A box, a period, what the graph shows or Graphs / Week / Worth was clicked: 'stat', 'stat_range', 'stat_view' or
         'stat_page' (all remembered)."""
         getattr(self, f"v_{what}").set(value)
         if self.cfg.get(what) != value:
@@ -5345,6 +10270,7 @@ class App(tk.Tk):
         self.week_tiles.show([tile("Platinum", "Platinum", s["plat"], True), tile("sold", "Sold for", w["sold"]),
                               tile("bought", "Bought for", w["bought"]), tile("Trades", "Trades", w["count"]),
                               tile("Relics opened", "Relics opened", s["relicOpened"]), tile("Endo", "Endo", s["endo"], True),
+                              *([tile("Kuva", "Kuva", s["kuva"], True)] if s["kuva"][0] is not None else []),
                               tile("Credits", "Credits", s["credits"], True),
                               tile("Vitus Essence", "Vitus Essence", s["vitus"], True)], None)
         rater = self._trade_rater()
@@ -5368,6 +10294,69 @@ class App(tk.Tk):
         self.stat_week_back = max(0, self.stat_week_back + n)
         self._draw_stats()
 
+    def _worth(self):
+        """core.worth_now of everything you have, None before the item list is here."""
+        if self._inv_all_rows() is None:
+            return None
+        relics = [dict(r, detail=self._inv_detail.get(r["relic"])) for r in self.mine_rows]
+        return core.worth_now(self._inv_items, relics, [r for r in core.rivens_you_have() if "pos" in r], core.load_cache(self.cfg["platform"]))
+
+    def _note_worth(self):
+        """Prices were checked or your stuff was read: remember what it's worth today, for Stats."""
+        files = tuple(os.path.getmtime(f) if os.path.exists(f) else 0 for f in (core.CACHE_FILE, core.MY_ITEMS_FILE, core.INVENTORY_FILE, core.RIVEN_LOWS_FILE))
+        if self._data is None or self._worth_at == files or not self.mine_rows and any(core.current_inventory()[0].values()):
+            return                                       # (not without your relics)
+        self._worth_at = files
+        try:
+            core.note_worth(self._worth(), self._plat_now())
+        except Exception:  # noqa: BLE001 - only for Stats
+            logger.exception("worth not saved")
+
+    def _plat_now(self):
+        """The plat you had at AlecaFrame's last look, None if it isn't known."""
+        return next((v for _t, v in reversed(core.stat_series(core.merged_points(self._stats), "plat"))), None)
+
+    def _draw_worth(self, points, now):
+        """Stats, Worth."""
+        got, plat = self._worth(), self._plat_now()
+        self._note_worth()
+        saved, total = core.load_worth(), got["total"] if got else 0
+        text = lambda n: f"{n:,}p" if n < 1e6 else f"{fmt_num(n)}p"
+        before = next((p for p in reversed(saved) if p["ts"] <= now - 30 * core.STAT_DAY), saved[0] if saved else None)
+        note, color = "", "muted"
+        if total and before and before["ts"] // core.STAT_DAY < now // core.STAT_DAY:
+            change = total - before["total"]
+            note = f"{'▲' if change > 0 else '▼'} {fmt_num(abs(change))} since {day_text(before['ts'], '%b %d')}" if change else "no change"
+            color = "green" if change > 0 else "red" if change else "muted"
+        tiles = [{"id": "stuff", "name": "Your stuff", "number": text(total) if total else "?", "note": note, "color": color}]
+        if plat is not None:
+            tiles += [{"id": "Platinum", "name": "Platinum", "number": text(plat), "note": "", "color": "muted"},
+                      {"id": "both", "name": "Together", "number": text(total + plat), "note": "", "color": "muted"}]
+            goal = self.cfg.get("plat_goal") or 0
+            g = goal and core.plat_goal(points, goal, now)
+            tiles.append({"id": "goal", "name": "Plat goal", "number": text(goal) if goal else "Set one", "color": "green" if g and g["done"] else "muted", "note":
+                          "" if not g else "you're there!" if g["done"] else f"about {day_text(g['day'], '%b %d' if g['day'] - now < 300 * core.STAT_DAY else '%b %Y')}, "
+                          f"+{g['per_day']:.0f} a day" if g["day"] else "not at this pace"})
+        self.worth_tiles.show(tiles, None)
+        by_slug = {r["slug"]: r["item"] for r in (self._inv_items or {}).values()}
+        out = []
+        for x in (got["top"] if got else [])[:14]:
+            face = self._item_face(it=by_slug[x["slug"]]) if x["slug"] else {"thumb": core.relic_art(x["relic"]) if "relic" in x else "", "kind": x["kind"].rstrip("s")}
+            out.append({"face": face, "title": x["name"], "price": f"{round(x['plat']):,}p", "rank": None,
+                        "note": f"{x['n']:,} × {plat_text(x['each'])}p" if x["n"] > 1 else x["kind"].rstrip("s")})
+        self.stat_worth.show({"points": [(p["ts"], p["total"]) for p in saved], "kinds": got["kinds"] if got else [], "sales": out, "empty":
+                              "Loading the item list…" if got is None else "" if total else "Nothing to count yet. Sync AlecaFrame, then press Check prices on an items page."})
+
+    def _worth_picked(self, who):
+        """A box on Worth."""
+        if who == "goal":
+            if self.goal_dlg is None:
+                self.goal_dlg = GoalDialog(self)
+            self.goal_dlg.lift()
+        elif who == "Platinum":
+            self._set_stat("stat", who)
+            self._set_stat("stat_page", "Graphs")
+
     def _week_picked(self, who):
         """A box on Week: its graph."""
         if who in ("sold", "bought"):
@@ -5385,7 +10374,7 @@ class App(tk.Tk):
         self._stats_day = now // core.STAT_DAY
         self._trades_left = core.trades_left(self._stats, now)
         self._stats_head()
-        week = self.v_stat_page.get() == "Week" and bool(points)
+        week, worth = self.v_stat_page.get() == "Week" and bool(points), self.v_stat_page.get() == "Worth"
         for buttons, on in ((self.b_stat_ranges, period), (self.b_stat_views, self._stat_shows()),
                             (self.b_stat_pages, self.v_stat_page.get())):
             for name, b in buttons.items():
@@ -5394,11 +10383,19 @@ class App(tk.Tk):
             self.b_stat_views[STAT_FROM].pack(side="left")
         else:
             self.b_stat_views[STAT_FROM].pack_forget()
-        self._stat_bar.show([self._week_box] if week else self._stat_boxes[:1] if kind == "count" else self._stat_boxes)
-        for show, parts in ((week, (self.week_tiles, self.stat_week)), (not week, (self.stat_tiles, self.stat_sum))):
+        self._stat_bar.show([] if worth else [self._week_box] if week else self._stat_boxes[:1] if kind == "count" else self._stat_boxes)
+        for show, parts in ((week, (self.week_tiles, self.stat_week)), (worth, (self.worth_tiles, self.stat_worth)),
+                            (not week and not worth and points, (self.stat_tiles, self.stat_sum))):
             for w in parts:                              # (the graph itself is there without any data too: it says so)
-                if not show or not points:
+                if not show:
                     w.cv.pack_forget()
+        if worth:
+            self.stats_canvas.pack_forget()
+            self._offer_settings(self.stats_canvas, False)
+            if not self.worth_tiles.cv.winfo_manager():
+                self.worth_tiles.cv.pack(fill="x", pady=(0, 8))
+                self.stat_worth.cv.pack(fill="both", expand=True, pady=(0, 6))
+            return self._draw_worth(points, now)
         if week:
             self.stats_canvas.pack_forget()
             if not self.week_tiles.cv.winfo_manager():
@@ -5407,11 +10404,11 @@ class App(tk.Tk):
             return self._draw_week(now)
         if not self.stats_canvas.winfo_manager():
             self.stats_canvas.pack(fill="both", expand=True, pady=(0, 6))
-        self._stat_views = {l: core.stat_view(points, k, t, days, now) for k, l, t in core.STAT_FIELDS} if points else {}
+        self._stat_views = {l: core.stat_view(points, k, t, days, now) for k, l, t in self._stat_fields(points)} if points else {}
         for w in (self.stat_tiles.cv, self.stat_sum.cv):
             if points and not w.winfo_manager():
                 w.pack(fill="x", pady=(0, 8), before=self.stats_canvas)
-        self.stat_tiles.show([self._stat_tile(l, t, points, k) for k, l, t in core.STAT_FIELDS] if points else [], label)
+        self.stat_tiles.show([self._stat_tile(l, t, points, k) for k, l, t in self._stat_fields(points)] if points else [], label)
         facts = self._stat_facts(self._stat_views.get(label), kind, days)
         if self._stat_shows() == STAT_FROM:
             facts = self._plat_facts(days, now)
@@ -5485,21 +10482,22 @@ class App(tk.Tk):
         c.configure(background=p["field"])
         self._stats_pts, self._stats_geom, self._kind_rows = [], None, []
         W, H = max(c.winfo_width(), 300), max(c.winfo_height(), 100)
-        _key, label, kind = self._stat_choice()
-        self._offer_settings(c, not self._stat_views)
+        key, label, kind = self._stat_choice()
+        token = key != "kuva" and not self._stats.get("points")          # nothing from AlecaFrame's stats yet (your Kuva doesn't need it)
+        self._offer_settings(c, token)
         v = self._stat_views.get(label)
         if v is None:
             c.create_text(W / 2, H / 2, fill=p["muted"], width=W - 80, justify="center", font=ui_font(10),
-                          text=f"No {label} data for this period." if self._stat_views else
-                          "No stats yet. Add your AlecaFrame public token in Settings, then press Sync AlecaFrame.")
+                          text="No stats yet. Add your AlecaFrame public token in Settings, then press Sync AlecaFrame." if token else
+                          f"No {label} data for this time.")
             return
         if self._stat_shows() == STAT_FROM:
             rater, trades = self._trade_rater(), self._stat_trades(STAT_RANGES.get(self.v_stat_range.get()), time.time())
             mid, wait = W / 2, "" if rater else "Loading the item list…"
             sold, bought = (core.plat_by_kind(trades, rater, buying) if rater else [] for buying in (False, True))
             for x0, x1, title, kinds, color, none in (
-                    (20, mid - 20, "Came from", sold, p["green"], "Nothing sold for plat in this period"),
-                    (mid + 20, W - 20, "Went to", bought, p["red"], "Nothing bought with plat in this period")):
+                    (20, mid - 20, "Came from", sold, p["green"], "You didn't sell anything in this time"),
+                    (mid + 20, W - 20, "Went to", bought, p["red"], "You didn't buy anything in this time")):
                 self._kind_rows += kind_bars(c, p, x0, 14, x1, H - 8, title, kinds, color, wait or none,
                                              max(len(sold), len(bought)))
             return
@@ -5732,7 +10730,7 @@ class App(tk.Tk):
         kinds = [(k["kind"], round(k["plat"] / k["trades"]), k["trades"]) for k in core.plat_by_kind(sales, rater)]
         what = period, mine
         self.best.show(some, sorted(kinds, key=lambda k: -k[1]), self._best_in_chat(some),
-                       "Nothing sold for plat in this time" if not rows else "You have none of what you sold in this time",
+                       "You didn't sell anything in this time" if not rows else "You don't have any more of what you sold in this time",
                        "+ puts it in your Trade Chat message." + (
                            "" if items is not None else "   Turn on AlecaFrame's saved inventory in Settings to see what you have."),
                        top=what != self._best_shown)
@@ -5753,7 +10751,7 @@ class App(tk.Tk):
         links = core.RIVEN_MAX_LINKS if riven else self.cfg.get("chat_custom_links") if text.strip() else 0
         text = core.add_to_wts(text, line, links)
         if text is None:
-            self.v_status.set(f"{r['title']} is in your Trade Chat message already.")
+            self.v_status.set(f"{r['title']} is already in your Trade Chat message.")
             return
         if hidden and not self.v_custom_prices.get():    # you left the prices out: this one's too
             text, hidden = core.hide_prices(text, hidden, links)
@@ -5905,7 +10903,7 @@ class App(tk.Tk):
                     kids.append(iid)
                     self.trades.insert(gid, "end", iid=iid, values=v)
         if not trades:
-            self.lbl_trades.config(text="Trades: none recorded by AlecaFrame yet")
+            self.lbl_trades.config(text="Trades: none yet")
             self.trade_sum.show([], {}, 0)
         else:
             over = f"{round((sold[0] / sold[1] - 1) * 100):+d}%".replace("-", "−").replace("+0%", "0%") if sold[1] else ""
@@ -5925,7 +10923,7 @@ class App(tk.Tk):
                 over = round((sold[0] / sold[1] - 1) * 100)
                 counts += f"   ·   sold {f'{abs(over)}% ' + ('under' if over < 0 else 'over') if over else 'at'} market"
             if unpriced:
-                counts += f"   ·   {unpriced} not priced yet"
+                counts += f"   ·   {unpriced} with no price yet"
             if relic_only:
                 spent = sum(t["plat_out"] for t in shown)
                 got_n = sum(c for t in shown for p, c in t["got"] if p in relic_rows)
@@ -6066,8 +11064,8 @@ class App(tk.Tk):
             text = ("Just off market" if row["deal"] == "Bad" else "At market") if vs == "0%" else f"{vs[1:]} {'over' if vs[0] == '+' else 'under'} market"
             return [f"{text} ({star(d['steady'], d['thin'])}p)", text, vs]
         if row["unsure"]:
-            return ["Not priced yet"]
-        return [{"riven": "Rivens aren't ranked", "other": "No market price"}.get((d or {}).get("why"), "")]
+            return ["No price yet"]
+        return [{"riven": "Rivens don't get a rating", "other": "No market price"}.get((d or {}).get("why"), "")]
 
     def _trade_who(self, row, day):
         """'19:02 · to Somebody · 2 trades'. day: with the date."""
@@ -6134,7 +11132,8 @@ class App(tk.Tk):
     def _no_trades(self):
         """What an empty Trades page says."""
         return "No trades like that in this time" if self._stats.get("trades") else \
-            "No trades yet. They come from AlecaFrame:\npaste your public token in Settings, then press Sync AlecaFrame"
+            ("No trades yet. New ones show here a few minutes after you trade.\nFor older ones, AlecaFrame: " if self.cfg.get("log_trades")
+             else "No trades yet. They come from AlecaFrame:\n") + "paste your public token in Settings, then press Sync AlecaFrame"
 
     def _trades_by_day(self, ids):
         """[(day, what it brought in, [card])], newest first. By month when most days have only one trade."""
@@ -6172,6 +11171,11 @@ class App(tk.Tk):
             self.trade_cards.pick(self._picked_card())
             self._on_trade_select()
 
+    def _pick_relic(self, relic):
+        """A relic beside the cards was clicked: what's inside it."""
+        self.v_trade_relic.set(relic)
+        self._show_trade_relic()
+
     def _trade_details(self, iid):
         """A trade for the pane beside the cards (TradeDetail)."""
         row = self._trade_rows[iid]
@@ -6187,35 +11191,39 @@ class App(tk.Tk):
         elif d and d["why"] in ("riven", "other"):
             note = self._trade_says(d)
         elif row["n"] > 1 and not d:
-            note = "Relic trades together with others: each one has its own rank."
+            note = "Mixed with other trades, so each one has its own rating."
         if row["unsure"]:
-            note = "Not priced yet. Press Check prices."
+            note = "No price yet. Press Check prices."
         whole = [it for it, *_ in (d or {}).get("things") or () if "set" in (it.get("tags") or ())
                  and it.get("gameRef") not in {path for path, _n in t["gave"] + t["got"]}]
         if whole and not note:
-            note = f"All the parts together count as {', '.join(core.name_of(it) for it in whole)}."
+            note = f"That's all the parts, so it counts as {', '.join(core.name_of(it) for it in whole)}."
         priced = {it["slug"]: (price, thin) for it, _n, _rank, price, thin in ((d or {}).get("things") or [])
                   + ((d or {}).get("extra") or [])}
         find = core.trade_finder(self._data["catalogue"]) if self._data else lambda path: (None, None, None)
 
         def side(which):
-            """Its lines; none when they'd say no more than the price and the title do."""
+            """Its lines (picture, name, worth, relic you can click); none when they'd say no more than the price and the title do."""
             plat_ = t["plat_out" if which == "gave" else "plat_in"]
-            out = [(None, f"{plat_:,} plat", "")] if plat_ else []
+            out = [(None, f"{plat_:,} plat", "", "")] if plat_ else []
             for path, n in t[which]:
                 if path != core.PLAT_PATH:
                     face, it = self._item_face(path), find(path)[0]
                     price, thin = priced.get((it or {}).get("slug"), (None, False))
                     if which == "gave" and (d or {}).get("presents") and core.trade_kind(it, path) == "Ayatans":
-                        out.append((face, face["name"] + (f" x{n}" if n > 1 else ""), "free"))
+                        out.append((face, face["name"] + (f" x{n}" if n > 1 else ""), "free", ""))
                         continue
                     out.append((face, face["name"] + (f" x{n}" if n > 1 else ""),
-                                "" if price is None else p(price, thin) + (" each" if n > 1 else "")))
+                                "" if price is None else p(price, thin) + (" each" if n > 1 else ""),
+                                face["name"] if face["name"] in row["relics"] else ""))
+            if len(row["relics"]) > 1 and any(relic for *_line, relic in out):
+                return out                               # (to click the other relic again)
             return [] if len(out) == 1 and (plat_ or main and out[0][1] == self._trade_title(main)) else out
         kids = [(k, time.strftime("%H:%M", time.localtime(r["t"]["ts"])), self._trade_title(self._trade_main(r)),
                  self._trade_price(r), r["deal"]) for k in row["kids"] for r in (self._trade_rows[k],)]
         up = row["all"]
-        return {"face": main[0][0] if main else {"thumb": "", "part": "", "kind": "Item"}, "title": self._trade_title(main),
+        return {"id": iid, "relics": row["relics"],
+                "face": main[0][0] if main else {"thumb": "", "part": "", "kind": "Item"}, "title": self._trade_title(main),
                 "price": self._trade_price(row), "rank": row["deal"], "who": self._trade_who(row, True).replace("  ·  ", "\n"),
                 "numbers": numbers, "note": note, "gave": side("gave"), "got": side("got"), "kids": kids,
                 "back": (up, f"‹ All {self._trade_rows[up]['n']} trades") if up else None}
@@ -6243,46 +11251,83 @@ class App(tk.Tk):
         return core.chat_candidates(self.v_chat_kind.get(), d["catalogue"], self._relic_index(), d["contents"],
                                     self.v_chat_type.get(), self.v_chat_vaulted.get())
 
-    # the filters and columns each kind of list has (relics: the first of core.CHAT_KINDS, 'items' the other prime ones)
-    CHAT_FILTERS = {"relics": ("list", "min", "type", "vaulted", "popular", "order"),
-                    "items": ("list", "min", "type", "vaulted", "order"), "rivens": ("list", "order"),
-                    "listings": ("list", "show", "kind", "order"), "custom": ("list",)}
-    CHAT_SHOWS = {"relics": ("name", "best", "price", "pay", "sellers", "trades", "status"),
-                  "items": ("name", "type", "price", "sellers", "status")}
+    # the filters each kind of list has, and the ones behind More filters (relics: the first of core.CHAT_KINDS, 'items' the
+    # other prime ones)
+    CHAT_FILTERS = {"relics": ("min", "order"), "items": ("sets", "min", "order"), "rivens": ("show", "order"),
+                    "listings": ("show", "order"), "custom": ()}
+    CHAT_MORE = {"relics": ("type", "vaulted", "popular"), "items": ("type", "vaulted")}
+
+    def _chat_list(self, kinds):
+        """One of the buttons at the top: its list, or the one of them you had last."""
+        if self.v_chat_kind.get() not in kinds:
+            self.v_chat_kind.set(next((k for k in kinds if k == self.cfg.get("chat_last", {}).get(kinds[0])), kinds[0]))
+
+    def _chat_show_picked(self):
+        """Which of your listings: rivens are a list of their own, with 5 to a message."""
+        what = self.v_chat_show.get()
+        if what == CHAT_MY_ITEMS[-1]:
+            self.v_chat_kind.set(core.RIVEN_KIND)
+            return
+        self.v_listing_show.set(core.LISTING_SHOW[CHAT_MY_ITEMS.index(what)])
+        if self.v_chat_kind.get() != core.LISTINGS_KIND:
+            self.v_chat_kind.set(core.LISTINGS_KIND)
 
     def _chat_kind_changed(self):
         """
-        Another list was picked: show only the filters, options and columns that apply to it, with the texts,
+        Another list was picked: show only the filters and options that apply to it, with the texts,
         order and 'Add prices' you last used for it (WTB for what you buy, WTS for your own things).
         """
         kind = self.v_chat_kind.get()
-        if self._chat_kind and self._chat_kind != kind:
-            self._remember_chat_list()                   # the list you're leaving keeps its texts and choices
-            self.save_cfg()
+        first = next(k[0] for _n, k, _t in CHAT_LISTS if kind in k)
+        if self._chat_kind != kind:
+            was, self.cfg["chat_kind"] = self._chat_kind, kind
+            self.cfg["chat_last"] = {**self.cfg.get("chat_last", {}), first: kind}
+            if was:
+                self._remember_chat_list()               # the list you're leaving keeps its texts and choices
+                self.save_cfg()
         self._chat_mode = mode = self._chat_mode_of(kind)
-        self._show_chat_filters()
-        self.chat_items.box.pack_forget()
-        self.chat_custom_box.pack_forget()
-        self.chat_out_box.pack_forget()
-        if mode == "custom":
-            self.chat_opts.show([self.chat_custom_opts])
-            self.chat_custom_box.pack(fill="both", expand=True, after=self.chat_head)
-            self.chat_custom.focus_set()
-            return
-        self.chat_out_box.pack(side="right")
-        self._chat_more(self.cfg.get("chat_more", False))
-        self.chat_items.box.pack(fill="both", expand=True, after=self.chat_head)
+        for name, kinds, _tip in CHAT_LISTS:
+            self.b_chat_lists[name].config(style="ScopeOn.TButton" if kind in kinds else "Scope.TButton")
+        self.v_chat_sets.set(CHAT_PARTS[kind == "Prime sets"])
+        self.v_chat_show.set(CHAT_MY_ITEMS[-1 if mode == "rivens" else core.LISTING_SHOW.index(self.v_listing_show.get())])
         self.cb_chat_order.config(values={"rivens": core.RIVEN_ORDERS, "listings": core.LISTING_ORDERS}
                                   .get(mode, core.CHAT_ORDERS))
         self._load_chat_list(kind)
+        self._show_chat_filters()
+        for w in (self.chat_cards.frame, self.chat_custom_box):
+            w.pack_forget()
+        if mode == "custom":
+            self.chat_opts.show([self.chat_custom_opts])
+            self.chat_custom_box.pack(fill="both", expand=True)
+            self.chat_custom.focus_set()
+        else:
+            self._chat_more(self.cfg.get("chat_more", False))
+            self.chat_cards.frame.pack(fill="both", expand=True)
+        self._chat_copied = set()
+        self._fill_chat(top=True)
 
     def _show_chat_filters(self):
-        kind = self.v_chat_kind.get()
-        mode = "relics" if kind == core.CHAT_KINDS[0] else self._chat_mode_of(kind)
-        self.chat_bar.show([self._chat_boxes[k] for k in self.CHAT_FILTERS[mode]])
-        self.lbl_chat_min.config(text="at least" if mode == "relics" else "worth at least")
-        if mode != "custom":
-            self._show_cols(self.chat_items, self.CHAT_SHOWS.get(mode, ("name", "type", "price")))
+        """The list's filters. One that's behind More filters shows anyway while it's in use."""
+        relics = self.v_chat_kind.get() == core.CHAT_KINDS[0]
+        mode, on = "relics" if relics else self._chat_mode, self.cfg.get("chat_more_filters", False)
+        used = {"type": self.v_chat_type.get() != core.CHAT_TYPES[0], "vaulted": self.v_chat_vaulted.get() != core.CHAT_VAULTED[0],
+                "popular": self.v_chat_popular.get()}
+        more = self.CHAT_MORE.get(mode, ())
+        shown = [k for k in more if on or used[k]]
+        self.lbl_chat_min.config(text="Has a part worth" if relics else "Worth at least")
+        self.b_chat_filters.config(text="Fewer filters" if on else "More filters")
+        # (all of them in use: nothing more to show, and nothing it could hide)
+        self.chat_bar.show([self._chat_boxes[k] for k in (*self.CHAT_FILTERS[mode], *shown)]
+                           + ([self._chat_boxes["more"]] if more and not all(used[k] for k in more) else []))
+        if mode == "custom":
+            self.chat_bar.pack_forget()
+        else:
+            self.chat_bar.pack(fill="x", pady=(2, 8), after=self.chat_left_head)
+
+    def _chat_more_filters(self):
+        self.cfg["chat_more_filters"] = not self.cfg.get("chat_more_filters", False)
+        self._show_chat_filters()
+        self.save_cfg()
 
     def _chat_more(self, on):
         """More options / Fewer options: what you set once, if ever."""
@@ -6316,6 +11361,7 @@ class App(tk.Tk):
         selling = mode in ("rivens", "listings")
         saved = {"start": "WTS" if selling else "WTB", "sep": "", "end": "", "order": orders[0], "prices": selling, "short": False,
                  "popular": False, "popular_min": core.POPULAR_MIN_SELLERS, **self.cfg.get("chat_lists", {}).get(kind, {})}
+        was, self._chat_loading = self._chat_loading, True       # (or the page is filled again for each of them)
         self.v_chat_start.set(saved["start"])
         self.v_chat_sep.set(saved["sep"])
         self.v_chat_end.set(saved["end"])
@@ -6324,26 +11370,45 @@ class App(tk.Tk):
         self.v_chat_short.set(bool(saved["short"]))
         self.v_chat_popular.set(bool(saved["popular"]))
         self.v_chat_popular_min.set(saved["popular_min"])
+        self._chat_loading = was
 
     def _show_chat_messages(self, links, cap=0):
-        """Items joined with your 'Between' text. cap: the game's own limit on links per message (5 for rivens),
-        on top of your Max links."""
+        """Items joined with your 'Between' text. cap: the game's own limit on links per message (5 for rivens)."""
         sep = core.chat_separator(self.v_chat_sep.get())
         short = core.short_relics if self.v_chat_short.get() and self.v_chat_kind.get() == core.CHAT_KINDS[0] else None
-        max_links = 0 if short else self._chat_int(self.v_chat_links, 0)       # (short names aren't links)
-        if cap:
-            max_links = min(max_links, cap) if max_links else cap
-        self._chat_messages = core.chat_messages(links, self.v_chat_start.get(), self.v_chat_end.get(),
-                                                 self._chat_int(self.v_chat_len, core.CHAT_MAX_LEN), sep, max_links,
-                                                 fill=self.v_chat_fill.get(), join=short)
-        self._chat_next = 0
-        for i, m in enumerate(self._chat_messages):
-            self.chat_msgs.insert("", "end", iid=f"m{i}", values=(i + 1, m, core.chat_length(m)))
-        if self._autopost_live:
-            core.save_chat_messages(self._chat_messages)  # the running script picks up the new list
-            self._mark_autopost_last()
-        self.lbl_chat_msgs.config(text=f"{len(self._chat_messages)} message" +
-                                  ("" if len(self._chat_messages) == 1 else "s"))
+        self._set_messages(core.chat_messages(links, self.v_chat_start.get(), self.v_chat_end.get(), core.CHAT_MAX_LEN, sep, cap,
+                                              fill=self.v_chat_fill.get(), join=short),
+                           "No messages yet.\n\nThey show up here once there's something in the list.")
+
+    def _set_messages(self, msgs, empty, saved=()):
+        """The messages on the right. empty: what it says there without any. saved: custom messages kept for later."""
+        self._chat_messages, self._chat_next = msgs, 0
+        if self._autopost_live:                          # the running script picks up the new list
+            core.save_chat_messages([m for m in msgs if core.chat_length(m) <= core.CHAT_MAX_LEN])
+        custom = self.v_chat_kind.get() == core.CUSTOM_KIND
+        cards = [{"id": f"m{i}", "n": i + 1, "text": m,
+                  "length": f"{core.chat_length(m)} of {core.CHAT_MAX_LEN}" if custom else "", "on": True if custom else None}
+                 for i, m in enumerate(msgs)]
+        groups = [("", "", cards)] if cards else []
+        if saved:
+            groups.append(("Saved for later", "not sent, click one to use it",
+                           [{"id": f"s{i}", "n": "", "text": m["text"], "length": "", "on": False} for i, m in enumerate(saved)]))
+        self.chat_msgs.show(groups, "m0" if cards else None, empty=empty)
+        self.lbl_chat_msgs.config(text=f"{len(msgs)} message{'' if len(msgs) == 1 else 's'}")
+
+    def _chat_state(self, i):
+        """What a message's right side says: (text, its color). "Copy" is drawn as a button."""
+        m, last = self._chat_messages[i], self._autopost_last
+        over = core.chat_length(m) - core.CHAT_MAX_LEN
+        if over > 0:
+            return f"{over} too long", "red"
+        if self._was_sent(m):
+            return f"✓ Sent {time.strftime('%H:%M', time.localtime(last['when']))}", "green"
+        return ("✓ Copied", "green") if m in self._chat_copied else ("Copy", "fg")
+
+    def _was_sent(self, m):
+        """Is this the last message auto-post sent? (It's matched by its text.)"""
+        return self._autopost_live and bool(self._autopost_last) and m.replace("\n", " ") == self._autopost_last["msg"]
 
     def _chat_custom_changed(self, force=False):
         if not force and not self.chat_custom.edit_modified():
@@ -6353,7 +11418,6 @@ class App(tk.Tk):
         if not self.cfg["chat_custom"].strip():
             self.cfg["chat_custom_hidden"], self.cfg["chat_custom_links"] = {}, None      # a new start
         if self.v_chat_kind.get() == core.CUSTOM_KIND:
-            self.chat_msgs.delete(*self.chat_msgs.get_children())
             self._fill_chat_custom()
 
     def _set_custom(self, text, hidden, links):
@@ -6364,10 +11428,48 @@ class App(tk.Tk):
         self.cfg["chat_custom_hidden"], self.cfg["chat_custom_links"] = hidden, links
         self._chat_custom_changed(force=True)
 
+    # ----- custom messages saved for later: cfg "chat_saved", [{"text", "hidden": the prices left out of it (hide_prices)}]
+
+    def _custom_state(self):
+        """(the text, the prices left out of it, the most links in a message), for _set_custom."""
+        return (self.chat_custom.get("1.0", "end").rstrip("\n"), self.cfg.get("chat_custom_hidden") or {},
+                self.cfg.get("chat_custom_links"))
+
+    def _save_custom(self, n=None):
+        """Keep a message for later instead of sending it: message n, or all of them. It leaves the text."""
+        text, hidden, links = self._custom_state()
+        lines, saved = text.split("\n"), list(self.cfg.get("chat_saved") or [])
+        at = [i for i, line in enumerate(lines) if line.strip()]        # (each is a message: core.custom_messages)
+        out = at if n is None else at[n:n + 1]
+        for m in (lines[i].strip() for i in out):
+            if all(s["text"] != m for s in saved):
+                saved.append({"text": m, "hidden": {k: v for k, v in hidden.items() if k in m}})
+        self.cfg["chat_saved"] = saved
+        self._set_custom("\n".join(line for i, line in enumerate(lines) if i not in out), hidden, links)
+        self.save_cfg()
+
+    def _saved_use(self, n=None):
+        """Send saved message n again, or all of them: back in the text, at the end."""
+        saved = list(self.cfg.get("chat_saved") or [])
+        back = saved if n is None else saved[n:n + 1]
+        text, hidden, links = self._custom_state()
+        for m in back:
+            hidden = {**(m.get("hidden") or {}), **hidden}
+        self.cfg["chat_saved"] = [m for m in saved if m not in back]
+        self._set_custom("\n".join([*([text] if text.strip() else []), *(m["text"] for m in back)]), hidden, links)
+        self.save_cfg()
+
+    def _saved_delete(self, n):
+        saved = list(self.cfg.get("chat_saved") or [])
+        if n < len(saved) and messagebox.askyesno("Delete saved message", f"Delete this message?\n\n{saved[n]['text']}"):
+            del saved[n]
+            self.cfg["chat_saved"] = saved
+            self._fill_chat()
+            self.save_cfg()
+
     def _custom_prices_ticked(self):
         """Add prices, for Custom messages: takes the prices out of the text, or puts them back."""
-        text, on = self.chat_custom.get("1.0", "end").rstrip("\n"), self.v_custom_prices.get()
-        hidden, links = self.cfg.get("chat_custom_hidden") or {}, self.cfg.get("chat_custom_links")
+        (text, hidden, links), on = self._custom_state(), self.v_custom_prices.get()
         if on:
             text = core.show_prices(text, hidden, links)
         else:
@@ -6378,94 +11480,119 @@ class App(tk.Tk):
         self.v_status.set(f"Prices {'are back in' if on else 'left out'}: {n} message{'s' if n != 1 else ''} now.")
 
     def _fill_chat_custom(self):
-        shown, can_show = core.custom_price_state(self.chat_custom.get("1.0", "end"), self.cfg.get("chat_custom_hidden"))
+        text = self.chat_custom.get("1.0", "end")
+        shown, can_show = core.custom_price_state(text, self.cfg.get("chat_custom_hidden"))
         self.v_custom_prices.set(shown)
         self.cb_custom_prices.config(state="normal" if shown or can_show else "disabled")    # no prices to add or hide
-        msgs = core.custom_messages(self.chat_custom.get("1.0", "end"))
-        self._chat_messages, self._chat_next = msgs, 0
-        too_long = 0
-        for i, m in enumerate(msgs):
-            n = core.chat_length(m)
-            over = n > core.CHAT_MAX_LEN
-            too_long += over
-            self.chat_msgs.insert("", "end", iid=f"m{i}", values=(i + 1, m, f"⚠ {n}" if over else n),
-                                  tags=("over",) if over else ())
-        if self._autopost_live:
-            core.save_chat_messages([m for m in msgs if core.chat_length(m) <= core.CHAT_MAX_LEN])
-            self._mark_autopost_last()
-        self.lbl_chat_msgs.config(text=f"{len(msgs)} message" + ("" if len(msgs) == 1 else "s"))
-        self.lbl_chat.config(text="Your own messages" + (
-            f"   ·   ⚠ {too_long} too long for trade chat (over {core.CHAT_MAX_LEN}, links count 6 extra) - "
-            "shorten them; auto-post skips them" if too_long else ""))
+        msgs, saved = core.custom_messages(text), self.cfg.get("chat_saved") or []
+        self.b_chat_all.config(text="Untick all" if msgs else "Tick all" if saved else "", state="normal" if msgs or saved else "disabled")
+        self._set_messages(msgs, "Type a message on the left.\n\nOr right-click a list on another page, like Sets or Mods,\nand send it to Trade "
+                                 "Chat.", saved)
+        too_long = sum(core.chat_length(m) > core.CHAT_MAX_LEN for m in msgs)
+        self.lbl_chat.config(text="Your text")
+        self.lbl_chat_note.config(text=f"{too_long} too long for trade chat: auto-post skips {'it' if too_long == 1 else 'them'}"
+                                  if too_long else "")
+
+    def _show_chat_items(self, rows, shown, values, card):
+        """
+        The cards, and the same in the table behind them. rows: everything the list has, in order; shown: may this row be on
+        screen? values: a row's cells; card: how it looks (ChatCards). Returns the rows that go in the messages.
+        """
+        used, here, aside = [], [], []
+        for i, r in enumerate(r for r in rows if shown(r)):
+            iid, key = f"c{i}", chat_key(r)
+            self._chat_keys[iid] = key
+            out = key in self._chat_excluded
+            if not out:
+                used.append(r)
+                self.chat_items.insert("", "end", iid=iid, values=values(r))
+            (aside if out and key in self._chat_aside else here).append({"id": iid, "out": out, **card(r)})
+        groups = [("", "", here)] if here else []
+        if aside:
+            groups.append(("Not in your list", "click one to add it", aside))
+        self.chat_cards.show(groups, None, top=self._chat_top, empty=self._chat_empty)
+        self._offer_settings(self.chat_cards.cv, self._chat_no_name and not groups, rely=0, y=125)
+        n = len(here) + len(aside)
+        self.b_chat_all.config(text="" if not n else "Tick all" if len(used) < n else "Untick all", state="normal" if n else "disabled")
+        return used
+
+    def _chat_says(self, n, what, *notes):
+        """The line over the cards: '21 relics', then what else there is to say."""
+        self.lbl_chat.config(text=f"{n:,} {what if n != 1 else what[:-1]}")
+        self.lbl_chat_note.config(text="  ·  ".join(x for x in notes if x))
+
+    def _my_listings(self, saved, load):
+        """What the page says about your listings: (from where and when, why there are none)."""
+        user = core.load_settings().get("wfm_user", "").strip()
+        self._chat_no_name = not user
+        if not user:
+            empty = f"Add your warframe.market name in Settings, then press {load}"
+        elif not saved:
+            empty = f"Press  {load}  to see what you're selling on warframe.market."
+        else:
+            empty = "You're not selling anything here."
+        return f"warframe.market, {ago(round((time.time() - saved.get('ts', 0)) / 60))}" if saved else "", empty
 
     def _fill_chat_listings(self):
         saved = core.load_my_listings()
-        user = core.load_settings().get("wfm_user", "").strip()
-        rows = core.filter_listings(saved.get("items") or [], self.v_listing_show.get(), self.v_listing_type.get())
-        rows = core.sort_listings(rows, self.v_chat_order.get())
-        left_out = [r for r in rows if chat_key(r) in self._chat_excluded]
-        rows = [r for r in rows if chat_key(r) not in self._chat_excluded]
-        for i, r in enumerate(rows):
-            self._chat_keys[f"c{i}"] = chat_key(r)
-            name = r["name"] + (f"  (R{r['rank']})" if r.get("rank") else "") + (f"  x{r['qty']}" if r["qty"] > 1 else "")
-            self.chat_items.insert("", "end", iid=f"c{i}", values=(
-                name, r["type"], "", "" if r["price"] is None else r["price"], "", "", "", ""))
-        self._reapply_sort(self.chat_items)
-        prices = self.v_chat_prices.get()   # '[Volt Prime] 75p [Mag Prime Blueprint] 34p' or names only
-        self._show_chat_messages([core.listing_link(r, prices) for r in rows])
-        if not user:
-            text = self._no_market_name(CHAT_LOAD_LISTINGS)
-        elif not saved:
-            text = f"Press  {CHAT_LOAD_LISTINGS}  to get {user}'s listings from warframe.market."
-        else:
-            mins = round((time.time() - saved.get("ts", 0)) / 60)
-            total = len(saved.get("items") or [])
-            text = (f"{len(rows)} of {total} items for sale by {saved.get('user')}, from warframe.market {ago(mins)}"
-                    + (f"   ·   {len(left_out)} left out" if left_out else ""))
-        self.lbl_chat.config(text=text)
+        rows = core.sort_listings(core.filter_listings(saved.get("items") or [], self.v_listing_show.get()), self.v_chat_order.get())
+        source, self._chat_empty = self._my_listings(saved, CHAT_LOAD_LISTINGS)
 
-    def _no_market_name(self, load):
-        """My items for sale, My rivens, without your name there: says so in the empty list. (Returns the title over the list:
-        only if it still has saved ones.)"""
-        text = f"Add your warframe.market name in Settings, then press {load}"
-        self._set_empty(self.chat_items, text, settings=True)
-        return text if self.chat_items.get_children("") else ""
+        def card(r):
+            title, part = self._chat_title(r["name"])
+            item = lambda: self._item_of(r["slug"]) if r.get("slug") and self._data else None
+            return {"face": lambda: self._chat_face(r["name"], item()), "title": title, "note": r["type"],
+                    "price": "" if r["price"] is None else f"{r['price']:,}p",
+                    "what": "  ·  ".join(x for x in ("Set" if r.get("kind") == "set" else f"R{r['rank']}" if r.get("rank") else part,
+                                                     f"{r['qty']} for sale") if x)}
+        name = lambda r: r["name"] + (f"  (R{r['rank']})" if r.get("rank") else "") + (f"  x{r['qty']}" if r["qty"] > 1 else "")
+        used = self._show_chat_items(rows, lambda r: True, lambda r: (
+            name(r), r["type"], "", "" if r["price"] is None else r["price"], "", "", "", ""), card)
+        prices = self.v_chat_prices.get()   # '[Volt Prime] 75p [Mag Prime Blueprint] 34p' or names only
+        self._show_chat_messages([core.listing_link(r, prices) for r in used])
+        self._chat_says(len(used), "items", self._left_out(rows, used), source)
 
     def _fill_chat_rivens(self):
         saved = core.load_my_rivens()
-        user = core.load_settings().get("wfm_user", "").strip()
-        rivens = core.sort_rivens(saved.get("rivens") or [], self.v_chat_order.get())
-        left_out = [r for r in rivens if chat_key(r) in self._chat_excluded]
-        rivens = [r for r in rivens if chat_key(r) not in self._chat_excluded]
-        for i, r in enumerate(rivens):
-            self._chat_keys[f"c{i}"] = chat_key(r)
-            self.chat_items.insert("", "end", iid=f"c{i}", values=(
-                r["name"], r.get("type") or "Riven", "", "" if r["price"] is None else r["price"], "", "", "", ""))
-        self._reapply_sort(self.chat_items)
-        cap = core.RIVEN_MAX_LINKS     # trade chat takes at most 5 riven links per message
-        if self.v_chat_prices.get():   # [Sobek Cronican] 500p [Lato Acri-tox] 90p
-            self._show_chat_messages([core.riven_link(r) for r in rivens], cap=cap)
-        else:                          # [Sobek Cronican] [Lato Acri-tox]
-            self._show_chat_messages([r["link"] for r in rivens], cap=cap)
-        if not user:
-            text = self._no_market_name(CHAT_LOAD_RIVENS)
-        elif not saved:
-            text = f"Press  {CHAT_LOAD_RIVENS}  to get {user}'s rivens from warframe.market."
-        else:
-            mins = round((time.time() - saved.get("ts", 0)) / 60)
-            text = (f"{len(rivens)} rivens for sale by {saved.get('user')}, from warframe.market {ago(mins)}"
-                    + (f"   ·   {len(left_out)} left out" if left_out else ""))
-        self.lbl_chat.config(text=text)
+        rows = core.sort_rivens(saved.get("rivens") or [], self.v_chat_order.get())
+        source, self._chat_empty = self._my_listings(saved, CHAT_LOAD_RIVENS)
 
-    def _fill_chat(self):
-        if self._chat_excluded and not self.b_chat_back.winfo_manager():
-            self.b_chat_back.pack(side="right", padx=(6, 0), before=self.b_chat_out)     # nothing left out: no button
-        elif not self._chat_excluded:
-            self.b_chat_back.pack_forget()
+        def card(r):
+            weapon = r.get("weapon") or ""
+            roll = r["name"][len(weapon):].strip() if weapon and r["name"].startswith(weapon) else ""
+            return {"face": lambda: self._item_face(f"{core.AF_RIVEN}{r['name']}/"), "title": weapon if roll else r["name"],
+                    "price": "" if r["price"] is None else f"{r['price']:,}p", "what": roll, "note": r.get("type") or "Riven"}
+        used = self._show_chat_items(rows, lambda r: True, lambda r: (
+            r["name"], r.get("type") or "Riven", "", "" if r["price"] is None else r["price"], "", "", "", ""), card)
+        # trade chat takes at most 5 riven links per message
+        self._show_chat_messages([core.riven_link(r) if self.v_chat_prices.get() else r["link"] for r in used],
+                                 cap=core.RIVEN_MAX_LINKS)
+        self._chat_says(len(used), "rivens", self._left_out(rows, used), source)
+
+    @staticmethod
+    def _left_out(rows, used):
+        n = len(rows) - len(used)
+        return f"{n:,} left out" if n else ""
+
+    @staticmethod
+    def _chat_title(name):
+        """An item's name in the two lines of its card, so all of it fits: ('Ash Prime', 'Systems Blueprint'). Second: "" for a set
+        and for what isn't a part."""
+        found = re.fullmatch(r"(.+? Prime) (.+)", name.removesuffix(" Set"))
+        return found.groups() if found else (name.removesuffix(" Set"), "")
+
+    def _chat_face(self, name, item=None):
+        """What a card shows as the picture. Without a part's own symbol: at this size it hides the picture."""
+        if item is not None and self._data:
+            return {**self._item_face(it=item), "part": ""}
+        return {"name": name, "thumb": core.part_art(name)[0], "part": "", "kind": ""}
+
+    def _fill_chat(self, top=False):
+        """The page again, for the choices as they are now. top: another list, so start at its top."""
+        if self._chat_loading:
+            return
+        self._chat_top, self._chat_empty, self._chat_no_name, self._chat_keys = top, "", False, {}
         self.chat_items.delete(*self.chat_items.get_children())
-        self._set_empty(self.chat_items, "")
-        self._chat_keys = {}
-        self.chat_msgs.delete(*self.chat_msgs.get_children())
         kind = self.v_chat_kind.get()
         if kind == core.RIVEN_KIND:
             return self._fill_chat_rivens()
@@ -6473,56 +11600,95 @@ class App(tk.Tk):
             return self._fill_chat_custom()
         if kind == core.LISTINGS_KIND:
             return self._fill_chat_listings()
-        cands = self._chat_candidates()
+        cands, relics = self._chat_candidates(), kind == core.CHAT_KINDS[0]
+        what = "relics" if relics else "sets" if kind == "Prime sets" else "parts"
         if cands is None:
-            self.lbl_chat.config(text="Loading the item list...")
-            self._chat_messages = []
+            self._chat_empty = "Loading the item list…"
+            self._show_chat_items([], None, None, None)
+            self._show_chat_messages([])
+            self.lbl_chat.config(text="")
+            self.lbl_chat_note.config(text="")
             return
-        d, by = self._data, self.cfg["by"]
-        rows = core.chat_rows(cands, core.load_cache(d["platform"]), by,
-                              self._chat_int(self.v_chat_min, 0),
+        d, by, least = self._data, self.cfg["by"], self._chat_int(self.v_chat_min, 0)
+        rows = core.chat_rows(cands, core.load_cache(d["platform"]), by, least,
                               core.load_popularity(d["platform"]), self.v_chat_order.get())
-        left_out = [r for r in rows if chat_key(r) in self._chat_excluded]
-        rows = [r for r in rows if chat_key(r) not in self._chat_excluded]
-        if kind == core.CHAT_KINDS[0] and self.v_chat_popular.get():
-            rows = core.popular_relics(rows, self._chat_int(self.v_chat_popular_min, core.POPULAR_MIN_SELLERS))        # after Leave out: a part's next most sold relic steps in
-        relics = kind == core.CHAT_KINDS[0]
+        shown = lambda r: True
+        if relics and self.v_chat_popular.get():
+            n = self._chat_int(self.v_chat_popular_min, core.POPULAR_MIN_SELLERS)
+            # after what you left out: a part's next most sold relic steps in. The ones you left out stay on screen
+            picked = core.popular_relics([r for r in rows if chat_key(r) not in self._chat_excluded], n)
+            keep = {chat_key(r) for r in picked + core.popular_relics(rows, n)
+                    if r in picked or chat_key(r) in self._chat_excluded}
+            shown = lambda r: chat_key(r) in keep
         # averages per crack for 'Pay up to' (saved prices, no requests)
-        report = self._history_report({r["name"][:-len(" Relic")] for r in rows}) if relics else {}
+        bare = lambda r: r["name"][:-len(" Relic")]
+        report = self._history_report({bare(r) for r in rows if shown(r)}) if relics else {}
+
+        def pay(r):
+            rep = report.get(bare(r), {})
+            return core.max_pay(r["price"], rep.get("ev_intact"), rep.get("ev_radiant")) if relics else None
+
+        def values(r):
+            return (r["name"], r["type"], r["best"], "?" if r["price"] is None else star(r["price"], r["thin"]),
+                    "" if not relics else core.pay_text(pay(r)).split(" (")[0],
+                    "?" if r["sellers"] is None else r["sellers"],
+                    "" if not relics else "?" if r["trades"] is None else r["trades"], vaulted_text(r["vaulted"]))
+
+        def card(r):
+            price = "no price" if r["price"] is None else plat(r["price"]) + ("*" if r["thin"] else "")
+            state = {"Yes": "Vaulted", "Resurgence": "Resurgence"}.get(vaulted_text(r["vaulted"]), "")
+            sold = "" if r["sellers"] is None else f"{r['sellers']:,} seller{'' if r['sellers'] == 1 else 's'}"
+            note = "  ·  ".join(x for x in (sold, state) if x)
+            if relics:
+                p = pay(r)
+                best = re.sub(r"(Prime \w+) Blueprint$", r"\1", r["best"])
+                return {"face": lambda: {"name": bare(r), "thumb": core.relic_art(bare(r)), "part": "", "kind": "Relic"},
+                        "title": bare(r), "price": "" if p is None or p < 1 else f"up to {int(p)}p",
+                        "what": f"{price}  {best}" if best else price, "note": note}
+            title, part = self._chat_title(r["name"])
+            return {"face": lambda: self._chat_face(r["name"], r["item"]), "title": title, "price": price, "what": part or r["type"],
+                    "note": note}
+        self._chat_empty = f"No {what} worth {least}p or more.\n\nLower the min, or press Check prices." if least else \
+            f"No {what} here. Try changing the filters."
+        used = self._show_chat_items(rows, shown, values, card)
         links = []
-        for i, r in enumerate(rows):
-            rep = report.get(r["name"][:-len(" Relic")], {})
-            pay = core.max_pay(r["price"], rep.get("ev_intact"), rep.get("ev_radiant")) if relics else None
-            self._chat_keys[f"c{i}"] = chat_key(r)
-            self.chat_items.insert("", "end", iid=f"c{i}", values=(
-                r["name"], r["type"], r["best"], "?" if r["price"] is None else star(r["price"], r["thin"]),
-                "" if not relics else core.pay_text(pay).split(" (")[0],
-                "?" if r["sellers"] is None else r["sellers"],
-                "" if not relics else "?" if r["trades"] is None else r["trades"], vaulted_text(r["vaulted"])))
+        for r in used:
             link = r["link"]
             if self.v_chat_prices.get():
-                p = (int(pay) if pay is not None and pay >= 1 else None) if relics else \
-                    (round(r["price"]) if r["price"] is not None else None)
-                if p:
-                    link += f" {p}p"
+                p = pay(r) if relics else r["price"]
+                p = p and int(p if relics else p + 0.5)          # (whole plat, as on its card)
+                link += f" {p}p" if p else ""
             links.append(link)
-        self._reapply_sort(self.chat_items)
         self._show_chat_messages(links)
-        unpriced = sum(r["price"] is None for r in rows)
-        uncounted = sum(r["sellers"] is None for r in rows)
-        self.lbl_chat.config(text=f"{len(rows)} items" + (f"   ·   {len(left_out)} left out" if left_out else "")
-                             + (f"   ·   {unpriced} without a price yet" if unpriced else "")
-                             + (f"   ·   {uncounted} without a seller count - press Check prices" if uncounted else ""))
+        out = sum(chat_key(r) in self._chat_excluded for r in rows)
+        # (that has no price yet, or no count of its sellers)
+        new = sum(r["price"] is None or r["sellers"] is None for r in used)
+        self._chat_says(len(used), what, f"{out:,} left out" if out else "", f"{new:,} not checked yet" if new else "")
 
-    def _chat_leave_out(self):
-        for iid in self.chat_items.selection():          # every selected row (Ctrl / Shift + click)
-            if iid in self._chat_keys:
-                self._chat_excluded.add(self._chat_keys[iid])
+    def _chat_toggle(self, iid):
+        """A click on a card: out of the messages, or back in."""
+        key = self._chat_keys.get(iid)
+        if key in self._chat_excluded:
+            self._chat_excluded.discard(key)
+            self._chat_aside.discard(key)
+        elif key is not None:
+            self._chat_excluded.add(key)
         self._fill_chat()
 
-    def _chat_put_back(self):
-        self._chat_excluded.clear()
+    def _chat_all(self):
+        """Tick all / Untick all."""
+        if self.v_chat_kind.get() == core.CUSTOM_KIND:
+            return self._save_custom() if self._chat_messages else self._saved_use()
+        if self.b_chat_all.cget("text") == "Tick all":
+            self._chat_excluded, self._chat_aside = set(), set()
+        else:
+            self._chat_excluded.update(self._chat_keys.values())
         self._fill_chat()
+
+    def _chat_item_menu(self, e, iid):
+        """Right-click on the cards: the menu every table of items has."""
+        self.chat_items.selection_set(())
+        self._row_menu(self.chat_items, e, iid if iid and self.chat_items.exists(iid) else "")
 
     # ----- right-click on any table of parts / relics: copy, or send to Trade Chat
 
@@ -6539,8 +11705,9 @@ class App(tk.Tk):
             return f"[{name} Relic]"
         return core.chat_link(name, "Prime sets") if name.endswith(" Set") else core.game_link(name)
 
-    def _row_menu(self, tree, e):
-        iid = tree.identify_row(e.y)
+    def _row_menu(self, tree, e, iid=None):
+        """iid: the row, when the click was on its card (ListCards)."""
+        iid = tree.identify_row(e.y) if iid is None else iid
         if iid and iid not in tree.selection():
             tree.selection_set(iid)
         names = lambda ids: list(dict.fromkeys(n for n in (self._item_name(tree, i) for i in ids) if n))
@@ -6567,8 +11734,14 @@ class App(tk.Tk):
                 m.add_command(label=f"Send {len(sel)} selected to Trade Chat, no prices…",
                               command=lambda: self._send_inv_to_chat(sel, tree, prices=False))
             m.add_separator()
+        if inv and len(tree.selection()) == 1 and self._can_list((self._inv_rows.get(tree.selection()[0]) or (None,))[0]):
+            m.add_command(label="List on warframe.market…", command=lambda i=tree.selection()[0]: self.open_listing(i))
+            m.add_separator()
         if rivens:
             picked = [r for r in (self._inv_rows.get(i, (None,))[0] for i in tree.selection()) if r and "pos" in r]
+            if len(picked) == 1:
+                m.add_command(label="See it as a card", command=lambda: self.look_at(picked[0]))
+                m.add_command(label=f"Your good rolls for {picked[0]['weapon']}…", command=lambda: self.open_my_rolls(picked[0]))
             if picked:
                 m.add_command(label="Look up trash price now", state="disabled" if self._rivens_busy() else "normal",
                               command=lambda: self._start_riven_prices(picked, live=True))
@@ -6589,7 +11762,7 @@ class App(tk.Tk):
         self.clipboard_clear()
         self.clipboard_append(text)
         self._last_copied = text
-        self.v_status.set(f"Copied {what} - paste with Ctrl+V.")
+        self.v_status.set(f"Copied {what}. Paste it with Ctrl+V.")
 
     def _send_to_chat(self, names, tree=None):
         """
@@ -6617,7 +11790,7 @@ class App(tk.Tk):
         prices = [num_key(tree.set(i, price_col)) for i in tree.get_children("")]
         prices = [p for p in prices if p != float("-inf")]
         vaulted = self.v_parts_vaulted.get() if tree is self.parts else VAULTED_ANY[0]
-        self._chat_excluded = set()
+        self._chat_excluded, self._chat_aside = set(), set()
         self.v_chat_kind.set(kind)
         self.v_chat_popular.set(False)                      # you picked these relics: list them all
         self.v_chat_type.set(core.CHAT_TYPES[0])
@@ -6631,23 +11804,29 @@ class App(tk.Tk):
         bare = lambda r: r["name"][:-len(" Relic")] if r["name"].endswith(" Relic") else r["name"]
         wanted = set(names)
         self._chat_excluded = {chat_key(r) for r in rows if bare(r) not in wanted}
+        self._chat_aside = set(self._chat_excluded)
+        self._show_chat_filters()                        # (it may have come with a filter that's behind More filters)
         self.go("Trade Chat")
         kept = len(rows) - len(self._chat_excluded)
-        self.v_status.set(f"Trade Chat: {kind}, at least {self.v_chat_min.get()}p - {kept} items, the same as "
-                          f"you were looking at ({len(self._chat_excluded)} others left out - Put all back shows them).")
+        self.v_status.set(f"Trade Chat: {kind}, at least {self.v_chat_min.get()}p, the same {kept} items you were looking at "
+                          f"({len(self._chat_excluded)} left out, at the end of the list).")
         return True
 
     def _replace_custom(self, items, start="", links=0, prices=True):
-        """Open Trade Chat with these items as Custom messages, at most `links` in one (0 = as many as fit). Asks before
-        replacing what's there. Returns the messages, or None if you said no."""
+        """Open Trade Chat with these items as Custom messages, at most `links` in one (0 = as many as fit). Asks if what's
+        there should be saved for later. Returns the messages, or None if you'd rather not."""
         text, hidden = "\n".join(core.chat_messages(items, start=start, max_links=links)), {}
         if not prices:
             text, hidden = core.hide_prices(text, links=links)
         msgs = core.custom_messages(text)
-        if self.chat_custom.get("1.0", "end").strip() and not messagebox.askyesno(
-                "Send to Trade Chat", f"Replace your Custom messages with these {len(items)} items "
-                f"({len(msgs)} message{'s' if len(msgs) != 1 else ''})?"):
-            return None
+        if self.chat_custom.get("1.0", "end").strip():
+            keep = messagebox.askyesnocancel(
+                "Send to Trade Chat", f"These {len(items)} items ({len(msgs)} message{'s' if len(msgs) != 1 else ''}) replace your "
+                "Custom messages.\n\nSave the ones you have now for later?")
+            if keep is None:
+                return None
+            if keep:
+                self._save_custom()
         self.v_chat_kind.set(core.CUSTOM_KIND)
         self._set_custom(text, hidden, links)
         self.save_cfg()
@@ -6659,8 +11838,8 @@ class App(tk.Tk):
         msgs = self._replace_custom([self._item_link(n) for n in names])
         if msgs is None:
             return
-        self.v_status.set(f"{len(names)} items in {len(msgs)} message{'s' if len(msgs) != 1 else ''} - add WTB / WTS "
-                          "at the start if you like, then Copy next or Auto-post.")
+        self.v_status.set(f"{len(names)} items in {len(msgs)} message{'s' if len(msgs) != 1 else ''}. Add WTB / WTS at the start if you want, then "
+                          "Copy next or Auto-post.")
 
     def _chat_copy(self, i):
         if not 0 <= i < len(self._chat_messages):
@@ -6669,24 +11848,20 @@ class App(tk.Tk):
         self.clipboard_clear()
         self.clipboard_append(text)
         self._last_copied = text
-        self.chat_msgs.selection_set(f"m{i}")
-        self.v_status.set(f"Copied message {i + 1} of {len(self._chat_messages)} ({len(text)} characters) - "
-                          "paste it in trade chat with Ctrl+V.")
-
-    def _chat_copy_selected(self):
-        sel = self.chat_msgs.selection()
-        if sel:
-            i = int(sel[0][1:])
-            self._chat_copy(i)
-            self._chat_next = i + 1
+        self._chat_copied.add(text)
+        self._chat_next = i + 1
+        self.chat_msgs.picked = f"m{self._chat_next % len(self._chat_messages)}"
+        self.chat_msgs.draw()
+        self.v_status.set(f"Copied message {i + 1} of {len(self._chat_messages)}. Paste it in trade chat with Ctrl+V.")
 
     def _chat_copy_next(self):
         if not self._chat_messages:
             return
-        if self._chat_next >= len(self._chat_messages):
-            self._chat_next = 0
-        self._chat_copy(self._chat_next)
-        self._chat_next += 1
+        if self._chat_next >= len(self._chat_messages):      # all done: from the top again
+            self._chat_next, self._chat_copied = 0, set()
+        i = self._chat_next
+        self._chat_copy(i)
+        self.chat_msgs.see(f"m{i}")
 
     def _poll_autopost(self):
         """While auto-post runs: show the last message it sent (it writes it to a file after each one)."""
@@ -6699,25 +11874,20 @@ class App(tk.Tk):
         last = core.read_autopost_last()
         if last and last != self._autopost_last:
             self._autopost_last = last
-            self._mark_autopost_last()
+            self.chat_msgs.draw()
+            for i, m in enumerate(self._chat_messages):
+                if self._was_sent(m):
+                    self.chat_msgs.see(f"m{i}")
+                    break
         if last:
+            if not self.lbl_chat_last.winfo_manager():
+                self.lbl_chat_last.pack(side="bottom", anchor="w", pady=(4, 0), before=self.chat_msgs.frame)
             mins = int((time.time() - last["when"]) // 60)
-            self.lbl_chat_last.config(text=f"Last sent  (message {last['n']} of {last['total']}, "
-                                           f"{'just now' if mins < 1 else f'{mins} min ago'}" +
-                                           f", {time.strftime('%H:%M', time.localtime(last['when']))}):   "
-                                           f"{last['msg']}      ({self._autopost_labels()['last']} shows it in game)")
-
-    def _mark_autopost_last(self):
-        """Bold the last message auto-post sent in the Messages list (it's matched by its text)."""
-        last = self._autopost_last
-        for iid in self.chat_msgs.get_children():
-            self.chat_msgs.item(iid, tags=tuple(t for t in self.chat_msgs.item(iid, "tags") or () if t != "sent"))
-        for i, m in enumerate(self._chat_messages):
-            if last and m.replace("\n", " ") == last["msg"] and self.chat_msgs.exists(f"m{i}"):
-                tags = tuple(self.chat_msgs.item(f"m{i}", "tags") or ()) + ("sent",)
-                self.chat_msgs.item(f"m{i}", tags=tags)
-                self.chat_msgs.see(f"m{i}")
-                break
+            known = any(self._was_sent(m) for m in self._chat_messages)      # it's marked in the list
+            self.lbl_chat_last.config(text=f"Auto-post sent message {last['n']} of {last['total']}, "
+                                           f"{'just now' if mins < 1 else f'{mins} min ago'}. "
+                                           f"{self._autopost_labels()['last']} shows it in game."
+                                           + ("" if known else f"\n{last['msg']}"))
 
     def _autopost_labels(self):
         """The auto-post keys as shown to people: {'next': 'Ctrl+F9', ...} (Settings > Auto-post keys)."""
@@ -6726,22 +11896,22 @@ class App(tk.Tk):
     def _chat_autopost(self):
         """Save the messages and start the AutoHotkey script that types them into trade chat."""
         if not self._chat_messages:
-            messagebox.showinfo("Auto-post", "There are no messages yet - make a list first.")
+            messagebox.showinfo("Auto-post", "No messages yet. Make a list first.")
             return
         ok = [m for m in self._chat_messages if core.chat_length(m) <= core.CHAT_MAX_LEN]
         if not ok:
-            messagebox.showinfo("Auto-post", "Every message is too long for trade chat - shorten them first.")
+            messagebox.showinfo("Auto-post", "All your messages are too long for trade chat. Make them shorter first.")
             return
         skipped = len(self._chat_messages) - len(ok)
-        note = (f"\n\n({skipped} message{'s' if skipped > 1 else ''} too long for trade chat will be skipped.)"
+        note = (f"\n\n(It'll skip {skipped} message{'s' if skipped > 1 else ''} that won't fit in trade chat.)"
                 if skipped else "")
         keys = self._autopost_labels()
         if not messagebox.askokcancel("Auto-post to trade chat",
                                       AUTOPOST_HELP.format(**keys) + note + "\n\nStart auto-post now?"):
             return
         core.save_chat_messages(ok)
-        self.v_status.set(f"Auto-post: {len(ok)} messages ready - {keys['next']} sends the next one, "
-                          f"{keys['auto']} = automatic, {keys['quit']} = quit.")
+        self.v_status.set(f"Auto-post: {len(ok)} messages ready. {keys['next']} sends the next one, {keys['auto']} = automatic, {keys['quit']} = "
+                          "quit.")
         self._start_autopost()
 
     def _start_autopost(self):
@@ -6758,8 +11928,8 @@ class App(tk.Tk):
         try:
             os.startfile(path)  # noqa: S606 - opens with AutoHotkey if it's installed
         except OSError:
-            if messagebox.askyesno("AutoHotkey needed", "Auto-post needs AutoHotkey v2 (free). Open its download "
-                                   f"page?\n\nAfter installing, double-click this file to start it:\n{path}"):
+            if messagebox.askyesno("AutoHotkey needed", "Auto-post needs AutoHotkey v2 (free). Open the download page?\n\n"
+                                                        f"Once it's installed, double-click this file to start it:\n{path}"):
                 webbrowser.open("https://www.autohotkey.com/")
 
     def _chat_check_prices(self):
@@ -6767,14 +11937,14 @@ class App(tk.Tk):
         if self._busy():
             return
         if self.v_chat_kind.get() == core.CUSTOM_KIND:
-            self.v_status.set("Custom messages are sent as you typed them - nothing to check.")
+            self.v_status.set("Custom messages go out how you typed them, so there's nothing to check.")
             return
         if self.v_chat_kind.get() in (core.RIVEN_KIND, core.LISTINGS_KIND):
             user = core.load_settings().get("wfm_user", "").strip()
             label = CHAT_LOAD_RIVENS if self.v_chat_kind.get() == core.RIVEN_KIND else CHAT_LOAD_LISTINGS
             if not user:
-                messagebox.showinfo("warframe.market", "Add your warframe.market name in the Settings window that "
-                                                       f"opens next, and Save. Then press {label} again.")
+                messagebox.showinfo("warframe.market", f"Put your warframe.market name in Settings (opens next) and press Save. Then press {label} "
+                                                       "again.")
                 SettingsDialog(self)
                 return
             self._begin()
@@ -6785,7 +11955,7 @@ class App(tk.Tk):
         self._begin()
         args = (self.v_chat_kind.get(), self.v_chat_type.get(), self.v_chat_vaulted.get(),
                 self._chat_int(self.v_chat_min, 0))
-        self.worker = threading.Thread(target=self._run_chat_prices, args=args, daemon=True)
+        self.worker = threading.Thread(target=self._check_all, args=(self._run_chat_prices, *args), daemon=True)
         self.worker.start()
 
     def _run_chat_listings(self, user):
@@ -6848,8 +12018,7 @@ class App(tk.Tk):
                                       stop=self.stop_evt, trades=relics,
                                       items=[by_slug[s] for s in slugs if s in by_slug])
             self.q.put(("chat_priced",))
-            self.q.put(("status", f"Prices and sellers checked for this list ({len(todo)} prices, "
-                                  f"{len(slugs)} seller counts updated)."))
+            self.q.put(("status", f"Checked prices and sellers for this list ({len(todo)} prices, {len(slugs)} seller counts)."))
         except core.Stopped as e:
             self.q.put(("chat_priced",))
             self.q.put(("status", str(e) or "Stopped."))
@@ -6880,7 +12049,7 @@ class App(tk.Tk):
                                         "Click a trade to see what it was worth")
             return
         self.cb_trade_relic.config(values=relics)
-        if len(relics) > 1:
+        if len(relics) > 1 and not cards:                # (beside the cards you click the relic itself)
             if not self.cb_trade_relic.winfo_manager():
                 self.cb_trade_relic.pack(side="left", padx=8)
         else:
@@ -6895,9 +12064,9 @@ class App(tk.Tk):
         if not d:
             return "No relics in this trade"
         if d["why"] == "riven":
-            return "Not ranked: rivens have no market price to compare with"
+            return "No rating: rivens don't have a market price to compare to"
         if d["why"] == "other":
-            return "Not ranked: something in it has no market price"
+            return "No rating: something in it doesn't have a market price"
 
         def listed(things):
             out = []
@@ -6913,6 +12082,7 @@ class App(tk.Tk):
 
     def _show_trade_relic(self, live=True):
         relic = self.v_trade_relic.get()
+        self.trade_detail.mark(relic)
         row = self._history_report([relic]).get(relic)
         if row:
             self._show_trade_parts(row)
@@ -6944,17 +12114,17 @@ class App(tk.Tk):
 
     def _export_table(self, tree, cols, name):
         """A table as it's shown (columns, order) -> CSV."""
-        if not tree.get_children(""):
+        self._export_rows([c[1] for c in cols], [[tree.set(i, c[0]) for c in cols] for i in tree.get_children("")], name)
+
+    def _export_rows(self, titles, rows, name):
+        if not rows:
             messagebox.showinfo("Export", "Nothing to export yet.")
             return
         path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")], initialfile=name)
         if not path:
             return
         with open(path, "w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            w.writerow([c[1] for c in cols])
-            for i in tree.get_children(""):
-                w.writerow([tree.set(i, c[0]) for c in cols])
+            csv.writer(f).writerows([titles, *rows])
         self.v_status.set(f"Saved {os.path.basename(path)}")
 
     def _export_trades(self):
@@ -7007,66 +12177,184 @@ class App(tk.Tk):
         if not trades:
             return
         self._begin()
-        self.worker = threading.Thread(target=self._run_price_trades, args=(trades,), daemon=True)
+        self.worker = threading.Thread(target=self._check_all, args=(self._run_price_trades, trades), daemon=True)
         self.worker.start()
 
     def _run_price_trades(self, trades):
-        log = lambda m: self.q.put(("status", m))
         try:
-            catalogue, _, contents = self._game_data(self.cfg["platform"], log)
-            by_ref = self._catalogue_by_ref(catalogue)
-            relics, parts = set(), {}
-            platform = self.cfg["platform"]
-            past, then = core.PastPrices(platform), {}         # everything but relic buys: the price on that day
-            rater = core.TradeRater(catalogue, past, core._read_json(core.DE_ITEMS_FILE, {}).get("qty"))
-            for t in trades:
-                found = {p: self._relic_item(p, by_ref) for p, _c in t["gave"] + t["got"]}
-                relic_buy = self._wants_deal(t, {p for p, r in found.items() if r})
-                then.update({it["slug"]: it for it, rank in rater.items([t]) if past.missing(it, t["ts"], rank)
-                             and not (relic_buy and ("relic" in it["tags"] or core.is_prime_part(it, True)))})
-                if not relic_buy:
-                    continue
-                for path, r in found.items():
-                    it = by_ref.get(path)
-                    if r:
-                        relics.add(r[0])
-                    elif it and core.is_prime_part(it, True):
-                        parts[it["slug"]] = it
-            relics = [r for r in relics if r in contents]
-            reuse = max(self.cfg["reuse_min"], self.cfg["lookup_hours"] * 60)
-            t0 = time.time()
-            prog = lambda d, n: self.q.put(("progress", d, n, t0))
-            cache, now = core.load_cache(platform), time.time()
-            stale = [it for it in parts.values()
-                     if core.decide(cache.get(it["slug"]), self.cfg["by"], 0, float("inf"), float("inf"),
-                                    reuse * 60, now) == "fetch"]
-            inside = core.stale_parts(relics, contents, catalogue, cache, self.cfg["by"], reuse)[1]
-            self._ask_if_long(core.live_checks({it["slug"]: it for it in inside + stale + list(then.values())}.values(),
-                                               platform, self.stop_evt))
-            if relics:
-                log(f"Trades: checking prices for {len(relics)} relics in them...")
-                core.lookup_relics(relics, contents, catalogue, self.cfg["platform"], self.cfg["by"], reuse,
-                                   on_update=lambda rows, d, n: prog(d, n), stop=self.stop_evt)
-            cache, now = core.load_cache(self.cfg["platform"]), time.time()
-            stale = [it for it in parts.values()
-                     if core.decide(cache.get(it["slug"]), self.cfg["by"], 0, float("inf"), float("inf"),
-                                    reuse * 60, now) == "fetch"]
-            if stale:
-                log(f"Trades: checking prices for {len(stale)} prime parts in them...")
-                core.fetch_prices(stale, self.cfg["platform"], cache, progress=prog, stop=self.stop_evt,
-                                  by=self.cfg["by"])
-            if then:
-                log(f"Trades: checking what {len(then)} things were worth...")
-                t0 = time.time()
-                core.fetch_trade_prices(list(then.values()), platform, progress=prog, stop=self.stop_evt)
+            self._get_trade_prices(trades)
             self.q.put(("trades_priced",))
-            self.q.put(("status", "Trade values updated."))
+            self.q.put(("status", "Trade prices are up to date."))
         except core.Stopped as e:
             self.q.put(("status", str(e) or "Stopped."))
         except Exception as e:  # noqa: BLE001
             logger.exception("pricing trades failed")
             self.q.put(("status", f"Couldn't check trade prices: {e}"))
         self.q.put(("idle",))
+
+    def _get_trade_prices(self, trades, ask=None):
+        """For the working thread: what these trades' things were worth, and the relics' parts now. ask: _ask_if_long, or what
+        goes in its place."""
+        log = lambda m: self.q.put(("status", m))
+        catalogue, _, contents = self._game_data(self.cfg["platform"], log)
+        by_ref = self._catalogue_by_ref(catalogue)
+        relics, parts = set(), {}
+        platform = self.cfg["platform"]
+        past, then = core.PastPrices(platform), {}         # everything but relic buys: the price on that day
+        rater = core.TradeRater(catalogue, past, core._read_json(core.DE_ITEMS_FILE, {}).get("qty"))
+        for t in trades:
+            found = {p: self._relic_item(p, by_ref) for p, _c in t["gave"] + t["got"]}
+            relic_buy = self._wants_deal(t, {p for p, r in found.items() if r})
+            then.update({it["slug"]: it for it, rank in rater.items([t]) if past.missing(it, t["ts"], rank)
+                         and not (relic_buy and ("relic" in it["tags"] or core.is_prime_part(it, True)))})
+            if not relic_buy:
+                continue
+            for path, r in found.items():
+                it = by_ref.get(path)
+                if r:
+                    relics.add(r[0])
+                elif it and core.is_prime_part(it, True):
+                    parts[it["slug"]] = it
+        relics = [r for r in relics if r in contents]
+        reuse = max(self.cfg["reuse_min"], self.cfg["lookup_hours"] * 60)
+        t0 = time.time()
+        prog = lambda d, n: self.q.put(("progress", d, n, t0))
+        cache, now = core.load_cache(platform), time.time()
+        stale = [it for it in parts.values()
+                 if core.decide(cache.get(it["slug"]), self.cfg["by"], 0, float("inf"), float("inf"),
+                                reuse * 60, now) == "fetch"]
+        inside = core.stale_parts(relics, contents, catalogue, cache, self.cfg["by"], reuse)[1]
+        (ask or self._ask_if_long)(core.live_checks({it["slug"]: it for it in inside + stale + list(then.values())}.values(),
+                                                    platform, self.stop_evt))
+        if relics:
+            log(f"Trades: checking prices for {len(relics)} relics in them...")
+            core.lookup_relics(relics, contents, catalogue, self.cfg["platform"], self.cfg["by"], reuse,
+                               on_update=lambda rows, d, n: prog(d, n), stop=self.stop_evt)
+        cache, now = core.load_cache(self.cfg["platform"]), time.time()
+        stale = [it for it in parts.values()
+                 if core.decide(cache.get(it["slug"]), self.cfg["by"], 0, float("inf"), float("inf"),
+                                reuse * 60, now) == "fetch"]
+        if stale:
+            log(f"Trades: checking prices for {len(stale)} prime parts in them...")
+            core.fetch_prices(stale, self.cfg["platform"], cache, progress=prog, stop=self.stop_evt,
+                              by=self.cfg["by"])
+        if then:
+            log(f"Trades: checking what {len(then)} things were worth...")
+            t0 = time.time()
+            core.fetch_trade_prices(list(then.values()), platform, progress=prog, stop=self.stop_evt)
+
+    def _check_all(self, own=None, *args):
+        """Check prices, on the working thread: every page's prices, then `own`, the page's own check with `args`. That finds
+        its prices saved by now, and does what's only for that page (live orders, seller counts, what the daily files lack)."""
+        name = self._checked
+        try:
+            self._checked = "All prices"
+            note, new = self._update_prices()
+        except core.Stopped as e:
+            self.q.put(("status", str(e) or "Stopped. The prices it got so far are saved."))
+            self.q.put(("idle",))
+            return
+        except Exception as e:  # noqa: BLE001 - offline, say: the page's own check says what's wrong
+            logger.warning("checking all prices: %s", e)
+            note, new = "" if own else f"Couldn't check prices: {e}", False
+        finally:
+            self._checked = name
+        self.q.put(("all_checked", note, new))
+        if own:
+            own(*args)
+        else:
+            self.q.put(("idle",))
+
+    def _update_prices(self):
+        """For _check_all: (what to say, anything new?). Prices that are still the newest there are aren't asked for again."""
+        log = lambda m: self.q.put(("status", m))
+        platform, missed, new = self.cfg["platform"], [], 0
+
+        def step(name, work):                            # one that fails doesn't keep the others from their prices
+            try:
+                return work()
+            except core.Stopped:
+                raise
+            except Exception as e:  # noqa: BLE001
+                logger.warning("check prices, %s: %s", name, e)
+                missed.append(name)
+        catalogue = self._game_data(platform, log)[0]
+        user = core.load_settings().get("wfm_user", "").strip()
+        step("your listings", lambda: self._get_my_listings(user, catalogue))
+        if not self._rivens_busy():                      # (lookups are saving theirs)
+            step("your riven listings", lambda: self._get_my_rivens(user))
+            rivens = [r for r in core.rivens_you_have() if "pos" in r]
+            if rivens and platform == "pc":
+                new += step("rivens", lambda: core.fetch_riven_lows(rivens, platform, user, look=False)) or 0
+                if core.riven_saved_day()[0] is None and "rivens" not in missed:
+                    missed.append("rivens")
+        day = core.daily_newest(platform, self.stop_evt)
+        cache = core.load_cache(platform)
+        todo = core.items_to_price([{"slug": it["slug"]} for it in catalogue if "relic" not in (it.get("tags") or [])],
+                                   cache, catalogue)
+        secs = core.live_checks(todo, platform, self.stop_evt) * core.DELAY
+        if secs > core.LONG_CHECK:                       # no daily file: only what's on the page, which asks when that's long
+            return f"Only checking this page for now, all {len(todo):,} prices would take {how_long(secs)}.", bool(new)
+        if todo:
+            log(f"Checking {len(todo):,} prices...")
+            t0 = time.time()
+            core.fetch_prices(todo, platform, cache, progress=lambda d, n: self.q.put(("progress", d, n, t0)),
+                              stop=self.stop_evt, by="steady", split=True)
+        trades = list(self._stats.get("trades") or [])
+        if trades and self.cfg["by"] == "steady":
+            def not_now(count):
+                if count * core.DELAY > core.LONG_CHECK:
+                    raise RuntimeError(f"{count} prices to check one by one")
+            step("trades", lambda: self._get_trade_prices(trades, not_now))
+        if platform == "pc":
+            new += step("projected prices", lambda: core.save_projections(catalogue, self._game_data(platform, log)[1], cache)) or 0
+        sales = f" (sales up to {self._day_name((day + 0.5) * core.DAY)})" if day else ""
+        note = f"Updated {len(todo):,} prices{sales}" if todo else f"Prices are up to date{sales}"
+        return note + (f". Not updated: {', '.join(missed)}." if missed else "."), bool(todo or new)
+
+    @staticmethod
+    def is_me(account):
+        """Is that the warframe.market name in Settings?"""
+        user = core.load_settings().get("wfm_user", "").strip()
+        return bool(user) and user.rstrip("/").split("/profile/")[-1].lower() in (account.name.lower(), account.slug.lower())
+
+    def market_names(self):
+        """What you're called on warframe.market, so your own listings aren't the competition: the name in Settings (or its link), who's signed in."""
+        user, account = core.load_settings().get("wfm_user", "").strip().rstrip("/").split("/")[-1], self.market
+        return [n for n in (user, core.load_my_listings().get("slug"), account and account.name, account and account.slug) if n]
+
+    def _run_listings(self):
+        """Check prices on Listings: who else sells what you're selling, on the working thread."""
+        platform, user, note = self.cfg["platform"], core.load_settings().get("wfm_user", "").strip(), ""
+        try:
+            wanted = [(r["slug"], core.listing_of(r)) for r in core.load_my_listings().get("items") or []] if user else []
+            self._ask_if_long(len(wanted))
+            t0 = time.time()
+            if wanted:
+                self.q.put(("status", f"Listings: looking at who else sells {len(wanted)} things..."))
+            core.fetch_listing_sellers(wanted, platform, self.market_names(), lambda d, n: self.q.put(("progress", d, n, t0)), self.stop_evt)
+            note = f"Listings: looked at {len(wanted)} of yours." if wanted else ""
+        except core.Stopped as e:
+            note = str(e) or "Stopped. The ones it got so far are saved."
+        except Exception as e:  # noqa: BLE001
+            logger.exception("listing sellers failed")
+            note = f"Couldn't look at the other sellers: {e}"
+        self.q.put(("listings_checked", note))
+        self.q.put(("idle",))
+
+    def _get_my_listings(self, user, catalogue):
+        """Your warframe.market listings, unless they were read a moment ago."""
+        if user and self._listings_old(core.load_my_listings(), user):
+            self.q.put(("status", f"Loading {user}'s listings..."))
+            core.fetch_my_listings(user, self.cfg["platform"], catalogue)
+
+    def _get_my_rivens(self, user):
+        if user and self._listings_old(core.load_my_rivens(), user):
+            core.fetch_my_rivens(user, self.cfg["platform"])
+
+    def _listings_old(self, saved, user):
+        same = (saved.get("user"), saved.get("platform")) == (user, self.cfg["platform"])
+        return not same or not 0 <= time.time() - (saved.get("ts") or 0) < LISTINGS_MIN_AGE
 
     def _schedule_stats_sync(self):
         mins = self.cfg.get("stats_sync_min") or 0
@@ -7075,13 +12363,13 @@ class App(tk.Tk):
             self._sync_job = None
         if mins > 0:
             secs = mins * 60
-            if self.trade_watch is not None and self.trade_watch.buyers and not self._sync_failed:
+            if self.trade_watch is not None and self.trade_watch.area("chat") and not self._sync_failed:
                 secs = min(secs, TRADE_SYNC_SECS)
             self._sync_job = self.after(int(secs * 1000), self._auto_sync)
 
     def _sync_for_buyers(self):
-        """Buyers was just turned on: get the trades now, and then every TRADE_SYNC_SECS."""
-        if self.trade_watch is not None and self.trade_watch.buyers and self.cfg.get("stats_sync_min"):
+        """Buyers are watched from now on: get the trades now, and then every TRADE_SYNC_SECS."""
+        if self.trade_watch is not None and self.trade_watch.area("chat") and self.cfg.get("stats_sync_min"):
             self._auto_sync()
 
     def _auto_sync(self):
@@ -7165,15 +12453,15 @@ class App(tk.Tk):
         ver = ttk.Label(f, text=f"v{core.__version__}", style="Help.TLabel", cursor="hand2")
         ver.pack(side="right")
         ver.bind("<Button-1>", lambda e: show_patch_notes(ver))
-        Tooltip(ver, "What's new - the patch notes")
+        Tooltip(ver, "Patch notes")
         logl = ttk.Label(f, text="Open log", style="Help.TLabel", cursor="hand2")
         logl.pack(side="right", padx=8)
         logl.bind("<Button-1>", lambda e: self._open_log())
-        Tooltip(logl, "Opens Reliquary.log - send this file if something goes wrong.")
+        Tooltip(logl, "Opens Reliquary.log. Send this file if something goes wrong.")
         exp = ttk.Label(f, text="Export CSV", style="Help.TLabel", cursor="hand2")
         exp.pack(side="right", padx=(8, 0))
         exp.bind("<Button-1>", lambda e: self.export())
-        Tooltip(exp, "Save what this page lists as a CSV file (opens in Excel / Google Sheets).")
+        Tooltip(exp, "Saves this list as a CSV file (opens in Excel / Google Sheets).")
         self.lbl_platform = ttk.Label(f, style="Muted.TLabel")
         self.lbl_platform.pack(side="right", padx=8)
         self.refresh_platform_label()
@@ -7186,7 +12474,7 @@ class App(tk.Tk):
     def _open_log(self):
         path = core.LOG_FILE
         if not os.path.exists(path):
-            messagebox.showinfo("Log", "No log yet - it's created when the app does something.")
+            messagebox.showinfo("Log", "No log yet. It shows up once the app does something.")
             return
         try:
             if sys.platform == "win32":
@@ -7282,9 +12570,16 @@ class App(tk.Tk):
             self._maybe_refresh_stats()
         if self._chat_tab_active():
             self._fill_chat()
+        self._show_view_page()
         if self._lookup_tab_active():
             self._lookup_typed()
             self.lookup_entry.focus_set()
+
+    def _show_view_page(self):
+        """Insights, Planner or Listings, when that's on screen: from what's saved now."""
+        page = {TAB_INSIGHTS: self.insights, TAB_PLANNER: self.planner, TAB_LISTINGS: self.listings}.get(self._tab())
+        if page:
+            page.show()
 
     def _threshold_typed(self):
         if self._thr_job:
@@ -7361,23 +12656,22 @@ class App(tk.Tk):
         with open(path, encoding="utf-8", errors="replace") as f:
             owned = core.parse_relic_list(f.read())
         if not owned:
-            messagebox.showwarning("Relic list", "No relic names found in that file "
-                                                "(looking for things like 'Axi A1' or 'Lith G1 x3').")
+            messagebox.showwarning("Relic list", "Couldn't find any relics in that file. They should look like 'Axi A1' or 'Lith G1 x3'.")
             return
-        if not messagebox.askyesno("Relic list", f"Found {len(owned)} kinds of relic ({sum(owned.values())} total)."
-                                                "\n\nReplace your current relic list with these?"):
+        if not messagebox.askyesno("Relic list", f"Found {len(owned)} different relics ({sum(owned.values())} total).\n\n"
+                                                 "Replace your relic list with these?"):
             return
         core.save_inventory_text("\n".join(f"{k} x{v}" for k, v in sorted(owned.items())) + "\n")
         entry = self._record_history(owned, None, "File import", note_later=False)
         self._refresh_inventory()
-        self.v_status.set(f"Imported {len(owned)} kinds of relic{self._history_note(entry)}.")
+        self.v_status.set(f"Loaded {len(owned)} different relics{self._history_note(entry)}.")
 
     # ----- sharing / comparing relic lists with friends
 
     def _share_relics(self):
         totals, detail = core.current_inventory()[:2]
         if not totals:
-            return messagebox.showinfo("Share my relics", "No relics yet - press Sync AlecaFrame first.")
+            return messagebox.showinfo("Share my relics", "No relics yet. Press Sync AlecaFrame first.")
         who = core.load_settings().get("wfm_user", "").strip()
         path = filedialog.asksaveasfilename(defaultextension=".txt", filetypes=[("Text", "*.txt")],
                                             initialfile=f"{who + ' ' if who else ''}relics.txt".capitalize())
@@ -7385,14 +12679,14 @@ class App(tk.Tk):
             return
         with open(path, "w", encoding="utf-8") as f:
             f.write(core.share_relics_text(totals, detail, who))
-        self.v_status.set(f"Saved {len(totals)} kinds of relic to {os.path.basename(path)} - send it to your friend; "
-                          "they open it with  Compare with a friend…")
+        self.v_status.set(f"Saved {len(totals)} different relics to {os.path.basename(path)}. Send it to your friend, they can open it with  Compare "
+                          "with a friend…")
 
     def _compare_relics(self):
         if self._busy():
             return
         if not core.current_inventory()[0]:
-            return messagebox.showinfo("Compare", "Get your own relics first: press Sync AlecaFrame.")
+            return messagebox.showinfo("Compare", "Get your own relics first, press Sync AlecaFrame.")
         path = filedialog.askopenfilename(title="Your friend's relic list",
                                           filetypes=[("Text / CSV", "*.txt *.csv"), ("All files", "*.*")])
         if not path:
@@ -7436,6 +12730,7 @@ class App(tk.Tk):
         self.cmp_tree.heading("them", text=who)
         self._cmp_who = who
         self._fill_compare()
+        show_window(win)
 
     def _fill_compare(self):
         t, rows = self.cmp_tree, self.cmp_rows
@@ -7448,18 +12743,17 @@ class App(tk.Tk):
                 star(r["price"], False), r["rarity"], star(r["ev"], False), star(r["ev_rad"], False),
                 vaulted_text(r["vaulted"])))
         n_both = sum(r["both"] for r in rows)
-        self.lbl_cmp.config(text=f"You both have {n_both} kinds of relic  ·  you {sum(r['me'] > 0 for r in rows)}, "
-                                 f"{self._cmp_who} {sum(r['them'] > 0 for r in rows)}  ·  values from saved prices")
+        self.lbl_cmp.config(text=f"You both have {n_both} of the same relics  ·  you {sum(r['me'] > 0 for r in rows)}, {self._cmp_who} "
+                                 f"{sum(r['them'] > 0 for r in rows)}  ·  using saved prices")
 
     def _token(self):
         tok = core.load_settings().get("aleca_token", "").strip()
         if not tok:
-            messagebox.showinfo("AlecaFrame", "Reliquary reads your relics and stats from AlecaFrame. One-time setup:\n\n"
-                                "1. In AlecaFrame: Stats tab → Create Public Link\n"
-                                "2. Tick 'relics', then Generate token\n"
-                                "3. Paste the public token into the Settings window that opens next, and Save.\n\n"
-                                "No AlecaFrame? On Relics, More > 'Load a relic list from a file…' loads a list instead "
-                                "(one relic per line, e.g. Axi A1 x3).")
+            messagebox.showinfo("AlecaFrame", "Reliquary gets your relics and stats from AlecaFrame. You only set it up once:\n\n"
+                                              "1. In AlecaFrame: Stats tab → Create Public Link\n2. Tick 'relics', then Generate token\n3. Paste "
+                                              "the public token in Settings (opens next) and press Save.\n\n"
+                                              "No AlecaFrame? On Relics, More > 'Load a relic list from a file…' loads a list instead (one relic "
+                                              "per line, e.g. Axi A1 x3).")
             SettingsDialog(self)
         return tok
 
@@ -7485,8 +12779,7 @@ class App(tk.Tk):
             self.q.put(("inventory",))
             if tok:
                 self._sync_stats(tok)
-            self.q.put(("status", f"Got {sum(totals.values()):,} relics ({len(totals)} kinds) from AlecaFrame"
-                                  f"{self._history_note(entry)}."))
+            self.q.put(("status", f"Got {sum(totals.values()):,} relics ({len(totals)} different) from AlecaFrame{self._history_note(entry)}."))
             self.q.put(("idle",))
         except Exception as e:  # noqa: BLE001
             logger.exception("AlecaFrame import failed")
@@ -7525,13 +12818,56 @@ class App(tk.Tk):
                 self.q.put(("dat_read", got, entry, True))
             self._dat_error = None
         except Exception as e:  # noqa: BLE001 - say it once, keep the last list
-            text = str(e) if not isinstance(e, FileNotFoundError) else "lastData.dat not found - is AlecaFrame installed?"
+            text = str(e) if not isinstance(e, FileNotFoundError) else "Can't find lastData.dat. Do you have AlecaFrame installed?"
             if text != self._dat_error:
                 logger.warning("lastData.dat not read: %s", e)
                 self.q.put(("status", f"Couldn't read AlecaFrame's saved inventory: {text}"))
             self._dat_error = text
         finally:
             self._dat_busy = False
+
+    # ---------- trades from Warframe's own log (EE.log) ----------
+
+    def _watch_game_log(self):
+        """Every LOG_CHECK_MS while open: are there new trades in the game's log?"""
+        self.check_game_log()
+        self.after(LOG_CHECK_MS, self._watch_game_log)
+
+    def check_game_log(self):
+        if self.cfg.get("log_trades") and self._data and not self._log_busy:      # (it takes the item list to know the names)
+            self._log_busy = True
+            threading.Thread(target=self._read_game_log, daemon=True).start()
+
+    def _read_game_log(self):
+        log = self._game_log
+        try:
+            unread, catalogue = log.unread, self._data["catalogue"]
+            new = core.save_log_trades([core.log_trade(t, catalogue) for t in log.read()])
+            if log.unread > unread:
+                self._log_trouble("Couldn't read a trade in Warframe's log.")
+            if new:
+                logger.info("Warframe's log: %d new trades", len(new))
+                self.q.put(("stats", core.load_stats()))
+                plat = sum(t["plat_in"] - t["plat_out"] for t in new)
+                self.q.put(("status", f"Read {len(new)} trade{'s' * (len(new) > 1)} from Warframe's log ({plat:+,}p)."))
+        except FileNotFoundError:                        # the game isn't on this PC, or is just starting
+            pass
+        except Exception as e:  # noqa: BLE001 - AlecaFrame still has them
+            self._log_trouble("Couldn't read Warframe's log.", e)
+        finally:
+            self._log_busy = False
+
+    def _log_trouble(self, text, why=""):
+        """Trades can't be read from the game's log. Said once; the ones AlecaFrame has still count."""
+        if not self._log_missed:
+            self._log_missed = True
+            logger.warning("%s %s", text, why)
+            self.q.put(("status", text + " Trades still come from AlecaFrame if you use it."))
+
+    def _check_log_missed(self):
+        """New stats from AlecaFrame: does the game's log have the same trades?"""
+        if self.cfg.get("log_trades") and not self._log_missed and not self._log_busy and core.log_missed(self._game_log):
+            self._log_trouble("Warframe's log doesn't show a trade that AlecaFrame has.")
 
     def _aleca_relics(self, token, log):
         """Your relics for a refresh: from lastData.dat when that's turned on and readable (it has more, and
@@ -7622,19 +12958,12 @@ class App(tk.Tk):
     def toggle_trade_watch(self):
         """Start or Stop, on its page."""
         if sys.platform != "win32" and self.trade_watch is None:
-            messagebox.showinfo("Trade Watch", "Trade Watch only works on Windows - it uses Windows' text "
-                                               "recognition to read the screen.")
+            messagebox.showinfo("Trade Watch", "Trade Watch only works on Windows, it uses Windows' text recognition to read the screen.")
             return
         if self.trade_watch is not None:
             self.stop_trade_watch()
-        elif not self.cfg.get(self.watch_area_key()):
-            self.pick_watch_area(then_start=True)           # first time: where to look
         else:
-            self.start_trade_watch()
-
-    def watch_area_key(self):
-        """The trade window and chat (relics or buyers) each have their own remembered area."""
-        return "watch_area_chat" if self.cfg.get("watch_mode") in ("chat", "buyers") else "watch_area"
+            self.start_trade_watch()                        # (the first time it asks where to look: TradeWatch.where)
 
     def start_trade_watch(self):
         if self.trade_watch is None:
@@ -7648,45 +12977,49 @@ class App(tk.Tk):
             tw.close()
         self._show_watch()
 
-    def pick_watch_area(self, then_start=False):
-        """Hide Reliquary, let the user drag a box over the game, remember it."""
-        chat = self.watch_area_key() == "watch_area_chat"
+    def out_of_the_way(self):
+        """Hide Reliquary and Trade Watch, so you can drag a box over the game -> what brings them back."""
         self.iconify()
         if self.trade_watch is not None:
             if self.trade_watch.own:
                 self.trade_watch.withdraw()
             self.trade_watch.hide_tags()
 
-        def done(area):
+        def back():
             self.deiconify()
-            if self.trade_watch is not None:
-                if self.trade_watch.own:
-                    self.trade_watch.deiconify()
-                self.trade_watch.lines = None                # read the new area afresh
-                self.trade_watch.found = []
+            if self.trade_watch is not None and self.trade_watch.own:
+                self.trade_watch.deiconify()
+        return back
+
+    def pick_watch_area(self, what):
+        """Hide Reliquary, let the user drag a box over the game, remember it. what: a key of WATCH_AREAS."""
+        key, back = WATCH_AREAS[what], self.out_of_the_way()
+
+        def done(area):
+            back()
+            tw = self.trade_watch
             if area:
-                self.cfg[self.watch_area_key()] = list(area)
+                self.cfg[key] = list(area)
                 self.save_cfg()
-                if self.trade_watch is not None:
-                    self.trade_watch._show_in_shots()        # it may cover the new area
-                what = "chat" if self.watch_area_key() == "watch_area_chat" else "trade window"
-                self.v_status.set(f"Trade Watch reads a {area[2]}×{area[3]} area at ({area[0]}, {area[1]}) ({what}).")
-                if then_start:
-                    self.start_trade_watch()
-        self.after(300, lambda: AreaPicker(self, done, **({"chat": True} if chat else {})))     # give the window time to get out of the way
+                name = {"chat": "chat", "trade": "the trade window"}[what]
+                self.v_status.set(f"Trade Watch reads a {area[2]}×{area[3]} area at ({area[0]}, {area[1]}) for {name}.")
+            if tw is not None:
+                tw.area_picked(what)
+        self.after(300, lambda: AreaPicker(self, done, **({"chat": True} if what == "chat" else {})))   # give the window time to get out of the way
 
     # ---------- worker ----------
 
     def start(self, force_live=False, typed=False):
-        """Check prices. typed: by itself, after typing on Relics, All or pasting in Relic Runs."""
+        """Check prices, of every page. typed: by itself, after typing on Relics, All or pasting in Relic Runs: only those."""
         if self._busy():
             return
         try:
             threshold = int(self.v_threshold.get())
         except (tk.TclError, ValueError):
-            messagebox.showerror("Minimum price", "The minimum price needs to be a whole number.")
+            messagebox.showerror("Min price", "The min price needs to be a whole number.")
             return
         self.save_cfg()
+        work = lambda run, *args: threading.Thread(target=run if typed else self._check_all, args=args if typed else (run, *args), daemon=True)
         c = self.cfg
         params = dict(threshold=threshold, by=c["by"], platform=c["platform"], include_sets=c["include_sets"],
                       full=False, week_margin=c["week_margin"], month_margin=c["month_margin"],
@@ -7705,17 +13038,21 @@ class App(tk.Tk):
         if self._inv_tab_active():
             self._inv_check_prices()
             return
+        if self._page() in (*VIEW_PAGES, "Listings"):
+            self._begin()
+            self.worker = threading.Thread(target=self._check_all, args=(self._run_listings,) if self._page() == "Listings" else (), daemon=True)
+            self.worker.start()
+            return
         if self._runs_tab_active():
-            if not self._has_run_lines and not self._prime_list:
-                messagebox.showinfo("Relic Runs", "Paste hosts' messages first, e.g.\n"
-                                                  "Mira hosts: Axi N14 4b4 Flawless (20+ Cycles) 2/4\n\n"
-                                                  "or a list of Primes, e.g.\n"
-                                                  "Vaub, Limbo, Nek, Chroma, Oberon, Garuda, Khora, Boar & Vectis")
+            if not self._has_run_lines and not self._prime_list:      # nothing pasted: only the prices
+                self._begin()
+                self.worker = threading.Thread(target=self._check_all, daemon=True)
+                self.worker.start()
                 return
             self._begin()
             self._worker_kind = "runs"
             self.last_params = params
-            self.worker = threading.Thread(target=self._run_runs, args=(params, force_live, typed), daemon=True)
+            self.worker = work(self._run_runs, params, force_live, typed)
             self.worker.start()
             return
         query = self.v_lookup.get().strip() if self._lookup_tab_active() else ""
@@ -7723,7 +13060,7 @@ class App(tk.Tk):
             self._begin()
             self._worker_kind, self._last_lookup_query = "lookup", query
             self.last_params = params
-            self.worker = threading.Thread(target=self._run_lookup, args=(params, query, force_live, typed), daemon=True)
+            self.worker = work(self._run_lookup, params, query, force_live, typed)
             self.worker.start()
             return
         owned, token, every = None, None, self._lookup_tab_active()
@@ -7736,18 +13073,17 @@ class App(tk.Tk):
                     return
                 owned = {}
             elif not every and not owned:
-                messagebox.showinfo("Relics", "No relics yet - press Sync AlecaFrame first "
-                                              "(or More > Load a relic list from a file… without AlecaFrame).")
+                messagebox.showinfo("Relics", "No relics yet. Press Sync AlecaFrame first (no AlecaFrame? More > Load a relic list from a file…).")
                 return
         self._begin()
         self._worker_kind = "relics" if owned is not None else "parts"
         self.last_params = params
-        self.worker = threading.Thread(target=self._run, args=(params, owned, token, every), daemon=True)
+        self.worker = work(self._run, params, owned, token, every)
         self.worker.start()
 
     def _begin(self):
         self.stop_evt.clear()
-        self._worker_kind, self._long_ok = None, False
+        self._worker_kind, self._long_ok, self._all_note = None, False, ""
         self._checked = self._page()                 # what the check is for: you may go to another page meanwhile
         self.b_search.config(state="disabled")
         self.b_sync.config(state="disabled")
@@ -7781,7 +13117,8 @@ class App(tk.Tk):
             if stop.is_set():
                 break
         if ask["picked"] is None:
-            raise core.Stopped("Not checked: the list still shows the saved prices.")
+            self.q.put(("all_checked", "", False))       # ("only this page is checked" isn't true any more)
+            raise core.Stopped("Didn't check. The list still shows the saved prices.")
         self._long_ok = self._long_ok or stop is self.stop_evt
         return ask["picked"]
 
@@ -7812,9 +13149,9 @@ class App(tk.Tk):
         if not first or not rest or len(first) * core.DELAY > core.LONG_CHECK or oldest > REST_MAX_AGE:
             took = lambda items: f"{len(items):,} ({how_long(len(items) * core.DELAY)})"
             both = bool(first and rest)
-            text = (f"{len(first):,} of them are worth {least}p or more, or have no price yet. The other {len(rest):,} "
-                    f"are worth less, the oldest price is from {old}." if both else
-                    f"They're all worth less than {least}p, the oldest price is from {old}." if rest else "")
+            text = (f"{len(first):,} of them are worth {least}p or more, or don't have a price yet. The other {len(rest):,} are worth less, their "
+                    f"oldest price is from {old}." if both else
+                    f"They're all worth less than {least}p. The oldest price is from {old}." if rest else "")
             picked = self._ask_first(f"Checking all {len(todo):,} prices takes {how_long(len(todo) * core.DELAY)}", text,
                                      ([f"Check {took(first)}"] if both else []) + [f"Check all {took(todo)}"])
             if not both or picked == 1:
@@ -7848,6 +13185,7 @@ class App(tk.Tk):
         try:
             self._game_data(self.cfg["platform"], log=lambda m: None)
             self.q.put(("data_ready",))
+            self._get_effects()
         except Exception as e:  # noqa: BLE001
             logger.info("preload skipped: %s", e)
         finally:
@@ -7884,7 +13222,7 @@ class App(tk.Tk):
                                       ask=self._skip_if_long if typed else self._ask_if_long)
             self.q.put(("lookup_done", rows, query, force_live))
         except core.Stopped as e:
-            self.q.put(("status", str(e) or "Stopped - some prices shown are saved ones (see 'Checked')."))
+            self.q.put(("status", str(e) or "Stopped. Some prices here are saved ones (see 'Checked')."))
             self.q.put(("idle",))
         except Exception as e:  # noqa: BLE001
             logger.exception("relic lookup failed")
@@ -7967,11 +13305,24 @@ class App(tk.Tk):
                 elif kind == "update_failed":
                     if self.update_dlg is not None:
                         self.update_dlg.failed(msg[1])
+                elif kind == "market":                   # then(result, problem) of market_work
+                    msg[1](*msg[2:])
                 elif kind == "riven_picture":
                     msg[1].done(*msg[2:])
                 elif kind == "chat_priced":
                     if self._chat_tab_active():
                         self._fill_chat()
+                elif kind == "all_checked":
+                    self._all_note = msg[1]                  # goes before what the page's own check says (_finish)
+                    if msg[2]:
+                        self._rater = None                   # the page on screen, from the new prices
+                        self._refresh_inventory()
+                        self._tab_changed()
+                    self.v_status.set(msg[1])
+                elif kind == "rivens_next":
+                    lead = self._all_note
+                    self._finish()
+                    self._start_riven_prices(msg[1], lead=lead)
                 elif kind == "trades_priced":
                     self._rater = None                       # read the saved prices again
                     if self._trades_tab_active():
@@ -7991,6 +13342,7 @@ class App(tk.Tk):
                     self._trades_to_relics()
                     if traded:
                         self._stock_changed()
+                        self._check_log_missed()
                     if self._stats_tab_active():
                         self._draw_stats()
                     if self._trades_tab_active():
@@ -8006,6 +13358,10 @@ class App(tk.Tk):
                 elif kind == "dat_read":
                     got, entry, announce = msg[1:]
                     self._stock_changed()
+                    self._stats = {**self._stats, "kuva": core.load_kuva()}
+                    self._note_worth()
+                    if self._stats_tab_active():
+                        self._draw_stats()
                     if announce:
                         self.v_status.set(f"Synced with AlecaFrame: {sum(got['totals'].values()):,} relics, "
                                           f"{sum(got['parts'].values()):,} prime parts{self._history_note(entry)}.")
@@ -8022,9 +13378,21 @@ class App(tk.Tk):
                 elif kind == "art_ready":           # pictures land in bursts: one redraw for the lot
                     if self._art_job is None:
                         self._art_job = self.after(150, self._art_landed)
+                elif kind == "card_ready":
+                    self.drawn_cards.forget(msg[1])
+                    self.roll_pane.draw_top()
+                    if self.check_dlg is not None:
+                        self.check_dlg.pane.draw_top()
+                    if self._look is not None and self._look.row:
+                        self._look.place_it()
                 elif kind == "history_ready":
                     self._history_busy.discard(msg[1])
+                    for pane in self.item_panes.values():
+                        if pane.row and pane.row["slug"] == msg[1]:
+                            pane.graph.again()
                     self._draw_cards()
+                elif kind == "effects_ready":
+                    self._effects_landed()
                 elif kind == "data_ready":
                     self._art_landed()                    # the picture index came with the item list
                     self._trades_to_relics()
@@ -8041,6 +13409,7 @@ class App(tk.Tk):
                         self._fill_trades()
                     if self._chat_tab_active():
                         self._fill_chat()
+                    self._show_view_page()
                     if self._parts_tab_active():
                         self._show_saved_parts()
                     if self._lookup_tab_active():
@@ -8054,10 +13423,40 @@ class App(tk.Tk):
                 elif kind == "idle":
                     self._rater = None                       # prices may have been checked: read them again
                     self._finish()
+                    self._note_worth()
+                elif kind == "market_moves":
+                    self.insights.got_market(msg[1])
+                elif kind == "baro":
+                    self.planner.got_baro(msg[1])
+                elif kind == "listings_checked":
+                    self.v_status.set(msg[1])
+                    self._show_view_page()
+                elif kind == "riven_read":               # (what was in a picture: CheckRivenDialog)
+                    if msg[1] is self.check_dlg:
+                        msg[1].read_done(*msg[2:])
+                elif kind == "price_changes":            # (another one of them went out: PriceChangeDialog)
+                    msg[1].sent(*msg[2:])
+                elif kind == "sells":                    # what's good to sell now (_sells)
+                    self._sells_ready(msg[1])
                 elif kind == "inv_priced":
                     if self._inv_tab_active():
                         self._fill_inv()
                 elif kind == "riven_status":             # (another check's progress goes before it)
+                    if not self._busy():
+                        self.v_status.set(msg[1])
+                elif kind == "riven_kinds":
+                    self._riven_kinds, self._kinds_busy = msg[1], False
+                    if self.check_dlg is not None:
+                        self.check_dlg.set_kinds(msg[1])
+                elif kind == "riven_sheet":              # the best rolls are in, or not
+                    self.roll_pane.busy = False
+                    if self.check_dlg is not None:
+                        self.check_dlg.pane.busy = False
+                        self.check_dlg.check()
+                    if self._inv_tab_active() and self._inv_sub() == "Rivens":
+                        self._fill_inv()
+                    else:
+                        self.roll_pane.show(self.roll_pane.riven, core.riven_rolls())
                     if not self._busy():
                         self.v_status.set(msg[1])
                 elif kind == "rivens_priced":
@@ -8086,7 +13485,7 @@ class App(tk.Tk):
                         self._fill_lookup()
                     self._showing_saved = kind == "all_preview"
                     if kind == "all_done":
-                        self.v_status.set("Prices are up to date.")
+                        self.v_status.set("" if self._all_note else "Prices are up to date.")
                         self._finish()
                 elif kind == "done":
                     self._take_parts(msg[1], msg[2])
@@ -8107,10 +13506,10 @@ class App(tk.Tk):
                     self._fill_runs()
                     if kind == "runs_done":
                         missing = msg[2]
-                        self.v_status.set(f"Priced {len(self._run_info)} relic(s) for {len(self._runs)} run(s)"
-                                          + (f" - {missing} relic name(s) not found in the drop tables" if missing
+                        self.v_status.set(f"Got prices for {len(self._run_info)} relic(s) in {len(self._runs)} run(s)"
+                                          + (f". {missing} relic name(s) aren't in the drop tables" if missing
                                              else "") + "." if self._runs else
-                                          f"Found the relics for {len(self._primes)} Prime(s).")
+                                          f"Found the relics for {len(self._primes)} prime(s).")
                         self._finish()
                     elif msg[3] and msg[2] < msg[3]:
                         self.v_status.set(self._check_text(msg[2] + 1, msg[3], True))
@@ -8128,15 +13527,15 @@ class App(tk.Tk):
                     else:
                         oldest = max((p["age_min"] or 0 for r in self.lookup_rows for p in r["parts"]), default=0)
                         note = ("all prices live" if live or oldest < 1 else
-                                f"some prices from {ago(oldest)} - {CHECK} gets live ones")
+                                f"some prices from {ago(oldest)}, press {CHECK} for live ones")
                         self.v_status.set(f"{len(self.lookup_rows)} relic(s) match '{query}' ({note}).")
                     self._finish()
                 elif kind == "mine_done":
                     self.mine_rows = self._take_relics(msg[1])
                     self._inv_detail = core.current_inventory()[1]
                     hits = sum(r["qualifies"] for r in self.mine_rows)
-                    self.v_status.set(f"{hits} of your {len(self.mine_rows)} kinds of relic have a part worth "
-                                      f"at least {self.last_params['threshold']} plat{self._pending_note}.")
+                    self.v_status.set(f"{hits} of your {len(self.mine_rows)} different relics have a part worth at least "
+                                      f"{self.last_params['threshold']} plat{self._pending_note}.")
                     self._pending_note = ""
                     self._fill_mine()
                     self._finish()
@@ -8145,11 +13544,10 @@ class App(tk.Tk):
                         self.v_status.set("Waiting for your answer...")
                         self.long_dlg = LongCheckDialog(self, msg[1])
                 elif kind == "stopped":
-                    self.v_status.set(msg[1] or "Stopped. Prices checked so far are saved, so the next check picks up "
-                                                "where this one left off.")
+                    self.v_status.set(msg[1] or "Stopped. The prices it got so far are saved, so the next check picks up where it left off.")
                     self._finish()
                 elif kind == "error":
-                    self.v_status.set("Something went wrong - see the message.")
+                    self.v_status.set("Something went wrong, check the message.")
                     messagebox.showerror("Problem", msg[1])
                     self._finish()
         except queue.Empty:
@@ -8158,6 +13556,9 @@ class App(tk.Tk):
             self.after(100, self._poll)
 
     def _finish(self):
+        note, self._all_note = self._all_note, ""
+        if note and self.v_status.get() != note:
+            self.v_status.set(f"{note} {self.v_status.get()}".strip())
         self._showing_saved = False
         self.b_search.config(state="normal")
         self.b_sync.config(state="normal")
@@ -8219,25 +13620,28 @@ class App(tk.Tk):
         grey = {r["slug"] for r in self.rows_below} \
             if worth_range(self._parts_least(), self._inv_int(self.v_parts_under))[0] is not None else set()
         self.parts._why = {r["slug"]: (r.get("outlook") or ("", ""))[1] for r in rows}
+        self.parts._later = {}
         for r in rows:
+            later, self.parts._later[r["slug"]] = self._later_cell(r, r.get("steady"))
             ratio = (r.get("steady") or 0) / minimum if minimum else None
             tag = "below" if r["slug"] in grey else ("high" if ratio and ratio >= HIGH_RATIO else "")
             have = sum(owned.get(x["relic"], 0) for x in r["relics"])
             self.parts.insert("", "end", iid=r["slug"], tags=(tag,) if tag else (),
                               values=(r["name"], star(r.get("steady"), r.get("thin_steady")),
                                       f"{ratio:.1f}×" if ratio else "",
-                                      trend_text(r.get("trend")), (r.get("outlook") or ("",))[0],
+                                      trend_text(r.get("trend")), (r.get("outlook") or ("",))[0], later,
                                       fmt(r.get("n_steady")), parts_had.get(r["name"]) or "", have or "",
                                       fmt(r["ducats"]), vaulted_text(r["vaulted"]), ago(r["age_min"])))
         self._reapply_sort(self.parts)           # refilled as you type / prices arrive: keep the user's sort
         self._set_empty(self.parts, "" if rows else "Loading the item list…" if not self._data else
                         "Nothing matches" if self.rows or self.rows_below else
-                        f"No prices yet - press {CHECK}")
+                        f"No prices yet. Press {CHECK}")
         under = sum(r["slug"] in grey for r in rows)
-        self.lbl_count.config(text=f"{len(rows)} parts" + (f" ({under} under the minimum, grey)" if under else "")
+        self.lbl_count.config(text=f"{len(rows)} parts" + (f" ({under} under the min, grey)" if under else "")
                               if rows else "")
-        if sel and self.parts.exists(sel[0]):
-            self.parts.selection_set(sel[0])
+        aside = self.all_pane.aside()                    # (a part you opened from a relic, that isn't in the list)
+        if aside or sel and self.parts.exists(sel[0]):
+            self.parts.selection_set([i for i in (aside or sel[0],) if self.parts.exists(i)])
         elif rows:                                       # show the top one's card straight away
             self.parts.selection_set(self.parts.get_children("")[0])
         self._fill_relics()
@@ -8258,10 +13662,23 @@ class App(tk.Tk):
         return core.part_row(item, self._inv_prices.get(slug), self._relic_index().get(core.norm(core.name_of(item)), []))
 
     def _fill_relics(self):
-        self.all_pane.show(self._selected_row())
+        self.all_pane.show(self._selected_row() or self._part_aside(self.all_pane))
 
     def _fill_mine_relics(self):
-        self.mine_pane.show(self._selected_mine_part())
+        self.mine_pane.show(self._selected_mine_part() or self._part_aside(self.mine_pane))
+
+    def _item_of(self, slug):
+        """An item of warframe.market's list, or None."""
+        d = self._data
+        if self._items_for is not d:
+            self._items_for, self._items_by = d, {i["slug"]: i for i in d["catalogue"]}
+        return self._items_by.get(slug)
+
+    def _part_aside(self, pane):
+        """The part opened from a relic without being in the list, as core.part_row gives it; or None."""
+        item = self._item_of(pane.aside()) if pane.aside() and self._data else None
+        return item and core.part_row(item, core.load_cache(self._data["platform"]).get(item["slug"]),
+                                      self._relic_index().get(core.norm(core.name_of(item)), []))
 
     def _hide_vaulted_changed(self):
         self._fill_relics()
@@ -8277,15 +13694,22 @@ class App(tk.Tk):
                     img = self.art.list_icon(t._icons, t.set(iid, col))[1]
                     if img is not None:
                         t.item(iid, image=img)
+        if self._look is not None and self._look.row:
+            self._look.place_it()
         self._draw_cards()
 
     def _draw_cards(self):
-        self.all_pane.card.draw()
-        self.mine_pane.card.draw()
+        self.chat_cards.draw()
+        self.all_pane.draw()
+        self.mine_pane.draw()
+        for pane in self.item_panes.values():
+            pane.draw_top()
+        for cards in self._item_cards.values():
+            cards.draw()
         self._draw_trades()
 
-    def _fetch_history(self, slug):
-        """A part with no saved price history: get its 90 days in the background (one request)."""
+    def _fetch_history(self, slug, item=None):
+        """No saved price history: get its 90 days in the background (one request). item: a set, mod or arcane."""
         if slug in self._history_busy or slug in self._history_tried:
             return
         self._history_busy.add(slug)
@@ -8294,7 +13718,10 @@ class App(tk.Tk):
 
         def run():
             try:
-                core.fetch_price_history(slug, platform)
+                if item:
+                    core.fetch_trade_prices([item], platform)
+                else:
+                    core.fetch_price_history(slug, platform)
             except Exception as e:  # noqa: BLE001 - offline: the card just says there's none
                 logger.info("price history for %s: %s", slug, e)
             self.q.put(("history_ready", slug))
@@ -8316,6 +13743,10 @@ class App(tk.Tk):
         f, short = core.filter_shortcuts(self.v_mine_filter.get())   # '>30', 'rad', 'vaulted' ...
         f = f.strip()
         self._mine_matches = {}
+        good = self._sells() if self.v_mine_good.get() else {}
+        if good or self.v_mine_good.get():               # (what the relic goes for: nothing to do with its best part)
+            ignore_worth = True
+            rows = [r for r in rows if (good.get((r["relic"],)) or {}).get("good")]
         if ignore_worth:
             pass
         elif "min" in short:                     # '>50' in the filter: instead of the tick box
@@ -8324,9 +13755,12 @@ class App(tk.Tk):
             # hide what's priced and falls short; relics not priced yet stay (before the first search
             # that's all of them - an empty list would look broken)
             rows = [r for r in rows if r["qualifies"] or r["price"] is None]
-        detail = self._inv_detail or {}
-        for ref in {self.v_refine.get(), short.get("ref")} & set(REFINEMENTS):
-            rows = [r for r in rows if detail.get(r["relic"], {}).get(ref, 0) > 0]
+        detail, more = self._inv_detail or {}, self._inv_int(self.v_mine_more)
+        refs = {self.v_refine.get(), short.get("ref")} & set(REFINEMENTS)
+        for ref in refs:
+            rows = [r for r in rows if detail.get(r["relic"], {}).get(ref, 0) > (more or 0)]
+        if more is not None and not refs:
+            rows = [r for r in rows if r["qty"] > more]
         if "vaulted" in short:
             rows = [r for r in rows if core.vaulted_matches(r["vaulted"], short["vaulted"])]
         rows = [r for r in rows if vaulted_pick(self.v_mine_vaulted.get(), r["vaulted"])]
@@ -8350,7 +13784,8 @@ class App(tk.Tk):
         mixed = not self.v_only_worth.get() or "min" in core.filter_shortcuts(self.v_mine_filter.get())[1]
         self.mine._why = {r["relic"]: self._relic_why(r) for r in rows}
         cols = [c[0] for c in MINE_COLS]
-        self._show_cols(self.mine, cols if self._mine_matches else [c for c in cols if c != "match"])
+        self._show_cols(self.mine, [c for c in cols if (c != "match" or self._mine_matches) and (c != "sell" or self._sell_on(self.mine))])
+        sells, self.mine._sell = self._sells() if self._sell_on(self.mine) else {}, {}
         for r in rows:
             match = ", ".join(self._mine_matches.get(r["relic"], []))
             d = detail.get(r["relic"], {})
@@ -8363,22 +13798,24 @@ class App(tk.Tk):
                         star(r["price"], r["thin"]), (r.get("outlook") or ("",))[0], r["rarity"], star(r["ev_intact"], r["ev_thin"]),
                         star(r["ev_radiant"], r["ev_thin"]), vaulted_text(r["vaulted"]))
                 tag = "hit" if r["qualifies"] and mixed else ""
-            self.mine.insert("", "end", iid=r["relic"], tags=(tag,) if tag else (), values=vals)
+            sig = sells.get((r["relic"],))
+            self.mine._sell[r["relic"]] = self._sell_order(sig, min(6, r["qty"]))
+            self.mine.insert("", "end", iid=r["relic"], tags=(tag,) if tag else (), values=(*vals, core.sell_text(sig)))
         self._reapply_sort(self.mine)            # refilled on every keystroke in Filter: keep the user's sort
         self._set_empty(self.mine, "" if rows else
+                        ("Nothing here is good to sell right now" if self._sell_known else "Looking at old prices…")
+                        if self.mine_rows and self.v_mine_good.get() else
                         "Nothing matches\nEmpty 'Worth at least' to see cheaper ones, or press All for relics "
                         "you don't have" if self.mine_rows and self.v_only_worth.get() else
                         "Nothing matches\nPress All to search relics you don't have" if self.mine_rows else
-                        "No relics yet - press Sync AlecaFrame\n"
-                        "Without AlecaFrame: More, then 'Load a relic list from a file…'")
+                        "No relics yet. Press Sync AlecaFrame\nNo AlecaFrame? More, then 'Load a relic list from a file…'")
         ref = self.v_refine.get()
         ref = ref if ref in REFINEMENTS else None
 
         def count(rs, at=None):
-            """'106 kinds, 346 relics' - relics counted at one refinement when filtering by it."""
+            """'106 different, 346 relics' - relics counted at one refinement when filtering by it."""
             n = sum(detail.get(r["relic"], {}).get(at, 0) if at else r["qty"] for r in rs)
-            kinds = f"{len(rs):,} kind" + ("" if len(rs) == 1 else "s")
-            return f"{kinds}, {n:,} {at + ' ' if at else ''}relic" + ("" if n == 1 else "s")
+            return f"{len(rs):,} different, {n:,} {at + ' ' if at else ''}relic" + ("" if n == 1 else "s")
 
         # same filters as the table (refinement, search), whether or not there's a minimum
         hits = [r for r in self._mine_visible(ignore_worth=True) if r["qualifies"]]
@@ -8408,7 +13845,7 @@ class App(tk.Tk):
         self.contents.delete(*self.contents.get_children())
         r = self._selected_mine_row()
         if not r:
-            self.lbl_contents.config(text="Click a relic to see everything in it")
+            self.lbl_contents.config(text="Click a relic to see what's in it")
             return
         if not r["parts"]:
             self.lbl_contents.config(text=f"Inside {r['relic']}  (loading...)")
@@ -8447,7 +13884,7 @@ class App(tk.Tk):
         self._set_empty(self.lookup, "" if rows else "Loading the item list…" if not self._data else
                         "No relic matches")
         n = sum(1 for r in rows if r["qty"])
-        self.lbl_lookup.config(text=f"{len(rows):,} relic{'' if len(rows) == 1 else 's'}  ·  you own {n:,}" if rows else "")
+        self.lbl_lookup.config(text=f"{len(rows):,} relic{'' if len(rows) == 1 else 's'}  ·  you have {n:,}" if rows else "")
         if sel and self.lookup.exists(sel[0]):
             self.lookup.selection_set(sel[0])
         elif rows:  # show the top one's contents straight away
@@ -8465,7 +13902,7 @@ class App(tk.Tk):
         sel = self.lookup.selection()
         r = next((x for x in self.lookup_rows if x["relic"] == sel[0]), None) if sel else None
         if not r:
-            self.lbl_lookup_parts.config(text="Click a relic to see everything in it")
+            self.lbl_lookup_parts.config(text="Click a relic to see what's in it")
             return
         self.lbl_lookup_parts.config(text=f"Inside {r['relic']}  (double-click a part to open it on warframe.market)")
         self._render_parts(self.lookup_parts, r)
@@ -8527,8 +13964,7 @@ class App(tk.Tk):
         return f" · +{gained} / −{lost} since last time (see History)"
 
     def _clear_history(self):
-        if messagebox.askyesno("Clear history", "Delete all history entries? Your current relic list is kept "
-                                                "as the starting point for the next change."):
+        if messagebox.askyesno("Clear history", "Delete all your relic history? Your relic list stays, and the history starts over from there."):
             core.clear_history()
             self._fill_history()
 
@@ -8592,7 +14028,7 @@ class App(tk.Tk):
                 self.history_rows.append((e["ts"], relic, net))
                 shown += 1
         self.lbl_hist_count.config(text=f"{shown} rows · {len(entries)} updates" if entries else
-                                   "No history yet - it starts the next time your relic list updates.")
+                                   "No history yet. It starts the next time your relics update.")
         if sel and self.history.exists(sel[0]):
             self.history.selection_set(sel[0])
 
@@ -8608,7 +14044,7 @@ class App(tk.Tk):
         self.hist_parts.delete(*self.hist_parts.get_children())
         self._hist_part_row = None
         if not relic:
-            self.lbl_hist_parts.config(text="Click a row to see the parts in that relic")
+            self.lbl_hist_parts.config(text="Click a row to see what's in that relic")
             return
         row = self._history_report([relic]).get(relic)
         if row:
@@ -8722,19 +14158,32 @@ class App(tk.Tk):
             key = lambda v: -int(v[1].split(":")[0][1:])
         elif tree is self.trades and col == "when":
             key = lambda v: self._trade_rows[v[1]]["t"]["ts"]
+        elif col == "due":                               # (row ids: "slug day days")
+            key = lambda v: sum(map(int, v[1].split()[1:]))
         elif col == "rarity":
             key = lambda v: RARITY_ORDER.get(v[0], 9)
+        elif col == "rate":                              # the best ones first; weapons without a rating last
+            key = lambda v: core.RIVEN_RANKS.index(v[0]) if v[0] in core.RIVEN_RANKS else len(core.RIVEN_RANKS)
+        elif col == "sell":
+            key = lambda v: tree._sell.get(v[1], float("-inf"))
+        elif col == "later":
+            key = lambda v: tree._later.get(v[1], float("-inf"))
         elif col == "deal":
             key = lambda v: DEAL_ORDER.get(v[0], -1)
         else:
             key = (lambda v: num_key(v[0])) if numeric else (lambda v: str(v[0]).lower())
         items.sort(key=key, reverse=rev)
+        if col in self.SORT_UP:                          # nothing to finish: after the ones there is something for
+            items.sort(key=lambda v: v[0] == "")
         for n, (_, i) in enumerate(items):
             tree.move(i, "", n)
         if tree in self._striped:
             self._restripe(tree)
         if tree is self.trades:
             self._ranks_soon()
+        if "_cards" in vars(tree):
+            tree._cards.fill(top=True)
+            self._show_card_sort(tree)
         heads = getattr(tree, "_heads", {})  # ▲ / ▼ on the sorted column only
         for cid, text in heads.items():
             tree.heading(cid, text=text + ((" ▼" if rev else " ▲") if cid == col else ""))
@@ -8758,9 +14207,13 @@ class App(tk.Tk):
         if self._stats_tab_active():
             return self._export_stats()
         if self._chat_tab_active():
-            custom = self.v_chat_kind.get() == core.CUSTOM_KIND
-            return self._export_table(*((self.chat_msgs, CHAT_MSG_COLS) if custom else
-                                        (self.chat_items, CHAT_ITEM_COLS)), "trade_chat.csv")
+            if self.v_chat_kind.get() == core.CUSTOM_KIND:
+                return self._export_rows(["#", "Message", "Length"], [(i + 1, m, core.chat_length(m)) for i, m in
+                                                                      enumerate(self._chat_messages)], "trade_chat.csv")
+            return self._export_table(self.chat_items, CHAT_ITEM_COLS, "trade_chat.csv")
+        if self._tab() in (TAB_INSIGHTS, TAB_PLANNER, TAB_LISTINGS):
+            got = {TAB_INSIGHTS: self.insights, TAB_PLANNER: self.planner}.get(self._tab(), self.listings).export()
+            return self._export_table(*got) if got else messagebox.showinfo("Export", "There's no list on this page to export.")
         if self._inv_tab_active():
             page = self._page()
             return self._export_table(self.inv_trees[page], self.INV_COLS[page],
@@ -8800,11 +14253,12 @@ class App(tk.Tk):
 
 # ---------------------------------------------------------------- Trade Watch
 
-WATCH_COLS = [  # the other player's relics in a trade, read off the screen
-    ("relic", "Relic", 120, "center", False),
-    ("best", "Most valuable part", 220, "w", False),
+WATCH_COLS = [  # everything it sees that has a price. Under the relic you clicked, each part in it, in the same columns
+    ("relic", "Item", 120, "center", False),        # (a prime part: its ducats, a mod: its rank. Their name is under Part)
+    ("seen", "Seen in", 118, "w", False),
+    ("best", "Part (of a relic: the best)", 220, "w", False),
     ("price", "Price", 54, "center", True),
-    ("ev", "Avg/crack", 70, "center", True),        # at the refinement shown in the trade, if it was read
+    ("ev", "Avg/crack", 80, "center", True),        # at the refinement shown on screen, if it was read
     ("outlook", "Outlook", 124, "w", False),
     ("pay", "Pay up to", 100, "center", True),
     ("own", "Have", 50, "center", True),
@@ -8830,13 +14284,20 @@ BUY_WIDE, BUY_SIDE = 1400, 520           # Buyers: from this width on, the optio
 BUY_TALL, BUY_TALL_WIDE = 900, 820        # Buyers: in a window at least this high and wide they go under it; else in its place
 BUY_CARD_LEFT = 26                        # Buyers: the message under a line starts this far in
 BUY_SEE_MS = 450                          # Buyers: ...and is scrolled into view this long after the click
-WATCH_MODES = {"trade": "Relics in a trade", "chat": "Relics in chat", "buyers": "Buyers in chat (WTB)"}  # saved name -> shown
+WATCH_AREAS = {"chat": "watch_area_chat", "trade": "watch_area"}          # what's read, and where its place on screen is saved
+WATCH_VIEWS = {"buyers": ("Buyers", "People in trade chat who want to buy something you have"),          # the tabs: (their button, its tip)
+               "prices": ("Price check", "What stuff is worth: everything in a trade, and relics on your Void Relics screen, in a private message or in "
+                                         "trade chat. It opens by itself when it sees one (not for trade chat), and goes back after")}
+TRADE_SLOTS = 6           # more relics on screen than this is no trade: no "pay up to" for all of them together
 TRADE_SYNC_SECS = 30      # Buyers: how often AlecaFrame is asked for new trades, so what you sold isn't offered again
 BOOK_SECS = 60            # Buyers: how often what you own is looked at again
 RIVENS_MAX_AGE = 12 * 3600   # Buyers: your riven listings are reloaded when older than this
-WATCH_SECS = 1.0          # how often the area is read
-WATCH_IDLE_SECS = 3.0     # ...and how often once no relics have been in it for WATCH_IDLE_AFTER reads
+WATCH_SECS = 1.0          # how often chat is read, and the trade window
+WATCH_IDLE_SECS = 3.0     # ...and how often the trade window once no relics have been in it for WATCH_IDLE_AFTER reads...
+WATCH_IDLE_FAST = 1.5     # ...or this often once names were read by the game's letters: that's quick
 WATCH_IDLE_AFTER = 10
+TRADE_CHAT_SECS = 5       # during a trade, how often chat is read when that's slow (Windows' reader)
+TRADE_OVER_SECS = 4       # no relics on screen (or in the private message you had open) this long: back to the tab from before
 WATCH_CHAT_KEEP = 150     # chat: relics kept in the list after they scroll away (oldest dropped first)
 # Buyers: how long something stays after it has left chat (seconds chat was being read): what you don't have, and what you
 # have. The buyer you clicked or whispered stays, but nothing longer than BUY_MAX_AGE after it was posted, in chat or not.
@@ -8844,6 +14305,7 @@ WATCH_CHAT_KEEP = 150     # chat: relics kept in the list after they scroll away
 BUY_KEEP, BUY_KEEP_MINE, BUY_MAX_AGE = 20, 120, 300
 BUY_FULL_SECS = 15        # Buyers: ...and when the list is full, a new buyer gets the place of one gone this long
 BUY_CLOSE_SECS = 8        # Buyers: lines move up into the empty places this long after the first one (or it's full)
+BUY_MOVED_SECS = 0.4      # Buyers: a click on a button this soon after the lines moved under the mouse doesn't count
 BUY_MOUSE_SECS = 4        # ...but not while the mouse moved over the list this recently: you may be about to click one
 BUY_TIP_MS = 600          # Buyers: hold the mouse on a line's button this long to see what it does
 BUY_SIZE = "1000x760"      # Buyers: the window's size, until you change it
@@ -8861,96 +14323,73 @@ BUY_CHAT_SECS = 8         # Buyers: chat on another tab counts as in view this l
 BUY_OLD_NOTE_MS = 6000    # Buyers: the warning that a message is older than core.BUY_OLD_SECS is shown this long
 WATCH_OFF = """Trade Watch is off. Press Start, top right. It never starts by itself.
 
-The first time you drag a box around the part of the screen to read: the other player's side of a trade, or the chat box. Then pick what to look for: relics in a trade, relics in chat, or people buying what you have."""
-WATCH_OWN = "Trade Watch is in its own window. Untick In its own window, top right, to have it here."
-WATCH_HELP = ("Trade Watch reads the relic names in one part of your screen - pick the other player's side of "
-              "the trade window - and prices each relic they put in before you accept. 'Relics in a trade' works for "
-              "any screen that holds still, like the inventory grid when you pick what to offer.\n\n"
-              "Relics in chat: pick the chat box instead - only for chat, it doesn't look twice at a "
-              "name the way the other mode does. No limit on relics, and the list keeps every "
-              "relic seen since you started (or hit Clear), best price first - chat scrolls, so it stays after "
-              "it's gone. No labels on screen in chat; the lines are too close. Relics need their era written "
-              "each time ('Axi A1 Axi A2'); 'Axi A1 A2' only gets A1.\n\n"
-              "Buyers in chat: reads the same chat box about once a second and lists people buying something you have: "
-              "relics, parts, sets, mods, arcanes, any unveiled riven that isn't in a build. Search trade chat for "
-              "'wtb' in game and leave it open. One line per buyer; click ▸ for each thing by itself. The newest is at "
-              "the bottom; a line goes 2 minutes after it left chat, or 5 minutes after it was posted (the ⓘ next to the filters has the details). "
-              "They offer = the price in their message, if there is one ('6 for 12p' = six relics for 12p). You have = what you "
-              "could sell, and at which rank ('1 R0', '1 max'): mods and arcanes in a build don't count, and 'R5' counts arcanes you could rank up; "
-              "'3 things' = three of the things they ask for. "
-              "Click a relic buyer to see which of your relics fit. Worth = warframe.market's price (for a riven, "
-              "what you list it at, or else the weapon's trash price from Rivens). In green: they name no price and it's worth your minimum. "
-              "Purple = they want something expensive you have: a whole purple line if they name no price, only its name and Worth if they do. You set "
-              "from how much plat under Options. "
-              "An offer has the color of its rank, the same ranks as on the Trades page: Bad (red) = under Worth, OK (only bold) = at Worth, "
-              f"Good (green) = {core.RATE_GOOD[0]:.0%} and {core.RATE_GOOD[1]}p or more over it, Great (★) = {core.RATE_GREAT[0]:.0%} and {core.RATE_GREAT[1]}p or "
-              "more. Click a line to see how much it is over or under. No color when it isn't clear what the price is for: one price behind "
-              "several things (unless it's good even for all of them together), a mod that may be a maxed one, or a riven with stats they name. "
-              f"Rivens you don't list go by the weapon's trash price, and chat pays less for those: Bad = under {core.RIVEN_OK:.0%} of it, OK = from there, "
-              f"Good = the trash price or more, Great = {core.RATE_GREAT[0]:.0%} over it. "
-              "Rivens you list are compared with what you ask. "
-              "Beep = a sound for each new buyer. What you sell or buy in a trade is counted within a minute (needs your "
-              "AlecaFrame token and its saved inventory, both in Settings).\n\n"
-              "Click a line and what they wrote opens right under it, with the whisper you'd send.\n\n"
-              "To answer a buyer, press Copy on their line and paste it in game (Ctrl+V). The button says what price the whisper "
-              "asks; it offers everything they want that you have, cheap things too. 'Copy 5 of 7' = the rest doesn't fit in one message, or you have none maxed (hold the mouse on the button to see what). "
-              "Double-clicking the line does the same. An orange time = posted over 3 minutes ago.\n\n"
-              "Send whispers that buyer straight away: it brings Warframe to the front, pastes the whisper in chat, sends it and goes back to the window you clicked. One click = "
-              "one whisper; click a few and they go out one after the other. Anything typed in chat and not sent is cleared. Nothing is sent if "
-              "Warframe isn't running or chat isn't in view (closed, a loading screen): they stay on your list then.\n\n"
-              "Untick 'Send right away' under Options to collect buyers first: the button is Add then and puts them on a list, and each press of F9 in game (your Auto-post send key) "
-              "whispers the next one. Right-click a line to do that with it ticked. Nobody else gets one, and it stops when the list is empty. Click a number to take "
-              "that buyer off. ✓ = copied or sent. If a message is over 3 minutes old, a note at the mouse says so when you copy or add "
-              "it, and so does the F9 list. Write the message your way in the Message "
-              "box, leave out the price, or ask some % more than Worth (and at least so many plat, for cheap things), "
-              "rounded to 5 or 10. All that is under Options.\n\n"
-              "Scam price: the same two buttons again, for a higher price (the Scam % on top of Worth instead of the usual one). "
-              "The blue number is beside the price they get; press the button beside the other price to change it. If the buyer named a "
-              "price, your whisper always asks that one, and there's no Scam price.\n\n"
-              "Both chat modes only read while chat is on the Trade tab, and pause on any other. They tell by the gray "
-              "SEND MESSAGE TO TRADING in the box you type in, or by the Trade tab's icon while there's text in the box. "
-              "Your area doesn't need the tabs in it, as long as they're right above it.\n\n"
-              "Buyers reads the game's own letters, which works with the game at 1920x1080. At another size it falls "
-              "back to Windows' text recognition: slower, and names can be a letter off.\n\n"
-              "The rest uses Windows' own text recognition (nothing to install). Trade Watch only looks at the area you "
-              "picked (in chat, also a bit above and below it for the tabs and the box you type in), about once a second (every 3 s when no relics have been in it for a bit), while it's on. Reading never clicks or types in the game.\n\n"
-              "Run Warframe in Borderless Fullscreen or Windowed. In its own window Trade Watch stays on top of it (untick Always on top to "
-              "let other windows cover it). It's in your screenshots too, except while it's over the area being read: "
-              "Reliquary has to see through it there, and a line at the top says so.\n\n"
-              "Relic names not showing up? Look at 'Read:' at the bottom - that's the text it saw. Pick a "
-              "slightly bigger area, or make sure the relic names are inside it.\n\n"
-              "Each relic gets a label right under its name: best part and price, avg per crack (at the "
-              "refinement shown, if it's readable), pay up to, and the outlook if there's one worth knowing. "
-              "Green = has a part worth your minimum. 'Neo ? · reading' means the code isn't read yet; it "
-              "takes another closer look. The labels ignore the mouse, so you can click through "
-              "them. 'List here too' shows the same here.\n\n"
-              "The top line adds up pay up to for the whole trade. A price with '2d' on it is a saved one, "
-              "2 days old.\n\n"
-              "'Neo I2/L2 ?' = Windows reads I and L as '1' here, so it can't tell those apart yet. It looks "
-              "closer and keeps a clean read; no clean L in 3 looks means it's the I. Chat only lists names read cleanly.")
-WHISPER_PRICE_HELP = ("What a whisper asks: the price the buyer named, or else what it's worth plus your %. A % of something cheap "
-                      "is next to nothing, so it's at least so many plat more: with + 20 % and at least + 5 p, something "
-                      "worth 8p is 13p and something worth 50p is 60p.\n\n"
-                      "Scam price = the same for the Scam buttons.\n\n"
-                      "Last comes the rounding. None of this changes a price the buyer named.")
-BUY_FILTER_HELP = ("One line per buyer, with everything they ask for. Click it for the message and each thing by "
-                   "itself. Gray with x0 = they want that too, but you don't have it (+2 = two more).\n\n"
-                   "Show: a lit button = you see those. Click Rivens and people buying rivens are gone, click it again and "
-                   "they're back (people selling them never show up here). Things I don't have = everyone who's buying, also "
-                   "when you can't sell it, in gray. Lowballs = people who offer "
-                   f"{1 - BUY_LOWBALL:.0%} or more under Worth ({1 - BUY_LOWBALL * core.RIVEN_OK:.0%} under the trash price for rivens you don't list). Hidden, the top line says how many there are. Someone who names no price, or offers enough for "
-                   "one of several things, stays, and so does a buyer you clicked, whispered or put on your list.\n\n"
-                   "Only show / Never show: words from an item's name, or a buyer's name, with a comma between them.\n\n"
-                   "You have: what you could sell; copies in a build don't count. For mods and arcanes it says the rank: \"1 R0\" = one, not "
-                   "ranked up, \"1 max\" = one at its highest rank, \"6 R0 / 1 max\" = both. \"1 (rank up)\" means you have none at the rank they want yet, but can make "
-                   "one: 21 arcanes at R0 make an R5. Click the line to see what it takes, and rank it up before you trade.\n\n"
-                   "They offer: \"100p each\" = they want several things and say it's for each. \"30p?\" = it isn't clear if that's for "
-                   "each one or for everything together; click the line and read the message.\n\n"
-                   "The newest message is at the bottom, and a buyer who posts again moves there. Other lines keep their "
-                   "place. After a message has scrolled out of chat, things you have stay 2 more minutes, things you "
-                   "don't have 20 seconds. A buyer you clicked or whispered stays longer, but every line goes 5 minutes after it was "
-                   "posted. Only buyers on your list stay until they had their whisper. That leaves a gap for a few seconds, and then the lines under it move up, "
-                   "but not while your mouse is moving over the list.")
+While it's on, it watches trade chat for people who want to buy stuff you have, and shows prices for the relics, prime parts, mods and arcanes in a trade as soon as you're in one. The first time, you show it where those are on your screen."""
+WHERE_CHAT = ("Trade chat: who wants to buy your stuff, and which relics people name.\n\n"
+              "In Warframe, open chat on the Trade tab and search for \"wtb\". Then press the button and drag a box around the messages.")
+WHERE_TRADE = ("Trades and relic screens: what each relic, prime part, mod and arcane is worth, right under its name.\n\n"
+               "In Warframe, open a trade. Then press the button and drag a box around the other player's side, all six slots. "
+               "Make it bigger if you want prices on your own relics too.")
+WHERE_TRADE_SHORT = "It can't read relics in a trade or on your relic screens yet."
+RELICS_EMPTY = ("Every relic it sees shows up here: in a trade, on the relic screens in game, in trade chat and in private messages.\nPrime parts "
+                "too, in a trade or in a private message you have open. Mods and arcanes only in a trade.\nClick a relic to see what's in it, click again to close it.")
+WATCH_OWN = "Trade Watch is in its own window. Untick In its own window, top right, to get it back here."
+WATCH_HELP = ("Trade Watch reads trade chat and the trade window at the same time. You show it where they are the first time (or again "
+              "under Options). It only reads your screen, it never clicks or types in the game by itself.\n\nPRICE CHECK\nEvery relic it "
+              "sees, and where. What's on your screen right now is on top: a trade, or any screen that holds still, like where you "
+              "refine relics. In a trade it does prime parts, mods and arcanes too, and the set's price if all its parts are on one side. Then the private "
+              "message you have open, then relics from trade chat, best price first. Those stay until you press Clear.\n\nThis tab opens "
+              "by itself when there are relics on your screen or in a private message, and goes back after. If you switch tabs yourself "
+              "it stays there. In chat, people have to write the era every time ('Axi A1 Axi A2'). With 'Axi A1 A2' it only gets "
+              "A1.\n\nIn a trade, all of those get a label under their name. Relics: best part and price, avg per crack, pay up to, "
+              "and the outlook if there's something you should know. Mods and arcanes: the price at their rank, or for R0 and maxed. Green = worth your min. 'Neo ? · reading' or 'Neo I2/L2 "
+              "?' = it's not sure yet and is taking another look. '2d' on a price = it's 2 days old. You can click right through the "
+              "labels, or turn them off under Options.\n\nBUYERS\nPeople buying stuff you have. Search trade chat for 'wtb' in game and "
+              "leave it open. Click a line to see what they wrote and the whisper you'd send, or ▸ for each item. The ⓘ next to the "
+              "filters has more about the list.\nThey offer = the price in their message ('6 for 12p' = six relics for 12p).\nYou have = "
+              "what you could sell and what rank ('1 R0', '1 max'). '3 things' = you have 3 of the things they want.\nWorth = "
+              "warframe.market's price. For a riven it's what you listed it at, or the trash price if you didn't list it.\n\nColors:\n•  "
+              "Green Worth = they didn't say a price and it's worth your min.\n•  Purple = they want something expensive you have. Pick "
+              "how much that is under Options.\n•  Offers: Bad (red) = under Worth, OK (just bold) = at Worth, Good (green) = "
+              f"{core.RATE_GOOD[0]:.0%} and {core.RATE_GOOD[1]}p or more over it, Great (★) = {core.RATE_GREAT[0]:.0%} and "
+              f"{core.RATE_GREAT[1]}p or more. If they don't say a rank it counts as unranked, unless they offer way more than that "
+              f"costs.\n•  Rivens you haven't listed: Bad = under {core.RIVEN_OK:.0%} of the trash price, OK = from there, Good = the "
+              f"trash price or more, Great = {core.RATE_GREAT[0]:.0%} over it.\n•  No color = it can't tell what the price is for, like "
+              "one price for a few different things.\n•  Orange time = posted over 3 minutes ago.\n\nBeep = a sound for every new buyer. "
+              "What you just sold or bought gets counted within a minute (needs your AlecaFrame token and saved inventory, both in "
+              "Settings).\n\nANSWERING A BUYER\nCopy: copies the whisper, then paste it in game (Ctrl+V). It offers everything they want "
+              "that you have. 'Copy 5 of 7' = the rest doesn't fit, or you don't have a maxed one. Double-clicking the line does the "
+              "same.\nSend: whispers them right away and goes back to the window you clicked in. One click = one whisper. If you had "
+              "something typed in chat, it gets cleared. If it can't see chat, nothing gets sent.\nAdd: if you'd rather pick your buyers "
+              "first, untick 'Send right away' under Options. Then every time you press F9 in game (your Auto-post send key) it whispers "
+              "the next one. Click a number to take that buyer off.\nScam price: the same buttons with a higher price. The blue number "
+              "is the price they get, press the button next to the other price to change it. If the buyer said a price, your whisper "
+              "always uses that one.\n\nIF IT ISN'T READING\n•  It only reads chat on the Trade tab, except private messages, where it "
+              "looks for relics. The tabs don't need to be in your box, as long as they're right above it.\n•  Chat reads best with the "
+              "game at 1920x1080. Any other size is slower and can get a letter wrong. Relics in a trade work at any size.\n•  Relics "
+              "not showing up? 'Read:' at the bottom is what it saw. Pick a slightly bigger box, and make sure the relic names are in "
+              "it.\n•  Run Warframe in Borderless Fullscreen or Windowed. If another window covers it, it doesn't look for trades.\n•  "
+              "It shows up in your screenshots, unless it's on top of something it's reading. There's a line on top that says so.")
+WHISPER_PRICE_HELP = ("What your whisper asks for: the buyer's price if they said one, or what it's worth plus your %. A % of something cheap is "
+                      "next to nothing, so you can set the least it adds too. With + 20 % and at least + 5 p, something worth 8p is 13p and "
+                      "something worth 50p is 60p.\n\nScam price = the same thing for the Scam buttons.\n\n"
+                      "It rounds at the end. If the buyer said a price, none of this changes it.")
+BUY_FILTER_HELP = ("One line per buyer, with everything they want. Click it to see the message and each item. Gray with x0 = they want that too, "
+                   "but you don't have it (+2 = two more).\n\n"
+                   "Show: if a button is lit, you see those. Click Rivens and people buying rivens are gone, click it again and they're back "
+                   "(people selling them never show up here). Things I don't have = everyone who's buying, even if you can't sell it, in gray. "
+                   f"Lowballs = people offering {1 - BUY_LOWBALL:.0%} or more under Worth ({1 - BUY_LOWBALL * core.RIVEN_OK:.0%} under the trash "
+                   "price for rivens you haven't listed). If they're hidden, the line on top says how many. If they didn't say a price, or it's "
+                   "enough for one of the things they want, they stay. So does anyone you clicked, whispered or put on your list.\n\n"
+                   "Only show / Never show: words from an item's name or a buyer's name, with a comma between them.\n\n"
+                   "You have: what you could sell. Ones in a build don't count. Mods and arcanes show the rank: \"1 R0\" = one unranked, \"1 max\" "
+                   "= one maxed, \"6 R0 / 1 max\" = both. \"1 (rank up)\" means you don't have the rank they want yet, but you can make one: 21 R0 "
+                   "arcanes make an R5. Click the line to see what you need, and rank it up before you trade.\n\n"
+                   "They offer: \"100p each\" = they want a few things and said it's for each. \"30p?\" = it can't tell if that's for each one or "
+                   "for everything. Click the line and read the message.\n\n"
+                   "New messages go at the bottom, and if a buyer posts again they move there. Other lines don't move. Once a message is gone from "
+                   "chat, stuff you have stays 2 more minutes and stuff you don't have 20 seconds. Buyers you clicked or whispered stay longer, but "
+                   "every line is gone 5 minutes after it was posted. Only buyers on your list stay until they get their whisper. When a line goes "
+                   "away it leaves a gap for a few seconds, then the lines under it move up, but not while you're moving your mouse over the list.")
 REF_SHORT = {"Intact": "Int", "Exceptional": "Exc", "Flawless": "Flaw", "Radiant": "Rad"}
 
 
@@ -9017,7 +14456,7 @@ class AreaPicker(tk.Toplevel):
     """A see-through layer over every screen: drag a box, and on_done gets (x, y, w, h) in screen pixels
     (None if cancelled with Esc or a click without dragging)."""
 
-    def __init__(self, master, on_done, chat=False):
+    def __init__(self, master, on_done, chat=False, text=None):
         super().__init__(master)
         self.on_done, self.start, self.rect = on_done, None, None
         x, y, w, h = virtual_screen(master)
@@ -9030,9 +14469,9 @@ class AreaPicker(tk.Toplevel):
         main_w = self.winfo_screenwidth() or w                          # the main screen starts at (0, 0)
         cx, cy = -x + main_w // 2, -y + 90                              # middle of the main screen
         c.create_text(cx, cy, fill="white", font=ui_font(16, "bold"),
-                      text="Drag a box around the messages in the chat window.      Esc = cancel" if chat else
-                           "Drag a box around the other player's side of the trade window\n"
-                           "(where the names of the relics they offer show up).      Esc = cancel")
+                      text=text or "Drag a box around the messages in chat.      Esc = cancel" if text or chat else
+                           "Drag a box around the other player's side of the trade window\n(where the names of their relics show up).      Esc = "
+                           "cancel")
         c.bind("<ButtonPress-1>", self._press)
         c.bind("<B1-Motion>", self._drag)
         c.bind("<ButtonRelease-1>", self._release)
@@ -9072,6 +14511,36 @@ def to_tk_point(x, y, widget):
     except (AttributeError, OSError, tk.TclError, TypeError):
         pass
     return int(x), int(y)
+
+
+def game_at(area, see_through=False):
+    """Is Warframe what's on screen in that area? True too if that can't be told. See_through: Trade Watch's own window doesn't count,
+    a look goes through it (exclude_from_capture)."""
+    try:
+        import ctypes
+        import ctypes.wintypes as w
+        u = ctypes.WinDLL("user32")                      # (not windll: these settings are only for here)
+        u.WindowFromPhysicalPoint.argtypes, u.WindowFromPhysicalPoint.restype = [w.POINT], w.HWND
+        u.GetAncestor.argtypes, u.GetAncestor.restype = [w.HWND, w.UINT], w.HWND
+        u.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+        u.GetWindowTextW.argtypes, u.FindWindowW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int], [w.LPCWSTR, w.LPCWSTR]
+        u.FindWindowW.restype = w.HWND
+        if not u.FindWindowW(None, "Warframe"):
+            return True                                  # it has another name (streamed), or it's a picture of it
+        x, y, wide, high = area
+        others = 0
+        for fx, fy in ((0.5, 0.5), (0.2, 0.2), (0.8, 0.2), (0.2, 0.8), (0.8, 0.8)):
+            win, pid, name = u.GetAncestor(u.WindowFromPhysicalPoint(w.POINT(int(x + wide * fx), int(y + high * fy))), 2), \
+                w.DWORD(), ctypes.create_unicode_buffer(64)                  # (2: GA_ROOT, the whole window)
+            u.GetWindowThreadProcessId(win, ctypes.byref(pid))
+            if pid.value == ctypes.windll.kernel32.GetCurrentProcessId():     # (asking our own for its name could wait on Tk)
+                others += not see_through
+                continue
+            u.GetWindowTextW(win, name, 64)
+            others += name.value != "Warframe"
+        return others < 3
+    except (AttributeError, OSError):
+        return True
 
 
 def screen_box(win):
@@ -9164,6 +14633,49 @@ def tag_parts(r, ref):
             "outlook": (text, kind) if text and kind != "steady" else None}
 
 
+def part_tag(r, its_set=None):
+    """tag_parts for a prime part: all on one line (its name is right above). its_set: the row of its set when that's all in the
+    trade; its price goes with it as "set"."""
+    if not r:
+        return {"price": None, "part": "checking…", "details": [], "outlook": None, "set": ""}
+    text, _, kind = r.get("outlook") or ("", "", "")
+    return {"price": None if r["price"] is None else f"{star(r['price'], r['thin'])}p",
+            "part": "no price yet" if r["price"] is None else "" if r.get("ducats") is None else f"{r['ducats']} ducats", "details": [],
+            "outlook": (text, kind) if text and kind != "steady" else None,
+            "set": f"full set {star(its_set['price'], its_set['thin'])}p" if its_set and its_set["price"] is not None else ""}
+
+
+def rank_says(f):
+    """What rank a mod or arcane in the trade is: 'R0', 'maxed', 'R3', '' if it isn't clear."""
+    rank = f.get("rank")
+    return "" if rank is None or not f.get("top") else "maxed" if rank == f["top"] else f"R{rank}"
+
+
+def rank_tag(r, f):
+    """tag_parts for a mod or arcane: what it sells for at the rank it has. Both prices when that's not clear, or in between."""
+    says, blank = rank_says(f), {"price": None, "part": "checking…", "details": [], "outlook": None, "set": ""}
+    if not r:
+        return blank
+    price, thin = core.rank_price(r, f["rank"])
+    if price is not None:
+        return {**blank, "price": f"{star(price, thin)}p", "part": says}
+    low, high = (f"{star(p, t)}p" if p is not None else "" for p, t in ((r["price"], r["thin"]), (r["max"], r["max_thin"])))
+    if says in ("R0", "maxed") or not low + high:
+        return {**blank, "part": f"{says}, no price yet" if says else "no price yet"}
+    both = ", ".join(x for x in (low and f"R0 {low}", high and f"maxed {high}") if x)
+    return {**blank, "price": says or "R?", "part": both}
+
+
+def rank_cell(r, f):
+    """Its Price in the list: '60', or '5-60' (R0 to maxed) when the rank isn't clear or in between."""
+    if not r:
+        return "…"
+    price, thin = core.rank_price(r, f["rank"])
+    if price is None and rank_says(f) not in ("R0", "maxed") and None not in (r["price"], r["max"]):
+        return f"{r['price']:g}-{r['max']:g}"
+    return "?" if price is None else star(price, thin)
+
+
 def tag_text(r, ref):
     """The card as one line of text (logs, tests)."""
     return tag_text_from(tag_parts(r, ref))
@@ -9172,6 +14684,7 @@ def tag_text(r, ref):
 CARD = {"key": "#010203",               # see-through: the rounded corners
         "bg": "#15181f", "edge": "#343a46", "part": "#f2f2f2", "detail": "#9aa3b2", "dim": "#7d8594",
         "hit": "#46c46a", "miss": "#5b6270",
+        "set": ("#4a2a6b", "#e6ccff"),           # the price of the full set a part belongs to
         "pill_hit": ("#1f6b35", "#ffffff"), "pill_miss": ("#2c313c", "#e6e6e6"),
         "chips": {"resurgence": ("#5c4512", "#ffd27a"), "new": ("#5c4512", "#ffd27a"),
                   "drop": ("#5a1f22", "#ff9a9a"), "falling": ("#5a1f22", "#ff9a9a"),
@@ -9244,15 +14757,17 @@ class RelicTag(tk.Toplevel):
         x += self._text(x, y, parts["part"], CARD["part"] if parts["price"] else CARD["dim"], self.F_PART,
                         max_w=inner - (x - P))
         widths.append(x)
-        # line 2: details, then the outlook chip (own line if it doesn't fit)
-        if parts["details"] or parts["outlook"]:
-            y += L
-            x = P
+        # line 2: details, then the chips: the full set's price, the outlook (on a line of their own if they don't fit)
+        chips = [(parts["set"], CARD["set"])] if parts.get("set") else []
+        if parts["outlook"]:
+            chips.append((parts["outlook"][0], CARD["chips"].get(parts["outlook"][1], CARD["pill_miss"])))
+        if parts["details"] or chips:
+            if "set" not in parts:                   # (a prime part: they go on with the first line)
+                y += L
+                x = P
             if parts["details"]:
                 x += self._text(x, y, "  ·  ".join(parts["details"]), CARD["detail"], self.F_DETAIL, max_w=inner)
-            if parts["outlook"]:
-                t, kind = parts["outlook"]
-                colors = CARD["chips"].get(kind, CARD["pill_miss"])
+            for t, colors in chips:
                 probe = self.cv.create_text(0, -50, text=t, font=self.F_CHIP, anchor="w")
                 b = self.cv.bbox(probe)
                 self.cv.delete(probe)
@@ -9295,7 +14810,7 @@ class RelicTag(tk.Toplevel):
 
 
 def tag_text_from(parts):
-    bits = [f"{parts['part']} {parts['price']}" if parts["price"] else parts["part"]] + parts["details"]
+    bits = [f"{parts['part']} {parts['price']}" if parts["price"] else parts["part"]] + parts["details"] + ([parts["set"]] if parts.get("set") else [])
     if parts["outlook"]:
         bits.append(parts["outlook"][0])
     return "  ·  ".join(bits)
@@ -9304,10 +14819,10 @@ def tag_text_from(parts):
 class TradeWatch(tk.Frame, tk.Wm):
     """
     On its page, or in its own window (show_in): the same frame, so everything goes on when it moves.
-    While on: reads the picked part of the screen every WATCH_SECS (core.ScreenReader, on its own thread),
-    finds relic names and where they are (core.trade_relics_on_screen), prices them like Relics > All, and puts
-    a label under each name (RelicTag). It holds the controls, what was read, and an optional list.
-    In Buyers mode it lists people in trade chat who want something you own (core.read_buyers) instead.
+    While on it reads two places on the screen, on its own thread (_loop): trade chat (core.look_at_chat) and the other player's
+    side of a trade, or whatever screen with relics is there (core.read_trade). Two tabs (WATCH_VIEWS): who wants something you
+    own, and every relic seen, the ones on screen now first, priced like Relics > All. Those get a label under their name (RelicTag),
+    and their tab opens by itself. Both places are read whichever tab is open.
     Messages come back through the app's queue ('watch_read', 'watch_error', 'watch_rows', 'watch_prices').
     """
 
@@ -9322,68 +14837,84 @@ class TradeWatch(tk.Frame, tk.Wm):
         self.own_btns = ttk.Frame(bar)                   # (on the page these are at the top)
         ttk.Button(self.own_btns, text="Back to Reliquary", command=app.watch_to_page).pack(side="left", padx=(0, 6))
         ttk.Button(self.own_btns, text="Stop", command=app.stop_trade_watch).pack(side="left")
-        self.b_clear = ttk.Button(bar, text="Clear", command=self._clear_chat)       # (_show_mode)
-        Tooltip(self.b_clear, "Empty the list of what was seen in chat")
-        self.b_opts = ttk.Button(bar, text="Options", command=self._toggle_options)      # (Buyers)
-        Tooltip(self.b_opts, "What's in the list, what your whisper says, sending, and which part of the screen is read")
+        self.b_clear = ttk.Button(bar, text="Clear", command=self._clear_chat)       # (_show_view)
+        self.b_clear.pack(side="right", padx=(0, 6))
+        Tooltip(self.b_clear, "Empty this list")
+        self.b_opts = ttk.Button(bar, text="Options", command=self._toggle_options)
+        self.b_opts.pack(side="right", padx=(0, 6), before=self.b_clear)
+        Tooltip(self.b_opts, "What shows in the list, what your whisper says, how it sends, and where it looks on your screen")
         self.lbl = ttk.Label(bar, text="Starting…", font=ui_font(11, "bold"))
         self.lbl.pack(side="left")
-        opts = self.opts = FilterBar(body, WATCH_HELP)   # (_show_mode: what each mode has)
+        opts = self.opts = FilterBar(body, WATCH_HELP)   # (_show_bar)
         opts.configure(width=640)
         opts.pack(fill="x", pady=(6, 0))
-        modes = opts.box()
-        ttk.Label(modes, text="Look for").pack(side="left")
-        self.v_mode = tk.StringVar(value=WATCH_MODES.get(app.cfg.get("watch_mode"), WATCH_MODES["trade"]))
-        cb = ttk.Combobox(modes, textvariable=self.v_mode, values=list(WATCH_MODES.values()), state="readonly",
-                          width=22)
-        cb.pack(side="left", padx=(6, 0))
-        cb.bind("<<ComboboxSelected>>", lambda e: self._switch_mode())
-        Tooltip(cb, "In a trade: also anything else that holds still, like the inventory grid. "
-                    "In chat: every relic named in the chat box. Buyers: people in chat buying something you have")
-        b = ttk.Button(opts.box(), text="Pick area…", command=app.pick_watch_area)
-        b.pack(side="left")
-        Tooltip(b, "Pick the part of the screen to read again (remembered)")
+        views, self.b_views = opts.box(), {}
+        for view, (name, tip) in WATCH_VIEWS.items():
+            b = self.b_views[view] = ttk.Button(views, text=name, width=len(name) + 5, style="Scope.TButton",
+                                                command=lambda v=view: self.show_view(v))
+            b.pack(side="left")
+            Tooltip(b, tip)
         self.v_tags = tk.BooleanVar(value=app.cfg.get("watch_tags", True))
-        app._tick(opts, self.v_tags, "Labels under the relics", self._apply_options)
-        self.v_list = tk.BooleanVar(value=app.cfg.get("watch_list", False))
-        app._tick(opts, self.v_list, "List here too", self._apply_options)
-        app._tick(opts, self.v_top, "Always on top", self._pin,
-                  "Keep this window in front of the game and everything else. Unticked, other windows can "
-                  "cover it, and Trade Watch in Reliquary's sidebar brings it back to the front")
-        shot = opts.box()                               # only there while it says something (_show_in_shots)
+        shot = opts.box(show=False)                     # only there while it says something (_show_in_shots)
         self.lbl_shot = ttk.Label(shot, text="", style="Muted.TLabel")
         self.lbl_shot.pack(side="left")
-        Tooltip(self.lbl_shot, "Reliquary has to see through this window to read what's behind it. Move it off there and "
-                               "it's in your screenshots again")
+        Tooltip(self.lbl_shot, "Reliquary has to see through this window to read what's behind it. Move it off there and it'll show up in your "
+                               "screenshots again")
         self.v_beep = tk.BooleanVar(value=app.cfg.get("watch_beep", True))
-        self.opt_boxes = list(opts.items)                # mode, area, labels, list, on top, screenshots
+        self.views_box, self.shot_box = views, shot
         self.bind("<Configure>", lambda e: self._show_in_shots() if e.widget is self else None, add="+")     # moved
         self.hidden = False                             # out of screen grabs (exclude_from_capture)
         self.blind = 0                                  # looks in a row without any text
-        self.table = ttk.Frame(body, height=170)
-        self.tree = app._tree(self.table, WATCH_COLS, copyable=False)
-        self.tree.configure(height=6)
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self._pick_row())
-        self.lbl_parts = ttk.Label(self.table, text="Click a relic to see everything in it", font=ui_font(10, "bold"))
-        self.lbl_parts.pack(anchor="w", pady=(6, 2))
-        self.parts = app._tree(self.table, LOOKUP_PART_COLS)
-        self.parts.configure(height=7)
-        self.parts.bind("<Double-1>", self._open_part)
-        self.sel_relic, self._row_relic = None, {}
-        self.buy_table = ttk.Frame(body)                # Buyers: its own list, in place of the relics one
+        self.sel_relic, self._row_relic = None, {}       # the one you clicked: what's in it is right under it
+        self.buy_table = ttk.Frame(body)                # the lists, and the options
+        self.buy_table.pack(fill="both", expand=True, pady=(6, 0))
         self._build_buyers(app)
+        self.table = ttk.Frame(self.list_box)
+        tree = self.tree = app._tree(self.table, WATCH_COLS, groups=True, copyable=False)
+        tree.configure(style="Buy.Treeview")
+        tree.bind("<<TreeviewSelect>>", lambda e: self._pick_row())
+        tree.bind("<<TreeviewOpen>>", lambda e: self._arrow(True))
+        tree.bind("<<TreeviewClose>>", lambda e: self._arrow(False))
+        tree.bind("<Button-1>", self._click_relic, add="+")
+        tree.bind("<Double-1>", self._open_part)
+        self.where_parts = {}                            # nobody showed it where to look yet
+        for what, text, button in (("chat", WHERE_CHAT, "Pick chat…"), ("trade", WHERE_TRADE, "Pick trade window…")):
+            f = self.where_parts[what] = ttk.Frame(self.list_box)
+            ttk.Label(f, text=text, justify="left", wraplength=560).pack(anchor="w")
+            ttk.Button(f, text=button, command=lambda w=what: app.pick_watch_area(w)).pack(anchor="w", pady=(8, 0))
+        f = self.where_trade = ttk.Frame(self.list_box)  # (chat is read already: one line under the relics)
+        ttk.Button(f, text="Pick trade window…", command=lambda: app.pick_watch_area("trade")).pack(side="right")
+        ttk.Label(f, text=WHERE_TRADE_SHORT, style="Muted.TLabel").pack(side="left")
+        self.list_box.columnconfigure(0, weight=1)
+        self.list_box.rowconfigure(0, weight=1)
         self.lbl_seen = ttk.Label(body, text="", style="Muted.TLabel", wraplength=640, justify="left")
-        self.lbl_seen.pack(fill="x", pady=(6, 0), side="bottom")
+        self.lbl_seen.pack(fill="x", pady=(6, 0), side="bottom", before=self.buy_table)
+        Tooltip(self.lbl_seen, lambda: "\n\n".join(f"{name}: {self.read_says[what]}" for what, name in (
+            ("chat", "Chat"), ("trade", "Trade window")) if self.area(what) and self.read_says.get(what)), wrap=560)
         self._colour()
         style_plain(self, PALETTES[current_mode()])
 
-        self.found, self.relics, self.by_name, self.lines = [], [], {}, None
-        self.price_key = None                        # the relic names being priced (sorted: order doesn't matter)
-        self.memory = []                             # slots read so far (core.read_trade)
+        cfg = app.cfg
+        self.picked_view = cfg.get("watch_view") if cfg.get("watch_view") in WATCH_VIEWS else "buyers"      # the tab you opened last
+        self.view = "prices" if self.area("trade") and not self.area("chat") else self.picked_view
+        self.turn_to, self.turned = False, False     # the relics are due to open; they did, by themselves
+        self.in_trade, self.trade_at = False, 0      # are there relics on screen, and when there last were
+        self.on_screen = []                          # those, a few seconds longer than they're there (_follow_trade)
+        self.asks = False                            # where to look, instead of showing the list (_show_view)
+        self.asked_me, self.asked_at = set(), 0      # relics in the private messages you have open, and when they last were in view
+        self.buyers_say, self.read_says = "", {}     # the line at the top for the buyers; {what's read: the one at the bottom}
+        self.found, self.relics, self.lines = [], [], None               # the trade: its relics and prime parts, and what was read
+        self.full_sets = {}                          # the full prime sets in it: {set slug: its parts' slugs}
+        self.parts_known, self.sets_known, self.parts_for = {}, {}, None      # (_parts_known)
+        self.ranked_known, self.ranked_for = {}, None                         # (_ranked_known)
+        self.by_name = {}                            # {relic: its row with prices}
+        self.price_key = None                        # the trade's relic names being priced (sorted: order doesn't matter)
+        self.memory = {"chat": [], "trade": []}      # names read so far (core.look_at_chat, core.read_trade)
         self.seen = {}                               # chat: (relic, refinement) -> what was read, oldest first
         self.asked = set()                           # chat: relic names already sent off to be priced
         self.chat_stop = threading.Event()           # chat: its fetches add up instead of replacing each other
-        self.chat_lock, self.chat_pending, self.chat_worker = threading.Lock(), [], None   # one at a time
+        # what's in chat is priced by one thread, one batch at a time (_price_later)
+        self.chat_lock, self.chat_pending, self.chat_worker = threading.Lock(), {"items": [], "relics": [], "parts": []}, None
         self.buys, self.buy_prices = [], {}          # Buyers: who wants what (last post last), {slug: (price, max)}
         self.buy_asked, self.sel_buy, self.sel_want = set(), None, None      # the line you clicked: buyer, one thing
         self.buy_again = []                          # row ids of buyers who posted again: they go to the bottom
@@ -9404,12 +14935,15 @@ class TradeWatch(tk.Frame, tk.Wm):
         self.tags = []                               # RelicTag windows, reused
         self.reader = core.ScreenReader()
         self.reader.skip = []                        # where our own labels are (_note_labels)
+        if app.cfg.get("watch_exact"):               # chat could be read exactly here before: while it's closed, no slow tries
+            self.reader.exact = True
         self.learning = False                        # learning from chat (_set_learner)
         self.stop_evt = threading.Event()
         self.fetch_stop = threading.Event()
         self.sized = False
         self.show_in(bool(app.cfg.get("watch_own")))
-        self._show_mode()
+        self._show_view()
+        self._draw()
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
@@ -9417,6 +14951,9 @@ class TradeWatch(tk.Frame, tk.Wm):
         """The colours that don't come from a style: again when the theme changes."""
         p = PALETTES[current_mode()]
         self.tree.tag_configure("hit", foreground=p["green"])
+        self.tree.tag_configure("now", background=mix(p["field"], p["accent"], 0.15))
+        self.tree.tag_configure("part", background=self._card_back())
+        self.tree.tag_configure("stripe", background=p["band"])
         self.buy_tree.tag_configure("none", foreground=p["grey"])       # (a good or bad price has its own colour: _draw_colours)
         self.buy_tree.tag_configure("new", background=mix(p["field"], p["accent"], 0.15))
         self.buy_tree.tag_configure("stripe", background=p["band"])
@@ -9454,7 +14991,7 @@ class TradeWatch(tk.Frame, tk.Wm):
             self.own_btns.pack_forget()
             self.pack(fill="both", expand=True)
         self.body.configure(padding=8 if own else 0)
-        self._show_opts()
+        self._show_bar()
         self.after(300, self._show_in_shots)
 
     def _window(self):
@@ -9462,13 +14999,10 @@ class TradeWatch(tk.Frame, tk.Wm):
         return self if self.own else self.app
 
     def _fit_window(self):
-        """Its own window: in Buyers the size you gave it, in the other modes as big as what's in it."""
-        if self.own and self.buyers and not self.sized:
+        """Its own window: the size you gave it."""
+        if self.own and not self.sized:
             self.geometry(self.app.cfg.get("watch_buyers_size") or BUY_SIZE)
-        elif self.own and self.sized and not self.buyers:
-            self._keep_size()
-            self.geometry("")
-        self.sized = self.own and self.buyers
+        self.sized = self.own
 
     def _keep_place(self):
         """Remember where its own window is, and how big."""
@@ -9480,11 +15014,11 @@ class TradeWatch(tk.Frame, tk.Wm):
             pass
 
     def _build_buyers(self, app):
-        """Buyers mode's part of the window: the list, what its colours mean, and who the send key whispers. What you set
+        """The list of buyers, what its colours mean, and who the send key whispers. What you set
         once is under Options (_lay_out)."""
         cfg, tree_box = app.cfg, self.buy_table
         p, key = PALETTES[current_mode()], app._autopost_labels()["next"]
-        kinds = self.kinds_box = self.opts.box(show=False)       # lit = you see those
+        kinds = self.kinds_box = self.opts.box(show=False)       # lit = you see those (_show_bar)
         main = self.buy_main = ttk.Frame(tree_box)
         side, self.side_groups = ttk.Frame(main), []
         self.side = side
@@ -9508,7 +15042,7 @@ class TradeWatch(tk.Frame, tk.Wm):
             c = ttk.Checkbutton(box, text=text, variable=var, command=self._filter_buyers, style="Chip.TCheckbutton",
                                 takefocus=False, onvalue=not hides, offvalue=hides)
             c.pack(side="left", padx=(0, 4))
-            Tooltip(c, tip + ". Lit = you see them, click to change", delay=BUY_TIP_MS)
+            Tooltip(c, tip + ". Lit = you see them, click to hide them", delay=BUY_TIP_MS)
         ttk.Label(kinds, text="Show").pack(side="left", padx=(0, 8))
         self.v_kinds = {}
         off = cfg.get("watch_kinds_off") or []
@@ -9517,19 +15051,18 @@ class TradeWatch(tk.Frame, tk.Wm):
             chip(kinds, v, label, f"People who want {label.lower() if group != 'other' else 'anything else'}")
         ttk.Label(extra, text="Also").pack(side="left", padx=(0, 8))
         self.v_mine_only = tk.BooleanVar(value=cfg.get("watch_mine_only", True))
-        chip(extra, self.v_mine_only, "Things I don't have", "People who want something you don't have, in grey", True)
+        chip(extra, self.v_mine_only, "Things I don't have", "People who want stuff you don't have, in grey", True)
         self.v_hide_single = tk.BooleanVar(value=cfg.get("watch_hide_single", False))
         chip(bar.box(), self.v_hide_single, "Mods/arcanes I have 1 of",
-             "Mods and arcanes when they'd get your only copy. Copies in a build count as yours, so a second one always "
-             "shows. The same goes for your only maxed arcane, unless your R0 ones make another", True)
+             "Shows mods and arcanes even if you'd be selling your only one. Ones in a build count, so if you have a second one it always shows. "
+             "Same for your only maxed arcane, unless your R0 ones can make another", True)
         self.v_hide_low = tk.BooleanVar(value=cfg.get("watch_hide_low", False))
         chip(bar.box(), self.v_hide_low, "Lowballs",
-             f"People who offer {1 - BUY_LOWBALL:.0%} or more under Worth for everything they want from you. Without a price in the "
-             "message it's never one", True)
+             f"People offering {1 - BUY_LOWBALL:.0%} or more under Worth. If they don't say a price it doesn't count as one", True)
         self.v_only, self.v_hide = (tk.StringVar(value=cfg.get(k) or "") for k in ("watch_only", "watch_hide"))
-        for label, v, tip in (("Only show", self.v_only, "Only lines with one of these words, e.g.  saryn, arcane"),
-                              ("Never show", self.v_hide, "Leave these out: items, kinds or buyers, with a comma between, e.g.  "
-                                                    "magistar riven, some_buyer. Right-click a line to add it here")):
+        for label, v, tip in (("Only show", self.v_only, "Only shows lines with one of these words, e.g.  saryn, arcane"),
+                              ("Never show", self.v_hide, "Hides these. Items, types or buyers, with a comma between them, e.g.  magistar riven, "
+                                                          "some_buyer. You can also right-click a line to add it here")):
             words = bar.box()
             ttk.Label(words, text=label).pack(side="left")
             e = ttk.Entry(words, textvariable=v, width=16)
@@ -9544,12 +15077,16 @@ class TradeWatch(tk.Frame, tk.Wm):
         sp.pack(side="left")
         ttk.Label(row, text="p").pack(side="left", padx=(2, 0))
         for w in (lbl, sp):
-            Tooltip(w, "They want something you have that's worth this much or more. The whole line is purple if they name no "
-                       "price, only its name and Worth if they do. 0 = off")
+            Tooltip(w, "They want something you have that's worth this much or more. If they didn't say a price the whole line is purple, if they "
+                       "did it's only the name and Worth. 0 = off")
         self.v_dear.trace_add("write", lambda *_: self._dear_changed())
 
-        legend = FilterBar(tree_box)                     # what the colours mean, under the list
-        legend.pack(fill="x", pady=(6, 0), side="bottom")
+        main.pack(fill="both", expand=True)
+        main.columnconfigure(0, weight=1)
+        main.rowconfigure(0, weight=1)
+        self.list_box = ttk.Frame(main)
+        self.list_box.grid(row=0, column=0, sticky="nsew")
+        legend = self.legend = FilterBar(self.list_box)  # what the colours mean, under the buyers (_show_view)
         row, self.tinted = legend.box(), []              # (tinted: _colour)
         ttk.Label(row, text="Their offer:", style="Muted.TLabel").pack(side="left")
         for rank, text, tip in (("Great", "★ Great", f"{core.RATE_GREAT[0]:.0%} or more over Worth"),
@@ -9564,16 +15101,11 @@ class TradeWatch(tk.Frame, tk.Wm):
         for w in (self.lbl_green, self.lbl_dear, lbl):
             w.pack(side="left", padx=(8, 0))
         self.tinted += [(self.lbl_green, "green"), (self.lbl_dear, "tier40"), (lbl, "orange")]
-        Tooltip(self.lbl_green, "They name no price, and it's worth your minimum ('Worth at least' on the Relics and Prime Parts "
-                                "pages)")
-        Tooltip(self.lbl_dear, "Expensive things you have. You set from how much under Options")
-        self.lbl_list = ttk.Label(tree_box, text="", justify="left")     # (_show_list)
+        Tooltip(self.lbl_green, "They didn't say a price, and it's worth your min or more ('Worth at least' on the Relics and Prime Parts pages)")
+        Tooltip(self.lbl_dear, "Expensive stuff you have. Pick how much counts as expensive under Options")
+        self.lbl_list = ttk.Label(self.list_box, text="", justify="left")     # (_show_list)
 
-        main.pack(fill="both", expand=True)
-        main.columnconfigure(0, weight=1)
-        main.rowconfigure(0, weight=1)
-        tree_box = self.list_box = ttk.Frame(main)
-        tree_box.grid(row=0, column=0, sticky="nsew")
+        tree_box = self.buy_box = ttk.Frame(self.list_box)
         box = section("YOUR WHISPER")
         row = ttk.Frame(box)
         row.pack(fill="x")
@@ -9581,7 +15113,7 @@ class TradeWatch(tk.Frame, tk.Wm):
         self.v_say = tk.StringVar(value=cfg.get("whisper_text") or core.WHISPER_TEXT)
         e = ttk.Entry(row, textvariable=self.v_say, width=34)
         e.pack(side="left", padx=(6, 0), fill="x", expand=True)
-        Tooltip(e, "What you say. {items} is where the things they want go, e.g.  Hey, I have {items}, still buying?")
+        Tooltip(e, "What you say. {items} gets swapped for the stuff they want, e.g.  Hey, I have {items}, still buying?")
         prices = FilterBar(box, WHISPER_PRICE_HELP)
         prices.pack(fill="x", pady=(6, 0))
         self.v_say_price = tk.BooleanVar(value=cfg.get("whisper_prices", True))
@@ -9592,9 +15124,8 @@ class TradeWatch(tk.Frame, tk.Wm):
                                       ("Scam price", self.v_high_pct, self.v_high_least, "The same, for the Scam buttons")):
             f = prices.box()
             for v, most, step, before, after, more in (
-                    (pct, 300, 5, f"{name} = Worth +", "%", f"{tip}. Only when the buyer names no price"),
-                    (least, 100, 1, ", at least +", "p", "For cheap things: 20% of 8p is next to nothing. "
-                                                       "Doesn't count while the % is 0")):
+                    (pct, 300, 5, f"{name} = Worth +", "%", f"{tip}. Only if the buyer doesn't say a price"),
+                    (least, 100, 1, ", at least +", "p", "For cheap stuff, 20% of 8p is next to nothing. Doesn't do anything if the % is 0")):
                 ttk.Label(f, text=before, width=-18 if v is pct else 0).pack(side="left", padx=(0, 4))      # (in line)
                 sp = ttk.Spinbox(f, from_=0, to=most, increment=step, textvariable=v, width=4)
                 sp.pack(side="left")
@@ -9603,9 +15134,9 @@ class TradeWatch(tk.Frame, tk.Wm):
         self.v_round = tk.StringVar(value=WHISPER_ROUND.get(cfg.get("whisper_round") or 0, WHISPER_ROUND[0]))
         last = prices.box()
         app._pick(last, self.v_round, list(WHISPER_ROUND.values()), self._whisper_options,
-                  "Round your price, after the % and the least. A price the buyer named stays as it is")
+                  "Rounds your price after adding the rest. If the buyer said a price it stays the same")
         app._tick(last, self.v_say_price, "Say the price", self._whisper_options,
-                  "Unticked, your whisper only says what you have").pack_configure(padx=(14, 0))
+                  "If you untick it, your whisper only says what you have").pack_configure(padx=(14, 0))
         for v in (self.v_say, self.v_boost, self.v_least, self.v_high_pct, self.v_high_least):
             v.trace_add("write", lambda *_: self._whisper_options())
 
@@ -9613,32 +15144,42 @@ class TradeWatch(tk.Frame, tk.Wm):
         self.v_whisper = tk.BooleanVar(value=False)      # off each time: the key then sends the Trade Chat messages
         self.c_whisper = ttk.Checkbutton(box, text=f"{key} sends my list", variable=self.v_whisper, command=self._whisper_mode)
         self.c_whisper.pack(anchor="w", side="bottom", pady=(6, 0))
-        Tooltip(self.c_whisper, f"Each press of {key} in game whispers the next buyer on your list (Add on a line adds them). Goes on "
-                                f"by itself when you add the first one. Untick it and {key} sends your Trade Chat messages")
+        Tooltip(self.c_whisper, f"Every time you press {key} in game it whispers the next buyer on your list (press Add on a line to add them). "
+                                f"Turns on by itself when you add the first one. Untick it and {key} sends your Trade Chat messages again")
         self.v_now = tk.BooleanVar(value=cfg.get("whisper_now", True))
         self.c_now = ttk.Checkbutton(box, text="Send right away", variable=self.v_now, command=self._now_mode)
         self.c_now.pack(anchor="w")
-        Tooltip(self.c_now, "The Send button on a line whispers that buyer straight away, in Warframe, and comes back here. Unticked, it's "
-                            f"Add: it puts them on your list and {key} in game sends it")
-        box = section("READING CHAT")
-        b = ttk.Button(box, text="Pick area…", command=app.pick_watch_area)
-        b.pack(side="left")
-        Tooltip(b, "Pick the part of the screen to read again (remembered)")
-        app._tick(box, self.v_beep, "Beep", self._apply_options, "A sound when someone new wants something you have"
-                  ).pack_configure(padx=(14, 0))
-        self.c_top = app._tick(box, self.v_top, "Always on top", self._pin, "Keep this window in front of the game")      # (_show_opts)
+        Tooltip(self.c_now, "Send whispers that buyer right away in Warframe, then comes back here. If you untick it, the button is Add: it puts "
+                            f"them on your list and {key} in game sends it")
+        box = section("READING THE SCREEN")
+        row = ttk.Frame(box)
+        row.pack(fill="x")
+        for what, text, tip in (("chat", "Pick chat…", "Show it again where the messages in chat are"),
+                                ("trade", "Pick trade window…", "Show it again where the other player's relics are in a trade")):
+            b = ttk.Button(row, text=text, command=lambda w=what: app.pick_watch_area(w))
+            b.pack(side="left", padx=(0, 6))
+            Tooltip(b, tip)
+        ticks = FilterBar(box)
+        ticks.pack(fill="x", pady=(6, 0))
+        app._tick(ticks, self.v_beep, "Beep", self._apply_options, "A sound when someone new wants something you have")
+        app._tick(ticks, self.v_tags, "Labels in the trade", self._apply_options,
+                  "Shows the price and more right under each relic in the trade window")
+        self.c_top = app._tick(row, self.v_top, "Always on top", self._pin, "Keeps this window in front of the game")      # (_show_bar)
         self.shape, self.opts_open = None, False
         self._lay_out(0)
         main.bind("<Configure>", lambda e: self._lay_out(e.width, e.height))
         tree = self.buy_tree = app._tree(tree_box, BUY_COLS, groups=True, copyable=False)
-        tree.configure(height=14, style="Buy.Treeview")
+        tree.configure(height=10, style="Buy.Treeview")
         tree._most, tree._give_way = BUY_MOST, ("time",)
         for cid in ("copy", "scam"):
             tree.column(cid, anchor="center")            # (so the button covers the price under it)
             tree.heading(cid, anchor="center")
         self._list_heads()
         tree.bind("<<TreeviewSelect>>", lambda e: self._pick_buyer())
+        tree.bind("<<TreeviewClose>>", lambda e: self._arrow_closed())
         self.card_opened = set()                         # the lines that a click opened: closed again with their message
+        self.pick_n, self.moved_at = 0, 0                # counts your clicks; when the lines last moved because one closed (_only_one)
+        self.shut = ("", 0)                              # (the line you closed with its arrow, when)
         self.cards = [self._new_card()]                  # the message under the line you clicked, and before it earlier ones (_put_card)
         self.lbl_buyer, self.lbl_whisper = self.cards[-1]["text"], self.cards[-1]["whisper"]
         tree.bind("<Button-1>", self._click_list, add="+")
@@ -9662,7 +15203,8 @@ class TradeWatch(tk.Frame, tk.Wm):
         if shape == self.shape:
             return
         if (shape == "tall") != (self.shape == "tall") and self.shape:
-            self.buy_tree.configure(style="BuyTall.Treeview" if shape == "tall" else "Buy.Treeview")
+            for tree in (self.buy_tree, self.tree):
+                tree.configure(style="BuyTall.Treeview" if shape == "tall" else "Buy.Treeview")
         self.shape = shape
         self._show_options()
 
@@ -9785,11 +15327,10 @@ class TradeWatch(tk.Frame, tk.Wm):
 
     def _put_card(self, picked=False):
         """Make room under the line you clicked and show the message there. picked: you clicked it just now.
-        The message of a line above it stays until the mouse is off the list for a bit: closing it would pull the line you
-        clicked away from under the mouse, and a double click would land on the next buyer."""
+        The one before closes a moment later (_only_one): at once, a double click could land on the next buyer."""
         tree, line, card = self.buy_tree, self._picked_row(), self.cards[-1]
         if card["line"] and card["line"] != line:
-            if line and tree.exists(card["line"]) and self._above(card["line"], line):
+            if line and tree.exists(card["line"]):
                 self.cards.append(self._new_card())
                 new = self.cards[-1]
                 for k in ("text", "whisper"):            # (the last one is the one that changes: _show_buyer)
@@ -9798,14 +15339,10 @@ class TradeWatch(tk.Frame, tk.Wm):
                 card, self.lbl_buyer, self.lbl_whisper = new, new["text"], new["whisper"]
             else:
                 self._close_card(card)
-        if len(self.cards) > 1 and time.monotonic() - self.mouse_at >= BUY_MOUSE_SECS:
-            for old in self.cards[:-1]:
-                self._close_card(old)
-                old["box"].destroy()
-            self.cards = [card]
         for old in self.cards[:-1]:                      # (gone, or its rows went when the things in the line changed)
             old["rows"] = [i for i in old["rows"] if tree.exists(i)]
         if not line:
+            self._only_one(self.pick_n)
             return self._grey_soon()
         room, tall = max((tree.winfo_width() or 0) - BUY_CARD_LEFT - 30, 300), 14
         for k in ("text", "whisper"):
@@ -9825,17 +15362,49 @@ class TradeWatch(tk.Frame, tk.Wm):
                 tree.move(i, root, at + n)
         card.update(line=line, rows=rows, said={k: card[k].cget("text") for k in ("text", "whisper")})
         if picked:
-            if not tree.item(root, "open"):
+            if not tree.item(root, "open") and not (self.shut[0] == root and time.monotonic() - self.shut[1] < 0.2):
                 self.card_opened.add(root)
                 tree.item(root, open=True)
-            self.app.after(BUY_SEE_MS, lambda: self._see_card(rows[-1]))
+        if picked or len(self.cards) > 1:
+            self.pick_n += picked
+            see = rows[-1] if picked and tree.item(root, "open") else ""
+            self.app.after(BUY_SEE_MS, lambda n=self.pick_n: self._only_one(n, see))
         self._grey_soon()
 
-    def _above(self, a, b):
-        """Is row a higher up in the list than row b?"""
+    def _only_one(self, n, see=""):
+        """Close every line but the one you clicked, message and things in it, also one you opened with its arrow. The list
+        scrolls along, so the line you clicked stays under the mouse if it can. n: the click it's for, nothing if you clicked
+        again since. see: a row to scroll into view."""
         tree = self.buy_tree
-        place = lambda i: (tree.index(i.partition("/")[0]), tree.index(i) + 1 if "/" in i else 0)
-        return place(a) < place(b)
+        if n != self.pick_n or tree.winfo_exists() == 0:
+            return
+        line = self._picked_row()
+        box = tree.bbox(line) if line else None
+        for old in self.cards[:-1]:
+            self._close_card(old)
+            old["box"].destroy()
+        self.cards = self.cards[-1:]
+        for i in tree.get_children("") if line else ():
+            if i != line.partition("/")[0] and tree.item(i, "open"):
+                self.card_opened.discard(i)
+                tree.item(i, open=False)
+        if box:
+            tree.update_idletasks()
+            now = tree.bbox(line)
+            if now and now[1] != box[1]:
+                tree.yview_scroll(round((now[1] - box[1]) / box[3]), "units")
+                tree.update_idletasks()
+                now = tree.bbox(line)
+                if not now or now[1] != box[1]:          # (it was too near the top)
+                    self.moved_at = time.monotonic()
+        if see:
+            self._see_card(see)
+        self._grey_soon()
+
+    def _arrow_closed(self):
+        """You closed a line with its arrow. Tk says next that you clicked it, which would open it again (_put_card)."""
+        self.shut = self.buy_tree.focus(), time.monotonic()
+        self.card_opened.discard(self.shut[0])
 
     def _close_card(self, card):
         tree, root = self.buy_tree, card["line"].partition("/")[0]
@@ -9968,8 +15537,8 @@ class TradeWatch(tk.Frame, tk.Wm):
         return b
 
     def _mouse_moved(self, e):
-        """Over the list, or something on top of it (buttons, prices)?"""
-        if str(e.widget).startswith(str(self.buy_tree)):
+        """Over one of the lists, or something on top of it (buttons, prices)?"""
+        if str(e.widget).startswith((str(self.buy_tree), str(self.tree))):
             self.mouse_at = time.monotonic()
 
     def _button_tip(self, iid, cid):
@@ -9987,13 +15556,14 @@ class TradeWatch(tk.Frame, tk.Wm):
         if not there and self.v_now.get():
             return f"Send this whisper right away, in Warframe, and come back here:\n{line}"
         if (self._listed(b) or {}).get("click"):
-            return "Being sent. Click to stop it, if it isn't out yet"
+            return "Sending. Click to stop it if it hasn't gone out yet"
         if not there:
             return f"Put them on your {send} list. When it's their turn, {send} in game sends:\n{line}"
         return f"On your {send} list with this number. Click to take them off"
 
     def _row_pressed(self, iid):
-        self.row_down = self.buy_rows.get(iid)
+        # (the lines moved just now: that button was another buyer's when you went for it)
+        self.row_down = self.buy_rows.get(iid) if time.monotonic() - self.moved_at >= BUY_MOVED_SECS else None
 
     def _row_clicked(self, cid):
         target = self.row_down
@@ -10038,88 +15608,105 @@ class TradeWatch(tk.Frame, tk.Wm):
         lbl.bind("<MouseWheel>", at(lambda e: tree.event_generate("<MouseWheel>", x=e.x, y=e.y, delta=e.delta)))
         return lbl
 
-    @property
-    def mode(self):
-        return next((k for k, v in WATCH_MODES.items() if v == self.v_mode.get()), "trade")
-
-    @property
-    def chat(self):
-        return self.mode == "chat"
-
-    @property
-    def buyers(self):
-        return self.mode == "buyers"
+    def area(self, what):
+        """Where it reads chat or the trade window: (x, y, w, h) on screen, or None if you haven't shown it yet."""
+        return self.app.cfg.get(WATCH_AREAS[what])
 
     @property
     def paused(self):
-        """Chat is on another tab than Trade, so it isn't read (core._other_tab)."""
-        return self.mode != "trade" and getattr(self.reader, "tab", "") == "other"
+        """Chat is on another tab than Trade, so buyers aren't read (core._other_tab)."""
+        return getattr(self.reader, "tab", "") in ("private", "other")
 
-    def _show_mode(self):
-        """Only the options this mode has. Chat: list always on, no labels (chat lines are too close for them), a
-        Clear button, a taller list.
-        Buyers: the same with its own list."""
-        chat = self.chat or self.buyers
-        self._show_opts()
-        self.b_opts.pack_forget()
-        if chat:
-            self.b_clear.pack(side="right", padx=(0, 6 * self.own), before=self.lbl)      # (so a long line there is cut off, not the button)
-            if self.buyers:
-                self.b_opts.pack(side="right", padx=(0, 6), before=self.lbl)
+    def show_view(self, view, by_itself=False):
+        """Open one of the tabs. by_itself: relics came on screen or in a private message, or went; you didn't click it."""
+        self.turned = by_itself and view != self.picked_view
+        self.turn_to = False
+        if not by_itself:
+            self.picked_view = self.app.cfg["watch_view"] = view
+            self.app.save_cfg()
+            if self.opts_open and self.shape == "small":
+                self._toggle_options()                   # (they lie over the list you want to see)
+        if view != self.view:
+            self.view = view
+            self._show_view()
+            self._draw()
+
+    def _follow_trade(self):
+        """Relics on screen, or new ones in a private message you have open: their tab opens, and after it the one from before is
+        back. Not under your mouse, and not while the options are open; and if you open the other one meanwhile, it stays.
+        True if the relics to show changed: draw them again."""
+        t, was = time.monotonic(), (self.on_screen, self.asked_me)
+        if self.found:
+            if not self.in_trade:
+                self.turn_to = True
+            self.trade_at, self.in_trade, self.on_screen = t, True, self.found
+        elif self.in_trade and t - self.trade_at >= TRADE_OVER_SECS:         # (they may just have swapped one)
+            self.in_trade, self.on_screen = False, []
+        if self.asked_me and t - self.asked_at >= TRADE_OVER_SECS:
+            self.asked_me = set()
+        there = self.in_trade or bool(self.asked_me)
+        self.turn_to = self.turn_to and there
+        if t - self.mouse_at >= BUY_MOUSE_SECS and not self.opts_open:
+            if self.turn_to:
+                self.show_view("prices", by_itself=True)
+            elif self.turned and not there:
+                self.show_view(self.picked_view, by_itself=True)
+        return was != (self.on_screen, self.asked_me)
+
+    def _show_view(self):
+        """The open tab, with only what goes with it. In place of what it can't read yet: where to look."""
+        for view, b in self.b_views.items():
+            b.config(style="ScopeOn.TButton" if view == self.view else "Scope.TButton")
+        missing, buyers = [what for what in WATCH_AREAS if not self.area(what)], self.view == "buyers"
+        self.asks = len(missing) == 2 or buyers and "chat" in missing
+        self._show_bar()
+        for f in (self.buy_box, self.legend, self.lbl_list, self.table, self.where_trade, *self.where_parts.values()):
+            f.grid_forget()
+        self.list_box.rowconfigure(0, weight=int(not self.asks))
+        if self.asks:
+            for n, what in enumerate(missing if len(missing) == 2 else ["chat"]):
+                self.where_parts[what].grid(row=n, column=0, sticky="nw", padx=4, pady=12)
+        elif buyers:
+            self.buy_box.grid(row=0, column=0, sticky="nsew")
+            self.legend.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+            self._grey_soon()
         else:
-            self.b_clear.pack_forget()
-        self.tree.configure(height=14 if chat else 6)
-        if self.buyers:
-            self.buy_table.pack(fill="both", expand=True, pady=(6, 0))
-        else:
-            self.buy_table.pack_forget()
+            self.table.grid(row=0, column=0, sticky="nsew")
+            if missing == ["trade"]:
+                self.where_trade.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         self._fit_window()
-        if self.chat or (self.v_list.get() and not self.buyers):
-            self.table.pack(fill="both", expand=True, pady=(6, 0))
-        else:
-            self.table.pack_forget()
 
-    def _show_opts(self):
-        look, area, tags, listed, top, shot = self.opt_boxes
-        if self.buyers:                                  # (the others are under Options)
-            self.opts.show([look, self.kinds_box] + [shot] * self.hidden)
-            self.c_top.pack_forget()
-            if self.own:
-                self.c_top.pack(side="left", padx=(14, 0))
-        else:
-            self.opts.show([look, area] + ([] if self.chat else [tags, listed]) + [top] * self.own + [shot] * self.hidden)
+    def area_picked(self, what):
+        """You showed it where to look (or changed your mind)."""
+        self.lines, self.found, self.relics, self.memory[what] = None, [], [], []       # (read it afresh)
+        self.on_screen, self.in_trade = [], False
+        self._show_in_shots()                            # it may cover the new area
+        if what == "chat" and self.area("chat"):
+            self.app._sync_for_buyers()
+            if not self.in_trade:
+                self.show_view(self.picked_view, by_itself=True)
+        self._show_view()
+        self._draw()
+
+    def _show_bar(self):
+        """The row above the list: the tabs, and for the buyers which kinds you see."""
+        self.opts.show([self.views_box] + [self.kinds_box] * (self.view == "buyers" and not self.asks) + [self.shot_box] * self.hidden)
+        self.c_top.pack_forget()
+        if self.own:
+            self.c_top.pack(side="left", padx=(8, 0))
 
     def _keep_size(self):
-        """Buyers: remember how big you made the window."""
+        """Remember how big you made the window."""
         size = str(self.geometry() or "").partition("+")[0]
         if self.sized and re.fullmatch(r"\d{3,}x\d{3,}", size):
             self.app.cfg["watch_buyers_size"] = size
 
-    def _switch_mode(self):
-        if self.app.cfg.get("watch_mode", "trade") == self.mode:
-            return                                     # picked the mode it was already in
-        self.app.cfg["watch_mode"] = self.mode
-        self.app.save_cfg()
-        self.lines, self.found, self.relics, self.memory = None, [], [], []
-        self.price_key, self.by_name, self.asked, self.buy_asked = None, {}, set(), set()
-        self.fetch_stop.set()
-        self.chat_stop.set()
-        with self.chat_lock:
-            self.chat_stop, self.chat_pending, self.chat_worker = threading.Event(), [], None
-        self._clear_chat()
-        if self.v_whisper.get():
-            self.v_whisper.set(False)
-            core.save_whispers(None)
-        self._show_mode()
-        self._show_in_shots()
-        self.app._sync_for_buyers()
-        if not self.app.cfg.get(self.app.watch_area_key()):
-            self.app.pick_watch_area()                 # first time in this mode: where to look
-
     def _clear_chat(self):
-        self.seen, self.buys, self.buy_list, self.sel_buy, self.sel_want = {}, [], [], None, None
-        if self.chat:
-            self.found = []
+        """Empty the open list. What's still on screen stays in it."""
+        if self.view == "prices":
+            self.seen, self.asked_me, self.sel_relic = {}, set(), None
+        else:
+            self.buys, self.buy_list, self.sel_buy, self.sel_want = [], [], None, None
         self._draw()
 
     def _pin(self):
@@ -10140,42 +15727,46 @@ class TradeWatch(tk.Frame, tk.Wm):
 
     def _show_in_shots(self):
         """The window it's in is in screenshots, except on top of what's read: a grab has to see through it then."""
-        area = self.app.cfg.get(self.app.watch_area_key())
-        over = bool(area and core.overlap(screen_box(self._window()), area))
-        self.lbl_shot.config(text=f"Not in screenshots while it's over the {'trade' if self.mode == 'trade' else 'chat'}"
-                             if over else "")
-        if over != self.hidden:
-            self.hidden = over
-            exclude_from_capture(self._window(), over)
-            self._show_opts()
+        box = screen_box(self._window())
+        over = [f"the {what}" for what in WATCH_AREAS if self.area(what) and core.overlap(box, self.area(what))]
+        self.lbl_shot.config(text=f"Won't be in screenshots while it's over {' and '.join(over)}" if over else "")
+        if bool(over) != self.hidden:
+            self.hidden = bool(over)
+            exclude_from_capture(self._window(), self.hidden)
+            self._show_bar()
 
     def _apply_options(self):
-        self.app.cfg["watch_tags"], self.app.cfg["watch_list"] = bool(self.v_tags.get()), bool(self.v_list.get())
-        self.app.cfg["watch_beep"] = bool(self.v_beep.get())
+        self.app.cfg["watch_tags"], self.app.cfg["watch_beep"] = bool(self.v_tags.get()), bool(self.v_beep.get())
         self.app.save_cfg()
-        self._show_mode()
         self._draw()
 
     def _loop(self):
-        wait, idle = 0, 0
+        """Look at chat and at the trade window, each when it's due (the reading thread)."""
+        wait, idle, chat_due, trade_due = 0, 0, 0, 0
         while not self.stop_evt.wait(wait):
             wait = WATCH_SECS
-            mode = self.app.cfg.get("watch_mode", "trade")         # cfg, not the Tk variable: another thread
-            area = self.app.cfg.get(self.app.watch_area_key())
-            if not area:
+            d, chat, trade = self.app._data, self.area("chat"), self.area("trade")
+            if not d or not (chat or trade):
+                if chat or trade:
+                    self.app.q.put(("watch_read", None, None, self))         # (it loads the relic list then)
                 continue
-            t0, skip, hidden = time.monotonic(), self.reader.skip, self.hidden
+            t0, looked = time.monotonic(), False
             try:
-                d = self.app._data
-                if d and mode == "buyers":
+                if chat and t0 >= chat_due:
+                    looked = True
                     self._set_learner(d)
-                if d and mode == "buyers":
-                    got = core.read_buyers(self.reader, area, self._book(d))
-                elif d:    # combine passes, re-read unread slots, remember slots (core.read_trade)
-                    got = core.read_trade(self.reader, area, d["contents"], self.memory, limit=None,
-                                          chat=mode == "chat")
-                else:
-                    got = (self.reader.read(*area), None)
+                    self._look("chat", lambda: core.look_at_chat(self.reader, chat, self._book(d), self.memory["chat"]))
+                    if self.in_trade and not getattr(self.reader, "exact", False):       # (slow: the trade's prices come first)
+                        chat_due = t0 + TRADE_CHAT_SECS
+                if trade and t0 >= trade_due and not self.stop_evt.is_set():
+                    got = self._look("trade", lambda: core.read_trade(
+                        self.reader, trade, d["contents"], self.memory["trade"], limit=None,
+                        chat_at=getattr(self.reader, "chat_at", None) if chat else None,
+                        parts=self._parts_known(d), ranked=self._ranked_known(d)) if game_at(trade, self.hidden) else (None, []))
+                    if got and got[0] is not None:
+                        idle = 0 if got[1] else idle + 1
+                    rest = WATCH_IDLE_FAST if getattr(self.reader, "by_shape", False) else WATCH_IDLE_SECS
+                    trade_due = t0 + 0.9 * (rest if idle >= WATCH_IDLE_AFTER else WATCH_SECS)      # (0.9: not one round late)
             except core.OcrError as e:
                 if not self.stop_evt.is_set():
                     self.app.q.put(("watch_error", str(e), self))
@@ -10190,20 +15781,24 @@ class TradeWatch(tk.Frame, tk.Wm):
                 continue
             if self.stop_evt.is_set():
                 break
-            if self.reader.skip != skip or self.hidden != hidden:  # a label or this window moved meanwhile: it may have read that
-                continue
-            idle = idle + 1 if got[1] == [] and mode == "trade" else 0   # nothing in the area: look less often (not chat)
-            wait, took = WATCH_IDLE_SECS if idle >= WATCH_IDLE_AFTER else WATCH_SECS, time.monotonic() - t0
-            if mode == "buyers":              # a look a second; when looks are slow, rest as long: the game needs the CPU too
-                wait = max(WATCH_SECS - took, took, 0.1)
-            self.app.q.put(("watch_read", got + (mode,), took, self))
+            took = time.monotonic() - t0
+            wait = max(WATCH_SECS - took, took, 0.1)     # a look a second; when looks are slow, rest as long: the game needs the CPU too
             learner = getattr(self.reader, "learner", None)
-            if learner and mode == "buyers":
+            if learner and looked:
                 try:
                     learner.work(self.reader)
                 except Exception:  # noqa: BLE001 - reading goes on with the letters it has
                     if not self.stop_evt.is_set():
                         logger.exception("chat letters: not learned")
+
+    def _look(self, what, read):
+        """One look, sent to the window. None if a label or this window moved meanwhile: it may have read that."""
+        t0, skip, hidden = time.monotonic(), self.reader.skip, self.hidden
+        got = read()
+        if self.stop_evt.is_set() or self.hidden != hidden or what == "trade" and self.reader.skip != skip:
+            return None
+        self.app.q.put(("watch_read", (what, *got), time.monotonic() - t0, self))
+        return got
 
     def _set_learner(self, d):
         """Learning from chat on or off, as ticked in Settings (runs on the reading thread)."""
@@ -10260,63 +15855,85 @@ class TradeWatch(tk.Frame, tk.Wm):
         self.lines = None                          # the next good read puts the trade line back, even if unchanged
 
     def on_read(self, got, secs=None):
-        """got: (lines, found) from core.read_trade, found None while the relic list isn't loaded.
-        secs: how long the read took."""
-        if isinstance(got, tuple) and len(got) > 2 and got[2] != self.mode:
-            return                                 # read in the other mode, just before a switch
-        lines, found = got[:2] if isinstance(got, tuple) else (got, None)
+        """got: ("chat", *core.look_at_chat's), ("trade", *core.read_trade's), or None while the relic list isn't loaded.
+        secs: how long the look took."""
+        if got is None or not self.app._data:
+            self.lbl.config(text="Loading the relic list…")
+            self.app.preload_in_background()             # one at a time, however many looks come in meanwhile
+            return
+        took = f" in {secs:.1f}s" if secs is not None else ""
+        (self.on_chat if got[0] == "chat" else self.on_trade)(*got[1:], took=took)
+
+    def on_chat(self, lines, buyers, relics, took=""):
         texts = [x if isinstance(x, str) else x.get("text", "") for x in lines
                  if isinstance(x, str) or not x.get("pass")]                # the first pass; the rest repeat it
-        seen = "  ·  ".join(t for t in texts if t.strip())
-        if self.buyers and texts:                  # one line, so the window doesn't change size every second
-            seen = f"{len(texts)} lines, the last one: {texts[-1][:55]}{'…' if len(texts[-1]) > 55 else ''}"
-        took = f" in {secs:.1f}s" if secs is not None else ""
         self.blind = 0 if texts else self.blind + 1
-        self.lbl_seen.config(text="Paused: chat is on another tab. It goes on by itself on the Trade tab."
-                             if self.paused else f"Read{took}: {seen[:300]}" if seen else "No chat in the area: it's closed, on another "
-                             "tab, or something is in front of it, like Reliquary's main window." if self.buyers else
-                             f"Read{took}: (nothing - is the {'chat' if self.mode != 'trade' else 'trade window'} "
-                             "inside the area?)")
-        if (lines, found) == self.lines and not self.buyers:     # (buyers: lines that left chat run out)
+        exact = getattr(self.reader, "exact", False)
+        if texts and exact != bool(self.app.cfg.get("watch_exact")):
+            self.app.cfg["watch_exact"] = exact
+            self.app.save_cfg()
+        # (one line, so the window doesn't change size every second)
+        private = buyers is None                         # a player's tab: only the relics in it are read
+        self.read_says["chat"] = f"Read{took}: a private message, checking it for relics. Buyers start again when you're back on the Trade tab." if private else \
+            "Paused: chat is on another tab. It starts again when you're back on the Trade tab." if self.paused else \
+            f"Read{took}: {len(texts)} lines, the last one: {texts[-1][:55]}{'…' if len(texts[-1]) > 55 else ''}" if texts else \
+            "Can't see chat. It's closed, on another tab, or something is in front of it, like Reliquary's main window."
+        self._add_chat(relics, () if private else texts, private)         # (what they write to you stays out of the log)
+        if private and relics:
+            keys = {(f["relic"], f["ref"]) for f in relics}
+            new, self.asked_me, self.asked_at = keys - self.asked_me, keys, time.monotonic()
+            if new:
+                self.sel_relic = next(f["relic"] for f in relics if (f["relic"], f["ref"]) in new)     # what's in it, right away
+                self.turn_to = True
+        self._follow_trade()
+        self._add_buyers(buyers or [], bool(texts) and not private)
+
+    def _parts_known(self, d):
+        """The prime parts to look for in a trade, and which make a set: once for each list of items."""
+        if self.parts_for is not d["catalogue"]:
+            self.parts_known, self.sets_known, self.parts_for = core.part_names(d["catalogue"]), core.set_parts(d["catalogue"]), d["catalogue"]
+        return self.parts_known
+
+    def _ranked_known(self, d):
+        """The same for mods and arcanes; again when their names and numbers came in."""
+        if self.ranked_for is None or self.ranked_for[0] is not d["catalogue"] or self.ranked_for[1] != core.effects_at():
+            self.ranked_known, self.ranked_for = core.ranked_names(d["catalogue"]), (d["catalogue"], core.effects_at())
+        return self.ranked_known
+
+    def on_trade(self, lines, found, took=""):
+        """lines None: Warframe isn't what's on screen there."""
+        texts = [x if isinstance(x, str) else x.get("text", "") for x in lines or () if isinstance(x, str) or not x.get("pass")]
+        seen = "  ·  ".join(t for t in texts if t.strip())
+        self.read_says["trade"] = "Something is in front of the trade window, so it can't read it." if lines is None else \
+            f"Read{took}: {seen[:300]}" if seen else f"Read{took}: (nothing, is the trade window inside the box?)"
+        self._show_read()
+        if (lines, found) == self.lines:
+            if self._follow_trade():
+                self._draw()
             return
-        self.lines = (lines, found)
-        d = self.app._data
-        if not d:                                  # item list + drop tables not loaded yet
-            self.lbl.config(text="Loading the relic list…")
-            self.app.preload_in_background()       # one at a time, however many reads come in meanwhile
-            self.lines = None                      # look again once it's there
-            return
-        if self.buyers:
-            if found is None:                      # read before the item list was there
-                self.lines = None
-            else:
-                self._add_buyers(found, bool(texts))
-            return
-        if found is None:
-            found = core.trade_relics_on_screen(lines, d["contents"], None)
-        if self.chat:
-            self._add_chat(found, texts)
-            return
-        self.found = found
+        self.lines, self.found = (lines, found), found
         relics = [(f["relic"], f["ref"]) for f in found]
         if relics != self.relics:
             self.relics = relics
             # what was read and what it became, so a wrong match can be traced (Open log)
             logger.info("trade watch read %r -> %s", texts,
-                        ", ".join(f"{r or unread_name(f)} {ref or ''}".strip() for f, (r, ref) in zip(found, relics))
+                        ", ".join(f"{r or unread_name(f)} {ref or rank_says(f)}".strip() for f, (r, ref) in zip(found, relics))
                         or "no relics")
             if any(f.get("maybe") for f in found):     # I or L, O or G: what every pass saw, not just the first
                 logger.info("trade watch, letter unsettled (I or L, O or G) - all passes: %r",
                             [x.get("text", "") for x in lines if not isinstance(x, str)])
-            key = tuple(sorted({r for r, _ in relics if r}))
+            self.full_sets = core.full_sets(found, self.sets_known)
+            slugs = {f["slug"] for f in found if f.get("slug")} | set(self.full_sets)
+            key = (tuple(sorted({f["relic"] for f in found if f["relic"] and not f.get("slug")})), tuple(sorted(slugs)))
             if key != self.price_key:              # the same relics read in another order: keep pricing them
                 self.price_key = key
                 self._price()
+        self._follow_trade()
         self._draw()                               # labels follow the names if the window moved
 
-    def _add_chat(self, found, texts=()):
-        """Chat: add what was read to the list (each relic + refinement once) and price only the new names.
-        The list is only redrawn when something new comes in, so it can be scrolled while chat runs."""
+    def _add_chat(self, found, texts=(), private=False):
+        """Chat: add the relics named to the list (each relic + refinement once) and price only the new names. private: they're
+        in a private message."""
         added = []
         for f in found:
             if f["relic"]:
@@ -10328,10 +15945,10 @@ class TradeWatch(tk.Frame, tk.Wm):
                 if key not in self.seen:
                     added.append(key)
                 self.seen.pop(key, None)                            # seen again: counts as new, kept longest
-                self.seen[key] = {"relic": f["relic"], "ref": f["ref"], "tier": f["tier"], "box": f.get("box")}
+                self.seen[key] = {"relic": f["relic"], "ref": f["ref"], "tier": f["tier"], "box": f.get("box"), "private": private,
+                                  "slug": f.get("slug")}
         while len(self.seen) > WATCH_CHAT_KEEP:
             self.seen.pop(next(iter(self.seen)))
-        self.found = list(self.seen.values())
         if not added:
             return
         # what was read and what it became, so a wrong match can be traced (Open log)
@@ -10340,8 +15957,10 @@ class TradeWatch(tk.Frame, tk.Wm):
         new = sorted({r for r, _ in added} - self.asked)
         if new:
             self.asked |= set(new)
-            self._price(new)
-        self._draw()
+            slugs = {f["relic"]: f.get("slug") for f in found}
+            for kind, names in (("relics", [n for n in new if not slugs[n]]), ("parts", [slugs[n] for n in new if slugs[n]])):
+                if names:
+                    self._price_later(kind, names)
 
     def _add_buyers(self, found, chat=True):
         """Buyers: one line per buyer with everything they ask for, kept while it's in chat and a bit after.
@@ -10380,8 +15999,9 @@ class TradeWatch(tk.Frame, tk.Wm):
                     w.update({k: old[k] for k in ("name", "detail", "text", "have")})
             b["wants"][f["key"]] = w
             posts.append((b, w))
+        self._count_ranks()
         for b, w in posts:                                 # (once all of a message is in: _low_offer looks at the whole line)
-            if self._low_offer(b) == "wait":
+            if self._low_offer(b) == "wait" or self._price_tells(w):
                 continue                                   # the next look knows if it's worth a beep
             asked = self.buy_heard.get((b["who"], w["key"]))
             self.buy_heard[(b["who"], w["key"])] = now
@@ -10405,11 +16025,16 @@ class TradeWatch(tk.Frame, tk.Wm):
                 f"{b['who']} wants {w['name']} ({w['offer'] or 'no price'}) - {w['text'][:200]!r}" for b, w in new))
             if self.v_beep.get():
                 beep()
-        slugs = {w["slug"] for b in self.buys for w in b["wants"].values() if w["slug"] and w["have"]} - self.buy_asked
+        slugs = {w["slug"] for b in self.buys for w in b["wants"].values() if w["slug"] and (w["have"] or self._price_tells(w))} - self.buy_asked
         if slugs:
             self.buy_asked |= slugs
-            self._price_buys(slugs)
+            self._price_later("items", slugs)
         self._draw()
+
+    def _price_tells(self, w):
+        """An offer that names no rank, for something you have none of at R0: is it for a maxed one? Its price isn't known yet."""
+        return w["kind"] == "item" and w.get("rank") is None and bool(w["offer"]) and w["slug"] not in self.buy_prices and \
+            self.clock - w["first"] < BUY_PRICE_SECS and bool(self.book) and self.book.unranked(w["slug"]) == 0
 
     def _count_again(self):
         """You sold or got something: how many you have now of what's in the list, also for messages that left chat."""
@@ -10432,35 +16057,27 @@ class TradeWatch(tk.Frame, tk.Wm):
                 return b
         return None
 
-    def _price_buys(self, slugs):
-        """Buyers: prices for new items, saved ones first; waits its turn in the chat pricing thread."""
+    def _price_later(self, kind, names):
+        """Prices for what's new in chat, saved ones first. kind: "items" (slugs, for Buyers), "relics" or "parts" (slugs). They wait their turn in
+        one thread, so two lookups never save prices at once."""
         with self.chat_lock:
-            self.chat_pending += sorted(slugs)
+            waiting = self.chat_pending[kind]
+            waiting += [n for n in sorted(names) if n not in waiting]
             if self.chat_worker and self.chat_worker.is_alive():
                 return
             stop = self.chat_stop
-        d = self.app._data
-
-        def send(slugs, cache):
-            self.app.q.put(("watch_prices", {s: (core.item_price(cache.get(s)), core.item_price(cache.get(s), "max"))
-                                             for s in slugs}, self))
+        d, price = self.app._data, {"items": self._price_items, "relics": self._price_relics, "parts": self._price_parts}
 
         def work():
             while not stop.is_set():
                 with self.chat_lock:
-                    batch, self.chat_pending = self.chat_pending, []
-                    if not batch:
+                    kind = next((k for k, waiting in self.chat_pending.items() if waiting), None)
+                    if kind is None:
                         self.chat_worker = None
                         return
+                    batch, self.chat_pending[kind] = self.chat_pending[kind], []
                 try:
-                    cache = core.load_cache(d["platform"])
-                    send(batch, cache)
-                    todo = core.items_to_price([{"slug": s} for s in batch], cache, d["catalogue"])
-                    if todo:
-                        try:
-                            core.fetch_prices(todo, d["platform"], cache, stop=stop, by="steady", split=True)
-                        finally:
-                            send(batch, cache)           # (offline: whatever was saved, not '…' for good)
+                    price[kind](batch, d, stop)
                 except core.Stopped:
                     return
                 except Exception:  # noqa: BLE001
@@ -10469,10 +16086,43 @@ class TradeWatch(tk.Frame, tk.Wm):
             self.chat_worker = threading.Thread(target=work, daemon=True)
             self.chat_worker.start()
 
+    def _price_items(self, slugs, d, stop):
+        cache = core.load_cache(d["platform"])
+        send = lambda: self.app.q.put(("watch_prices", {s: (core.item_price(cache.get(s)), core.item_price(cache.get(s), "max"))
+                                                        for s in slugs}, self))
+        send()
+        todo = core.items_to_price([{"slug": s} for s in slugs], cache, d["catalogue"])
+        if todo:
+            try:
+                core.fetch_prices(todo, d["platform"], cache, stop=stop, by="steady", split=True)
+            finally:
+                send()                                   # (offline: whatever was saved, not '…' for good)
+
+    def _price_relics(self, names, d, stop, key=None):
+        """key: price_key when it's for the trade."""
+        c = self.app.cfg
+        core.lookup_relics(names, d["contents"], d["catalogue"], d["platform"], c["by"],
+                           max(c["reuse_min"], c["lookup_hours"] * 60), owned=core.current_inventory()[0],
+                           on_update=lambda rows, done, total: self.app.q.put(("watch_rows", key, rows, self)), stop=stop)
+
+    def _price_parts(self, slugs, d, stop, key=None):
+        """Prime parts, sets, mods and arcanes, as rows like the relics'. key: as in _price_relics."""
+        by, cache, index = self.app.cfg["by"], core.load_cache(d["platform"]), core.build_relic_index(d["relic_data"], d["catalogue"])
+        have = {slug: n for slug, (n, _row) in dict(self.book.have).items()} if self.book else {}
+        send = lambda *_: self.app.q.put(("watch_rows", key, core.part_report(slugs, d["catalogue"], index, cache, by, have), self))
+        send()
+        todo = core.items_to_price([{"slug": s} for s in slugs], cache, d["catalogue"])
+        ranked = [it for it in todo if it.get("maxRank")]
+        for some, kind, split in (([it for it in todo if not it.get("maxRank")], by, False), (ranked, "steady", True)):
+            if some:
+                try:
+                    core.fetch_prices(some, d["platform"], cache, stop=stop, by=kind, split=split)
+                finally:
+                    send()
+
     def show_prices(self, prices):
         self.buy_prices.update(prices)
-        if self.buyers:
-            self._draw()
+        self._draw()
 
     def _buy_worth(self, b):
         """(plat to compare an offer with or None, what the Worth column shows)."""
@@ -10489,16 +16139,12 @@ class TradeWatch(tk.Frame, tk.Wm):
         if b["slug"] not in self.buy_prices:
             return None, "…"
         price, top = self.buy_prices[b["slug"]]
-        if self._rank_meant(b) != b.get("rank"):         # (yours is partly ranked: no price is known for that)
-            return (None, "") if top is None or self._rank_meant(b) != "max" else (top, f"{plat(top)} max")
+        if b.get("rank") is None and self._rank_meant(b) == "max":
+            return top, f"{plat(top)} max"
         if b.get("rank") is not None:                    # 'R5 175p': that rank's price (between 0 and max: unknown)
             most = (self.book.items.get(b["slug"]) or {}).get("maxRank") if self.book else None
             at = top if b["rank"] == "max" or b["rank"] == most else price if b["rank"] == 0 else None
             return at, "" if at is None else plat(at)
-        _, row = (self.book.have.get(b["slug"]) if self.book else None) or (0, {})
-        if top is not None and row.get("max_rank") and any(rk >= row["max_rank"] for rk in core.free_copies(row)):    # a maxed copy you don't use
-            return price if price is not None else top, \
-                f"{plat(price)} / {plat(top)} max" if price is not None else f"{plat(top)} max"
         return price, "" if price is None else plat(price)
 
     def _worth_range(self, w):
@@ -10522,8 +16168,9 @@ class TradeWatch(tk.Frame, tk.Wm):
         if w.get("rank") is not None:
             at = self._buy_worth(w)[0]
             return at, at
-        if self.book and self.book.rank_left(w["slug"]) == "max":
-            return top, top                              # yours is maxed, so that's what it has to bring
+        r0 = self.book.unranked(w["slug"]) if self.book else None
+        if r0 is not None:                               # a high offer: for a maxed one, or a great one for R0
+            return (price, price) if self._rank_meant(w) == 0 else (price if r0 else top, top)
         ranks = top is not None or self.book and (self.book.items.get(w["slug"]) or {}).get("maxRank")
         return price, top if ranks else price            # (no rank named: it may be a maxed one they mean)
 
@@ -10583,19 +16230,28 @@ class TradeWatch(tk.Frame, tk.Wm):
         return core.offer_rank(sum(x[0] for x in each), low, high) or min((r[0] for r in ranks), key=core.DEAL_LEVELS.index)
 
     def _rank_meant(self, w):
-        """The rank they ask for. If they don't say: 'max' when they offer far more than one at R0 costs, else the rank yours is
-        if you have none at R0 (core.BuyerBook.rank_left), so it isn't sold at the R0 price."""
+        """The rank they ask for. If they don't say it's R0 (d: "assume rank 0 unless they specify"), or 'max' when they offer
+        far more than one at R0 costs. None for what has no ranks, or if yours aren't known."""
         price, top = self.buy_prices.get(w["slug"]) or (None, None)
         if w.get("rank") is None and price and top and (w["offer"] or 0) > max(2 * price, 0.3 * top):
             return "max"
-        return self.book.rank_left(w["slug"]) if w.get("rank") is None and self.book else w.get("rank")
+        if w.get("rank") is None and w["kind"] == "item" and self.book and self.book.unranked(w["slug"]) is not None:
+            return 0
+        return w.get("rank")
+
+    def _count_ranks(self):
+        """They name no rank: what you have for them is what you have at R0. With only a maxed one it's no match, unless they
+        offer what a maxed one costs."""
+        for w in [w for b in self.buys for w in b["wants"].values()] if self.book else []:
+            r0 = self.book.unranked(w["slug"]) if w["kind"] == "item" and w.get("rank") is None else None
+            if r0 is not None:
+                w["have"] = r0 if self._rank_meant(w) == 0 else self.book.have[w["slug"]][0]
 
     def _to_say(self, wants, high=()):
-        """[(a want, your price)] for a whisper. If they named no rank and yours isn't R0, it says so ("sells"). high: the keys
+        """[(a want, your price)] for a whisper. If they named no rank but mean a maxed one, it says so ("maxed"). high: the keys
         of the ones at the Scam price."""
         for w in wants:
-            left = self.book.rank_left(w["slug"]) if self.book and w["kind"] == "item" and w.get("rank") is None else None
-            w["sells"] = left if left == self._rank_meant(w) else None
+            w["maxed"] = w.get("rank") is None and self._rank_meant(w) == "max" and self._have(w)[0]
             w["can"] = self._can_sell(w)
         return [(w, self._my_price(w, w["key"] in high)) for w in wants]
 
@@ -10606,15 +16262,14 @@ class TradeWatch(tk.Frame, tk.Wm):
         rank = self._rank_meant(w)
         ready, made, _of = self.book.copies(w["slug"], rank)
         if not ready and not made:                       # (only a guess that they mean a maxed one: still in the list)
-            return False, "none maxed"
+            return False, "none at R0" if rank == 0 else "none maxed"
         return True, self.book.copies_text(w["slug"], rank) if ready else f"{made} (rank up)"
 
     def _can_sell(self, w):
-        """How many of it you have for them, at the rank they want. They name no rank: R0 ones, if you have any."""
+        """How many of it you have for them, at the rank they want."""
         if not self.book or w["slug"] not in self.book.have or w["group"] not in ("mods", "arcanes"):
             return w["have"]
-        rank = self._rank_meant(w)
-        return rank is None and self.book.free_ranks(w["slug"]).get(0) or sum(self.book.copies(w["slug"], rank)[:2])
+        return sum(self.book.copies(w["slug"], self._rank_meant(w))[:2])
 
     def _only_copy(self, w):
         """A mod or arcane, and you have just the one?"""
@@ -10637,8 +16292,7 @@ class TradeWatch(tk.Frame, tk.Wm):
         """From how much something is expensive was changed."""
         self.app.cfg["watch_dear"] = self._number(self.v_dear)
         self._save_soon()
-        if self.buyers:
-            self._draw()
+        self._draw()
 
     def _shown_wants(self, b):
         """What a buyer asks for that the filters let through ([]: no line for them)."""
@@ -10725,6 +16379,7 @@ class TradeWatch(tk.Frame, tk.Wm):
         place, and those are closed all at once a few seconds later (BUY_CLOSE_SECS)."""
         threshold = self.app.cfg.get("threshold") or 0
         cells = lambda **c: tuple(c.get(col[0], "") for col in BUY_COLS)
+        self._count_ranks()
         lines, self.buy_rows, self.buy_missing, self.buy_good, self.buy_names, self.buy_worths = {}, {}, {}, {}, {}, {}
         self.buy_dear = {}
         for b in self.buys:
@@ -10794,7 +16449,7 @@ class TradeWatch(tk.Frame, tk.Wm):
             self.buy_rows[b["id"]] = (b, None)
         self._place_buyers(lines)
         self._grey_soon()
-        self.lbl_green.config(text=f"Green Worth: {threshold:g}p+, no price named")
+        self.lbl_green.config(text=f"Green Worth: {threshold:g}p+, they didn't say a price")
         dear = self._number(self.v_dear)
         self.lbl_dear.config(text=f"Purple: {dear}p+" if dear else "")
         self.app._set_empty(self.buy_tree, "" if lines else self._how_it_works())
@@ -10807,13 +16462,17 @@ class TradeWatch(tk.Frame, tk.Wm):
         dear = sum(self.buy_dear.get(i, (0,))[0] > 1 for i in lines)
         text = f"{n} buyer{'s' if n != 1 else ''} for things you have  ·  {good} worth a look" + \
             (f", {great} great" if great else "") + (f", {dear} expensive" if dear else "") if n \
-            else "Watching chat - nobody wants something you have right now"
+            else "Watching chat, nobody wants anything you have right now"
         low = sum(self._low_offer(b) == "low" for b in self.buys)
         text += f"  ·  {low} lowball{'s' if low != 1 else ''} hidden" if low else ""
         if not self.app.cfg.get("aleca_dat"):            # without it only relics and rivens can match
-            text += "  ·  relics and rivens only: tick Read AlecaFrame's saved inventory in Settings"
+            text += "  ·  relics and rivens only, tick Read AlecaFrame's saved inventory in Settings for the rest"
+        self.buyers_say = self._cant_see(text if n else "") or text
+
+    def _cant_see(self, text):
+        """In front of what the line at the top says about chat, when it can't be read now ('' if it can)."""
         cant = "Paused: chat is on another tab" if self.paused else "Can't see trade chat" if self.blind >= 3 else ""
-        self.lbl.config(text=(f"{cant}  ·  {text}" if n else cant) if cant else text)
+        return f"{cant}  ·  {text}" if cant and text else cant
 
     def _together(self, b, mine, rank):
         """You have, They offer and Worth of a line about several things. Worth is each one's, in the order of their names
@@ -10832,11 +16491,10 @@ class TradeWatch(tk.Frame, tk.Wm):
     def _how_it_works(self):
         """In the list while it's empty."""
         key = self.app._autopost_labels()["next"]
-        return ("People in trade chat who want something you have show up here.\n\n"
-                "Click a line to read what they wrote.\n" +
-                ("Send whispers them for you: Warframe comes to the front for it, then this window again.\n" if self.v_now.get() else
-                 f"Add puts them on your {key} list. Each press of {key} in game whispers the next one.\n") +
-                "Copy gives you the whisper to paste in the game's chat.")
+        return ("People in trade chat who want your stuff show up here.\n\nClick a line to see what they wrote.\n" +
+                ("Send whispers them for you. It switches to Warframe, then back to this window.\n" if self.v_now.get() else
+                 f"Add puts them on your {key} list. Every time you press {key} in game it whispers the next one.\n") +
+                "Copy copies the whisper so you can paste it in chat yourself.")
 
     def _place_buyers(self, lines):
         """Put the lines ({row id: (tags, values, rows under it)}) in the table, touching only what changed."""
@@ -10914,7 +16572,7 @@ class TradeWatch(tk.Frame, tk.Wm):
     def _room(self):
         """How many lines the list shows without scrolling."""
         tall = (self.buy_tree.winfo_height() or 0) // (BUY_ROW_TALL if self.shape == "tall" else BUY_ROW)
-        return tall - 1 if tall > 4 else 14              # (less the titles; not on screen yet: what it asks for)
+        return tall - 1 if tall > 4 else 14              # (less the titles; not on screen yet: a guess)
 
     def _longest_gone(self, slots, lines):
         """The list is full: the line of the buyer who left chat longest ago (None: they're all still in it, or
@@ -10954,7 +16612,7 @@ class TradeWatch(tk.Frame, tk.Wm):
         for w in self._shown_wants(b):
             if w["have"] and w["key"] not in said:
                 can, have = self._have(w)
-                why = have if not can else "ask about those by themselves" if w["kind"] == "any" else "the message is full"
+                why = have if not can else "ask about those separately" if w["kind"] == "any" else "it doesn't fit"
                 out.setdefault(why, []).append(core.short_name(w["name"]))
         return "\n".join(f"Leaves out {', '.join(names)}: {why}" for why, names in out.items())
 
@@ -10989,13 +16647,13 @@ class TradeWatch(tk.Frame, tk.Wm):
         used = self.book.have[have[0]["slug"]][1].get("equipped") if len(have) == 1 and self.book and \
             have[0]["slug"] in self.book.have else 0
         if used:
-            text += f"\n{have[0]['name']}: you have {'another one' if used == 1 else f'{used} more'} in a build. Not counted here"
+            text += f"\n{have[0]['name']}: you have {'another one' if used == 1 else f'{used} more'} in a build. That doesn't count here"
         ranks = self._offer_ranks(b, have)
         for w in have[:3]:
             together = w["key"] in ranks and ranks[w["key"]][2]
             if together:                                     # (one line for all of them)
                 rank, (offer, _low, high), _n = ranks[w["key"]]
-                line = f"\n{rank} offer even if the {offer}p is for all {together} together: {plat(offer - high)} over Worth"
+                line = f"\n{rank} offer even if the {offer}p is for all {together}: {plat(offer - high)} over Worth"
                 text += line if line not in text else ""
             elif w["key"] in ranks and self._by_trash(w):
                 rank, (offer, _low, _high), _n = ranks[w["key"]]
@@ -11009,18 +16667,16 @@ class TradeWatch(tk.Frame, tk.Wm):
                     "right at Worth" if abs(over) < 0.5 else f"{plat(abs(over))} {'over' if over > 0 else 'under'} Worth") + (
                     f" for {w['deal'].partition(' for ')[0 if 'p for' not in w['deal'] else 2]}" if w["deal"] and not w["offer"] else "")
             if self._offer_says(b, w) == "?" and not together:
-                text += f"\n{w['name']}: it isn't clear what the {w['offer']}p is for, each one or everything together"
+                text += f"\n{w['name']}: can't tell if the {w['offer']}p is for each one or for everything"
             note = self.book.rank_note(w["slug"], self._rank_meant(w)) if self.book and w["slug"] in self.book.have else ""
-            left = self.book.rank_left(w["slug"]) if self.book and w.get("rank") is None else None
-            if not note and left and left == self._rank_meant(w):
-                note = "they name no rank and yours is maxed, so it's the price of a maxed one" if left == "max" else \
-                    f"they name no rank and yours is R{left}. There's no price for that rank, so your whisper names the rank and no price"
+            if not note and w.get("rank") is None and self._rank_meant(w) == "max":
+                note = "they didn't say a rank but offer what a maxed one costs, so that's what your whisper says"
             if note:
                 text += f"\n{w['name']}: {note}"
         self.lbl_buyer.config(text=text)
         left = "" if self.sel_want else self._left_out(b)
         self.lbl_whisper.config(text=("Your whisper:  " + self._whisper_for(b, mine) + (f"\n{left}" if left else "")) if mine else
-                                "Nothing here you have")
+                                "You don't have any of this")
         self._put_card(picked)
 
     def _boosted(self, price, high=False):
@@ -11089,8 +16745,7 @@ class TradeWatch(tk.Frame, tk.Wm):
         self._save_soon()
         self._show_buyer()
         self._save_whispers()
-        if self.buyers:
-            self._draw()                                 # (the Scam buttons show their price)
+        self._draw()                                     # (the Scam buttons show their price)
 
     def _double_click(self, e):
         if self.buy_tree.identify_column(e.x) != "#0":   # (the ▸ in front opens the line)
@@ -11187,7 +16842,7 @@ class TradeWatch(tk.Frame, tk.Wm):
             self.click_n += 1
             on["click"] = self.click_n, time.time()
         else:                                            # (typed into a loading screen it would be lost, and ticked off)
-            self._note("Not sent: can't see chat. On your list")
+            self._note("Didn't send, can't see chat. It's on your list")
         if self.v_whisper.get():
             self._save_whispers()
             self._show_list()
@@ -11256,7 +16911,7 @@ class TradeWatch(tk.Frame, tk.Wm):
             ago = f"old: {ago}" if ago else ""
             wants = self._listed_wants(on)
             if not any(self._still_have(w, on["anyway"]) for w in wants):
-                ago = "skipped: none left" + (" at that rank" if any(w["slug"] in self.book.have for w in wants) else "")
+                ago = "skipped, none left" + (" at that rank" if any(w["slug"] in self.book.have for w in wants) else "")
             old = old or bool(ago)
             if on["click"]:
                 ago = "sending"
@@ -11268,10 +16923,10 @@ class TradeWatch(tk.Frame, tk.Wm):
         self.lbl_list.config(text=f"{key} list:  " + ("  ·  ".join(names) or "empty. Press Add on a line to add that buyer"),
                              foreground=p["orange"] if old else p["fg"] if names else p["muted"],
                              wraplength=max(self.buy_table.winfo_width() or 0, 400) - 8)
-        if names or not self.v_now.get():                # (sending right away nobody needs it)
-            self.lbl_list.pack(fill="x", side="bottom", pady=(4, 0), before=self.buy_main)
+        if self.view == "buyers" and not self.asks and (names or not self.v_now.get()):          # (sending right away nobody needs it)
+            self.lbl_list.grid(row=2, column=0, sticky="ew", pady=(4, 0))
         else:
-            self.lbl_list.pack_forget()
+            self.lbl_list.grid_forget()
 
     def _warn_old(self, secs):
         """A note at the mouse for a few seconds when the message you copied a whisper for, or put on your list, is an old
@@ -11386,122 +17041,157 @@ class TradeWatch(tk.Frame, tk.Wm):
         self._show_list()
         self.after(300 if any(on["click"] for on in self.buy_list) else 1000, self._poll_whispers)
 
-    def _price(self, chat_names=None):
-        """Price the relics now on screen: saved prices at once, stale ones refreshed live (like Relics > All)."""
-        if chat_names:                                # chat: add to what's priced, don't cancel the others
-            self._price_chat(chat_names)
-            return
-        else:
-            self.fetch_stop.set()
-            self.fetch_stop = stop = threading.Event()
-            names = list(self.price_key or ())
-            if not names:
-                self.show_rows([])
-                return
-            key = self.price_key
-        d, c = self.app._data, self.app.cfg
+    def _price(self):
+        """Price the relics and prime parts in the trade: saved prices at once, stale ones refreshed live (like Relics > All)."""
+        self.fetch_stop.set()
+        self.fetch_stop = stop = threading.Event()
+        d, key = self.app._data, self.price_key
+        names, slugs = map(list, key)
 
         def work():
             try:
-                core.lookup_relics(names, d["contents"], d["catalogue"], d["platform"], c["by"],
-                                   max(c["reuse_min"], c["lookup_hours"] * 60), owned=core.current_inventory()[0],
-                                   on_update=lambda rows, done, total: self.app.q.put(("watch_rows", key, rows, self)),
-                                   stop=stop)
+                if slugs:                            # (first: they're quick)
+                    self._price_parts(slugs, d, stop, key)
+                if names:
+                    self._price_relics(names, d, stop, key)
             except core.Stopped:
                 pass
             except Exception:  # noqa: BLE001
                 logger.exception("trade watch pricing failed")
-        threading.Thread(target=work, daemon=True).start()
-
-    def _price_chat(self, names):
-        """Chat: new names wait their turn for one pricing thread, so two lookups never save prices at once."""
-        with self.chat_lock:
-            self.chat_pending += [n for n in names if n not in self.chat_pending]
-            if self.chat_worker and self.chat_worker.is_alive():
-                return
-            stop = self.chat_stop
-        d, c = self.app._data, self.app.cfg
-
-        def work():
-            while not stop.is_set():
-                with self.chat_lock:
-                    batch, self.chat_pending = self.chat_pending, []
-                    if not batch:
-                        self.chat_worker = None
-                        return
-                try:
-                    core.lookup_relics(batch, d["contents"], d["catalogue"], d["platform"], c["by"],
-                                       max(c["reuse_min"], c["lookup_hours"] * 60), owned=core.current_inventory()[0],
-                                       on_update=lambda rows, done, total: self.app.q.put(("watch_rows", ("chat",), rows, self)),
-                                       stop=stop)
-                except core.Stopped:
-                    return
-                except Exception:  # noqa: BLE001
-                    logger.exception("trade watch pricing failed")
-        with self.chat_lock:
-            self.chat_worker = threading.Thread(target=work, daemon=True)
-            self.chat_worker.start()
+        if names or slugs:
+            threading.Thread(target=work, daemon=True).start()
 
     def show_rows(self, rows, key=None):
-        if key == ("chat",):                        # chat: prices for some of the list, added to the rest
-            if self.chat:
-                self.by_name.update({r["relic"]: r for r in rows})
-                self._draw()
-            return
+        """key: the price_key of the relics on screen these are for (None: for relics in chat)."""
         if key is not None and key != self.price_key:
             return                                  # prices for relics no longer in the trade
-        self.by_name = {r["relic"]: r for r in rows}
+        self.by_name.update({r["relic"]: r for r in rows})
         self._draw()
 
+    def _set_row(self, slug):
+        """The prices of a set in the trade, None while they're still being looked up."""
+        return next((r for r in self.by_name.values() if r.get("slug") == slug), None)
+
+    def _worth(self, f):
+        """What a part of it is worth, or a prime part, or a mod at the rank it has (the least it can be, if that isn't clear). None: not known."""
+        r = self.by_name.get(f["relic"]) if f["relic"] else None
+        if not r or not r["known"]:
+            return None
+        price = core.rank_price(r, f["rank"])[0] if "rank" in f else r["price"]
+        return r["price"] if price is None and rank_says(f) not in ("R0", "maxed") else price
+
+    def _hit(self, f):
+        """Is that worth your minimum?"""
+        worth = self._worth(f)
+        return worth is not None and worth >= (self.app.cfg.get("threshold") or 0)
+
     def _draw(self):
-        """The list (if shown) and a label under each relic on screen (if on)."""
-        if self.buyers:
-            self.hide_tags()
-            self._draw_buyers()
-            return
-        threshold = self.app.cfg.get("threshold") or 0
-        hit = lambda r: bool(r and r["known"] and r["price"] is not None and r["price"] >= threshold)
-        shown = self.found
-        if self.chat:                               # best first; not priced yet at the end
-            def best(f):
-                r = self.by_name.get(f["relic"])
-                return (-(r["price"] if r and r["known"] and r["price"] is not None else -1),
-                        f["relic"], f["ref"] or "")
-            shown = sorted(shown, key=best)
+        """Both lists, also the one that isn't open (the send key goes by the buyers), the lines around them, and the labels in the
+        game's trade window."""
+        self._draw_buyers()
+        self._draw_tags()
+        self._draw_relics()
+        self.lbl.config(text="Not reading this yet, show it where to look" if self.asks else
+                        self.buyers_say if self.view == "buyers" else self._relics_say())
+        for view, n in (("buyers", sum("/" not in i for i in self.buy_rows)), ("prices", len(self._listed_relics()))):
+            text = WATCH_VIEWS[view][0] + (f" · {n}" if n else "")
+            if self.b_views[view].cget("text") != text:
+                self.b_views[view].config(text=text)
+        self._show_read()
+
+    def _show_read(self):
+        """The line at the bottom: what the last look saw (hold the mouse on it for both places)."""
+        self.lbl_seen.config(text=self.read_says.get(
+            "trade" if self.view == "prices" and self.in_trade or not self.area("chat") else "chat", ""))
+
+    def _listed_relics(self):
+        """[(relic, where it was seen)]: on screen now, as they are there; then a private message you have open; then the ones
+        from chat, best price first, not priced yet at the end."""
+        def best(f):
+            r = self.by_name.get(f["relic"])
+            return (key(f) not in self.asked_me, -(r["price"] if r and r["known"] and r["price"] is not None else -1), f["relic"], f["ref"] or "")
+        key = lambda f: (f["relic"], f["ref"])
+        now = {key(f) for f in self.on_screen}
+        return [(f, "On screen now") for f in self.on_screen] + \
+            [(f, "Private message" if f.get("private") else "Trade chat") for f in sorted(self.seen.values(), key=best) if key(f) not in now]
+
+    def _draw_relics(self):
+        """Every relic and prime part seen, and under the relic you clicked what's in it."""
         rows = []                                   # (relic, tags, values, outlook hover)
-        for f in shown:
+        for slug in self.full_sets if self.on_screen else ():      # a full set in the trade: its price above everything
+            if r := self._set_row(slug):
+                rows.append((r["relic"], (("hit",) if self._hit(r) else ()) + ("now",), (
+                    "Full set", "On screen now", r["best"], "?" if r["price"] is None else star(r["price"], r["thin"]), "",
+                    (r.get("outlook") or ("",))[0], "", r.get("qty") or ""), (r.get("outlook") or ("", ""))[1], ()))
+        for f, seen in self._listed_relics():
             relic, ref = f["relic"], f["ref"]
             r = self.by_name.get(relic)
             name = relic or unread_name(f)
             name = f"{name} {REF_SHORT[ref]}" if ref else name
+            now = ("now",) if seen == "On screen now" or (relic, ref) in self.asked_me else ()
+            if "rank" in f:                         # a mod or arcane
+                r = r or {}
+                rows.append((relic, (("hit",) if self._hit(f) else ()) + now, (
+                    f"{f['kind']} {rank_says(f)}".strip(), seen, relic, rank_cell(r, f), "", "", "", r.get("qty") or ""), "", ()))
+                continue
+            if f.get("slug"):                       # a prime part or a set
+                r = r or {"best": relic, "price": None, "thin": False, "slug": None}
+                rows.append((relic, (("hit",) if self._hit(f) else ()) + now, (
+                    self._part_kind(r), seen, r["best"], "…" if r["slug"] is None else "?" if r["price"] is None else star(r["price"], r["thin"]), "",
+                    (r.get("outlook") or ("",))[0], "", r.get("qty") or ""), (r.get("outlook") or ("", ""))[1], ()))
+                continue
             if not r or not r["known"]:
-                rows.append((relic, (), (name, "…", "", "", "", "", ""), ""))
+                rows.append((relic, now, (name, seen, "…", "", "", "", "", ""), "", ()))
                 continue
             ev = (r.get("ev_by") or {}).get(ref) if ref else r["ev_intact"]
-            rows.append((relic, ("hit",) if hit(r) else (), (
-                name, r["best"] or "-",
+            rows.append((relic, (("hit",) if self._hit(f) else ()) + now, (
+                name, seen, r["best"] or "-",
                 star(r["price"], r["thin"]) + (f" ({age_short(r.get('age_min'))})" if age_short(r.get("age_min")) else ""),
                 star(ev, r["ev_thin"]),
                 (r.get("outlook") or ("",))[0],
                 core.pay_text(core.max_pay(r["price"], r["ev_intact"], r["ev_radiant"])), r["qty"] or ""),
-                self.app._relic_why(r)))
+                self.app._relic_why(r), self._part_rows(r, ref)))
         if rows != getattr(self, "_list_rows", None):   # unchanged: leave it be (sort, scroll, selection)
             self._list_rows = rows
             top = (self.tree.yview() or (0,))[0]    # where the list was scrolled to, kept across the redraw
             self.tree.delete(*self.tree.get_children())
             self.tree._why, self._row_relic = {}, {}
-            for i, (relic, tags, values, why) in enumerate(rows):
+            for i, (relic, tags, values, why, parts) in enumerate(rows):
                 self.tree.insert("", "end", iid=f"w{i}", tags=tags, values=values)
                 self.tree._why[f"w{i}"], self._row_relic[f"w{i}"] = why, relic
+                for n, (cells, why) in enumerate(parts):
+                    self.tree.insert(f"w{i}", "end", iid=f"w{i}/{n}", tags=("part",), values=cells)
+                    self.tree._why[f"w{i}/{n}"] = why
             self.app._reapply_sort(self.tree)       # the column the user sorted by, if any
-            again = next((i for i, rl in self._row_relic.items() if rl and rl == self.sel_relic), None)
+            again = next((i for i in self.tree.get_children() if self._row_relic[i] and self._row_relic[i] == self.sel_relic), None)
             if again:
                 self.tree.selection_set(again)
+                self.tree.item(again, open=True)
             if top:
                 self.tree.yview_moveto(top)
-            self._fill_parts()
-        self.lbl.config(text=self._total_text(hit))
-        placed = [f for f in self.found if f.get("box")] if self.v_tags.get() and not self.chat else []
+        self.app._set_empty(self.tree, "" if rows else RELICS_EMPTY)
+
+    @staticmethod
+    def _part_kind(r):
+        """What a prime part has in the first column: its ducats, as the parts in a relic do."""
+        return "Set" if r.get("set") else "Part" if r.get("ducats") is None else f"{r['ducats']} ducats"
+
+    @staticmethod
+    def _part_rows(r, ref):
+        """[(cells, outlook hover)] for each part in a relic, best first: its name and price in their own columns, how likely it is
+        (at the refinement on screen, else intact) and its ducats in front."""
+        rows, col = [], "radiant" if ref == "Radiant" else "intact"
+        for p in r["parts"]:
+            chance = p.get(col) if ref in (None, "Intact", "Radiant") else None
+            rows.append((("" if p.get("ducats") is None else f"{p['ducats']} ducats",
+                          p["rarity"] + ("" if chance is None else f" {chance:.0f}%"), p["name"],
+                          "-" if not p["tradable"] else "?" if p["price"] is None else star(p["price"], p["thin"]), "",
+                          (p.get("outlook") or ("",))[0], "", ""), (p.get("outlook") or ("", ""))[1]))
+        return rows
+
+    def _draw_tags(self):
+        """A label under each name in the trade window (if on)."""
+        placed = [f for f in self.found if f.get("box")] if self.v_tags.get() else []
         while len(self.tags) < len(placed):
             self.tags.append(RelicTag(self.app))
         for tag, f in zip(self.tags, placed):
@@ -11509,72 +17199,105 @@ class TradeWatch(tk.Frame, tk.Wm):
             cx = nx + nw / 2
             # as wide as the gap to the next name on the same row allows (slots side by side), else roomy
             gaps = [abs((o.get("name_box") or o["box"])[0] + (o.get("name_box") or o["box"])[2] / 2 - cx)
-                    for o in placed if o is not f and abs(o["box"][1] - f["box"][1]) < nh]
+                    for o in placed if o is not f and core._same_side(f, o)]
             x, y = to_tk_point(cx, ny + nh + 2, self)           # centred just under the name
             # the gap is in screen pixels, the card's width in Tk's (smaller with display scaling on)
             scale = (to_tk_point(cx + 100, ny + nh + 2, self)[0] - x) / 100 or 1
             max_w = int(min(gaps) * scale - 8) if gaps else 320
             r = self.by_name.get(f["relic"]) if f["relic"] else None
-            parts = tag_parts(r, f["ref"]) if f["relic"] else \
+            its_set = next((st for st, its in self.full_sets.items() if f.get("slug") in its), None)
+            parts = rank_tag(r, f) if "rank" in f else part_tag(r, its_set and self._set_row(its_set)) if f.get("slug") else tag_parts(r, f["ref"]) if f["relic"] else \
                 {"price": None, "part": f"{unread_name(f)} · reading", "details": [], "outlook": None}
-            tag.show(x, y, parts, hit(r), max(120, max_w))
+            tag.show(x, y, parts, self._hit(f), max(120, max_w))
         for tag in self.tags[len(placed):]:
             tag.hide()
         self._note_labels()
 
     def _pick_row(self):
-        sel = self.tree.selection()
-        relic = self._row_relic.get(sel[0]) if sel else None
-        if relic and relic != self.sel_relic:
-            self.sel_relic = relic
-            self._fill_parts()
-
-    def _fill_parts(self):
-        """The parts pane: everything in the clicked relic, with prices (like Relics')."""
-        self.parts.delete(*self.parts.get_children())
-        r = self.by_name.get(self.sel_relic) if self.sel_relic else None
-        if not r or not r["known"] or not r["parts"]:
-            self.lbl_parts.config(text=f"Inside {self.sel_relic}  (checking…)" if self.sel_relic else
-                                  "Click a relic to see everything in it")
+        """You clicked a relic: what's in it opens right under it, and the one before closes. The list scrolls along, so the one
+        you clicked stays under the mouse if it can."""
+        tree, sel = self.tree, self.tree.selection()
+        i = sel[0] if sel else ""
+        if i not in self._row_relic:                     # (a part, or nothing)
             return
-        self.lbl_parts.config(text=f"Inside {r['relic']}  (double-click a part to open it on warframe.market)")
-        self.app._render_parts(self.parts, r)
+        self.sel_relic, was = self._row_relic[i], tree.bbox(i)
+        for other in tree.get_children(""):
+            if other != i and tree.item(other, "open"):
+                tree.item(other, open=False)
+        tree.item(i, open=True)
+        parts, now = tree.get_children(i), tree.bbox(i)
+        if was and now and was[1] != now[1]:
+            tree.yview_scroll((now[1] - was[1]) // now[3], "units")
+        if parts:
+            tree.see(parts[-1])
+            tree.see(i)
 
-    def _open_part(self, _e):
-        sel, r = self.parts.selection(), self.by_name.get(self.sel_relic)
-        if sel and r:
-            part = r["parts"][int(sel[0][1:])]
-            if part.get("slug"):
-                webbrowser.open(f"https://warframe.market/items/{part['slug']}")
+    def _click_relic(self, e):
+        """A click on the relic that's open closes it again."""
+        i = self.tree.identify_row(e.y)
+        if i in self._row_relic and self.tree.item(i, "open") and self._row_relic[i] == self.sel_relic and self.tree.identify_column(e.x) != "#0":
+            self.tree.item(i, open=False)
+            self._shut_relic()
+            return "break"
+        return None
 
-    def _total_text(self, hit):
-        """The top line: '6 relics  ·  pay up to 28p total  ·  2 over your min'."""
-        n = len(self.found)
-        if self.chat:
-            if not n:
-                return "Watching chat - no relics seen yet"
-            over = sum(hit(self.by_name.get(f["relic"])) for f in self.found)
-            left = sum(not (self.by_name.get(f["relic"]) or {}).get("known") for f in self.found)
-            bits = [f"{n} relic{'s' if n != 1 else ''} seen in chat", f"{over} over your min"]
-            return "  ·  ".join(bits + ([f"{left} checking"] if left else []))
-        if not n:
-            return "Watching - no relics in the area yet"
-        pay, over, priced, unread = 0, 0, 0, 0
-        for f in self.found:
+    def _shut_relic(self):
+        self.sel_relic = None
+        self.tree.selection_set(())                      # (so a click opens it again)
+
+    def _arrow(self, opened):
+        """The ▸ in front of a relic: the same as clicking it, or closing it again."""
+        i = self.tree.focus()
+        if i in self._row_relic:
+            if opened:
+                self.tree.selection_set(i)
+            elif self._row_relic[i] == self.sel_relic:
+                self._shut_relic()
+
+    def _open_part(self, e):
+        """Double-click: a part's page on warframe.market. On a relic nothing, the first click opened it."""
+        i, n = self.tree.identify_row(e.y).partition("/")[::2]
+        r = self.by_name.get(self._row_relic.get(i)) or {}
+        slug = r["parts"][int(n)].get("slug") if n and r else r.get("slug")
+        if slug:
+            webbrowser.open(f"https://warframe.market/items/{slug}")
+        return "break" if self.tree.identify_column(e.x) != "#0" else None
+
+    def _relics_say(self):
+        """'5 relics on screen  ·  pay up to 28p total  ·  2 over your min  ·  3 more seen', or '12 relics seen  ·  2 over your min'."""
+        shown = [f for f, _seen in self._listed_relics()]
+        if not shown:
+            return "Watching for relics, prime parts, mods and arcanes, none seen yet"
+        some = self.on_screen or shown
+        n, pay, worth, over, priced, unread = len(some), 0, 0, 0, 0, 0
+        kinds = ["relic" if not f.get("slug") else "prime part" if "rank" not in f else f["kind"].lower() for f in some]
+        kinds = [(k, kinds.count(k)) for k in ("relic", "prime part", "mod", "arcane") if k in kinds]
+        for f in some:
             r = self.by_name.get(f["relic"]) if f["relic"] else None
             if not f["relic"]:
                 unread += 1
-            elif r and r["known"] and r["price"] is not None:
+            elif r and r["known"]:
                 priced += 1
-                over += hit(r)
-                pay += core.max_pay(r["price"], r["ev_intact"], r["ev_radiant"]) or 0
-        bits = [f"{n} relic{'s' if n != 1 else ''}"]
+                over += self._hit(f)
+                if f.get("slug"):
+                    worth += self._worth(f) or 0
+                elif r["price"] is not None:
+                    pay += core.max_pay(r["price"], r["ev_intact"], r["ev_radiant"]) or 0
+        what = ", ".join(f"{k} {name}{'s' if k != 1 else ''}" for name, k in kinds)
+        rest = [name.split()[-1] + "s" for name, _k in kinds if name != "relic"]
+        rest = " and ".join(x for x in (", ".join(rest[:-1]), rest[-1] if rest else "") if x)
+        bits = [f"{what} {'on screen' if self.on_screen else 'seen'}"]
+        if self.on_screen and priced and n <= TRADE_SLOTS:       # whole plat, like pay_text
+            bits += [f"pay up to {int(pay)}p total"] * (kinds[0][0] == "relic") + [f"{rest} worth {round(worth)}p"] * bool(rest)
+            bits += [f"{r['relic']} {plat(r['price'])}" for slug in self.full_sets if (r := self._set_row(slug)) and r["price"] is not None]
         if priced:
-            bits += [f"pay up to {int(pay)}p total", f"{over} over your min"]   # whole plat, like pay_text
+            bits.append(f"{over} over your min")
         if unread:
             bits.append(f"{unread} not read")
         if n - priced - unread:
             bits.append(f"{n - priced - unread} checking")
+        if len(shown) > n:
+            bits.append(f"{len(shown) - n} more seen")
         return "  ·  ".join(bits)
 
     def hide_tags(self):
@@ -11612,7 +17335,7 @@ def report_callback_exception(self, exc, val, tb):
     """Tk swallows errors inside button handlers etc. - log them and tell the user."""
     logger.error("Unexpected error", exc_info=(exc, val, tb))
     messagebox.showerror("Unexpected error",
-                         f"{val}\n\nDetails were saved to Reliquary.log (bottom right: 'Open log').")
+                         f"{val}\n\nThe details are in Reliquary.log ('Open log', bottom right).")
 
 
 def main():
