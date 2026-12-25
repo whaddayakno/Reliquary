@@ -80,14 +80,17 @@ DAT_CHECK_MS = 60_000     # how often AlecaFrame's lastData.dat is looked at (on
 
 # The notebook's tabs, in the order they're built. They have no handles to click: the sidebar and the tabs over the page open them.
 TAB_PARTS, TAB_MINE, TAB_LOOKUP, TAB_STATS, TAB_TRADES, TAB_CHAT, TAB_RUNS, TAB_INV, TAB_WATCH, TAB_INSIGHTS, TAB_PLANNER, TAB_LISTINGS, TAB_TODAY, TAB_DEALS = range(14)
-# The pages, by group (TABBED: which groups are tabs). A page is a tab, or one of the Inventory tab's lists (INV_PAGES)
+# The pages, by group, in the sidebar's order (TABBED: which groups are tabs). A page is a tab, or one of the Inventory tab's lists (INV_PAGES)
 NAV = [("", ["Today"]),
        ("Items", ["Relics", "Prime Parts", "Sets", "Mods", "Arcanes", "Rivens", "Misc"]),
-       ("Market", ["Insights", "Planner", "Deals", "Listings"]),
-       ("IN GAME", ["Trade Chat", "Trade Watch", "Relic Runs"]),
-       ("History", ["Trades", "Stats"])]
+       ("Market", ["Listings", "Deals", "Insights"]),
+       ("Planner", ["Planner"]),
+       ("History", ["Trades", "Stats"]),
+       ("IN GAME", ["Trade Chat", "Trade Watch", "Relic Runs"])]
 TABBED = {group: pages for group, pages in NAV if group in ("Items", "Market", "History")}        # one row in the sidebar each, its pages are tabs
 GROUP_OF = {page: group for group, pages in TABBED.items() for page in pages}
+TAB_SAYS = {"Listings": "What you're selling", "Deals": "Cheap stuff to buy", "Insights": "What prices are doing"}        # small and gray under the tab, not a part of it
+VIEW_TABS = ("Planner",)                                # a page of its own in the sidebar, with its views (VIEW_PAGES) as tabs
 PAGE_OF = {TAB_PARTS: "Prime Parts", TAB_MINE: "Relics", TAB_LOOKUP: "Relics", TAB_STATS: "Stats",
            TAB_TRADES: "Trades", TAB_CHAT: "Trade Chat", TAB_RUNS: "Relic Runs",
            TAB_WATCH: "Trade Watch", TAB_INSIGHTS: "Insights", TAB_PLANNER: "Planner", TAB_LISTINGS: "Listings", TAB_TODAY: "Today", TAB_DEALS: "Deals"}
@@ -854,6 +857,7 @@ def style_ttk(root, mode):
                      padding=(4, 3), font=ui_font(11, weight))
         st.map(f"{name}.TButton", background=[("active", p["bg"])], foreground=[("active", p["fg"])], lightcolor=[("active", p["bg"])],
                darkcolor=[("active", p["bg"])], bordercolor=[("active", p["bg"])])
+    st.configure("TabSays.TLabel", background=p["bg"], foreground=p["grey"], padding=(4, 2, 4, 0), font=ui_font(8))
     st.configure("Tab.TFrame", background=p["bg"])
     st.configure("TabOpen.TFrame", background=p["accent"])
     # your own tools there: a row of small tiles with their icon; no dotted box after a click, since none is "open"
@@ -4329,12 +4333,12 @@ class TradeDetail:
 
 # ---------------------------------------------------------------- the Insights page
 
-INSIGHT_VIEWS = {"Market": "Are prices up or down, and why",
+INSIGHT_VIEWS = {"Prices": "Are prices up or down, and why",
                  "Set flips": "Sets that sell for more than the parts cost",
                  "Varzia": "Which of her relics are worth it, and what she's selling next",
                  "Rivens": "Which weapons' rivens go for the most",
                  "Projections": "How close the projected prices were"}
-INSIGHT_TIPS = {"Market": PAGE_TIPS["Insights"],
+INSIGHT_TIPS = {"Prices": PAGE_TIPS["Insights"],
                 "Set flips": "Buy the parts, sell the set. Click a set to see what each part costs, double-click to open it on Sets.",
                 "Varzia": "What her relics are worth, and what you should sell before she has it too.",
                 "Rivens": "What each weapon's rivens go for. Click one for the stats that sell, double-click for its rivens on warframe.market.",
@@ -4368,7 +4372,7 @@ WEAPON_HELP = ("Trash price = what the cheapest unrolled rivens for that weapon 
                "really sold for last week, from Warframe's own numbers.\nRolled = what rolled ones usually went for, good and bad rolls together.\nBest "
                "= the most expensive one that likely sold.\nLikely sold/wk = how many went a week, rolled or not.\n\nWarframe.market doesn't say if a "
                "riven sold. Rolled, Best and Likely sold are listings that disappeared, and about 1 in 3 of those might not have sold. PC only.")
-INSIGHT_HELP = {"Market": MARKET_HELP, "Set flips": FLIP_HELP, "Varzia": STOCK_HELP, "Rivens": WEAPON_HELP, "Projections": PROJECTED_HELP}
+INSIGHT_HELP = {"Prices": MARKET_HELP, "Set flips": FLIP_HELP, "Varzia": STOCK_HELP, "Rivens": WEAPON_HELP, "Projections": PROJECTED_HELP}
 PLAN_VIEWS = {"Finish sets": "Which relics to crack to finish a set",
               "What to crack": "Your best relics, and what's in them",
               "Rank up": "Mods and arcanes that sell for more once they're maxed",
@@ -4553,7 +4557,7 @@ SOON_COLS = [
 
 
 class ViewPage:
-    """A page with views to pick at the top right (VIEW_PAGES)."""
+    """A page with views to pick at the top right, or on tabs (VIEW_PAGES, VIEW_TABS)."""
     PAGE = ""
 
     def __init__(self, app, tab):
@@ -4614,7 +4618,7 @@ class Insights(ViewPage):
         super().__init__(app, tab)
         self.market, self.kind, self.busy, self.stamp = None, next(iter(core.MARKET_KINDS)), False, None
         self.flips, self._places = {}, []
-        page = self.views["Market"]
+        page = self.views["Prices"]
         self.lead = self._words(page, "Page")
         self.tiles = StatTiles(page, self._pick, plain=True)
         self.tiles.cv.pack(fill="x", pady=(8, 8))
@@ -4668,7 +4672,7 @@ class Insights(ViewPage):
     def show(self):
         """The view you picked, from what's saved now."""
         view, d = self.bring(), self.app._data
-        if view == "Market":
+        if view == "Prices":
             self._show_market(d)
         elif view == "Projections":
             self._show_projections(d)
@@ -4709,7 +4713,7 @@ class Insights(ViewPage):
 
     def got_market(self, got):
         self.market, self.busy = got, False
-        if self.app._page() == "Insights" and self.view() == "Market":
+        if self.app._page() == "Insights" and self.view() == "Prices":
             self._show_market(self.app._data)
 
     def _pick(self, kind):
@@ -10567,8 +10571,10 @@ class SettingsDialog(tk.Toplevel):
         self.v_month = tk.StringVar(value=str(s["month_margin"]))
         self.v_sync = tk.StringVar(value=f"{s['stats_sync_min']:g}")
         self.v_auto = tk.BooleanVar(value=s["aleca_auto"])
-        self.v_token = tk.StringVar(value=core.load_settings().get("aleca_token", ""))
-        self.v_wfm_user = tk.StringVar(value=core.load_settings().get("wfm_user", ""))
+        saved = core.load_settings()
+        self.was = {"aleca_token": saved.get("aleca_token", ""), "wfm_user": saved.get("wfm_user", "")}
+        self.v_token = tk.StringVar(value=self.was["aleca_token"])
+        self.v_wfm_user = tk.StringVar(value=self.was["wfm_user"])
 
         self.v_theme = tk.StringVar(value=next(l for l, k in THEME_CHOICES if k == s["theme"]))
         self.v_tips = tk.BooleanVar(value=s.get("show_tips", True))
@@ -10823,7 +10829,10 @@ class SettingsDialog(tk.Toplevel):
                             backup=bool(self.v_backup.get()), backup_dir=self.backup_dir)
         self.app.save_cfg()
         self.app.show_tips(self.v_tips.get())
-        core.save_settings(aleca_token=self.v_token.get().strip(), wfm_user=self.v_wfm_user.get().strip())
+        typed = {"aleca_token": self.v_token.get().strip(), "wfm_user": self.v_wfm_user.get().strip()}
+        changed = {k: v for k, v in typed.items() if v != self.was[k]}
+        if changed:                                   # only what you changed: a box is empty too when the file couldn't be read
+            core.save_settings(**changed)
         self.app.refresh_platform_label()
         self.destroy()
         self.app.apply_theme()
@@ -10969,7 +10978,10 @@ class App(tk.Tk):
         self._set_icon()
         self.minsize(980, 600)
 
-        self.cfg = {**DEFAULTS, **core.load_settings().get("gui", {})}
+        try:
+            self.cfg, self._cfg_read = {**DEFAULTS, **core.load_settings(sure=True).get("gui", {})}, True
+        except OSError:                                  # another program has the file open: the usual ones for now (save_cfg)
+            self.cfg, self._cfg_read = dict(DEFAULTS), False
         self._open_size()
         self._striped = []              # tables with every other row shaded (_tree)
         self._icon_trees = []           # tables with a picture in front of each row (_tree)
@@ -11094,7 +11106,10 @@ class App(tk.Tk):
         self.long_dlg, self._long_ok, self._all_note = None, False, ""
         self.v_threshold.trace_add("write", lambda *_: self._threshold_typed())
         self._ready = True
-        if not self.cfg.get("seen_intro"):
+        if not self._cfg_read:
+            self.after(700, lambda: messagebox.showwarning("Settings", "Couldn't read your settings, another program has the file open. Nothing is lost: "
+                                                           "close Reliquary and open it again to get them back. What you change until then isn't saved."))
+        elif not self.cfg.get("seen_intro"):
             self.after(700, self.show_quick_start)
 
     # ---------- icon ----------
@@ -11188,7 +11203,8 @@ class App(tk.Tk):
         if getattr(self, "_chat_kind", None):
             self._remember_chat_list()
             self.cfg["chat_fill"] = bool(self.v_chat_fill.get())
-        core.save_settings(gui=self.cfg)
+        if self._cfg_read:                               # (else these would replace yours, which couldn't be read at the start)
+            core.save_settings(gui=self.cfg)
 
     def refresh_platform_label(self):
         name = next(l for l, k in PLATFORMS if k == self.cfg["platform"])
@@ -11218,7 +11234,7 @@ class App(tk.Tk):
     FIND_PAD = (8, 6)                                # around the sidebar's Search button
 
     def _build_side(self):
-        """The sidebar: Today, a row for every group of pages that are tabs (TABBED), the ones for in game, then your own tools; at the bottom
+        """The sidebar: Today, Planner and a row for every group of pages that are tabs (TABBED), the ones for in game, then your own tools; at the bottom
         Settings, Help and sync."""
         s = self.side = ttk.Frame(self, style="Side.TFrame", padding=(6, 2, 6, 10))
         s.pack(side="left", fill="y")
@@ -11234,11 +11250,13 @@ class App(tk.Tk):
             b = ttk.Button(s, text=text, style="Nav.TButton", width=16, command=command)
             b.pack(fill="x")
             return b
-        for page in dict(NAV)[""]:
-            self.nav[page] = row(page, lambda p=page: self.go(p))
-        for group, pages in TABBED.items():
-            self.nav_groups[group] = b = row(group, lambda g=group: self.go(self._last_of(g)))
-            Tooltip(b, ", ".join(pages))
+        for group, pages in NAV:
+            if group in TABBED:
+                self.nav_groups[group] = b = row(group, lambda g=group: self.go(self._last_of(g)))
+                Tooltip(b, ", ".join(pages))
+            elif group != "IN GAME":
+                for page in pages:
+                    self.nav[page] = row(page, lambda p=page: self.go(p))
         ttk.Label(s, text="IN GAME", style="SideHead.TLabel").pack(fill="x")
         for page in dict(NAV)["IN GAME"]:
             b = self.nav[page] = row(page, lambda p=page: self.go(p))
@@ -11301,21 +11319,49 @@ class App(tk.Tk):
             for name in ("Nav", "NavOpen", "NavLive", "NavQuiet"):
                 ttk.Style(s).configure(f"{name}.TButton", padding=(10, pad))
 
+    SAYS_FROM = 680                                  # (how high a window has to be for what's under the tabs)
+
+    def _fit_tabs(self, high):
+        """What's said under the tabs only when the window is high enough: in a short one the page needs the space."""
+        for says in self._tab_says:
+            if high < self.SAYS_FROM:
+                says.pack_forget()
+            elif not says.winfo_manager():
+                says.pack(anchor="w")
+
     def _build_head(self):
         """The top of every page, always the same: its name, Mine / All, what the page is for, and on the right
         the big button."""
         self.main = ttk.Frame(self)
         self.main.pack(side="left", fill="both", expand=True)
-        self.tab_rows, self._tab_lines = {}, {}      # {group: its row of tabs}, {page: the line under its tab}
+        self.tab_rows, self._tab_lines = {}, {}      # {group, or page in VIEW_TABS: its row of tabs}, {page or view: the line under its tab}
+        self.view_buttons = {}                       # {page with views: {view: its button, or its tab}}
+        self._tab_says = []                          # what's under the tabs (TAB_SAYS), not there in a short window (_fit_tabs)
+        self.main.bind("<Configure>", lambda e: self._fit_tabs(e.height))
+        def tab(tabs, name, command, says=""):
+            cell = ttk.Frame(tabs)
+            cell.pack(side="left", padx=(0, 10))
+            word = ttk.Frame(cell)                   # (as wide as the name, so the line is too)
+            word.pack(anchor="w")
+            b = ttk.Button(word, text=name, style="Tab.TButton", width=0, command=command)
+            b.pack()
+            line = self._tab_lines[name] = ttk.Frame(word, height=3, style="Tab.TFrame")
+            line.pack(fill="x", padx=4)
+            if says:
+                what = ttk.Label(cell, text=says, style="TabSays.TLabel", cursor="hand2")
+                what.pack(anchor="w")
+                what.bind("<Button-1>", lambda e: command())
+                self._tab_says.append(what)
+            return b
         for group, pages in TABBED.items():
             tabs = self.tab_rows[group] = ttk.Frame(self.main, padding=(8, 5, 12, 0))
             for page in pages:
-                cell = ttk.Frame(tabs)
-                cell.pack(side="left", padx=(0, 10))
-                self.nav[page] = ttk.Button(cell, text=page, style="Tab.TButton", width=0, command=lambda p=page: self.go(p))
-                self.nav[page].pack()
-                line = self._tab_lines[page] = ttk.Frame(cell, height=3, style="Tab.TFrame")
-                line.pack(fill="x", padx=4)
+                self.nav[page] = tab(tabs, page, lambda p=page: self.go(p), TAB_SAYS.get(page, ""))
+        for page in VIEW_TABS:
+            tabs, self.view_buttons[page] = self.tab_rows.setdefault(page, ttk.Frame(self.main, padding=(8, 5, 12, 0))), {}
+            for name, tip in VIEW_PAGES[page][1].items():
+                b = self.view_buttons[page][name] = tab(tabs, name, lambda p=page, n=name: self.set_view(p, n))
+                Tooltip(b, tip)
         h = self.head = ttk.Frame(self.main, padding=(12, 10, 12, 2))
         h.pack(fill="x")
         # the buttons are packed first, so they keep their space in a narrow window
@@ -11395,11 +11441,11 @@ class App(tk.Tk):
             b.pack(side="left")
             Tooltip(b, tip)
 
-        self.view_buttons, self.view_help = {}, {}
+        self.view_help = {}
         for page, (_key, views, _tips, _help) in VIEW_PAGES.items():
-            box, self.view_buttons[page] = self._head_boxes.setdefault(page, ttk.Frame(self.head_more)), {}
-            for name, tip in views.items():
-                b = self.view_buttons[page][name] = ttk.Button(box, text=name, width=len(name) + (name == "Wanted"), command=lambda p=page, n=name: self.set_view(p, n))        # (a W is wide)
+            box = self._head_boxes.setdefault(page, ttk.Frame(self.head_more))
+            for name, tip in () if page in VIEW_TABS else views.items():
+                b = self.view_buttons.setdefault(page, {})[name] = ttk.Button(box, text=name, width=len(name) + (name == "Wanted"), command=lambda p=page, n=name: self.set_view(p, n))        # (a W is wide)
                 b.pack(side="left")
                 Tooltip(b, tip)
             self.view_help[page] = help_icon(box, "")
@@ -11663,12 +11709,15 @@ class App(tk.Tk):
         here = GROUP_OF.get(page)
         for group, b in self.nav_groups.items():
             b.config(style="NavOpen.TButton" if group == here else "Nav.TButton")
-            if group != here:
-                self.tab_rows[group].pack_forget()
+        tabs = here or (page if page in VIEW_TABS else None)
+        for group, row in self.tab_rows.items():
+            if group != tabs:
+                row.pack_forget()
         self.lbl_page.config(text=page)
-        if here:                                     # its tab says its name already
+        if here:
             self.cfg["tab_of"] = {**(self.cfg.get("tab_of") if isinstance(self.cfg.get("tab_of"), dict) else {}), here: page}
-            self.tab_rows[here].pack(fill="x", before=self.head)
+        if tabs:                                     # its tab, or its row in the sidebar, says its name already
+            self.tab_rows[tabs].pack(fill="x", before=self.head)
             self.head.config(padding=(12, 5, 12, 2))
             self.lbl_page.pack_forget()
         else:
@@ -11716,7 +11765,11 @@ class App(tk.Tk):
             tip = VIEW_PAGES[page][2][view]
             self.view_help[page].set(VIEW_PAGES[page][3][view])
             for name, b in self.view_buttons[page].items():
-                b.config(style="ScopeOn.TButton" if name == view else "Scope.TButton")
+                if page in VIEW_TABS:
+                    b.config(style="TabOpen.TButton" if name == view else "Tab.TButton")
+                    self._tab_lines[name].config(style="TabOpen.TFrame" if name == view else "Tab.TFrame")
+                else:
+                    b.config(style="ScopeOn.TButton" if name == view else "Scope.TButton")
         self.lbl_tip.config(text=tip)
         if text:
             self.b_search.config(text=text)

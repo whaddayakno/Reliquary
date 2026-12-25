@@ -65,7 +65,7 @@ import urllib.request
 import zipfile
 import zlib
 
-__version__ = "2.49.0"
+__version__ = "2.50.0"
 
 # Where the app looks for new releases (shows "Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -260,11 +260,33 @@ def get(path, platform):
 
 # ---------- JSON file helpers ----------
 
-def _read_json(path, default):
-    try:
+def _when_free(do, wait):
+    """do(), and again for up to `wait` seconds while Windows refuses because the file is in use: another thread is just replacing it, or
+    antivirus or OneDrive has it open."""
+    until = time.perf_counter() + wait
+    while True:
+        try:
+            return do()
+        except PermissionError:
+            if time.perf_counter() >= until:
+                raise
+            time.sleep(0.01)
+
+
+def _read_json(path, default, sure=False):
+    """What's in a JSON file; default when there's none, or it's damaged. One that's in use the whole time gives default too, so whoever saves
+    it again with a change reads it with sure=True: that raises OSError, instead of default being saved over everything that's in it."""
+    def read():
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):  # missing, locked (antivirus / OneDrive), not JSON, not UTF-8
+            return f.read()
+    try:
+        return json.loads(_when_free(read, 2 if sure else 0.5))
+    except (FileNotFoundError, ValueError):  # missing; not JSON, not UTF-8
+        return default
+    except OSError as e:
+        logger.warning("%s can't be read right now (%s)", os.path.basename(path), type(e).__name__)
+        if sure:
+            raise
         return default
 
 
@@ -274,7 +296,7 @@ def _write_json(path, data):
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f)
-            os.replace(tmp, path)  # atomic: an interrupted run can't corrupt the file
+            _when_free(lambda: os.replace(tmp, path), 2)  # atomic: an interrupted run can't corrupt the file
         except BaseException:
             try:
                 os.remove(tmp)
@@ -284,9 +306,9 @@ def _write_json(path, data):
 
 
 def _update_json(path, fn):
-    """Read-modify-write a JSON file without another thread's write slipping in between."""
+    """Read-modify-write a JSON file without another thread's write slipping in between. Raises OSError, and changes nothing, when it can't be read."""
     with _file_lock:
-        data = _read_json(path, {})
+        data = _read_json(path, {}, sure=True)
         fn(data)
         _write_json(path, data)
 
@@ -3651,14 +3673,14 @@ HISTORY_FILE = os.path.join(HERE, "reliquary_relic_history.json")
 HISTORY_MAX = 1000  # entries kept; oldest dropped first
 
 
-def load_history():
-    return _read_json(HISTORY_FILE, {"snapshot": None, "entries": []})
+def load_history(sure=False):
+    return _read_json(HISTORY_FILE, {"snapshot": None, "entries": []}, sure)
 
 
 def clear_history():
     """Forget all entries but keep the current list as the starting point for the next change."""
     with _file_lock:
-        h = load_history()
+        h = load_history(sure=True)
         h["entries"] = []
         _write_json(HISTORY_FILE, h)
 
@@ -3703,7 +3725,7 @@ def record_relic_update(totals, detail=None, source="Edited list", now=None):
     dmap = _detail_map(detail) if detail is not None else None
     now = time.time() if now is None else now
     with _file_lock:
-        h = load_history()
+        h = load_history(sure=True)
         snap = h.get("snapshot")
         if source == DAT_SOURCE:                          # read from the game at `now`: every trade before that is in it
             h["trade_pending"] = [p for p in h.get("trade_pending") or [] if p[0] > now]
@@ -3760,7 +3782,7 @@ def add_trades_to_inventory(trades, relic_of, now=None):
     """
     now = time.time() if now is None else now
     with _file_lock:
-        h = load_history()
+        h = load_history(sure=True)
         snap = h.get("snapshot")
         if not snap:
             return False
@@ -3812,22 +3834,43 @@ def site_name(url):
 
 def tool_icon(path, size):
     """The picture of a My tools entry: its program's own icon as a PNG with see-through edges, or None. A script has
-    none of its own: that's the .ico beside it, with its name or the only one there."""
+    none of its own: that's the .ico beside it with its name, the one it says it uses, or the only one there."""
     try:
         if path.lower().endswith(".lnk"):
             path, icon, nr = _shortcut(path)
-            if icon:
-                return _read_icon(icon, size, nr)
+            data = _read_icon(icon, size, nr) if icon else None
+            if data or not path:                              # (an icon file that's gone: what it starts still has one)
+                return data
         ext = os.path.splitext(path)[1].lower()
         if ext in (".exe", ".dll", ".ico"):
             return _read_icon(path, size)
         folder, stem = os.path.dirname(path), os.path.splitext(os.path.basename(path))[0].lower()
         icons = [f for f in os.listdir(folder) if f.lower().endswith(".ico")]
-        own = [f for f in icons if f.lower() == stem + ".ico"] or (icons if len(icons) == 1 else [])
+        own = ([f for f in icons if f.lower() == stem + ".ico"] or (_script_icons(path) if ext in SCRIPT_EXTS else [])
+               or (icons if len(icons) == 1 else []))
         return _read_icon(os.path.join(folder, own[0]), size) if own else None
     except (OSError, ValueError) as e:
         logger.info("no icon for %s: %s", path, e)
         return None
+
+
+SCRIPT_EXTS = (".ahk", ".py", ".pyw", ".bat", ".cmd")
+
+
+def _script_icons(path):
+    """The .ico files a script names in its code (AutoHotkey's TraySetIcon, tkinter's iconbitmap) that are really there."""
+    with open(path, "rb") as f:
+        raw = f.read(2 ** 20)
+    found = []
+    for line in raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", "replace").splitlines():
+        if line.lstrip()[:1] in (";", "#"):                   # a comment
+            continue
+        for m in re.finditer(r"\.ico\b", line, re.I):          # back to the quote, or to AutoHotkey 1's %A_ScriptDir%
+            name = re.split(r"[\"'%{}()<>|*?=,]", line[:m.end()])[-1].strip()
+            full = os.path.normpath(os.path.join(os.path.dirname(path), name.lstrip("\\/")))
+            if full not in found and os.path.isfile(full):
+                found.append(full)
+    return found
 
 
 def _shortcut(path):
@@ -4020,8 +4063,8 @@ TIERS = ["Lith", "Meso", "Neo", "Axi", "Requiem"]
 REFINEMENTS = ["Intact", "Exceptional", "Flawless", "Radiant", "Exceptional", "Flawless", "Radiant"]
 
 
-def load_settings():
-    return _read_json(SETTINGS_FILE, {})
+def load_settings(sure=False):
+    return _read_json(SETTINGS_FILE, {}, sure)
 
 
 def save_settings(**kw):
@@ -9437,8 +9480,8 @@ def _worth_asking(read, odd):
     return bool(m and m[3] and max(odd or [-1]) > read.find("]") and not re.search(r"[^\s\x01:]\x01|\x01[^\s\x01:]|\s{4}", text))
 
 
-def _load_chat_lines():
-    lines = _read_json(CHAT_LINES_FILE, {})
+def _load_chat_lines(sure=False):
+    lines = _read_json(CHAT_LINES_FILE, {}, sure)
     lines = lines.get("lines") if isinstance(lines, dict) else None
     # (the first versions kept a lot that nobody needs to look at)
     return [x for x in lines if isinstance(x, dict) and x.get("id") and x.get("ink") and x.get("read")
@@ -9452,7 +9495,7 @@ def chat_lines_to_check():
 
 def _change_chat_lines(fn):
     with _file_lock:
-        lines = fn(_load_chat_lines())
+        lines = fn(_load_chat_lines(sure=True))
         _write_json(CHAT_LINES_FILE, {"lines": lines})
 
 
@@ -10000,9 +10043,9 @@ def aleca_dat_kuva(inv):
     return next((int(m.get("ItemCount") or 0) for m in inv.get("MiscItems") or [] if m.get("ItemType") == KUVA_PATH), None)
 
 
-def load_kuva():
+def load_kuva(sure=False):
     """[{"ts", "kuva"}], oldest first: what you had at each sync that note_kuva kept."""
-    return _read_json(KUVA_FILE, {}).get("points") or []
+    return _read_json(KUVA_FILE, {}, sure).get("points") or []
 
 
 def note_kuva(amount, ts):
@@ -10011,7 +10054,7 @@ def note_kuva(amount, ts):
     inventory): you have none left, unless there never was any. Of old days only the last amount is kept, once there are too many.
     """
     with _file_lock:
-        points = load_kuva()
+        points = load_kuva(sure=True)
         last = points[-1] if points else None
         if amount is None:
             if last is None:
@@ -14334,14 +14377,14 @@ def log_trade(raw, catalogue):
     return t
 
 
-def load_log_trades():
-    return _read_json(LOG_TRADES_FILE, {}).get("trades") or []
+def load_log_trades(sure=False):
+    return _read_json(LOG_TRADES_FILE, {}, sure).get("trades") or []
 
 
 def save_log_trades(trades):
     """Keep trades from the log. Returns the ones that weren't there yet (it's read from the start each time)."""
     with _file_lock:
-        kept = load_log_trades()
+        kept = load_log_trades(sure=True)
         new = [t for t in trades if not any(abs(t["ts"] - k["ts"]) < 0.5 for k in kept)]
         if new:
             _write_json(LOG_TRADES_FILE, {"trades": sorted(kept + new, key=lambda t: t["ts"])[-LOG_TRADES_MAX:]})
@@ -14739,7 +14782,7 @@ def fetch_aleca_stats(token):
     stats = parse_stats(json.loads(raw))
     stats["fetched"] = time.time()
     with _file_lock:
-        before = _saved_stats()
+        before = _saved_stats(sure=True)
         own = before.get("own_points") or []
         if stats["points"]:
             latest = stats["points"][-1]
@@ -14756,10 +14799,10 @@ def fetch_aleca_stats(token):
     return {**stats, "trades": with_log_trades(stats["trades"], load_log_trades()), "kuva": load_kuva()}
 
 
-def _saved_stats():
+def _saved_stats(sure=False):
     """AlecaFrame's stats as they were last downloaded."""
     return _read_json(STATS_FILE, {"points": [], "trades": [], "own_points": [], "last_update": None,
-                                   "fetched": None})
+                                   "fetched": None}, sure)
 
 
 def load_stats():

@@ -2,6 +2,12 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.50 (2026-12-25)
+- **Planner has its own place in the sidebar,** with Finish sets, What to crack, Rank up, Baro and Vosfor as tabs on top.
+- **Market is clearer:** Listings comes first, then Deals and Insights, and each tab says what it's for.
+- **Fixed:** settings like your AlecaFrame token, or your relic history, could get lost when Windows had the file in use for a moment. My tools finds
+  a script's icon when there are more icons in its folder.
+
 ## 2.49 (2026-12-25)
 - **A shorter sidebar:** Items, Market and History are one row each now, with their pages as tabs on top. Each one opens the page you had last. My tools is a
   row of icons.

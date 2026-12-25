@@ -2,6 +2,7 @@ import csv
 import gzip
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
@@ -252,6 +253,56 @@ def test_settings_survive_concurrent_writes(data_dir):
     for t in threads:
         t.join()
     assert core.load_settings() == {f"k{i}": 19 for i in range(5)}
+
+
+def test_settings_in_use_for_a_moment(data_dir, in_use):
+    # seen once on GitHub's Windows: another thread was just replacing the file, and the name came back empty
+    core.save_settings(aleca_token="made-up", wfm_user="tenno.")
+    in_use(core.SETTINGS_FILE, 3)
+    assert core.load_settings()["wfm_user"] == "tenno."
+    in_use(core.SETTINGS_FILE, 3)
+    core.save_settings(wfm_device="x")
+    assert core.load_settings() == {"aleca_token": "made-up", "wfm_user": "tenno.", "wfm_device": "x"}
+
+
+def test_replacing_a_file_in_use(data_dir, monkeypatch):
+    core.save_settings(wfm_user="tenno.")
+    real, tries = os.replace, []
+
+    def replace(a, b):
+        tries.append(b)
+        if len(tries) < 4:
+            raise PermissionError(13, "Permission denied")
+        real(a, b)
+    monkeypatch.setattr(core.os, "replace", replace)
+    core.save_settings(wfm_device="x")
+    assert len(tries) == 4 and core.load_settings() == {"wfm_user": "tenno.", "wfm_device": "x"}
+
+
+def test_a_file_that_cant_be_read_isnt_saved_over(data_dir, in_use, monkeypatch):
+    clock = itertools.count(0, 0.3)                                  # (nobody waits for real here)
+    monkeypatch.setattr(core.time, "perf_counter", lambda: next(clock))
+    trade = {"ts": 5, "user": "x"}
+    core.save_settings(aleca_token="made-up")
+    core.record_relic_update({"Axi A1": 4}, now=100)
+    core.note_kuva(700, 100)
+    core.save_log_trades([trade])
+    saves = {core.SETTINGS_FILE: lambda: core.save_settings(wfm_device="x"), core.HISTORY_FILE: lambda: core.record_relic_update({"Axi A1": 5}, now=200),
+             core.KUVA_FILE: lambda: core.note_kuva(900, 200), core.LOG_TRADES_FILE: lambda: core.save_log_trades([{**trade, "ts": 9}])}
+    for path, save in saves.items():
+        with open(path, "rb") as f:
+            before = f.read()
+        in_use(path)
+        with pytest.raises(PermissionError):
+            save()
+        with open(path, "rb") as f:
+            assert f.read() == before
+        in_use(path, 0)
+        save()                                                       # and once it's free again, it's saved
+        with open(path, "rb") as f:
+            assert f.read() != before
+    in_use(core.SETTINGS_FILE)
+    assert core.load_settings() == {}                                # only looking: goes on without
 
 
 def test_clear_price_cache(data_dir):
@@ -1813,6 +1864,25 @@ def test_tool_icon_finds_the_right_file(tmp_path, monkeypatch):
     assert icon(short) == ("set.dll", -5)
     short.write_bytes(b"junk")
     assert icon(short) is None
+
+
+def test_tool_icon_takes_the_one_the_script_names(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "_read_icon", lambda path, size, nr=0: os.path.basename(path) if os.path.isfile(path) else None)
+    icon = lambda p: core.tool_icon(str(p), 24)
+    script = lambda name, text, code="utf-8": ((tmp_path / name).write_bytes(text.encode(code)), tmp_path / name)[1]
+    (tmp_path / "pics").mkdir()
+    for f in ("timer.ico", "tech.ico", "pics/deep.ico"):
+        (tmp_path / f).write_text("")
+    v2 = 'if FileExist(A_ScriptDir "\\%s.ico")\r\n    TraySetIcon(A_ScriptDir "\\%s.ico")\r\n'
+    assert icon(script("ability display.ahk", v2 % ("timer", "timer"))) == "timer.ico"
+    assert icon(script("auto.ahk", v2 % ("tech", "tech"), "utf-8-sig")) == "tech.ico"
+    assert icon(script("wide.ahk", v2 % ("tech", "tech"), "utf-16")) == "tech.ico"
+    assert icon(script("old.ahk", "Menu, Tray, Icon, %A_ScriptDir%/timer.ico")) == "timer.ico"
+    assert icon(script("win.pyw", "root.iconbitmap('pics/deep.ico')")) == "deep.ico"
+    assert icon(script("none.ahk", '; TraySetIcon "tech.ico"\nTraySetIcon "gone.ico"\nMsgBox "hi"')) is None      # a comment, one that's gone
+    short = tmp_path / "s.lnk"
+    short.write_bytes(_lnk(str(tmp_path / "auto.ahk"), icon=str(tmp_path / "gone.ico")))    # the shortcut's icon is gone
+    assert icon(short) == "tech.ico"
 
 
 def test_png(tmp_path):

@@ -64,7 +64,16 @@ the one you had last)
                 unrolled rivens go for. Click one for past prices. Check a riven does the same for one
                 someone else is selling, from a screenshot or the stats you type in.
   MARKET
-  Insights      Market: are prices up or down, and why. Set flips: sets that sell for more than their
+  Listings      Your warframe.market listings next to the cheapest seller who's online, and how many you
+                own and can still rank up. As a list or as cards (top right). Sells says if something
+                goes fast or slow, and "Not selling" shows what's been up for 2 weeks without a sale.
+  Deals         What people just listed on warframe.market for a lot less than it goes for, with the
+                whisper to copy. It looks once a minute while the page is open (PC).
+                Wanted (top right): a list of things you want and the most you'd pay. When someone lists
+                one for that or less you get a notification over the game, with the whisper to copy.
+                Right-click anything to add it, or press the button on Planner's Finish sets for the parts
+                you're missing. Reliquary has to be open.
+  Insights      Prices: are prices up or down, and why. Set flips: sets that sell for more than their
                 parts cost. Varzia: her relics by plat per Aya, and what to sell before she sells it too.
                 Rivens: which weapons' rivens go for the most, and which stats sell. Projections: every
                 projected price, and what it really came to. The first ones come due 3 months after your
@@ -76,15 +85,6 @@ the one you had last)
                 Rank up: mods and arcanes that sell for more once they're maxed. Baro: which spare prime
                 parts to turn into ducats, and what's worth buying from him. Vosfor: which spare arcanes
                 to dissolve.
-  Deals         What people just listed on warframe.market for a lot less than it goes for, with the
-                whisper to copy. It looks once a minute while the page is open (PC).
-                Wanted (top right): a list of things you want and the most you'd pay. When someone lists
-                one for that or less you get a notification over the game, with the whisper to copy.
-                Right-click anything to add it, or press the button on Planner's Finish sets for the parts
-                you're missing. Reliquary has to be open.
-  Listings      Your warframe.market listings next to the cheapest seller who's online, and how many you
-                own and can still rank up. As a list or as cards (top right). Sells says if something
-                goes fast or slow, and "Not selling" shows what's been up for 2 weeks without a sale.
   IN GAME
   Trade Chat    Builds trade chat messages (relics, sets, parts, your rivens and listings) to
                 copy into the game - or let the auto-poster send them.
@@ -140,8 +140,8 @@ GETTING AROUND
     scripts, tools...) and opens websites: "Add a program or script" or "Add a website" once, and it gets
     its own button there. The menu after them (...) also has "Start all", and "Organize..." to set the
     order, rename them, or take a button away (Pin / unpin; it stays in the menu). A button shows its
-    program's own icon, for a script the .ico file beside it, or else its first letter. Hover over it for
-    the name, right-click it to choose another icon.
+    program's own icon, for a script the .ico file it uses or has beside it, or else its first letter.
+    Hover over it for the name, right-click it to choose another icon.
 
 PRIME PARTS
   All = every prime part:

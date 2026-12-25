@@ -1,6 +1,7 @@
 """Drives the GUI's logic end to end against a fake tkinter and fake web APIs (no screen needed)."""
 import csv
 import gzip
+import itertools
 import json
 import threading
 import time
@@ -4378,6 +4379,7 @@ def test_whispers_in_your_own_words(gui, monkeypatch):
 def test_sidebar_opens_every_page(gui):
     app = gui.App()
     assert set(app.nav) == set(gui.PAGES) and list(app.nav_groups) == ["Items", "Market", "History"]
+    assert [g or "Today" for g, _pages in gui.NAV] == ["Today", "Items", "Market", "Planner", "History", "IN GAME"]      # d's order
     assert app._page() == "Relics" and app.nb.cur == gui.TAB_MINE           # first start: your relics
     for name in gui.PAGES:
         app.go(name)
@@ -4409,7 +4411,12 @@ def test_pages_that_go_together_are_tabs(gui):
     assert app._page() == "Mods" and app._tab_lines["Mods"].cget("style") == "TabOpen.TFrame"
     assert app._tab_lines["Relics"].cget("style") == "Tab.TFrame"
     app.nav_groups["Market"].cget("command")()
-    assert app._page() == "Insights" and there() == ["Market"]
+    assert app._page() == "Listings" and there() == ["Market"]              # d: "listings should be the first page"
+    app.nav["Planner"].cget("command")()                                    # not in a group (d: "maybe it needs its own tab"): its views are the tabs
+    assert there() == ["Planner"] and app.nav["Planner"].cget("style") == "NavOpen.TButton"
+    app.view_buttons["Planner"]["Baro"].cget("command")()
+    assert app._page() == "Planner" and app.planner.view() == "Baro" and there() == ["Planner"]
+    assert [v for v in gui.PLAN_VIEWS if app._tab_lines[v].cget("style") == "TabOpen.TFrame"] == ["Baro"]
     app.nav_groups["Items"].cget("command")()
     assert app._page() == "Mods"
     app.go("Trade Chat")
@@ -5188,6 +5195,34 @@ def test_filter_bar_goes_on_to_a_second_line(gui, monkeypatch):
     assert spots["c"][0] == 0 and spots["c"][1] > spots["b"][1] == spots["a"][1] and bar.cget("height") > one
     bar.show([a, c])
     assert "b" not in spots and spots["c"][1] == spots["a"][1] and bar.cget("height") == one
+
+
+def test_settings_that_cant_be_read_stay(gui, monkeypatch, in_use):
+    clock = itertools.count(0, 0.3)
+    core.save_settings(aleca_token="made-up", wfm_user="tenno.", gui={"threshold": 33})
+    monkeypatch.setattr(core.time, "perf_counter", lambda: next(clock))
+    in_use(core.SETTINGS_FILE)                                       # the whole time Reliquary starts
+    app = gui.App()
+    dlg = gui.SettingsDialog(app)
+    assert app.cfg["threshold"] == gui.DEFAULTS["threshold"] and dlg.v_token.get() == ""
+    in_use(core.SETTINGS_FILE, 0)
+    dlg.save()
+    app.save_cfg()
+    saved = core.load_settings()
+    assert (saved["aleca_token"], saved["wfm_user"], saved["gui"]) == ("made-up", "tenno.", {"threshold": 33})
+    # Settings opened at a bad moment: the empty boxes don't replace what's saved, a name you type does
+    app = gui.App()
+    in_use(core.SETTINGS_FILE)
+    dlg = gui.SettingsDialog(app)
+    in_use(core.SETTINGS_FILE, 0)
+    dlg.v_wfm_user.set("other")
+    dlg.save()
+    saved = core.load_settings()
+    assert (saved["aleca_token"], saved["wfm_user"], saved["gui"]["threshold"]) == ("made-up", "other", 33)
+    dlg = gui.SettingsDialog(app)
+    dlg.v_token.set("")                                              # taking it out yourself still works
+    dlg.save()
+    assert core.load_settings()["aleca_token"] == ""
 
 
 def test_settings_apply_to_the_page_behind_them(gui, monkeypatch):
@@ -7096,7 +7131,7 @@ def test_insights_page(gui, web, monkeypatch, data_dir):
             t.join(5)
     run_queue(app)
     page = app.insights
-    assert page.view() == "Market" and "costs 5% less than a month ago" in page.lead.cget("text")
+    assert page.view() == "Prices" and "costs 5% less than a month ago" in page.lead.cget("text")
     assert "Ash can be farmed" in page.why.cget("text") and "Varzia sells Zephyr" in page.why.cget("text")
     assert {"−5% in 30 days", "? in 90 days"} <= set(page.tiles.cv.texts())
     assert "Prime sets: higher or lower than now" in page.graph.texts() and "now" in page.graph.texts()
@@ -7384,7 +7419,7 @@ def test_sets_to_finish_and_the_relics_for_them(gui, monkeypatch, data_dir):
     app = planner_app(gui, monkeypatch)
     app.go("Planner")
     page = app.planner
-    assert page.view() == "Finish sets" and app.view_buttons["Planner"]["Finish sets"].cget("style") == "ScopeOn.TButton"
+    assert page.view() == "Finish sets" and app.view_buttons["Planner"]["Finish sets"].cget("style") == "TabOpen.TButton"
     t, relics = page.set_tree, page.relic_tree
     got = {c: t.set("kronen_prime_set", c) for c in t._col_ids}
     assert (got["name"], got["have"], got["missing"], got["cost"], got["price"], got["relics"]) == ("Kronen Prime", "0 of 2", "Blade, Handle ×2", "40p", "100p", "3")

@@ -202,6 +202,21 @@ def data_dir(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.fixture
+def in_use(monkeypatch):
+    """in_use(path, times): the next times it's opened, Windows says another program has the file open. None: always."""
+    left = {}
+
+    def opened(path, *a, **k):
+        n = left.get(str(path), 0)
+        if n is None or n > 0:
+            left[str(path)] = n and n - 1
+            raise PermissionError(13, "Permission denied", str(path))
+        return open(path, *a, **k)
+    monkeypatch.setattr(core, "open", opened, raising=False)
+    return lambda path, times=None: left.__setitem__(str(path), times)
+
+
 def riven_auction(weapon, name, buyout=None, start=None, **extra):
     return {"visible": True, "closed": False, "buyout_price": buyout, "starting_price": start, "owner": "uid-tenno",
             "item": {"type": "riven", "weapon_url_name": weapon, "name": name}, **extra}
