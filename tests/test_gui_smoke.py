@@ -4472,7 +4472,7 @@ def test_a_tool_turns_itself_off_after_3_minutes_without_chat(gui, web, monkeypa
     app.b_quiet_on.cget("command")()
     assert not there() and eye("Relic Runs") == "NavLive.TButton" and app.b_run_watch.cget("text") == "Stop"
     assert app.run_watch is w and w.posts and w.stop_evt is not first and not w.stop_evt.is_set()
-    later(3)
+    later(3.01)                                                                                  # (exactly 3 can come out a hair under it)
     app.b_quiet_ok.cget("command")()
     assert not there() and eye("Relic Runs") == "Nav.TButton" and w.asleep
     later(5)
