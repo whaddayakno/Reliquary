@@ -62,6 +62,81 @@ def mix(a, b, t):
     return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(rgb(a), rgb(b)))
 
 
+def tile(w, h, r, top, bottom, edge=None, glow=None, strong=0.0):
+    """The pixels (4 bytes each, see-through outside the round corners) of a box w x h: from the color top to bottom, a line of the color edge around it, and
+    a glow from the left side, strong 0 to 1."""
+    r = min(r, w // 2, h // 2)
+    fade = [strong * max(0.0, 1 - x / (w * 0.75)) ** 2 for x in range(w)] if glow else ()
+    solid = lambda x, y, r, d: max(0.0, min(1.0, r + 0.5 - ((x - r - d) ** 2 + (y - r - d) ** 2) ** 0.5))           # (of a corner pixel, d in from the side)
+    line, shine, rows, out = rgb(edge or top), rgb(glow or top), {}, bytearray()
+
+    def middle(y):
+        tone = rgb(mix(top, bottom, y / max(1, h - 1)))
+        if tone not in rows:
+            rows[tone] = b"".join(bytes([round(c + (s - c) * f) for c, s in zip(tone, shine)] + [255]) for f in fade) if glow else bytes((*tone, 255)) * w
+        return rows[tone]
+    side = bytes((*line, 255))
+    for y in range(h):
+        row = bytearray(middle(y))
+        if edge:
+            row[:4] = row[-4:] = side
+            if y in (0, h - 1):
+                row[:] = side * w
+        k = min(y, h - 1 - y)
+        for x in range(r if k < r else 0):
+            out_, in_ = solid(x + 0.5, k + 0.5, r, 0), solid(x + 0.5, k + 0.5, r - 1, 1) if edge else 1.0
+            for at in (x * 4, (w - 1 - x) * 4):
+                inside = row[at:at + 3] if k and x else middle(y)[at:at + 3]
+                row[at:at + 4] = bytes([round(a + (b - a) * in_) for a, b in zip(line, inside)] + [round(255 * out_)])
+        out += row
+    return bytes(out)
+
+
+def ghost(pixels, solid):
+    """A picture's pixels, only so solid (0 to 1)."""
+    out = bytearray(pixels)
+    out[3::4] = bytes(pixels[3::4]).translate(bytes(round(a * solid) for a in range(256)))
+    return bytes(out)
+
+
+def corner(pixels, size, high, r):
+    """The top of a square picture for the right side of a tile: it fades out to the left and to the top, and its corners there are round."""
+    row, out = size * 4, bytearray(pixels[:size * high * 4])
+    for x in range(size):
+        t = min(1.0, x / (size * 0.8))
+        solid = bytes(round(a * t * t * (3 - 2 * t)) for a in range(256))
+        out[x * 4 + 3::row] = bytes(out[x * 4 + 3::row]).translate(solid)
+    for y in range(round(high * 0.4)):
+        solid = bytes(round(a * (0.15 + 0.85 * y / (high * 0.4))) for a in range(256))
+        out[y * row + 3:(y + 1) * row:4] = bytes(out[y * row + 3:(y + 1) * row:4]).translate(solid)
+    for y in range(r):
+        for x in range(r):
+            part = max(0.0, min(1.0, r - ((r - x - 0.5) ** 2 + (r - y - 0.5) ** 2) ** 0.5 + 0.5))
+            for yy in (y, high - 1 - y):
+                at = yy * row + (size - 1 - x) * 4 + 3
+                out[at] = round(out[at] * part)
+    return bytes(out)
+
+
+# The running man, on a square of 24: his head, body, arms and legs, each a line from x, y to x, y and how thick it is to either side
+RUNNER = ((14.6, 3.6, 14.6, 3.6, 2.5), (12.9, 8.2, 10.9, 13.2, 2.0), (13.2, 8.0, 16.4, 11.2, 1.15), (16.4, 11.2, 20.0, 10.6, 1.15), (12.4, 7.6, 8.0, 8.2, 1.15),
+          (8.0, 8.2, 6.2, 11.8, 1.15), (11.2, 13.4, 15.2, 16.2, 1.4), (15.2, 16.2, 14.0, 21.8, 1.3), (10.6, 13.6, 9.2, 18.2, 1.4), (9.2, 18.2, 3.8, 18.8, 1.3))
+
+
+def runner(size, color):
+    """The pixels of the running man (a fast fissure), size x size, in this color on nothing."""
+    out, s, ink = bytearray(), 24 / size, rgb(color)
+
+    def far(x, y, x0, y0, x1, y1, thick):                # how far outside of one of his lines
+        dx, dy = x1 - x0, y1 - y0
+        t = max(0.0, min(1.0, ((x - x0) * dx + (y - y0) * dy) / (dx * dx + dy * dy or 1)))
+        return ((x - x0 - t * dx) ** 2 + (y - y0 - t * dy) ** 2) ** 0.5 - thick
+    for y in range(size):
+        for x in range(size):
+            out += bytes((*ink, round(255 * max(0.0, min(1.0, 0.5 - min(far((x + 0.5) * s, (y + 0.5) * s, *part) for part in RUNNER) / s)))))
+    return bytes(out)
+
+
 @lru_cache(maxsize=20000)
 def _over(value, solid):
     """What every possible value of a pixel becomes under `value`, `solid` / 256 of it."""

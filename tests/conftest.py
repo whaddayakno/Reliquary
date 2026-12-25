@@ -134,9 +134,13 @@ def nothing_starts_for_real(monkeypatch):
     def no_account(*a, **k):
         raise AssertionError("a test tried to reach a real account")
     monkeypatch.setattr(core, "_open_here", no_account)
+    monkeypatch.setattr(core, "_Socket", no_account)
+    monkeypatch.setattr(core, "game_running", lambda: False)
     monkeypatch.setattr(core, "DAILY_URL", "")
     monkeypatch.setattr(core, "RIVEN_URL", "")
     monkeypatch.setattr(core, "RIVEN_SALES_URL", "")
+    monkeypatch.setattr(core, "SELLERS_URL", "")
+    monkeypatch.setattr(core, "_sellers_failed", {"ts": 0.0})
     monkeypatch.setattr(core, "_riven_sales_failed", {"ts": 0.0})
     monkeypatch.setattr(core, "_riven_sales_read", {"key": None, "got": (None, {})})
     monkeypatch.setattr(core, "_riven_day_failed", {"ts": 0.0})
@@ -161,13 +165,15 @@ def data_dir(tmp_path, monkeypatch):
                         ("AUTOPOST_FILE", "reliquary_autopost.ahk"),
                         ("AUTOPOST_OWNER_FILE", "reliquary_autopost_owner.txt"),
                         ("AUTOPOST_LAST_FILE", "reliquary_autopost_last.txt"),
-                        ("WHISPER_FILE", "reliquary_whispers.txt"), ("CHAT_BOX_FILE", "reliquary_chat_box.txt"), ("WHISPER_SENT_FILE", "reliquary_whispers_sent.txt"),
+                        ("WHISPER_FILE", "reliquary_whispers.txt"), ("CHAT_BOX_FILE", "reliquary_chat_box.txt"), ("CHAT_ASK_FILE", "reliquary_chat_ask.txt"),
+                        ("CHAT_TAB_FILE", "reliquary_chat_tab.txt"), ("RUN_WHISPER_FILE", "reliquary_run_whispers.txt"), ("RUN_LOG_FILE", "reliquary_run_history.json"),
+                        ("WHISPER_SENT_FILE", "reliquary_whispers_sent.txt"),
                         ("RESURGENCE_FILE", "reliquary_resurgence.json"), ("PRIME_DATES_FILE", "reliquary_prime_dates.json"),
                         ("PROJECTIONS_FILE", "reliquary_projections.json"),
                         ("WORTH_FILE", "reliquary_my_worth.json"), ("RIVEN_KINDS_FILE", "reliquary_riven_weapons.json"),
                         ("CHAT_LINES_FILE", "reliquary_chat_lines.json"), ("CHAT_FONT_FILE", "reliquary_chat_font.json"),
                         ("RELIC_DROPS_FILE", "reliquary_relic_drops.json"),
-                        ("MY_PARTS_FILE", "reliquary_my_parts.json"), ("KUVA_FILE", "reliquary_my_kuva.json"), ("DE_RELICS_FILE", "reliquary_de_relics.json"),
+                        ("MY_PARTS_FILE", "reliquary_my_parts.json"), ("KUVA_FILE", "reliquary_my_kuva.json"), ("FISSURE_NODES_FILE", "reliquary_fissure_nodes.json"), ("DE_RELICS_FILE", "reliquary_de_relics.json"),
                         ("MY_ITEMS_FILE", "reliquary_my_items.json"), ("LISTINGS_FILE", "reliquary_my_listings.json"),
                         ("LISTING_SELLERS_FILE", "reliquary_listing_sellers.json"), ("BARO_FILE", "reliquary_baro.json"), ("RIVEN_LOWS_FILE", "reliquary_riven_prices.json"),
                         ("RIVEN_DAY_FILE", "reliquary_riven_history.json.gz"),
@@ -179,12 +185,15 @@ def data_dir(tmp_path, monkeypatch):
                         ("IMAGE_DIR", "reliquary_images"),
                         ("_OLD_HISTORY_JSON", "reliquary_price_history.json"),
                         ("HISTORY_ARCHIVE_DIR", "reliquary_history_archive"),
+                        ("WORLD_FILE", "reliquary_world_now.json"),
                         ("LOG_TRADES_FILE", "reliquary_log_trades.json"),
                         ("GAME_LOG", "Warframe/EE.log"),              # never the real game's log
                         ("ALECA_DAT_FILE", "AlecaFrame/lastData.dat")]:   # never the real AlecaFrame file
         monkeypatch.setattr(core, const, str(tmp_path / name))
     monkeypatch.setattr(core, "_resurgence", {"refs": [], "until": None})
     monkeypatch.setattr(core, "_relic_drops", {"names": None, "tried": 0})
+    monkeypatch.setattr(core, "_fissure_nodes", {"tried": 0})
+    monkeypatch.setattr(core, "_world", {"data": None, "at": 0})
     monkeypatch.setattr(core, "_art", {"index": None})
     monkeypatch.setattr(core, "DELAY", 0)
     monkeypatch.setattr(core, "GITHUB_REPO", "")                # never ask the real GitHub for releases
@@ -218,6 +227,18 @@ MY_ORDERS = {"data": [
 ]}
 
 
+def world_fissure(tier, node, mission, start, end, hard=False):
+    """A fissure the way Warframe's own server has it, open from start to end (epoch). tier: 1 (Lith) to 6 (Omnia). mission None: a Railjack one."""
+    at = lambda t: {"$date": {"$numberLong": str(int(t * 1000))}}
+    f = {"Node": node, "Activation": at(start), "Expiry": at(end)}
+    return {**f, "ActiveMissionTier": f"VoidT{tier}"} if mission is None else {**f, "MissionType": mission, "Modifier": f"VoidT{tier}", **({"Hard": True} if hard else {})}
+
+
+def world_state(fissures):
+    storms = [f for f in fissures if isinstance(f, dict) and "ActiveMissionTier" in f]
+    return json.dumps({"Time": 1, "ActiveMissions": [f for f in fissures if f not in storms], "VoidStorms": storms}).encode()
+
+
 class FakeWeb:
     """Stands in for warframe.market, the drop tables and AlecaFrame. Records every URL requested."""
 
@@ -233,6 +254,8 @@ class FakeWeb:
         self.varzia = []     # Prime Resurgence: game paths of the relics Varzia sells (none by default)
         self.varzia_until = time.time() + 20 * 86400
         self.baro = None     # his visit, as the site has it (None: it's down)
+        self.fissures = []   # the ones that are open: world_fissure's (None: Warframe's server is down)
+        self.status = None   # how others see 'tenno.' (None: not found out)
         self.tops = {}       # 'serration?rank=10' -> who sells it right now: [(plat, how many, name)]
 
     def http_json(self, url, headers=None, retries=5, timeout=30):
@@ -266,6 +289,8 @@ class FakeWeb:
             return {"payload": {"statistics_closed": {"90days": [
                 {"datetime": day(15), "volume": 4, "median": then, "moving_avg": then},
                 {"datetime": day(1), "volume": 6, "median": self.steady[slug], "moving_avg": self.steady[slug]}]}}}
+        if url.endswith("/v2/user/tenno-1234") and self.status:
+            return {"data": {"slug": "tenno-1234", "ingameName": "tenno.", "status": self.status}}
         if "/v2/user/" in url:
             return None                                             # 404: 'tenno.' isn't a slug; unknown users
         if url.endswith("/v2/userId/uid-tenno"):
@@ -295,6 +320,8 @@ class FakeWeb:
             return self.aleca
         if url.startswith(core.ALECA_STATS_URL.split("{")[0]):
             return json.dumps(self.stats).encode()
+        if url == core.WORLD_URL and self.fissures is not None:
+            return world_state(self.fissures)
         raise OSError("no swagger in tests")
 
     def price_calls(self):

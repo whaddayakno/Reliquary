@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import socket
 import string
 import sys
 import threading
@@ -17,10 +18,11 @@ import zlib
 REAL_SLEEP = time.sleep  # captured before fixtures stub it out
 
 import pytest
-from conftest import CATALOGUE, DROP_TABLES, aleca_body, aleca_record, mk_item
+from conftest import CATALOGUE, DROP_TABLES, aleca_body, aleca_record, mk_item, world_fissure, world_state
 
 import reliquary_cards as cards
 import reliquary_core as core
+import reliquary_world as world
 
 
 # ---------------------------------------------------------------- relic list text
@@ -972,6 +974,62 @@ def test_fetch_popularity_saves(web, data_dir):
     assert core.load_popularity("pc")["lith_g1_relic"]["sellers"] == 25
 
 
+def test_seller_counts_come_from_one_file(web, data_dir, monkeypatch):
+    now, asked, there = core.DAY * 20000 + 5 * 3600, [], {}          # 05:00 UTC: the job is done
+    made = core.DAY * 20000 + 3 * 3600
+
+    def http_bytes(url, timeout=30, packed=False):
+        asked.append(url)
+        if not there:
+            raise urllib.error.HTTPError(url, 404, "nope", {}, None)
+        return json.dumps(there).encode()
+    monkeypatch.setattr(core, "http_bytes", http_bytes)
+    monkeypatch.setattr(core.time, "time", lambda: now)
+    assert not core.sellers_ready("pc") and not asked                # (tests have no address)
+    monkeypatch.setattr(core, "SELLERS_URL", "https://example.com/seller-counts.json")
+    assert not core.sellers_ready("xbox") and not asked
+    assert not core.sellers_ready("pc") and not core.sellers_ready("pc") and len(asked) == 1      # not there: once per half hour
+    core._sellers_failed["ts"] = 0
+    there.update(made=made, sellers={"axi_a1_relic": "lots"})
+    assert not core.sellers_ready("pc") and core.load_popularity("pc") == {}                      # not what it should be
+
+    core._write_json(core.POPULARITY_FILE, {"pc": {"axi_a1_relic": {"ts": made - core.DAY, "sellers": 1, "online": 1, "trades": 7, "ts_trades": now},
+                                                   "lith_g1_relic": {"ts": now, "sellers": 3}}, "xbox": {"a": {"sellers": 2}}})
+    core._sellers_failed["ts"] = 0
+    there.update(sellers={"axi_a1_relic": 12, "lith_g1_relic": 20, "ash_prime_set": 0})
+    assert core.sellers_ready("pc")
+    pop = core.load_popularity("pc")
+    assert pop["axi_a1_relic"] == {"ts": made, "sellers": 12, "file": True, "trades": 7, "ts_trades": now}
+    assert (pop["lith_g1_relic"]["sellers"], pop["ash_prime_set"]["sellers"]) == (3, 0)           # counted here after it: stays
+    assert core.load_popularity("xbox") == {"a": {"sellers": 2}}
+    n = len(asked)
+    assert not core.sellers_due("pc") and not core.sellers_ready("pc") and len(asked) == n        # today's is here
+    assert core.sellers_due("pc", now + core.DAY)
+    old = lambda days: core.popularity_stale(pop["axi_a1_relic"], made + days * core.DAY)
+    assert not old(3) and old(5)                                     # the job is late: good enough for some days
+
+    got = core.fetch_popularity(["lith_g1_relic", "axi_c1_relic"], "pc", trades=True, live=False)
+    assert "axi_c1_relic" not in got and not web.price_calls()       # nothing one by one
+
+
+def test_the_job_counts_sellers(web, data_dir, monkeypatch, tmp_path):
+    sys.path.insert(0, os.path.join(os.path.dirname(core.__file__), "tools"))
+    try:
+        import seller_counts as job
+    finally:
+        sys.path.pop(0)
+    monkeypatch.setattr(core, "setup_logging", lambda: None)
+    path = tmp_path / "seller-counts.json"
+    assert job.main([str(path)]) == 1 and not path.exists()          # far too few: no file
+    monkeypatch.setattr(job, "LEAST", 1)
+    get = core.get
+    monkeypatch.setattr(core, "get", lambda p, platform: {"data": []} if p.startswith("/orders/item/") and not p.endswith("_relic") else get(p, platform))
+    assert job.main([str(path)]) == 0
+    made = json.loads(path.read_text(encoding="utf-8"))
+    assert made["sellers"]["axi_a1_relic"] == 4 and made["sellers"]["lith_g1_relic"] == 25 and made["sellers"]["ash_prime_set"] == 0
+    assert "primed_continuity" not in made["sellers"] and job.main([str(path)]) == 3              # once a day
+
+
 def test_riven_names_and_messages():
     from conftest import RIVEN_AUCTIONS
     assert core.riven_name("Sobek", "cronican") == "Sobek Cronican"
@@ -1305,18 +1363,18 @@ def test_count_trades_and_popularity_staleness():
 
 def test_autopost_background_mode():
     text = core.AUTOPOST_AHK
-    assert "BACKGROUND   := true" in text and "script version 13" in text
+    assert "BACKGROUND   := true" in text and "script version 15" in text
     text = text[text.index("\nAutoTick() {"):]
     # brings Warframe forward to send, then puts your window back; still waits for you to stop typing
     i_idle, i_bring, i_send, i_back = (text.index(x) for x in (
-        "A_TimeIdlePhysical < 2000", "WinActivate GAME", "SendNext()", "WinActivate back"))
+        "A_TimeIdlePhysical < 2000", "WinActivate GAME", "SendNext(ONLY_TRADE)", "WinActivate back"))
     assert i_idle < i_bring < i_send < i_back
 
 
 def test_autopost_never_types_into_another_window():
     text = core.AUTOPOST_AHK
     assert f"NOW_SEC := {core.WHISPER_NOW_SECS} " in text and "SetTimer SendClicked, 200" in text
-    send = text[text.index("\nSendChat(msg) {"):text.index("\nToggleAuto() {")]
+    send = text[text.index("\nSendChat(msg, trade := false) {"):text.index("\nToggleAuto() {")]
     for keys in ('SendInput "{End}{BS 200}"', "if PASTE {", 'Send "{Enter}"'):       # looked just before each of them
         assert " ".join(send[:send.index(keys)].split()).endswith("if Lost(saved) return false")
     assert re.search(r'if WinActive\(GAME\)\n +SendEvent "v"', send)
@@ -1325,12 +1383,104 @@ def test_autopost_never_types_into_another_window():
 def test_autopost_selects_the_text_box_and_checks_the_text_got_there():
     text = core.AUTOPOST_AHK
     assert 'BOX_FILE := A_ScriptDir "\\reliquary_chat_box.txt"' in text and os.path.basename(core.CHAT_BOX_FILE) == "reliquary_chat_box.txt"
-    send = text[text.index("\nSendChat(msg) {"):text.index("\nToggleAuto() {")]
+    send = text[text.index("\nSendChat(msg, trade := false) {"):text.index("\nToggleAuto() {")]
     order = [send.index(x) for x in ("ClickBox(x, y)", 'SendInput "{End}{BS 200}"', 'SendEvent "v"', "missed := BoxEmpty()",
                                      "if missed {", 'Send "{Enter}"')]
     assert order == sorted(order)
-    click = text[text.index("\nClickBox(x, y) {"):text.index("\nSendChat(msg) {")]
+    click = text[text.index("\nClickBox(x, y) {"):text.index("\nSendChat(msg, trade := false) {")]
     assert click.index("WinActive(GAME) && BoxEmpty()") < click.index("{Click Down}")        # never into the game itself
+
+
+def test_autopost_only_posts_on_the_trade_tab(data_dir):
+    text = open(core.write_autopost_script(), encoding="utf-8-sig").read()
+    assert "ONLY_TRADE   := true " in text and "ONLY_TRADE   := false " in open(core.write_autopost_script(only_trade=False), encoding="utf-8-sig").read()
+    assert "if !SendNext(ONLY_TRADE)" in text[text.index("\nAutoTick() {"):] and text.count("ONLY_TRADE)") == 2          # automatic posting only...
+    assert "\nF9:: SendNext()" in text and "SendNext(trade := false) {" in text and "SendChat(buyer[3])" in text              # ...the key and whispers: any tab
+    send = text[text.index("\nSendChat(msg, trade := false) {"):text.index("\nToggleAuto() {")]
+    assert send.index('if (trade && tab != "trade")') < send.index('SendInput "{End}{BS 200}"') < send.index('Send "{Enter}"')
+    for const in ("CHAT_ASK_FILE", "CHAT_TAB_FILE", "RUN_WHISPER_FILE"):
+        assert f'A_ScriptDir "\\{os.path.basename(getattr(core, const))}"' in text
+
+
+def test_which_tab_is_open_for_the_autopost_script(data_dir):
+    assert core.tab_asked() is None
+    with open(core.CHAT_ASK_FILE, "w", encoding="utf-8") as f:
+        f.write("55-1 0 0 1920")                          # still writing
+    assert core.tab_asked() is None
+    with open(core.CHAT_ASK_FILE, "w", encoding="utf-8") as f:
+        f.write("55-1 0 0 1920 1080\n")
+    assert core.tab_asked() == ("55-1", (0, 0, 1920, 1080)) and core.tab_asked() is None
+    core.answer_tab("55-1", "trade")
+    assert open(core.CHAT_TAB_FILE, encoding="utf-8").read() == "55-1 trade"
+
+    class Reader:
+        def __init__(self, tab, y=0, lines=()):
+            self.says, self.y, self.lines, self.looks = tab, y, lines, []
+
+        def read_tab(self, *box):
+            self.looks.append(box)
+            return self.says if box[1] >= self.y else ""
+
+        def read(self, *_box, passes=None):
+            return list(self.lines)
+    r = Reader("trade")
+    assert core.find_tab(r, [5, 600, 500, 300], (0, 0, 1920, 1080)) == "trade" and r.looks == [(5, 600, 500, 300)]       # where you said it is first
+    assert core.find_tab(Reader("recruit", 500), None, (0, 0, 1920, 1080)) == "recruit"                    # then all of the game's window
+    assert core.find_tab(Reader(""), None, (0, 0, 1920, 1080)) == ""
+    assert core.find_tab(Reader("", lines=["SEND MESSAGE TO TRADING"]), [5, 600, 500, 300], (0, 0, 1920, 1080)) == "trade"      # chat of another size
+
+
+def test_run_whispers_stay_apart_from_the_buyers(data_dir):
+    core.save_run_whispers([(7, "/w Ann inv", 0, (7, 0))])
+    assert open(core.RUN_WHISPER_FILE, encoding="utf-8").read().startswith("r7\t") and not os.path.exists(core.WHISPER_FILE)
+    with open(core.WHISPER_SENT_FILE, "w", encoding="utf-8") as f:
+        f.write("r7\n3\n-9\n")
+    assert core.read_runs_sent() == {7} and core.read_whispers_sent() == {3} and core.read_whispers_sent(failed=True) == {9}
+    core.save_run_whispers(None)
+    assert not os.path.exists(core.RUN_WHISPER_FILE) and core.read_runs_sent() == {7}
+
+
+def test_run_message():
+    run = {"relic": "Axi A1", "traces": None, "refinement": "Radiant"}
+    assert core.run_message("inv", run) == "inv" and core.run_message("inv {relic} pls", run) == "inv [Axi A1 Relic] rad pls"
+    assert core.run_message("H {relic} {squad}", {**run, "refinement": None}, "1/4") == "H [Axi A1 Relic] 1/4"
+    assert core.run_message("i can host {relic}") == "i can host"
+
+
+def test_run_log(data_dir):
+    known, now = {"Axi A1", "Lith G1"}, time.time()
+    log = core.RunLog()
+
+    def see(who, text, ago):
+        log.see(who, core.group_message(text, known), now - ago * 60)
+    see("Ann", "H [Axi A1 Relic] rad 1/4", 20)
+    see("Ann", "H [Axi A1 Relic] rad 1/4", 20)            # still on screen
+    see("Ann", "H [Axi A1 Relic] rad 3/4", 16)            # two joined in 4 minutes
+    see("Bob", "lf [Axi A1 Relic] rad", 15)
+    see("Cat", "lf/h [Axi A1 Relic] rad", 14)
+    see("Dee", "H [Lith G1 Relic] int 1/4", 13)
+    see("Dee", "H [Lith G1 Relic] int 1/4", 11)           # nobody joined
+    see("Eve", "h any axi rad 2/4", 10)                   # no relic: not counted
+    want = [{"relic": "Axi A1", "refs": {"Radiant": 4}, "hosts": 2, "looks": 2, "joined": 2, "wait": 2.0},
+            {"relic": "Lith G1", "refs": {"Intact": 1}, "hosts": 1, "looks": 0, "joined": 0, "wait": None}]
+    near = lambda rows: [{**r, "wait": r["wait"] and round(r["wait"], 3)} for r in rows]
+    assert near(log.recent(24)) == want
+    log.save()
+    text = open(core.RUN_LOG_FILE, encoding="utf-8").read()
+    assert not any(name in text for name in ("Ann", "Bob", "Cat", "Dee", "Eve"))                  # no names in the file
+    log = core.RunLog()
+    see("Ann", "H [Axi A1 Relic] rad 3/4", 16)            # the app was closed: what's still on screen doesn't count again
+    assert near(log.recent(24)) == want
+    hour = {"Axi A1|": [9, 0, 1, 8], "Axi A1|Flawless": [1, 1, 0, 0], "Axi A1|Radiant": [2, 0, 1, 2], "Axi A1|Intact": [1, 0, 0, 0]}
+    log.hours, kept = {time.strftime("%Y-%m-%dT%H"): hour}, log.hours                             # one row per relic
+    row = log.recent(24)[0]
+    assert row == {"relic": "Axi A1", "refs": {"Radiant": 2, "Flawless": 2, "Intact": 1, "": 9}, "hosts": 13, "looks": 1, "joined": 2, "wait": 5.0}
+    assert list(row["refs"]) == ["Radiant", "Flawless", "Intact", ""]                              # most first, then the higher one; not said: last
+    log.hours = kept
+    log.hours = {"2020-01-01T10": {"Axi A1|": [1, 0, 0, 0]}, **log.hours}
+    log.changed = True
+    log.save()
+    assert "2020" not in open(core.RUN_LOG_FILE, encoding="utf-8").read()
 
 
 def test_send_right_away_goes_back_to_the_window_you_clicked():
@@ -2119,7 +2269,8 @@ def test_import_aleca_dat_only_when_it_changed(data_dir, web, monkeypatch):
     monkeypatch.setattr(core, "de_relic_names", lambda: DE_NAMES)
     got = core.import_aleca_dat(CATALOGUE, path=str(path))
     assert got["totals"] == {"Axi A1": 5, "Lith G1": 4} and got["plat"] == 1234
-    assert core.my_parts() == {"Akstiletto Prime Barrel": 5}
+    assert core.my_parts() == {"Akstiletto Prime Barrel": 5} and core.my_traces() is None
+    assert core.aleca_dat_kuva({"MiscItems": [{"ItemType": core.TRACES_PATH, "ItemCount": 830}]}, core.TRACES_PATH) == 830
     assert core.import_aleca_dat(CATALOGUE, path=str(path), last_mtime=got["mtime"]) is None
     path.write_text(json.dumps({"MiscItems": "nope"}), encoding="utf-8")
     with pytest.raises(ValueError):
@@ -3128,6 +3279,21 @@ def test_trade_names_by_the_games_letters_need_no_windows_reader():
     assert r.windows == 2
 
 
+def test_the_slow_reader_rests_while_theres_no_trade():
+    """Windows' reader takes 2 seconds of CPU a look at the trade window. Where the game's letters can be read it's only asked now and then, also before
+    the first trade; but once it finds a relic they don't, it goes on."""
+    for can in ("by_shape", "exact"):
+        r, slow, there = NamesReader(), [], []
+        setattr(r, can, True)
+        r.read = lambda *a, passes: slow.append(r.no_names) or list(there)
+        look = lambda: [f["relic"] for f in core.read_trade(r, (0, 0, 900, 300), ["Axi A1"], [], limit=None)[1]]
+        assert not any(look() for _ in range(200)) and slow == [10, 20, 30, 60, 120, 180]
+        there.append("Axi A1 Relic")
+        assert [n for n in range(201, 251) if look()] == list(range(240, 251)) and not r.by_shape
+        there.clear()
+        assert not look() and not look() and slow[-1] == (251 if can == "exact" else 252)          # gone: it rests again if chat's letters are known
+
+
 def test_prime_parts_in_a_trade_are_read_by_the_games_letters():
     catalogue = [{"slug": s, "tags": t, "i18n": {"en": {"name": n}}} for s, t, n in [
         ("rhino_prime_set", ["prime", "set"], "Rhino Prime Set"), ("rhino_prime_blueprint", ["prime"], "Rhino Prime Blueprint"),
@@ -3190,6 +3356,26 @@ def test_chat_thats_closed_when_trade_watch_starts():
     r.exact = True
     r._tell = lambda line: {"tab": "", "chat": []}
     assert core.look_at_chat(r, (0, 0, 600, 200), _book()) == ([], [], []) and r.blind == 1
+
+
+def test_the_slow_reader_rests_while_chat_is_closed():
+    """Windows' reader takes seconds of CPU a look: with chat closed for long it gets a try now and then, on Trade Watch and on Relic Runs."""
+    for look in (lambda r: core.look_at_chat(r, (0, 0, 600, 200), _book()), lambda r: core.look_at_recruiting(r, (0, 0, 600, 200))):
+        r, slow = core.ScreenReader(), []
+        r.exact = True
+        r._tell = lambda line: {"tab": "", "chat": []}
+        r.read = lambda *a, passes: slow.append(r.blind) or []
+        for _ in range(300):
+            look(r)
+        assert slow == [60, 70, 80, 90, 100, 110, 120, 180, 240, 300]
+
+
+def test_relic_runs_reads_chat_of_another_size_every_look():
+    r = core.ScreenReader()
+    r.exact, r.blind = True, core.CHAT_BLIND - 1
+    r._tell = lambda line: {"tab": "", "chat": []}
+    r.read = lambda *a, passes: ["[13:00] Ann: H [Axi A1 Relic] rad 2/4", "SEND MESSAGE TO RECRUITING"]
+    assert core.look_at_recruiting(r, (0, 0, 500, 300)) and core.look_at_recruiting(r, (0, 0, 500, 300))
 
 
 def test_read_names_teaches_a_new_helper_the_relics():
@@ -4397,6 +4583,7 @@ def test_nothing_is_skipped_or_asked_about_with_the_file(data_dir, web, monkeypa
 def test_trade_counts_come_from_the_file(data_dir, web, monkeypatch):
     _daily_web(monkeypatch, {d: _daily_day(d) for d in range(19995, 20000)})
     soma = [i for i in CATALOGUE if i["slug"] == "soma_prime_barrel"]
+    assert core.daily_ready("pc")                                    # (Check prices got the file, counting never does)
     pop = core.fetch_popularity(["soma_prime_barrel", "axi_a1_relic"], "pc", trades=True, items=soma)
     assert pop["soma_prime_barrel"]["trades"] == 50 and pop["axi_a1_relic"]["trades"] == 300
     assert web.price_calls() == ["axi_a1_relic"]
@@ -4450,6 +4637,30 @@ def test_chat_other_tabs_are_left_alone(data_dir):
     learner = core.ChatLearner(NAMES)
     learner.saw([_chat_row("[13:06] Friend: see you at [Arcane Grace]", smudge=[12]), _chat_row("[13:06] Me: ok")], NOON)
     assert not learner.pieces and not learner.new_lines
+
+
+def test_chat_lines_from_recruiting_are_kept_too(data_dir):
+    learner, other = core.ChatLearner(NAMES), _chat_row("[13:05] Other\x01 : Lf icebind")
+    row = lambda text: _chat_row(text, smudge=[text.index("0k")])
+    learner.saw([row("[13:05] Bob\x01 : H [Arcane Grace] 0k 2/4"), other], NOON)
+    assert not learner.new_lines and not learner.pieces                         # only while the Recruiting tab is open
+    learner.saw([row("[13:05] Bob\x01 : H [Arcane Grace] 0k 2/4"), other], NOON, recruit=True)
+    learner.saw([row("[13:06] Bob\x01 : H [Arcane Grace] 0k 3/4"), other], NOON, recruit=True)            # one more joined: no second look
+    assert [core.chat_line_doubts(x) for x in learner.new_lines] == [["0k"]]
+    assert "[Arcane Grace]" in [p["right"] for p in learner.pieces]
+    learner = core.ChatLearner(NAMES)
+    learner.saw([row("[13:05] Bob\x01 : you 0k there"), _chat_row("[13:05] Me\x01 : yes, sleepy")], NOON, recruit=True)      # (a DM, opened that very moment)
+    assert not learner.new_lines
+
+
+def test_reader_tells_the_learner_that_recruiting_is_open(monkeypatch):
+    reader, got = core.ScreenReader(), []
+    monkeypatch.setattr(reader, "_ask", lambda *a: {"chat": []})
+    reader.learner = types.SimpleNamespace(saw=lambda rows, recruit: got.append(recruit))
+    for tab, ago in (("recruit", 0), ("recruit", 5), ("trade", 0), ("private", 0)):
+        reader.tab, reader.tab_at = tab, time.monotonic() - ago
+        reader.read_chat(0, 0, 10, 10)
+    assert got == [True, False, False, False]
 
 
 def test_chat_lines_it_isnt_sure_about_are_kept_until_checked(data_dir):
@@ -6567,6 +6778,135 @@ def test_what_to_dissolve_for_vosfor(data_dir):
     assert core.vosfor_rows(cat, {}, items)[0]["per"] is None and core.vosfor_rows([], {}, None) == [] == core.vosfor_collections([], {})
 
 
+def test_which_fissures_are_open(data_dir, monkeypatch):
+    now, asked = float(int(DEC_24)), []
+    f = lambda tier, node, mission="MT_SURVIVAL", start=-60, end=3600, **k: world_fissure(tier, node, mission, now + start, now + end, **k)
+    said = [f(4, "SolNode409"), f(4, "SolNode409", hard=True), f(6, "SolNode999", "MT_VOID_CASCADE"), f(1, "CrewBattleNode555", None), f(2, "CrewBattleNode1", None),
+            f(5, "SolNode744", "MT_TERRITORY"), f(3, "SolNode69", end=-5), f(2, "SolNode121", start=60), "junk", {"Node": "SolNode1"}]
+    world = world_state(said)
+
+    def regions(kind, index=None):
+        asked.append(kind)
+        return {kind: [{"uniqueName": "SolNode409", "name": "Mot ", "systemName": "Void"}, {"uniqueName": "SolNode744", "name": "TAVEUNI", "systemName": "Eris Mortem"}]}
+    monkeypatch.setattr(core, "http_bytes", lambda url, **k: asked.append((url, k["packed"])) or world)
+    monkeypatch.setattr(core, "_de_export", regions)
+    assert core.last_world() == (None, 0)
+    got = core.open_fissures(core.load_world(), now)
+    assert core.last_world()[0]["ActiveMissions"] and time.time() - core.last_world()[1] < 60
+    assert asked == [(core.WORLD_URL, True), "ExportRegions"] and len({g["id"] for g in got}) == 6                     # not the closed one, nor what isn't open yet
+    assert [(g["era"], g["mission"], g["where"], g["kind"]) for g in got] == [
+        ("Axi", "Survival", "Mot (Void)", "Normal"), ("Axi", "Survival", "Mot (Void)", "Steel Path"), ("Omnia", "Void Cascade", "", "Normal"),
+        ("Requiem", "Interception", "Taveuni (Eris)", "Normal"), ("Lith", "Skirmish", "R-9 Cloud (Veil)", "Railjack"), ("Meso", "", "", "Railjack")]
+    assert got[0]["until"] == now + 3600 and "node" not in got[0]
+    core.open_fissures(core.load_world(), now)
+    assert asked.count("ExportRegions") == 1                                                                            # SolNode999 isn't in it: not asked again right away
+    core._fissure_nodes["tried"] = 0
+    monkeypatch.setattr(core, "_de_export", lambda kind, index=None: 1 / 0)
+    assert core.open_fissures(core.load_world(), now)[0]["where"] == "Mot (Void)"                                                          # no answer: the names it has
+    for world in (b"<html>", b"[]", b"{}"):
+        assert core.load_world() is None and core.last_world()[0]["ActiveMissions"]                                     # (the last good one stays)
+    world = world_state([])
+    assert core.open_fissures(core.load_world(), now) == []
+
+
+def test_fissures_by_speed_and_which_ones_you_want():
+    usual = core.speed_order()
+    assert usual == list(core.FISSURE_SPEED) and usual[:2] == ["Extermination", "Capture"]
+    mine = core.speed_order(["Survival", "Capture", "Survival", "Gone"])                                                # (one that's new goes after the one it's usually behind)
+    assert mine[:2] == ["Extermination", "Survival"] and mine.index("Rescue") == mine.index("Capture") + 1 and sorted(mine) == sorted(usual)
+    f = lambda era, mission, kind="Normal": {"id": mission, "era": era, "mission": mission, "kind": kind, "until": 1}
+    assert [core.fissure_speed(x, usual) for x in (f("Axi", "Capture"), f("Axi", "Extermination", "Railjack"), f("Axi", "New Thing"))] == [2, len(usual), len(usual) + 1]
+    rows = [{"relic": "Axi K1", "avg": 9}, {"relic": "Lith K2", "avg": 2}]
+    open_now = [f("Axi", "Survival"), f("Lith", "Capture"), f("Axi", "Rescue")]
+    assert [x["id"] for x, _r in core.fissures_with_best(open_now, rows)] == ["Capture", "Rescue", "Survival"]
+    assert [x["id"] for x, _r in core.fissures_with_best(open_now, rows, mine)] == ["Survival", "Capture", "Rescue"]
+    # of the same mission: normal before Steel Path, then the fastest map. A Sabotage on a long map is slower than a Spy
+    at = lambda mission, place, kind="Normal": {**f("Axi", mission, kind), "id": place, "where": f"{place} (Somewhere)"}
+    some = [at("Sabotage", "Stribog"), at("Spy", "Pago"), at("Sabotage", "Ares"), at("Capture", "Ukko", "Steel Path"), at("Capture", "Ariel"), at("Capture", "New Place"),
+            at("Capture", "Lex"), at("Extermination", "Puck"), at("Extermination", "Hellas"), at("Extermination", "Hellas", "Railjack")]
+    assert [x["id"] for x in sorted(some, key=lambda x: core.fissure_rank(x, usual))] == ["Hellas", "Puck", "Lex", "New Place", "Ariel", "Ukko", "Ares", "Pago", "Stribog", "Hellas"]
+    assert set(core.FISSURE_PLACES) <= set(usual) and core.fissure_place(at("Defense", "Io")) is None
+    rules = [{"era": "Axi", "mission": "Capture", "kind": "Normal"}, {"kind": "Steel Path", "mission": ""}]
+    wanted = [f("Axi", "Capture"), f("Lith", "Spy", "Steel Path")]
+    assert [x for x in [*wanted, f("Axi", "Capture", "Railjack"), f("Omnia", "Capture"), f("Axi", "Spy")] if core.fissure_wanted(x, rules)] == wanted
+    assert core.fissure_wanted(f("Axi", "Spy"), [{}]) and not core.fissure_wanted(f("Axi", "Spy"), [])
+
+
+def test_a_time_for_discord():
+    assert core.discord_time(1798160400, 1798150000) == "at <t:1798160400:t>" and core.discord_time(1798160400.9, 1798160500) == "at <t:1798160400:t>"
+    assert core.discord_time(1798160400, 1798000000) == "on <t:1798160400:f>"                                           # (another day: with the date)
+
+
+def test_the_fast_fissures():
+    f = lambda mission, where, kind="Normal", era="Axi": {"id": f"{mission} {where} {kind}", "era": era, "mission": mission, "where": where, "kind": kind, "until": 9}
+    hellas, puck, lex, elion = f("Extermination", "Hellas (Mars)"), f("Extermination", "Puck (Uranus)"), f("Capture", "Lex (Ceres)"), f("Capture", "Elion (Mercury)")
+    orias, storm = f("Rescue", "Orias (Europa)"), f("Extermination", "Seven Sirens (Pluto)", "Railjack")
+    assert [core.fissure_fast(x) for x in (hellas, puck, lex, elion, orias, storm, f("Capture", ""), f("Capture", "Ara (Mars)", "Steel Path"))] == [
+        True, False, True, False, False, False, False, True]                                                                                          # 15 seconds or less
+    # your own go before that, on every kind of the same place
+    mine = {"Capture, Elion (Mercury)": True, "Extermination, Hellas (Mars)": False, "Rescue, Orias (Europa)": "?"}
+    assert [core.fissure_fast(x, mine) for x in (hellas, elion, f("Capture", "Elion (Mercury)", "Steel Path"), orias, lex)] == [False, True, True, False, True]
+    assert core.fissure_fast(hellas, "broken") and core.fissure_mark(elion) == "Capture, Elion (Mercury)" and core.fissure_mark(f("Capture", "")) == ""
+    # they come first among the same mission, and never before a faster kind of mission
+    order = lambda mine=None: [x["where"].split(" ")[0] for x in sorted((lex, elion, puck, orias, hellas), key=lambda x: core.fissure_rank(x, core.speed_order(), mine))]
+    assert order() == ["Hellas", "Puck", "Lex", "Elion", "Orias"]
+    assert order({**mine, "Capture, Lex (Ceres)": False, "Extermination, Puck (Uranus)": True}) == ["Puck", "Hellas", "Elion", "Lex", "Orias"]
+    assert [x["where"][:3] for x, _r in core.fissures_with_best([lex, elion], [], core.speed_order(), {"Capture, Lex (Ceres)": False, **mine})] == ["Eli", "Lex"]
+    # a notification for only those
+    rules = [{"mission": "Capture", "fast": True}]
+    assert [core.fissure_wanted(x, rules) for x in (lex, elion, hellas)] == [True, False, False]
+    assert [core.fissure_wanted(x, rules, mine) for x in (lex, elion)] == [True, True] and core.fissure_wanted(hellas, [{"fast": True}])
+
+
+def test_the_vaulted_relic_communitys_best_fissures():
+    f = lambda where, mission="Extermination", kind="Normal": {"id": f"{where} {kind}", "era": "Axi", "mission": mission, "where": where, "kind": kind, "until": 9}
+    saxis, isos, oxomoco, ukko = f("Saxis (Eris)"), f("Isos (Eris)", "Capture"), f("Oxomoco (Void)"), f("Ukko (Void)", "Capture")
+    hard, baal, puck = f("Saxis (Eris)", kind="Steel Path"), f("Baal (Europa)"), f("Puck (Uranus)")
+    order = lambda mine=None, speeds=None: [x["id"].replace(" Normal", "") for x in sorted((ukko, puck, hard, oxomoco, isos, saxis), key=lambda x: core.fissure_rank(
+        x, core.speed_order(speeds), mine))]
+    # their top tier, their second best (Isos is a Capture), and then as before: the fastest Exterminations, Steel Path after the normal ones, Captures
+    usual = ["Saxis (Eris)", "Isos (Eris)", "Oxomoco (Void)", "Puck (Uranus)", "Saxis (Eris) Steel Path", "Ukko (Void)"]
+    assert order() == usual and all(core.fissure_fast(x) for x in (saxis, isos, hard, baal)) and not core.fissure_fast(puck)
+    # what you say yourself goes before that: the runner off, or another order of missions
+    assert order({"Extermination, Saxis (Eris)": False, "Capture, Isos (Eris)": False}) == [
+        "Oxomoco (Void)", "Saxis (Eris)", "Puck (Uranus)", "Saxis (Eris) Steel Path", "Ukko (Void)", "Isos (Eris)"]
+    assert order(None, ["Capture", "Extermination"]) == ["Isos (Eris)", "Ukko (Void)", "Saxis (Eris)", "Oxomoco (Void)", "Puck (Uranus)", "Saxis (Eris) Steel Path"]
+    assert order(None, ["Extermination", "Spy", "Capture"])[-2:] == ["Isos (Eris)", "Ukko (Void)"]
+    # and the relic you get for finishing one
+    assert [core.fissure_where(x) for x in (ukko, saxis, f("Hepit (Void)", "Capture"), f("Hepit (Void)", kind="Railjack"), f(""))] == [
+        "Ukko (Void) + Meso/Neo relic", "Saxis (Eris)", "Hepit (Void) + Lith relic", "Hepit (Void)", ""]
+    assert core.fissure_mark(ukko) == "Capture, Ukko (Void)" and not {p for places in core.FISSURE_BEST for p in places} & set(core.FISSURE_EXTRA)
+
+
+def test_tau_fissures_say_so(monkeypatch):
+    monkeypatch.setattr(core, "fissure_nodes", lambda needed=(): {"TauNode156": "Basalt (Perita)", "TauNode124": "Survival (Fornax)"})
+    now = float(int(DEC_24))
+    said = [world_fissure(6, node, "MT_SURVIVAL", now - 60, now + 60) for node in ("TauNode156", "TauNode124", "TauNode999")]
+    assert [(g["era"], g["where"]) for g in core.open_fissures({"ActiveMissions": said}, now)] == [("Omnia", "Basalt (Perita, Tau)"), ("Omnia", "Fornax (Tau)"), ("Omnia", "Tau")]
+
+
+def test_what_to_crack(data_dir):
+    cat = [_cat("kronen_prime_blade", "Kronen Prime Blade", "/b", ["prime", "component"]), _cat("kronen_prime_handle", "Kronen Prime Handle", "/h", ["prime", "component"])]
+    now = time.time()
+    cache = {s: {"steady": p, "n_steady": 70, "ts_steady": now} for s, p in (("kronen_prime_blade", 100), ("kronen_prime_handle", 10))}
+    chances = lambda blade, handle: {"Kronen Prime Blade": blade, "Kronen Prime Handle": handle, "Forma Blueprint": 5}
+    rare = {"Intact": chances(2, 25), "Exceptional": chances(4, 23), "Radiant": chances(10, 17)}
+    contents = {"Axi K1": rare, "Lith K2": rare, "Neo K3": {"Intact": chances(0, 76), "Radiant": chances(0, 50)}, "Meso K4": rare, "Requiem I": rare, "Vanguard C1": rare,
+                "Axi F1": {"Intact": {"Forma Blueprint": 100}}}
+    owned = {"Axi K1": 3, "Lith K2": 4, "Neo K3": 1, "Meso K4": 0, "Requiem I": 9, "Vanguard C1": 1, "Axi F1": 2, "Axi Z9": 1}
+    rows = core.crack_rows(owned, {"Axi K1": {"Intact": 1, "Radiant": 2}, "Lith K2": {"Exceptional": 4}}, contents, cat, "pc", "steady", cache)
+    assert [(r["relic"], r["at"], r["avg"], r["low"], r["adds"], r["traces"]) for r in rows] == [
+        ("Axi K1", "Radiant", 11.7, "Intact", 7.2, 100), ("Neo K3", "Intact", 7.6, "Intact", -2.6, 100), ("Lith K2", "Exceptional", 6.3, "Exceptional", 5.4, 75)]
+    all_rad = core.crack_rows({"Axi K1": 2}, {"Axi K1": {"Radiant": 2}}, contents, cat, "pc", "steady", cache)[0]
+    assert (all_rad["low"], all_rad["adds"], all_rad["traces"]) == (None, None, None)
+    assert core.crack_rows({"Axi K1": 2}, None, contents, cat, "pc", "steady", cache)[0]["refs"] == {"Intact": 2}        # a typed list has no refinements
+    # the quick missions first, then the best relic, then the ones open the longest; Omnia takes any of them
+    f = lambda era, mission, until: {"id": f"{era} {mission}", "era": era, "mission": mission, "where": "", "kind": "Normal", "until": until}
+    got = core.fissures_with_best([f("Meso", "Capture", 9), f("Lith", "Capture", 9), f("Axi", "Survival", 5), f("Axi", "Defense", 7), f("Axi", "Rescue", 1), f("Omnia", "Capture", 2)], rows)
+    assert [(x["id"], r and r["relic"]) for x, r in got] == [("Omnia Capture", "Axi K1"), ("Lith Capture", "Lith K2"), ("Meso Capture", None), ("Axi Rescue", "Axi K1"),
+                                                             ("Axi Defense", "Axi K1"), ("Axi Survival", "Axi K1")]
+
+
 def test_when_baro_comes_and_what_he_has(data_dir, monkeypatch):
     iso, asked, now = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t)), [], float(int(DEC_24))
     reply = {"activation": iso(now + 9000), "expiry": iso(now + 9000 + core.BARO_STAYS), "location": "Kronia Relay (Saturn)", "inventory": []}
@@ -6674,17 +7014,24 @@ def test_your_listings_next_to_the_others(data_dir):
     sellers = {"nova": asks(45, 46), "arc rank=5": asks(50), "arc rank=0": asks(2), "cheap": asks(2), "joke": asks(3, 90), "fair": asks(35), "pack": asks(6), "none": asks()}
     mine = [_listed("nova", 75), _listed("arc", 90, {"rank": 5}), _listed("arc", 12, {"rank": 0}), _listed("cheap", 3), _listed("joke", 100), _listed("fair", 45),
             _listed("pack", 60, per=6), _listed("none", 9), _listed("unchecked", 9), {k: v for k, v in _listed("old", 5).items() if k not in ("of", "per")}]
-    rows = {core.listing_key(r["slug"], r["of"]): r for r in core.compare_listings(mine, sellers, cache, (10, False))}
+    rows = {core.listing_key(r["slug"], r["of"]): r for r in core.compare_listings(mine, sellers, cache)}
     pick = lambda key, *names: tuple(rows[key][n] for n in names)
-    assert pick("nova", "low", "over", "new", "why", "usual", "sold") == (45, 30, 55, "", 50, 30)
-    assert pick("arc rank=5", "low", "new", "usual", "why", "sold") == (50, 60, 60, "", 7)                              # a maxed one next to maxed ones
-    assert pick("arc rank=0", "new", "why") == (12, "same") and pick("cheap", "new", "why") == (12, "high")           # 12p for a 2p thing: by hand only
-    assert pick("joke", "low", "jokes", "new", "why") == (90, 1, 100, "same") and pick("fair", "new", "why") == (45, "same")
-    assert pick("pack", "each", "over", "why") == (10, 4, "pack")
-    assert pick("none", "low", "ts", "new", "over") == (None, 5, None, None) and pick("unchecked", "low", "ts", "new") == (None, None, None)
-    assert [r["slug"] for r in core.compare_listings(mine, sellers, cache, (10, False))][:2] == ["arc", "nova"]
-    assert core.compare_listings([_listed("nova", 45)], {"nova": asks(24, 25)}, {"nova": entry(50)}, None)[0]["new"] is None
-    assert core.compare_listings([_listed("nova", 45)], {"nova": asks(26)}, {"nova": entry(50)}, (-10, False))[0]["why"] == "low"
+    assert pick("nova", "low", "over", "usual", "sold") == (45, 30, 50, 30)
+    assert pick("arc rank=5", "low", "usual", "sold") == (50, 60, 7)                                                   # a maxed one next to maxed ones
+    assert pick("joke", "low", "jokes") == (90, 1) and pick("pack", "each", "over") == (10, 4)
+    assert pick("none", "low", "ts", "over") == (None, 5, None) and pick("unchecked", "low", "ts") == (None, None)
+    assert [r["slug"] for r in core.compare_listings(mine, sellers, cache)][:2] == ["arc", "nova"]
+    # d, Dec 24: "there should just be an "adjust prices" button where you can adjust by any plat or percent you want"
+    low = lambda key, text="+10": core.adjust_price(rows[key], "low", core.listing_amount(text))
+    assert low("nova") == (55, "") and low("arc rank=5") == (60, "") and low("arc rank=0") == (12, "same") and low("fair") == (45, "same") == (low("joke")[0] - 55, "same")
+    assert low("cheap") == (12, "high") and low("pack") == (None, "pack") and low("none") == (None, "nobody") and low("nova", "lots") == (None, "")
+    own = lambda key, text: core.adjust_price(rows[key], "mine", core.listing_amount(text))
+    assert [own("nova", t) for t in ("-5", "-10%", "+10%", "+30", "same")] == [(70, ""), (68, ""), (83, ""), (105, "high"), (75, "same")]
+    assert own("nova", "-60") == (15, "low") and own("none", "-5") == (4, "") and own("none", "-20") == (1, "low") and own("cheap", "-5") == (1, "low")
+    assert own("joke", "-10%") == (90, "") and own("pack", "+1") == (None, "pack")
+    # closer to what it goes for is fine, also when that's still a lot more or less
+    row = lambda price, usual: {**rows["nova"], "price": price, "usual": usual}
+    assert core.adjust_price(row(60, 15), "mine", (-10, False)) == (50, "") and core.adjust_price(row(10, 90), "mine", (10, False)) == (20, "")
 
 
 def test_changing_the_prices_you_picked(market):
@@ -6693,20 +7040,827 @@ def test_changing_the_prices_you_picked(market):
     items = {s: {"id": "id-" + s, "slug": s} for s in ("a", "b", "c", "d")}
     order = lambda n, s, p, **k: {"id": f"o{n}", "itemId": "id-" + s, "type": "sell", "platinum": p, "quantity": 3, "visible": n != 1, **k}
     market.orders = [order(0, "a", 60, rank=5), order(1, "a", 9, rank=0), order(2, "b", 30), order(3, "c", 70)]
-    change = lambda s, was, price, **of: {"slug": s, "of": of, "was": was, "price": price}
+    change = lambda s, was, price, **of: {"slug": s, "of": of, "what": "price", "was": was, "to": price}
     told = []
     changes = [change("a", 60, 55, rank=5), change("b", 40, 35), change("d", 5, 6), change("c", 70, 65)]
-    got = core.market_change_prices(account, changes, items, "pc", lambda *n: told.append(n))
+    got = core.market_change_listings(account, changes, items, "pc", lambda *n: told.append(n))
     assert got["done"] == [changes[0], changes[3]] and got["problem"] is None and told[-1] == (4, 4)
     assert [(c["slug"], why) for c, why in got["left"]] == [("b", "it's 30p there now, not 40p"), ("d", "it isn't listed anymore")]
     assert [(o["platinum"], o["quantity"], o["visible"]) for o in market.orders] == [(55, 3, True), (9, 3, False), (30, 3, True), (65, 3, True)]     # nothing else about them
     # it says no to one: the rest goes on. Too fast, or no answer: it stops there
     market.fail[("PATCH", "/v2/order/o0")] = urllib.error.HTTPError("", 400, "", {}, io.BytesIO(b""))
-    got = core.market_change_prices(account, [change("a", 55, 50, rank=5), change("b", 30, 28)], items)
+    got = core.market_change_listings(account, [change("a", 55, 50, rank=5), change("b", 30, 28)], items)
     assert [c["slug"] for c in got["done"]] == ["b"] and [c["slug"] for c, _why in got["left"]] == ["a"] and got["problem"] is None
     for problem, kind in ((urllib.error.HTTPError("", 429, "", {}, io.BytesIO(b"")), "refused"), ("lost", "unsure")):
         market.fail[("PATCH", "/v2/order/o0")] = problem
-        got = core.market_change_prices(account, [change("a", 55, 50, rank=5), change("b", 28, 20)], items)
+        got = core.market_change_listings(account, [change("a", 55, 50, rank=5), change("b", 28, 20)], items)
         assert (got["done"], got["left"], got["problem"].kind) == ([], [], kind) and market.orders[2]["platinum"] == 28
     market.ended = True
-    assert core.market_change_prices(account, changes, items)["problem"].kind == "login"
+    assert core.market_change_listings(account, changes, items)["problem"].kind == "login"
+
+
+def test_how_many_you_own_of_what_you_list(data_dir):
+    # d, Dec 24: "can this show how many I own too, so I know how many I can list?", "also have a check for more things listed than I own"
+    thing = lambda slug, *tags, **k: {"slug": slug, "i18n": {"en": {"name": k.pop("name", slug.replace("_", " ").title())}}, "tags": list(tags), **k}
+    row = lambda have, tab="Mods", **k: {"have": have, "ranks": {}, "tab": tab, **k}
+    items = {"arc": row(149, "Arcanes", ranks={5: 1, 0: 148}), "nova_prime_set": row(3, "Sets", complete=2, built=1), "nova_prime_chassis": row(4, "Misc", ranks={0: 4})}
+    own = lambda item, of, relics=None: core.listing_own(item, of, items, relics)
+    arc = thing("arc", "arcane_enhancement", maxRank=5)
+    assert [own(arc, {"rank": n}) for n in (5, 0, 3)] == [1, 148, 0]                                                  # only the ones at that rank
+    assert own(thing("nova_prime_set", "set", "prime"), {}) == 2                                                     # the built one can't be traded
+    assert own(thing("nova_prime_chassis", "prime"), {}) == 4 and own(thing("ash_prime_set", "set", "prime"), {}) == 0
+    assert own(arc, {"rank": 5, "subtype": "regular"}) == 1
+    # what AlecaFrame doesn't save, and a kind it can't tell apart: not known, so never too many
+    assert own(thing("some_scene"), {}) is None and own(thing("nova_prime_chassis", "prime"), {"subtype": "crafted"}) is None and core.listing_own(arc, {"rank": 5}, {}) is None
+    relic = thing("axi_a1_relic", "relic", name="Axi A1 Relic")
+    assert own(relic, {"subtype": "radiant"}, {"Axi A1": {"Radiant": 3, "Intact": 9}}) == 3 and own(relic, {}, {"Axi A1": {"Intact": 9}}) == 9
+    assert own(relic, {"subtype": "radiant"}, {"Lith G1": {}}) == 0 and own(relic, {"subtype": "radiant"}) is None
+
+
+def test_more_listed_than_you_own(data_dir):
+    have = {"few": 2, "none": 0, "six": 8, "gone": 3}
+    mine = [_listed("few", 5, qty=7), _listed("none", 5), _listed("six", 60, qty=12, per=6), _listed("gone", 5, qty=9, hidden=True), _listed("fine", 5), _listed("six2", 6, qty=6, per=6)]
+    stock = lambda slug, rows: [{"own": {**have, "fine": 1, "six2": 4}[slug], "rank_up": 0, "buy": None} for _ in rows]
+    rows = core.compare_listings(mine, {}, {}, stock)
+    assert {r["slug"]: (r["own"], r["extra"]) for r in rows} == {"few": (2, 5), "none": (0, 1), "six": (8, 4), "gone": (3, 0), "fine": (1, 0), "six2": (4, 2)}
+    assert rows[-1]["slug"] == "gone"                                                                                # the hidden ones come last
+    todo = {r["slug"]: core.lower_listing(r) for r in rows}
+    assert {s: c and (c["what"], c["was"], c["to"]) for s, c in todo.items()} == {
+        "few": ("qty", 7, 2), "none": ("show", True, False), "six": ("qty", 12, 6), "gone": None, "fine": None, "six2": ("show", True, False)}
+    for unknown in (None, lambda slug, rows: None):                                                                  # not known: not too many
+        assert all((r["own"], r["extra"], r["later"]) == (None, 0, 0) for r in core.compare_listings(mine, {}, {}, unknown))
+
+
+def test_what_you_can_still_rank_up_counts(data_dir):
+    # d, Dec 24: "can you make this smart enough to know when I have enough to rank up an arcane to max rank", "for the galvanized mods, I can buy them
+    # with vitus essence, and I always have enough endo and credits"
+    arc, low = ({"slug": "arc", "tags": ["arcane_enhancement"], "maxRank": n} for n in (5, 3))
+    mod, galv = {"slug": "mod", "tags": ["mod"], "maxRank": 10}, {"slug": "galvanized_hell", "tags": ["mod"], "maxRank": 10}
+    up = lambda rank, qty, **k: {"slug": "", "name": "", "price": 5, "of": {"rank": rank}, "qty": qty, **k}
+
+    def stock(item, ranks, *rows, vitus=None, **k):
+        items = {item["slug"]: {"tab": "Mods", "have": sum(ranks.values()), "ranks": ranks, **k}}
+        return [(r["own"], r["rank_up"]) + (() if r["buy"] is None else (r["buy"],)) for r in core.listing_stock(item, rows, items, None, vitus)]
+    assert stock(arc, {5: 1, 0: 148}, up(5, 99)) == [(1, 7)] and stock(arc, {0: 20}, up(5, 1)) == [(0, 0)] and stock(arc, {0: 21}, up(5, 1)) == [(0, 1)]
+    assert stock(low, {0: 20}, up(3, 1)) == [(0, 2)]                                                                 # 10 for an R3
+    assert stock(arc, {4: 1, 3: 1, 0: 17}, up(5, 1)) == [(0, 2)] and stock(arc, {4: 2, 0: 11}, up(5, 1)) == [(0, 1)]  # 6 more for an R4, 11 for an R3
+    # the unranked ones you have listed are gone from it, unless buyers can't see that listing
+    assert stock(arc, {5: 1, 0: 148}, up(5, 99), up(0, 50)) == [(1, 4), (148, 0)] and stock(arc, {5: 1, 0: 148}, up(5, 99), up(0, 50, hidden=True)) == [(1, 7), (148, 0)]
+    assert stock(arc, {0: 41}, up(5, 2), up(3, 2)) == [(0, 1), (0, 4)]                                               # two R3 eat 20 of them
+    # a mod only takes Endo; one in a build stays there
+    assert stock(mod, {10: 1, 8: 1, 0: 5}, up(10, 7), up(0, 2)) == [(1, 4), (5, 0)] and stock(mod, {10: 1, 8: 1}, up(10, 7), equipped=1, in_use={8: 1}) == [(1, 0)]
+    assert stock(galv, {10: 1, 0: 3}, up(10, 7), vitus=2293) == [(1, 3, 114)] and stock(galv, {10: 1}, up(10, 7)) == [(1, 0, 0)]
+    # too many, not ready yet, and what to lower it to
+    for item, ranks, qty, want in ((arc, {5: 1, 0: 148}, 99, (91, 7, 8)), (arc, {5: 1, 0: 148}, 8, (0, 7, None)), (arc, {5: 1, 0: 148}, 1, (0, 0, None)),
+                                   (arc, {0: 5}, 2, (2, 0, False)), (galv, {10: 1}, 7, (0, 6, None))):
+        items = {item["slug"]: {"tab": "Mods", "have": 1, "ranks": ranks}}
+        r = core.compare_listings([{**up(5 if item is arc else 10, qty), "slug": item["slug"]}], {}, {}, lambda _s, rows: core.listing_stock(item, rows, items))[0]
+        assert (r["extra"], r["later"], (core.lower_listing(r) or {"to": None})["to"]) == want
+    assert core.stat_now({"points": [{"ts": 5, "vitus": 90}, {"ts": 9, "vitus": None}], "own_points": [{"ts": 7, "vitus": 80}]}, "vitus") == 80
+    assert core.stat_now({"points": [{"ts": 5}]}, "vitus") is None
+
+
+def test_numbers_hiding_and_taking_down(market):
+    account, items = signed_in(market), {s: {"id": "id-" + s, "slug": s} for s in "abcde"}
+    market.orders = [{"id": f"o{n}", "itemId": "id-" + s, "type": "sell", "platinum": 10, "quantity": 7, "visible": s != "c"} for n, s in enumerate("abcd")]
+    change = lambda s, what, to=None, **k: core.listing_change(_listed(s, 10, qty=7, **k), what, to)
+    changes = [change("a", "qty", 2), change("b", "show", False), change("c", "show", True, hidden=True), change("d", "down"), change("e", "down")]
+    assert [c["was"] for c in changes] == [7, True, False, None, None]
+    got = core.market_change_listings(account, changes, items)
+    assert got["done"] == changes[:4] and [(c["slug"], why) for c, why in got["left"]] == [("e", "it isn't listed anymore")] and got["problem"] is None
+    assert [(o["platinum"], o["quantity"], o["visible"]) for o in market.orders] == [(10, 2, True), (10, 7, False), (10, 7, True)]     # only that, nothing else
+    # sold some meanwhile: left alone. Hidden already: fine as it is, nothing goes out
+    market.orders[0]["quantity"] = 1
+    market.asked.clear()
+    got = core.market_change_listings(account, [change("a", "qty", 3), change("b", "show", False)], items)
+    assert [why for _c, why in got["left"]] == ["you have 1 listed there now, not 7"] and [c["slug"] for c in got["done"]] == ["b"]
+    assert [m for m, *_ in market.asked] == ["GET"]
+
+
+def test_hidden_listings_are_remembered(market, monkeypatch, data_dir):
+    catalogue = [{"id": "id-" + s, "slug": s, "i18n": {"en": {"name": s}}, "tags": ["mod"]} for s in "ab"]
+    order = lambda n, s, visible: {"id": f"o{n}", "itemId": "id-" + s, "type": "sell", "platinum": 5, "quantity": 1, "visible": visible, "rank": 0}
+    slugs = lambda key: [r["slug"] for r in core.load_my_listings()[key]]
+    core.market_note_orders([order(0, "a", True), order(1, "b", False)], "tenno.", "pc", catalogue)
+    assert (slugs("items"), slugs("hidden")) == (["a"], ["b"])
+    # the public list doesn't have them: they stay until one is back on it, or it's somebody else's
+    up = [order(0, "a", True)]
+    monkeypatch.setattr(core, "wfm_user_slug", lambda user, platform: "tenno-1234")
+    monkeypatch.setattr(core, "get", lambda path, platform, **k: {"data": up})
+    core.fetch_my_listings("tenno.", "pc", catalogue)
+    assert (slugs("items"), slugs("hidden")) == (["a"], ["b"])
+    up.append(order(1, "b", True))
+    core.fetch_my_listings("tenno.", "pc", catalogue)
+    assert (slugs("items"), slugs("hidden")) == (["a", "b"], [])
+    core.market_note_orders([order(1, "b", False)], "tenno.", "pc", catalogue)
+    core.fetch_my_listings("other", "pc", catalogue)
+    assert slugs("hidden") == []
+
+
+KNOWN_RUNS = {"Axi A1", "Axi K14", "Meso V13", "Meso V18", "Lith R6", "Neo W2"}
+
+
+@pytest.mark.parametrize("text, kind, slots, relics", [
+    ("H [Meso V18 Relic] int need 3", "host", "1/4", {"Meso V18": ["Intact"]}),
+    ("H[Lith R6 Relic] rad 3/4", "host", "3/4", {"Lith R6": ["Radiant"]}),
+    ("H [Meso V13 Relic] [Meso V18 Relic] rad 2/4", "host", "2/4", {"Meso V13": ["Radiant"], "Meso V18": ["Radiant"]}),
+    ("h lith r6 rad / axi a1 k14 int", "host", None, {"Lith R6": ["Radiant"], "Axi A1": ["Intact"], "Axi K14": ["Intact"]}),
+    ("lf [Axi K14 Relic]", "looks", None, {"Axi K14": None}),
+    ("Lf axi k14 and neo w2 raad", "looks", None, {"Axi K14": ["Radiant"], "Neo W2": ["Radiant"]}),
+    ("LF 2 more [Axi A1 Relic]", "host", "2/4", {"Axi A1": None}),
+    ("lf1m axi a1 radshare", "host", "3/4", {"Axi A1": ["Radiant"]}),
+    ("h axi a1 rad last spot", "host", "3/4", {"Axi A1": ["Radiant"]}),
+    ("can someone open axi a1", "looks", None, {"Axi A1": None}),
+    ("H axi rad 2/4", "host", "2/4", {"any Axi": ["Radiant"]}),
+    ("H Icebind 1/6", "host", "1/6", {}),
+    ("5\\6 icebind", "host", "5/6", {}),
+    ("H axi z99", "host", None, {}),
+    ("lf/h [Axi K14 Relic] rad", "either", None, {"Axi K14": ["Radiant"]}),
+    ("LF/H icebind", "either", None, {}),
+    ("lf omnia fissure", "looks", None, {}),
+    ("[Axi K14 Relic] int", "host", None, {"Axi K14": ["Intact"]}),
+    ("[Axi K14 Relic] rad share", "host", None, {"Axi K14": ["Radiant"]}),
+    ("int share [Axi K14 Relic]", "host", None, {"Axi K14": ["Intact"]}),
+    ("intshare axi k14 1/4", "host", "1/4", {"Axi K14": ["Intact"]}),
+    ("h [Axi K14 Relic] 2/4 int", "host", "2/4", {"Axi K14": ["Intact"]}),
+    ("Lf/h [Axi K14 Relic] rad.", "either", None, {"Axi K14": ["Radiant"]}),
+    ("H [Axi Q77 Relic] int", "host", None, {"Axi Q77": ["Intact"]}),
+    ("lf doing bounties on fornax", "looks", None, {}),
+    ("i need the zone 2 more times. anyone want to help", "looks", None, {}),
+])
+def test_group_message(text, kind, slots, relics):
+    g = core.group_message(text, KNOWN_RUNS)
+    assert (g["kind"], g["slots"]) == (kind, slots)
+    assert {r["relic"] or f"any {r['traces']}": r["refinements"] for r in g["runs"]} == relics
+
+
+def test_group_message_leaves_out_the_rest():
+    for text in ("wts [Axi A1 Relic] 10p", "how do i get axi a1", "wth is icebind", "H", "w/ dragonah", "[Ren Hypercore]", "looking for a clan",
+                 "any good normal missions?", ""):
+        assert core.group_message(text, KNOWN_RUNS) is None, text
+    assert [(g["kind"], g["slots"], g["full"]) for g in (core.group_message(t, KNOWN_RUNS) for t in ("full", "3/6", "4/4", "3\\6"))] == \
+        [(None, None, True), (None, "3/6", False), (None, "4/4", True), (None, "3/6", False)]
+    t0 = time.monotonic()
+    core.group_message("h " + "[Axi A1 Relic] " * 200 + "x" * 5000, KNOWN_RUNS)
+    assert time.monotonic() - t0 < 1                                                  # nothing in it freezes on a long one
+
+
+def test_other_groups_by_word():
+    assert core.has_word("LF ice bind", "kuva, Icebind") and core.has_word("anything", " ") and not core.has_word("LF icebind", "bounty")
+
+
+def test_recruiting_chat_only_on_its_tab(monkeypatch):
+    class Reader:
+        says, tab = "recruit", ""
+
+        def read_tab(self, *area):
+            return self.says
+
+        def read_chat(self, *area):
+            return [(20, "[13:00] Ann\x01 : H [Axi A1 Relic] rad 2/4", 300)]
+    r = Reader()
+    assert core.look_at_recruiting(r, (0, 0, 500, 300)) == [("13:00", "Ann", "H [Axi A1 Relic] rad 2/4")]
+    r.says = "trade"
+    assert core.look_at_recruiting(r, (0, 0, 500, 300)) is None
+    r.says = "recruit"
+    book = core.BuyerBook([], {"Axi A1": {}})
+    assert core.look_at_chat(r, (0, 0, 500, 300), book) == ([], [], []) and r.recruit == [("13:00", "Ann", "H [Axi A1 Relic] rad 2/4")]
+    r.says = "trade"
+    core.look_at_chat(r, (0, 0, 500, 300), book)
+    assert r.recruit is None
+
+
+def test_recruiting_chat_of_another_size(monkeypatch):
+    """Windows' reader: the box you type in says which tab it is."""
+    class Reader:
+        lines = ["[13:00] Ann : H [Axi A1 Relic] rad 2/4", "SEND MESSAGE TO RECRUITING"]
+
+        def read_tab(self, *area):
+            return ""
+
+        def read(self, *area, passes=None):
+            return self.lines
+    r = Reader()
+    got = core.look_at_recruiting(r, (0, 0, 500, 300))
+    assert got and got[0][:2] == ("13:00", "Ann") and "Axi A1" in got[0][2]
+    r.lines = r.lines[:1] + ["SEND MESSAGE TO TRADING"]
+    assert core.look_at_recruiting(r, (0, 0, 500, 300)) is None
+
+
+# ---------- what Varzia sells next, in WTB lists ----------
+
+def test_relics_count_less_when_varzia_sells_whats_in_them_next(monkeypatch):
+    # d, Dec 24: "i dont want the upcoming varzia to tank the destreza, atlas, and limbo too much"
+    cat, index, contents, cache = _chat_setup()
+    now = time.time()
+    rows = lambda: core.chat_rows(core.chat_candidates("Relics with a part worth", cat, index, contents), cache, "sell", 40)
+    assert [(r["name"], r["price"], r["soon"]) for r in rows()] == [("Axi A1 Relic", 50, False), ("Lith G1 Relic", 42, False)]
+    monkeypatch.setattr(core, "_resurgence", {"refs": [], "until": now + 14 * core.DAY, "later": [[now + 42 * core.DAY, ["ash"]]]})
+    got = rows()
+    assert [(r["name"], r["price"], r["soon"], round(r["counts"], 1)) for r in got] == [("Axi A1 Relic", 50, True, 45.0), ("Lith G1 Relic", 42, False, 42.0)]
+    cache["ash_prime_systems_blueprint"]["sell"] = 44                                # 10% less is under the 42p one: later in the list, but still in it
+    assert [(r["name"], r["price"]) for r in rows()] == [("Lith G1 Relic", 42), ("Axi A1 Relic", 44)]
+    # what to pay for one goes along, by the same 10%
+    r = {"price": 50, "ev_intact": 5.0, "ev_radiant": 9.0}
+    assert core.relic_pay(r) == core.max_pay(50, 5.0, 9.0) and core.relic_pay({**r, "buy": (45, 4.5, 8.1)}) == core.max_pay(45, 4.5, 8.1) < core.relic_pay(r)
+
+
+# ---------- Search everything ----------
+
+def test_search_everything_finds_any_name():
+    cat = [mk_item(s, n, t) for s, n, t in (("wisp_prime_set", "Wisp Prime Set", ["prime", "set", "warframe"]), ("wisp_prime_neuroptics_blueprint",
+           "Wisp Prime Neuroptics Blueprint", ["prime", "warframe", "component"]), ("primed_flow", "Primed Flow", ["mod"]), ("flow", "Flow", ["mod"]),
+           ("energy_overflow", "Energy Overflow", ["mod"]), ("axi_c6_relic", "Axi C6 Relic", ["relic"]), ("hunters_command", "Hunter's Command", ["mod"]))]
+    things = core.everything(cat, {"Axi C6": {}, "Neo C6": {}, "Axi C16": {}})
+    assert ("Axi C6", "Relics", None) in things and not any("Relic" in n for n, _page, slug in things if slug)
+    find = lambda text, have=(): [n for n, *_ in core.find_everything(text, things, have)]
+    assert find("wisp") == ["Wisp Prime Set", "Wisp Prime Neuroptics Blueprint"] and find("NEURO wisp") == ["Wisp Prime Neuroptics Blueprint"]
+    assert find("flow") == ["Flow", "Primed Flow", "Energy Overflow"]                # the exact one, then where a word starts with it
+    assert find("axi c6") == ["Axi C6"] and find("c6") == ["Axi C6", "Neo C6"] and find("c6", {"Neo C6"}) == ["Neo C6", "Axi C6"]
+    assert find("hunters") == ["Hunter's Command"] == find("hunter's") and find("") == find("  ") == find("zzz") == []
+    assert len(core.find_everything("i", things, limit=2)) == 2
+    assert {n: page for n, page, _s in things if "Wisp" in n} == {"Wisp Prime Set": "Sets", "Wisp Prime Neuroptics Blueprint": "Prime Parts"}
+
+
+def test_search_everything_finds_the_relics_with_a_part():
+    contents = {"Neo A17": {"Intact": {"Kullervo Prime Blueprint": 25.33, "Afentis Prime Blueprint": 11}}, "Lith A14": {"Intact": {"Kullervo Prime Chassis Blueprint": 11}},
+                "Axi K14": {"Intact": {"Kullervo Prime Neuroptics Blueprint": 2}}, "Axi C6": {"Intact": {"Ash Prime Blueprint": 11}}, "Axi E1": {}}
+    find = lambda text, have=(): [relic for relic, _parts in core.relics_with(text, contents, have)]
+    assert find("kullervo") == find("Kullervo Prime set") == ["Lith A14", "Neo A17", "Axi K14"]
+    assert find("kullervo", {"Axi K14"}) == ["Axi K14", "Lith A14", "Neo A17"]       # yours first
+    assert core.relics_with("neuro kullervo", contents) == [("Axi K14", ["Kullervo Prime Neuroptics Blueprint"])]
+    assert find("axi kullervo") == ["Axi K14"] and find("axi c6") == find("set") == find("ku") == find("") == []
+
+
+# ---------- listing several, and sales that never came off ----------
+
+def test_what_could_be_listed_too(data_dir):
+    items = core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO)
+    price = lambda p, n=50, **k: {"steady": p, "n_steady": n, "ts_steady": time.time(), "split": True, **k}
+    cache = {"kronen_prime_set": price(100), "kronen_prime_blade": price(20), "kronen_prime_handle": price(10), "aeolak_barrel_blueprint": price(12),
+             "serration": price(20, max={"steady": 46, "n_steady": 30}, max_rank=10), "ayatan_anasa_sculpture": price(30)}
+    names = lambda up=(), least=0: [(r["slug"], r["of"], r["own"]) for r in core.not_listed(items, cache, up, INV_CATALOGUE, least)]
+    assert names() == [("kronen_prime_set", {}, 2), ("serration", {"rank": 0}, 300)]                   # (its R10 one is in a build, the set's parts are in the set)
+    assert names(least=50) == [("kronen_prime_set", {}, 2)]
+    assert names([{"slug": "serration"}]) == [("kronen_prime_set", {}, 2)]                             # up already, at whatever rank
+    assert names([{"slug": "kronen_prime_set"}]) == [("serration", {"rank": 0}, 300)]                  # (nor its parts)
+    cache["kronen_prime_set"]["n_steady"] = core.MANY_SOLD - 1                                         # hardly ever sells: its price says little
+    assert "kronen_prime_set" not in [s for s, *_ in names()]
+
+
+def test_listing_several_at_once(market):
+    account = signed_in(market)
+    items = {s: {"id": "id-" + s, "slug": s} for s in "abcd"}
+    want = lambda s, to=9: {"slug": s, "of": {}, "what": "new", "to": to, "qty": 1}
+    market.orders = [{"id": "o0", "itemId": "id-b", "type": "sell", "platinum": 5, "quantity": 1, "visible": False}]
+    seen = []
+    got = core.market_list_several(account, [want("a"), want("b"), want("x"), want("c")], items, progress=lambda d, n: seen.append((d, n)))
+    assert [c["slug"] for c in got["done"]] == ["a", "c"] and [(c["slug"], why) for c, why in got["left"]] == [
+        ("b", "it's listed already"), ("x", "warframe.market doesn't have it")] and got["problem"] is None and seen[-1] == (4, 4)
+    assert [b["platinum"] for b in market.bodies("POST", "/v2/order")] == [9, 9] and market.orders[0]["platinum"] == 5
+    # no more room for listings: it stops there instead of trying every other one
+    market.orders, refused = [], []
+
+    def full(*a):
+        refused.append(1)
+        raise core.MarketError("refused", "warframe.market wouldn't list this: exceeded order limit.", 400)
+    real, core.market_list_item = core.market_list_item, full
+    try:
+        got = core.market_list_several(account, [want("a"), want("b")], items)
+    finally:
+        core.market_list_item = real
+    assert got["done"] == [] and "limit" in str(got["problem"]) and len(refused) == 1
+
+
+def test_listing_what_you_picked(data_dir):
+    items = core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO)
+    price = lambda p, n=50, **k: {"steady": p, "n_steady": n, "ts_steady": time.time(), "split": True, **k}
+    cache = {"kronen_prime_set": price(100), "serration": price(20, max={"steady": 46, "n_steady": 30}, max_rank=10)}
+    up = [{"slug": "serration", "rank": 0, "price": 18, "qty": 5, "hidden": True}]
+    relic = {"slug": "axi_a1_relic", "tags": ["relic"], "i18n": {"en": {"name": "Axi A1 Relic"}}, "subtypes": ["intact", "exceptional", "flawless", "radiant"]}
+    rows, no = core.picked_to_list([items[s] for s in ("kronen_prime_set", "serration", "kronen_prime_handle", "ayatan_anasa_sculpture", "aeolak_set")],
+                                   [(relic, {"Intact": 9, "Radiant": 2})], cache, up,
+                                   {"axi_a1_relic subtype=intact": (11, 900), "ayatan_anasa_sculpture amberStars=2": (30, 80)})
+    got = {(r["name"], *(r["of"] or {}).values()): (r["own"], r["usual"], r["tick"], bool(r["listed"])) for r in rows}
+    assert got["Kronen Prime Set",] == (2, 100, True, False) and got["Kronen Prime Handle",][1] is None      # no steady price: still in there
+    assert got["Serration", 0] == (300, 20, True, True)                              # hidden, but it's up
+    assert got["Axi A1", "intact"] == (9, 11, True, False) and got["Axi A1", "radiant"] == (2, None, False, False)
+    assert no == ["Aeolak Set"]
+    # which stars are in the Ayatans? you pick it, each with its own price (d, Dec 25, about listing them one at a time: "isn't that similar to a mod's rank?")
+    ayatan = next(r for r in rows if r["slug"] == "ayatan_anasa_sculpture")
+    assert ayatan["of"] is None and ayatan["usual"] is None and ayatan["own"] == 2
+    assert [(c["of"], c["usual"]) for c in ayatan["choices"]] == [({"amberStars": 2}, 30), ({"amberStars": 0}, None), ({"amberStars": 1}, None)]
+    # only Radiant ones: those are ticked
+    rows, no = core.picked_to_list([], [(relic, {"Radiant": 2})], cache, [])
+    assert [(r["of"], r["tick"]) for r in rows] == [({"subtype": "radiant"}, True)] and no == []
+    # rivens start at the trash price, and a good one isn't ticked by itself
+    riven = lambda **k: {"name": "Sobek Crita", "weapon": "Sobek", "low": {"low": 29}, "equipped": False, **k}
+    rows = core.picked_rivens_to_list([riven(rate="Trash"), riven(rate="God"), riven(equipped=True), riven(price=500), riven(low=None)])
+    assert [(r["usual"], r["tick"], bool(r["listed"])) for r in rows] == [(29, True, False), (29, False, False), (29, False, False), (29, True, True), (None, True, False)]
+    assert len({r["slug"] for r in rows}) == 5
+
+
+def test_a_part_isnt_listed_by_itself_and_in_a_set(data_dir):
+    items = {"ash_set": {"parts": [{"slug": "ash_bp", "need": 1}, {"slug": "ash_blade", "need": 2}]}, "ash_bp": {"have": 3}, "ash_blade": {"have": 4}, "serration": {"have": 9}}
+    row = lambda slug, spare, up=None: {"slug": slug, "spare": spare, "listed": up and {"qty": up}}
+    left = lambda rows, up=(): [(r["slug"], r["spare"]) for r in core.leave_for_sets(rows, items, up)]
+    parts = [row("ash_bp", 3), row("ash_blade", 4), row("serration", 5)]
+    assert left(parts) == [("ash_bp", 3), ("ash_blade", 4), ("serration", 5)]                                          # no set in there: all of them
+    assert left([row("ash_set", 2), *parts]) == [("ash_set", 2), ("ash_bp", 1), ("serration", 5)]
+    assert left(parts, [{"slug": "ash_set", "qty": 1}]) == [("ash_bp", 2), ("ash_blade", 2), ("serration", 5)]          # the set is up already
+    # up as 1 set, whatever you could spare; a part that's up itself stays as it is
+    assert left([row("ash_set", 2, up=1), row("ash_bp", 3), row("ash_blade", 4, up=4)], [{"slug": "ash_set", "qty": 1}, {"slug": "ash_blade", "qty": 4}]) == [
+        ("ash_set", 2), ("ash_bp", 2), ("ash_blade", 4)]
+
+
+def test_the_small_graph_on_today():
+    points = [(1000 - d, 10 + d % 3, 5) for d in range(500, 0, -1)]
+    line = core._year_line(points, 40, 1000)
+    assert line[-1] == (0, 40) and line[0][0] == 52 * 7 + 3 and len(line) == 54 and {p for _d, p in line[:-1]} == {11}
+    assert core._year_line([(999, 12, 1)], 13, 1000) == [(3, 12), (0, 13)]
+
+
+def test_what_relics_go_for_by_refinement(data_dir, monkeypatch):
+    now = core._day_of("2026-12-24") * core.DAY + 5000
+    monkeypatch.setattr(core.time, "time", lambda: now)
+    axi, lith, meso = ({"id": i, "slug": f"{i}_relic", "subtypes": ["intact", "radiant"]} for i in ("axi", "lith", "meso"))
+    orta = {"id": "orta", "slug": "orta", "maxAmberStars": 1, "maxCyanStars": 3}
+    assert core.kind_steady([axi]) == {}                                             # no daily file yet
+    open(core.DAILY_DB, "w").close()
+    sales = {"axi": [("2026-12-2" + str(d), "intact", 10 + d, 50) for d in range(4)] + [("2026-12-23", "radiant", 40, 1)],
+             "lith": [("2026-12-01", "intact", 5, 3), ("2026-12-10", "intact", 7, 3)], "meso": [("2026-12-01", "intact", 5, 1)],
+             "orta": [("2026-12-2" + str(d), stars, p, 60) for d in range(4) for stars, p in (((1, 3), 5), ((None, None), 2))]}
+
+    class Db:
+        def execute(self, *a):
+            return self
+
+        def fetchone(self):
+            return (core._day_of("2026-12-23"),)
+
+        def close(self):
+            pass
+    monkeypatch.setattr(core.sqlite3, "connect", lambda *a, **k: Db())
+    monkeypatch.setattr(core, "_daily_sales", lambda db, item, since: [
+        {"datetime": day + "T00:00:00.000+00:00", "median": p, "volume": n, **({"subtype": ref} if isinstance(ref, str) else dict(zip(("amber_stars", "cyan_stars"), ref)))}
+        for day, ref, p, n in sales[item]])
+    got = core.kind_steady([axi, lith, meso, orta])
+    axi_i, lith_i, full, empty = "axi_relic subtype=intact", "lith_relic subtype=intact", "orta amberStars=1 cyanStars=3", "orta amberStars=0 cyanStars=0"
+    assert set(got) == {axi_i, lith_i, full, empty}                                  # (one sale says nothing)
+    assert 11 <= got[axi_i][0] <= 12 and got[axi_i][1] == 200 and got[lith_i][1] == 0 and (got[full][0], got[empty][0]) == (5, 2)
+    now += 30 * core.DAY
+    assert core.kind_steady([axi]) == {}                                             # a file that old
+
+
+def test_which_kinds_you_have(data_dir):
+    # d, Dec 25: sizes and stars are "similar to a mod's rank"
+    fish = "/Lotus/Types/Items/Fish/"
+    item = lambda slug, ref, **k: {**_cat(slug, slug.title(), ref, []), **k}
+    cat = [item("khut", fish + "Eidolon/DayCommonFishBItem", subtypes=["small", "medium", "large"]),
+           item("tink", fish + "Solaris/CoolFishAItem", subtypes=["basic", "adorned", "magnificent"]),
+           item("orta", "/F/Orta", maxAmberStars=1, maxCyanStars=3), item("ayr", "/F/Ayr", maxCyanStars=3),
+           item("cinta", "/R/CintaGripBlueprint", subtypes=["crafted", "blueprint"]),
+           item("rifle_riven_mod_veiled", "/Lotus/Upgrades/Mods/Randomized/LotusRifleRandomModRare", subtypes=["unrevealed", "revealed"])]
+    assert core.listing_kinds(cat[2])[:3] == [{"amberStars": 1, "cyanStars": 3}, {"amberStars": 0, "cyanStars": 0}, {"amberStars": 0, "cyanStars": 3}]
+    assert core.listing_kinds({"subtypes": ["regular", "atragraph"]}) == core.listing_kinds({"subtypes": ["small"]}) == core.listing_kinds({}) == []
+    inv = {"MiscItems": [{"ItemType": fish + p, "ItemCount": n} for p, n in (("Eidolon/DayCommonFishBItem", 6), ("Eidolon/DayCommonFishBItemLarge", 2),
+                                                                           ("Solaris/CoolFishAMediumItem", 3), ("Solaris/CoolFishALargeItem", 1))],
+           "Recipes": [{"ItemType": "/R/CintaGripBlueprint", "ItemCount": 1}],
+           "FusionTreasures": [{"ItemType": "/F/Orta", "ItemCount": 380}, {"ItemType": "/F/Orta", "ItemCount": 5, "Sockets": 15},
+                               {"ItemType": "/F/Orta", "ItemCount": 1, "Sockets": 6}, {"ItemType": "/F/Ayr", "ItemCount": 4, "Sockets": 3}],
+           "RawUpgrades": [{"ItemType": "/Lotus/Upgrades/Mods/Randomized/RawRifleRandomMod", "ItemCount": 29}],
+           "Upgrades": [{"ItemType": "/Lotus/Upgrades/Mods/Randomized/LotusRifleRandomModRare", "UpgradeFingerprint": '{"challenge":{}}'}]}
+    core.save_my_items(core.inventory_items(inv, cat), 1)
+    got = core.load_my_items(cat)[0]
+    kinds = {slug: {tuple(of.values()): n for of, n in r["kinds"]} for slug, r in got.items()}
+    assert kinds == {"khut": {("small",): 6, ("large",): 2}, "tink": {("adorned",): 3, ("magnificent",): 1}, "cinta": {("blueprint",): 1}, "ayr": {(2,): 4},
+                     "orta": {(0, 0): 380, (1, 3): 5}, "rifle_riven_mod_veiled": {("unrevealed",): 29, ("revealed",): 1}}
+    assert got["khut"]["have"] == 8 and got["orta"]["have"] == 386                   # (one is half full: its colors aren't known)
+    rows, _none = core.picked_to_list([got["orta"], got["khut"]], [], {}, [{"slug": "orta", "of": {"amberStars": 1, "cyanStars": 3}}])
+    assert [(r["of"] and tuple(r["of"].values()), r["own"], bool(r["listed"])) for r in rows] == [
+        ((0, 0), 380, False), ((1, 3), 5, True), (None, 1, False), (("small",), 6, False), (("large",), 2, False)]
+    assert {tuple(c["of"].values()) for c in rows[2]["choices"]} == {(a, c) for a in (0, 1) for c in range(4)} - {(0, 0), (1, 3)}
+    # an inventory without the stars in it
+    for m in inv["FusionTreasures"]:
+        m.pop("Sockets", None)
+    assert "kinds" not in core.inventory_items(inv, cat)["orta"]
+
+
+def test_listing_several_rivens(market, monkeypatch):
+    account = signed_in(market)
+    weapons, up, sent = [{"slug": "sobek"}], [], []
+    monkeypatch.setattr(core, "market_riven_weapons", lambda platform="pc": weapons)
+    monkeypatch.setattr(core, "market_rivens", lambda account, platform="pc": up)
+    monkeypatch.setattr(core, "market_riven", lambda r, w: r["name"])
+    monkeypatch.setattr(core, "market_riven_of", lambda up, r: r if r == "two" else None)
+    monkeypatch.setattr(core, "market_list_riven", lambda account, r, price, platform="pc": sent.append((r, price)) or ({}, r != "three"))
+    want = [{"slug": n, "of": {}, "what": "new", "to": 30, "qty": 1, "riven": {"name": n}} for n in ("one", "two", "three")]
+    got = core.market_list_rivens(account, want)
+    assert sent == [("one", 30), ("three", 30)] and [c["slug"] for c in got["done"]] == ["one"] and got["problem"] is None
+    assert [why[:14] for _c, why in got["left"]] == ["it's listed al", "it's up alread"]
+
+    def down(*a):
+        raise core.MarketError("offline", "Couldn't reach warframe.market.")
+    monkeypatch.setattr(core, "market_rivens", down)
+    assert core.market_list_rivens(account, want)["problem"] is not None and len(sent) == 2
+
+
+def test_what_was_up_from_one_look_to_the_next(monkeypatch):
+    now = 1_800_000_000
+    monkeypatch.setattr(core.time, "time", lambda: now)
+    row = lambda qty, updated=now - 5000: [{"id": "o1", "qty": qty, "updated": updated}, {"qty": 1}]
+    seen = core._seen_orders({}, row(5))
+    assert seen == {"o1": {"qty": 5, "since": now - 5000, "down": 0, "drop": 0}}
+    assert core._seen_orders({"seen": seen}, row(5, now - 100)) == seen                                # (only its price changed)
+    less = core._seen_orders({"seen": seen}, row(3, now - 100))
+    assert less == {"o1": {"qty": 3, "since": now - 5000, "down": 2, "drop": now - 100}}
+    assert core._seen_orders({"seen": less}, row(4, now - 50))["o1"] == {"qty": 4, "since": now - 50, "down": 0, "drop": 0}
+    assert core._seen_orders({"seen": less}, []) == {}
+
+
+def test_sales_that_never_came_off_your_listings(data_dir, monkeypatch):
+    # d, Dec 24: "alecaframe already does this automatically. sometimes I don't have it open though and it misses it, it would be nice for reliquary
+    # to go through and make sure it was all accounted for"
+    now = time.time()
+    hour = lambda n: now - n * 3600
+
+    class Rater:
+        sets = {"kronen_prime_set": ("Kronen Prime Set", {"kronen_prime_blade": 2, "kronen_prime_handle": 2})}
+    monkeypatch.setattr(core, "sold_in", lambda t, rater: t["sold"])
+    sale = lambda when, slug, n=1, rank=None: {"ts": when, "user": "Buyer", "sold": [(slug, rank, n)]}
+    row = lambda n, slug, qty, **of: {"id": f"o{n}", "slug": slug, "name": slug, "price": 10, "qty": qty, "rank": of.get("rank"), "of": of, "per": 1}
+    saved = {"ts": now, "items": [row(1, "serration", 5, rank=0), row(2, "arcane", 1, rank=5)], "hidden": [row(3, "kronen_prime_blade", 6)],
+             "seen": {f"o{n}": {"qty": q, "since": hour(100), "down": 0, "drop": 0} for n, q in ((1, 5), (2, 1), (3, 6))}}
+    def sales(*trades, **k):
+        rows = {r["id"]: r["slug"] for r in [*k.get("items", saved["items"]), *saved["hidden"]]}
+        got = core.listing_sales({**saved, **k}, trades, Rater())
+        return [(rows[i], s["gone"]) for i, s in got.items() if s["gone"]]
+    assert sales() == [] and sales(sale(hour(2), "serration", 2, 0)) == [("serration", 2)]
+    assert sales(sale(hour(2), "serration", 1, 10)) == []                                              # another rank than the one you list
+    assert sales(sale(hour(2), "arcane", 1)) == [("arcane", 1)]                                        # (nobody said which rank)
+    assert sales(sale(hour(101), "serration", 1, 0)) == [] == sales(sale(now - 5, "serration", 1, 0))      # before you listed it, after the last look
+    assert core.listing_sales(saved, [sale(now - 5, "serration", 2, 0)], Rater())["o1"] == {"sold": [], "gone": 0, "late": 2, "fine": None}
+    assert sales(sale(hour(2), "kronen_prime_set")) == [("kronen_prime_blade", 2)]                     # the whole set sold, and you list a part of it
+    # AlecaFrame took some off: only the rest is missing
+    took = {"seen": {**saved["seen"], "o1": {"qty": 5, "since": hour(100), "down": 1, "drop": hour(3)}}}
+    assert sales(sale(hour(4), "serration", 1, 0), **took) == [] and sales(sale(hour(4), "serration", 1, 0), sale(hour(2), "serration", 1, 0), **took) == [
+        ("serration", 1)]
+    assert sales(sale(hour(3), "kronen_prime_blade", 9)) == [("kronen_prime_blade", 6)]                 # no more than what's listed
+
+
+def test_missed_sales_are_what_you_have_more_up_of_than_you_own(data_dir):
+    # d, Dec 25: "for the missed sales, this should only show things that are listed more than I own. Highlight the things that i have 0 of that are
+    # still listed. galvanized mods should not be included since I can easily buy these"
+    now = time.time()
+
+    def row(slug, qty, own, rank_up=0, **more):
+        short = 0 if own is None or more.get("hidden") else max(0, qty - own)
+        buy = 0 if slug.startswith("galvanized_") and own is not None else None
+        return {"id": f"o_{slug}", "slug": slug, "name": slug, "price": 10, "qty": qty, "of": {}, "per": 1, "own": own, "rank_up": rank_up, "buy": buy,
+                "extra": 0 if buy is not None else max(0, short - rank_up), **more}
+    sold = lambda gone=1, late=0, fine=None, when=now - 5000: {"sold": [(when, "Buyer", gone)] if gone else [], "gone": gone, "late": late, "fine": fine}
+    missed = lambda rows, sales={}: [(r["slug"], r["gone"], r["to"], r["none"]) for r in core.missed_sales(rows, {f"o_{k}": v for k, v in sales.items()})]
+    assert missed([row("a", 3, 3), row("b", 2, 9)], {"a": sold(2), "b": sold()}) == []                 # sold some, but there's enough left
+    assert missed([row("a", 3, 1), row("b", 2, 0), row("c", 5, 0, 2)], {"a": sold(1)}) == [("b", 0, 0, True), ("a", 1, 1, False), ("c", 0, 2, False)]
+    assert missed([row("a", 3, 1), row("b", 3, 1), row("c", 1, 0), row("d", 1, 0)], {"b": sold(), "d": sold()}) == [
+        ("d", 1, 0, True), ("c", 0, 0, True), ("b", 1, 1, False), ("a", 0, 1, False)]                  # none left first, then the last ones sold
+    assert missed([row("galvanized_hell", 7, 1), row("c", 5, 0, hidden=True)], {"galvanized_hell": sold(3), "c": sold(3)}) == []
+    assert missed([row("a", 12, 8, per=6)]) == [("a", 0, 6, False)] and missed([row("a", 12, 3, per=6)]) == [("a", 0, 0, False)]       # sold 6 at a time
+    # it sold after your listings were loaded: AlecaFrame lowers it, or it's a missed one the next time they're loaded
+    assert missed([row("a", 3, 2)], {"a": sold(0, late=1)}) == [] and missed([row("a", 3, 1)], {"a": sold(0, late=1)}) == [("a", 0, 1, False)]
+    # it isn't known what you own: what sold and never came off
+    assert missed([row("a", 3, None), row("b", 2, None), row("galvanized_hell", 7, None)], {"a": sold(2), "galvanized_hell": sold(3)}) == [("a", 2, 1, False)]
+    got = core.missed_sales([row("a", 3, 1), row("b", 2, 0)], {})
+    down, less = core.sold_change(got[0]), core.sold_change(got[1])
+    assert (down["what"], down["to"], down["was"]) == ("down", None, 2) and (less["what"], less["to"], less["was"]) == ("qty", 1, 3)
+    # "Leave them listed": they're fine until you have fewer, or put more up
+    seen = {f"o_{k}": {"qty": q, "since": now - 9000, "down": 0, "drop": 0} for k, q in (("a", 3), ("b", 2))}
+    core._write_json(core.LISTINGS_FILE, {"ts": now, "items": [], "seen": seen})
+    core.settle_sales([row("a", 3, 1)])
+    kept = core.load_my_listings()["seen"]
+    assert kept["o_a"]["fine"] == 1 and kept["o_a"]["since"] >= now and kept["o_b"] == seen["o_b"]
+    assert missed([row("a", 3, 1)], {"a": sold(0, fine=1)}) == [] == missed([row("a", 3, 2)], {"a": sold(0, fine=1)})
+    assert missed([row("a", 3, 0)], {"a": sold(0, fine=1)}) == [("a", 0, 0, True)]
+    up = lambda qty: core._seen_orders({"seen": kept}, [{"id": "o_a", "qty": qty, "updated": now}])["o_a"].get("fine")
+    assert (up(3), up(2), up(4)) == (1, 1, None)
+
+
+def test_a_listing_that_changed_isnt_taken_down(market):
+    account = signed_in(market)
+    market.orders = [{"id": "o0", "itemId": "id-a", "type": "sell", "platinum": 5, "quantity": 4, "visible": True}]
+    change = {"slug": "a", "of": {}, "what": "down", "to": None, "was": 1}
+    got = core.market_change_listings(account, [change], {"a": {"id": "id-a", "slug": "a"}})
+    assert got["done"] == [] and got["left"] == [(change, "you have 4 listed there now, not 1")] and len(market.orders) == 1
+    assert core.market_change_listings(account, [{**change, "was": 4}], {"a": {"id": "id-a", "slug": "a"}})["done"] and market.orders == []
+
+
+# ---------- deals ----------
+
+def deals_market(monkeypatch, tmp_path):
+    """A made-up warframe.market with a set that goes for 100p and a mod at 10p (R0) and 50p (R5) -> (the item list, its orders, what was asked, the sellers of each)."""
+    monkeypatch.setattr(core, "DAILY_DB", str(tmp_path / "daily.db"))
+    monkeypatch.setattr(core, "daily_ready", lambda platform, stop=None: platform == "pc")
+    catalogue = [mk_item("ash_prime_set", "Ash Prime Set", ["prime", "set"], id="id-ash"), mk_item("fury", "Fury", ["mod"], id="id-fury", maxRank=5),
+                 mk_item("rare_thing", "Rare Thing", ["prime"], id="id-rare")]
+    today, db = int(time.time() // core.DAY), core._daily_db()
+    with db:
+        for day in range(today - 30, today):
+            for n, (item, rank, plat, sold) in enumerate((("id-ash", None, 100, 9), ("id-fury", 0, 10, 9), ("id-fury", 5, 50, 9), ("id-rare", None, 100, day % 7 == 0))):
+                if sold:
+                    db.execute("INSERT INTO sales (item, day, n, mod_rank, moving_avg, median, volume) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                               (item, day, n, rank, plat, plat, sold))
+    db.close()
+    recent, asked, sellers = [], [], {}
+
+    def get(path, platform):
+        asked.append(path)
+        if path == "/orders/recent":
+            return {"data": list(recent)}
+        got = sellers.get(path.split("/item/")[1].replace("/top", ""), [])
+        return got if got is None else {"data": {"sell": got, "buy": []}}
+    monkeypatch.setattr(core, "get", get)
+    monkeypatch.setattr(core, "DELAY", 0)
+    ids = {i["slug"]: i["id"] for i in catalogue}
+
+    def order(n, slug, plat, who="Someone", status="ingame", ago=60, **more):
+        when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ago))
+        return {"id": f"o{n}", "itemId": ids[slug], "type": "sell", "platinum": plat, "quantity": 1, "perTrade": 1, "visible": True, "updatedAt": when,
+                "user": {"ingameName": who, "slug": who.lower(), "status": status}, **more}
+    return catalogue, recent, asked, sellers, order
+
+
+def test_deals_are_well_under_the_usual_price_and_under_the_other_sellers(monkeypatch, tmp_path):
+    catalogue, recent, asked, sellers, order = deals_market(monkeypatch, tmp_path)
+    recent += [order(0, "ash_prime_set", 70), order(1, "ash_prime_set", 95), order(2, "fury", 30, rank=5, who="Max Er", ago=30), order(3, "fury", 4, rank=0), order(4, "fury", 4, rank=3),
+               order(5, "rare_thing", 10), {**order(6, "ash_prime_set", 50), "type": "buy"}, order(7, "ash_prime_set", 40, who="tenno."), order(8, "ash_prime_set", 60, perTrade=6)]
+    sellers["ash_prime_set"] = [recent[0], order(20, "ash_prime_set", 98, "Other"), order(21, "ash_prime_set", 99, "Another")]
+    sellers["fury?rank=5"] = [recent[2], order(22, "fury", 49, "Other", rank=5)]
+    sellers["fury?rank=0"] = [recent[3], *(order(30 + n, "fury", 4, f"Cheap{n}", rank=0) for n in range(4))]          # everybody asks 4p now: no deal
+    finder = core.DealFinder()
+    deals, new = finder.look(catalogue, "pc", ["tenno."])
+    assert [(d["name"], d["of"], d["price"], d["usual"], d["next"], d["saves"], d["sold"], d["in_game"]) for d in deals] == [
+        ("Fury", {"rank": 5}, 30, 50, 49, 19, 54, True), ("Ash Prime Set", {}, 70, 100, 98, 28, 54, True)]                # (the newest first)
+    assert new == 7 and sorted(asked) == ["/orders/item/ash_prime_set/top", "/orders/item/fury/top?rank=0", "/orders/item/fury/top?rank=5", "/orders/recent"]
+    assert core.deal_whisper(deals[0]) == "/w 'Max Er' Hi! I want to buy: \"Fury (rank 5)\" for 30 platinum. (warframe.market)"
+    assert core.deal_whisper(deals[1]) == '/w Someone Hi! I want to buy: "Ash Prime Set" for 70 platinum. (warframe.market)'
+    # a minute later: one is sold, the other's seller left the game. What was no deal isn't asked about again
+    asked.clear()
+    sellers["fury?rank=5"], sellers["ash_prime_set"][0] = sellers["fury?rank=5"][1:], order(0, "ash_prime_set", 70, status="online")
+    deals, _new = finder.look(catalogue, "pc", ["tenno."])
+    assert [(d["name"], d["in_game"]) for d in deals] == [("Ash Prime Set", False)] and len(asked) == 3
+    # no answer: it stays. Then its price goes up, so it's gone
+    kept, sellers["ash_prime_set"] = sellers["ash_prime_set"], None
+    assert [d["id"] for d in finder.look(catalogue, "pc", ["tenno."])[0]] == ["o0"]
+    sellers["ash_prime_set"] = [order(0, "ash_prime_set", 97), *kept[1:]]
+    assert "o0" not in [d["id"] for d in finder.look(catalogue, "pc", ["tenno."])[0]]
+
+
+def test_a_deal_goes_after_half_an_hour_and_two_at_once_are_both_deals(monkeypatch, tmp_path):
+    catalogue, recent, _asked, sellers, order = deals_market(monkeypatch, tmp_path)
+    recent += [order(0, "ash_prime_set", 60, "One"), order(1, "ash_prime_set", 65, "Two")]
+    sellers["ash_prime_set"] = [*recent, *(order(20 + n, "ash_prime_set", 100, f"Other{n}") for n in range(3))]
+    finder = core.DealFinder()
+    assert [(d["seller"], d["next"], d["saves"]) for d in finder.look(catalogue, "pc")[0]] == [("One", 65, 40), ("Two", 60, 35)]
+    recent.clear()
+    assert len(finder.look(catalogue, "pc")[0]) == 2                                                                 # (not new anymore, but still up)
+    for d in finder.deals.values():
+        d["ts"] -= core.DEAL_KEEP
+    assert finder.look(catalogue, "pc") == ([], 0)
+    with pytest.raises(RuntimeError, match="only works on PC"):
+        finder.look(catalogue, "xbox")
+    monkeypatch.setattr(core, "get", lambda path, platform: None)
+    with pytest.raises(RuntimeError, match="Couldn't get the new listings"):
+        finder.look(catalogue, "pc")
+
+
+# ---------- your status on warframe.market ----------
+
+class SocketServer(threading.Thread):
+    """The other end of a websocket: warframe.market's, as far as it's known. Keeps what it gets."""
+
+    def __init__(self, monkeypatch, says=None, code="101 Switching Protocols", accept=True):
+        super().__init__(daemon=True)
+        ours, self.end = socket.socketpair()
+        self.says, self.code, self.accept, self.got, self.head, self.at = says or {}, code, accept, [], "", []
+        monkeypatch.setattr(core, "_Socket", REAL_SOCKET)
+        monkeypatch.setattr(socket, "create_connection", lambda at, timeout: (self.at.append(at), ours.settimeout(5), ours)[2])
+
+        class Plain:                                                                 # (stands in for the certificate check)
+            wrap_socket = staticmethod(lambda raw, server_hostname: raw)
+        monkeypatch.setattr(core.ssl, "create_default_context", Plain)
+        self.start()
+
+    def frame(self, text, first=0x81):
+        data = text.encode()
+        return bytes([first]) + (bytes([len(data)]) if len(data) < 126 else b"\x7e" + len(data).to_bytes(2, "big")) + data
+
+    def run(self):
+        import base64
+        f = self.end.makefile("rb")
+        while (line := f.readline().decode()).strip():
+            self.head += line
+        key = re.search(r"Sec-WebSocket-Key: (\S+)", self.head)[1]
+        right = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        self.end.sendall(f"HTTP/1.1 {self.code}\r\nSec-WebSocket-Accept: {right if self.accept else 'no'}\r\nSec-WebSocket-Protocol: wfm\r\n\r\n".encode())
+        while (head := f.read(2)):
+            assert head[1] & 128                                                     # masked, or a server hangs up
+            size = head[1] & 127
+            size = int.from_bytes(f.read(2), "big") if size == 126 else size
+            mask, data = f.read(4), f.read(size)
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            kind = head[0] & 15
+            self.got.append((kind, json.loads(data) if kind == 1 else data))
+            if kind == 1:
+                route = self.got[-1][1]["route"]
+                self.end.sendall(self.frame("hi", 0x89) + self.frame(json.dumps({"route": "@wfm|event/reports/online", "payload": {"x": "y" * 200}})))
+                answer = self.says.get(route, ("ok", None))
+                if answer is None:                                                   # it hangs up
+                    return self.end.close()
+                text = json.dumps({"route": f"{route}:{answer[0]}", "payload": answer[1], "refId": self.got[-1][1]["id"]})
+                self.end.sendall(self.frame(text[:9], 0x01) + self.frame(text[9:], 0x80))                      # (in two pieces)
+
+
+REAL_SOCKET = core._Socket
+
+
+def test_your_status_goes_over_their_websocket(monkeypatch, data_dir, caplog):
+    caplog.set_level("DEBUG")
+    account = core.MarketAccount("tenno.", "secret.token")
+    server = SocketServer(monkeypatch)
+    core.market_set_status(account, "ingame", 5)
+    server.join(5)
+    assert server.at == [("ws.warframe.market", 443)] and server.head.startswith("GET /socket HTTP/1.1") and "Sec-WebSocket-Protocol: wfm" in server.head
+    assert "secret.token" not in server.head + caplog.text + repr(account)
+    text = [m for kind, m in server.got if kind == 1]
+    assert [(m["route"], m["payload"]) for m in text] == [("@wfm|cmd/auth/signIn", {"token": "secret.token"}),
+                                                          ("@wfm|cmd/status/set", {"status": "ingame", "duration": 60})]                 # (a minute at least)
+    assert [m for kind, m in server.got if kind == 10] == [b"hi", b"hi"] and server.got[-1][0] == 8                                      # answers a ping, says bye
+
+
+def test_invisible_ends_the_timer_from_before(monkeypatch, data_dir):
+    server = SocketServer(monkeypatch)
+    core.market_set_status(core.MarketAccount("tenno.", "secret.token"), "invisible")
+    server.join(5)
+    text = [m for kind, m in server.got if kind == 1]
+    assert text[-1]["payload"] == {"status": "invisible", "duration": 60}            # (without a time the site keeps the old one's)
+
+
+@pytest.mark.parametrize("how, kind, text", [
+    ({"says": {"@wfm|cmd/auth/signIn": ("error", {"reason": "app.errors.unauthorized"})}}, "login", "sign in again"),
+    ({"says": {"@wfm|cmd/status/set": ("error", "app.errors.userNotVerified")}}, "refused", "user not verified"),
+    ({"says": {"@wfm|cmd/status/set": None}}, "offline", "didn't answer"),
+    ({"code": "403 Forbidden"}, "refused", "HTTP 403"), ({"code": "503 Down"}, "offline", "HTTP 503"), ({"accept": False}, "refused", "let Reliquary connect")])
+def test_a_status_that_doesnt_go_through(monkeypatch, data_dir, how, kind, text):
+    SocketServer(monkeypatch, **how)
+    with pytest.raises(core.MarketError, match=text) as e:
+        core.market_set_status(core.MarketAccount("tenno.", "secret.token"), "invisible")
+    assert e.value.kind == kind and "secret" not in str(e.value)
+
+
+def test_a_status_is_only_sent_to_warframe_market(monkeypatch):
+    monkeypatch.setattr(core, "_Socket", REAL_SOCKET)
+    monkeypatch.setattr(socket, "create_connection", lambda *a: pytest.fail("not there"))
+    for url in ("wss://example.com/socket", "ws://ws.warframe.market/socket", "wss://ws.warframe.market.example.com/socket"):
+        with pytest.raises(core.MarketError):
+            core._Socket(url)
+    for account, status, kind in ((None, "ingame", "login"), (core.MarketAccount("x", "t"), "away", "local")):
+        with pytest.raises(core.MarketError) as e:
+            core.market_set_status(account, status)
+        assert e.value.kind == kind
+
+
+def test_your_status_as_others_see_it(web, data_dir):
+    web.status = "ingame"
+    assert core.market_status("tenno.") == "ingame"
+    web.status = "something new"
+    assert core.market_status("tenno.") is None and core.market_status("nobody") is None
+
+
+def test_staying_in_game_while_warframe_is_open():
+    # d, Dec 24: "alecaframe does this too but it'd be nice to have to check or if i don't have aleca open"
+    keeper, now, there, sent = core.StatusKeeper(), 1000, ["ingame"], []
+    step = lambda at, running=True: keeper.step(running, at, lambda: there[0], lambda *a: (sent.append(a), there.__setitem__(0, a[0])))
+    assert step(now, False) is None and sent == []
+    assert step(now) == "ingame" and sent == []                                      # AlecaFrame did it: nothing to do
+    assert step(now + 60) is None                                                    # not every minute
+    there[0] = "offline"
+    assert step(now + 300) == "ingame" and sent == [("ingame", 600)]                 # AlecaFrame's gone
+    assert step(now + 400) is None and step(now + 600) == "ingame" and len(sent) == 2     # before it runs out
+    step(now + 660, False)
+    assert sent[2:] == [("ingame", 60)]                                              # the game's closed: over in a minute
+    step(now + 720, False)
+    assert len(sent) == 3
+    # you pick something else somewhere: it stays that way until the game starts again
+    there[0] = "offline"
+    step(now + 1000)
+    there[0] = "offline"
+    assert step(now + 1300) == "offline" and step(now + 1700) is None and step(now + 9000) is None and len(sent) == 4
+    step(now + 9060, False)
+    assert step(now + 9120) == "ingame" and len(sent) == 5
+    # picked here
+    keeper.picked("invisible", None, now + 9200)
+    assert step(now + 9500) is None
+    keeper.picked("ingame", 3600, now + 9600)
+    assert step(now + 9900) is None and step(now + 13201) == "ingame"
+    # it doesn't work: tried again later and later
+    keeper, there[0] = core.StatusKeeper(), None
+    with pytest.raises(core.MarketError):
+        step(20_000)
+    assert step(20_300) is None and keeper.fails == 1 and keeper.next == 20_600
+
+
+# ---------------------------------------------------------------- what's going on in Warframe (reliquary_world)
+
+SEEN = 1798153181        # Dec 24 2026, 22:59:41 UTC: what another tool showed that second
+AT = lambda t: {"$date": {"$numberLong": str(int(t * 1000))}}
+
+
+def world_now():
+    """A world state with a bit of everything, the way Warframe's server has it."""
+    on = {"Activation": AT(SEEN - 3600), "Expiry": AT(SEEN + 3600)}
+    fieldron = {"countedItems": [{"ItemType": "/Lotus/Types/Items/Research/EnergyComponent", "ItemCount": 3}]}
+    return {
+        "SyndicateMissions": [{"Tag": "CetusSyndicate", "Activation": AT(1798147865.086), "Expiry": AT(1798156863.96)}],
+        "Sorties": [{**on, "Boss": "SORTIE_BOSS_NEF", "Variants": [
+            {"missionType": "MT_RESCUE", "modifierType": "SORTIE_MODIFIER_SNIPER_ONLY", "node": "SolNode49"},
+            {"missionType": "MT_ARTIFACT", "modifierType": "SORTIE_MODIFIER_MAGNETIC", "node": "TauNode124"}]}],
+        "LiteSorties": [{**on, "Boss": "SORTIE_BOSS_AMAR", "Missions": [{"missionType": "MT_DEFENSE", "node": "SolNode11"}]}],
+        "VoidTraders": [{"Activation": AT(1798207200), "Expiry": AT(1798380000), "Node": "SaturnHUB"}],
+        "PrimeVaultTraders": [{"Manifest": [{"ItemType": "/Lotus/StoreItems/Powersuits/Trapper/TrapperPrime"}, {"ItemType": "/Lotus/Weapons/LexPrime"}],
+                               "ScheduleInfo": [{"Expiry": AT(SEEN - 5)}, {"Expiry": AT(1799349600)}, {"Expiry": AT(1801767600)}]}],
+        "EndlessXpSchedule": [{**on, "CategoryChoices": [{"Category": "EXC_NORMAL", "Choices": ["Saryn", "Nova"]}, {"Category": "EXC_HARD", "Choices": ["NamiSolo"]}]}],
+        "Alerts": [{**on, "MissionInfo": {"location": "SolNode30", "missionType": "MT_ARTIFACT", "missionReward": {
+            "credits": 1, "countedItems": [{"ItemType": "/Lotus/Types/Items/MiscItems/FormaUmbra", "ItemCount": 1}]}}}],
+        "Invasions": [
+            {"Completed": True, "Node": "SolNode10", "Count": 5, "Goal": 5, "AttackerReward": [], "DefenderReward": fieldron},
+            {"Node": "SolNode53", "Count": -10907, "Goal": 30000, "AttackerReward": [], "DefenderReward": fieldron},
+            {"Node": "SolNode131", "Count": 6648, "Goal": 42000, "DefenderReward": fieldron, "AttackerReward": {
+                "countedItems": [{"ItemType": "/Lotus/Types/Recipes/Weapons/WeaponParts/SnipetronVandalReceiver", "ItemCount": 1}]}}]}
+
+
+def test_day_and_night_match_the_game():
+    bounty = world.read(world_now(), SEEN)["bounty"]
+    said = lambda now, b: {c["name"]: (c["state"], world.left_text(c["until"] - now), c["next"]) for c in world.cycles(now, b)}
+    assert said(SEEN, bounty) == {"Cetus": ("Day", "11m 22s", "Night"), "Orb Vallis": ("Warm", "47s", "Cold"), "Cambion Drift": ("Fass", "11m 22s", "Vome"),
+                                  "Zariman": ("Grineer", "1h 1m", "Corpus"), "Duviri": ("Anger", "1h 0m", "Envy")}
+    for c, d in zip(world.cycles(SEEN, bounty), world.cycles(SEEN)):                     # without the world state: a minute off at most
+        assert c["state"] == d["state"] and abs(c["until"] - d["until"]) < 90
+    later = said(SEEN + 3 * 3600, bounty)                                              # (an old one still works, the Zariman changed hands once)
+    assert later["Zariman"][0] == "Corpus" and later["Cetus"][0] == "Night" and later["Duviri"][0] == "Envy"
+    day, week = world.resets(SEEN)
+    assert time.gmtime(day)[:5] == (2026, 12, 25, 0, 0) and time.gmtime(week)[:5] == (2026, 12, 28, 0, 0) and time.gmtime(week)[6] == 0
+    assert [world.left_text(s) for s in (-3, 59, 60, 3599, 3600, 90_000)] == ["0s", "59s", "1m 0s", "59m 59s", "1h 0m", "1d 1h"]
+
+
+def test_the_arbitration_schedule_and_its_tiers():
+    got = world.arbitrations(SEEN, 3)
+    assert [(a["tier"], a["mission"], a["name"], a["planet"]) for a in got] == [
+        ("F", "Defection", "Yursa", "Neptune"), ("SP", "Survival", "Titan", "Saturn"), ("D", "Defense", "Sangeru", "Sedna")]
+    assert got[0]["start"] <= SEEN < got[1]["start"] == got[0]["start"] + 3600 and got[0]["bonus"] == 30
+    every = {node: (world.places()[node]["mission"], world.tier(node)) for node in world.ARBY_NODES.split()}
+    assert all((t == "SP") == ("Survival" in m or m == "Disruption") for m, t in every.values()) and {t for _m, t in every.values()} == set(world.TIERS)
+    assert {a["tier"] for a in world.arbitrations(SEEN, 500, ("S", "A"))} == {"S", "A"}
+    assert {a["name"] for a in world.arbitrations(SEEN, 2000, find="ceres INTER")} == {"Cinxia"}
+    assert world.arbitrations(world.last_arbitration() + 5) == [] and len(world.arbitrations(world.last_arbitration() - 5)) == 1
+    assert len(world.arbitrations(world.ARBY_FROM - 7200, 3)) == 1                       # (a PC whose clock is wrong)
+
+
+def test_reading_the_world_state():
+    w = world.read(world_now(), SEEN)
+    assert w["sortie"] == {"until": SEEN + 3600, "boss": "Nef Anyo", "missions": [
+        {"mission": "Rescue", "where": "Larissa (Neptune)", "rule": "Snipers only"}, {"mission": "Disruption", "where": "Tau", "rule": "More magnetic damage"}]}
+    assert w["archon"]["boss"] == "Amar" and w["baro"] == {"from": 1798207200, "until": 1798380000, "where": "Kronia Relay (Saturn)"}
+    assert w["varzia"] == {"until": 1799349600, "art": ["trapperprime"]} and (w["circuit"]["frames"], w["circuit"]["weapons"]) == (["Saryn", "Nova"], ["Nami Solo"])
+    assert w["alerts"] == [{"until": SEEN + 3600, "mission": "Disruption", "where": "Olympus (Mars)", "rewards": ["Umbra Forma"], "art": ["formaumbra"]}]
+    assert w["invasions"] == [{"where": "Pallas (Ceres)", "done": 16, "rewards": ["Snipetron Vandal Receiver", "3x Fieldron"], "good": True},
+                              {"where": "Themisto (Jupiter)", "done": 36, "rewards": ["3x Fieldron"], "good": False}]
+    assert world.next_change(w, SEEN) == SEEN + 3600 and world.next_change({}, SEEN) is None
+    # something in it changed: only that part is missing
+    odd = world.read({**world_now(), "Sorties": "soon", "Invasions": [{"Node": "SolNode53", "Goal": 0}], "Alerts": None}, SEEN)
+    assert odd["sortie"] is None and odd["invasions"] == [] and odd["alerts"] == [] and odd["baro"] == w["baro"]
+    assert world.read("no", SEEN)["bounty"] is None
+
+
+def test_where_the_strips_pictures_are():
+    assert world.art("saryn").startswith("/Lotus/Interface/Icons/StoreIcons/Warframes/Saryn.png!") and world.art("nobody") == ""
+    assert world.art("vaubanprime") == world.art(world.art_key("/Lotus/Powersuits/Trapper/TrapperPrime")) != ""            # (its name in the game's files)
+    assert world.art_key("Nami Solo") == "namisolo" and world.art("namisolo") and world.art("baro")
+    assert all(world.art(f"enemy:{world.places()[node]['enemy'].lower()}") for node in world.ARBY_NODES.split())
+
+
+def test_a_box_with_round_corners():
+    w, h = 40, 20
+    px = cards.tile(w, h, 6, "#303030", "#101010", "#ffffff", glow="#ff0000", strong=0.5)
+    at = lambda x, y: tuple(px[(y * w + x) * 4:(y * w + x) * 4 + 4])
+    assert len(px) == w * h * 4 and at(0, 0)[3] == 0 and at(w - 1, h - 1)[3] == 0 and at(20, 0) == at(0, 10) == (255, 255, 255, 255)
+    assert at(2, 10)[0] > at(38, 10)[0] and at(32, 2)[0] > at(32, 17)[0]                                               # the glow at the left, lighter at the top
+    assert len(cards.tile(3, 2, 10, "#303030", "#101010")) == 3 * 2 * 4                                                # (smaller than its corners)
+    white = b"\xff" * (50 * 50 * 4)
+    assert set(cards.ghost(white, 0.2)[3::4]) == {51}
+    part = cards.corner(white, 50, 30, 8)
+    assert len(part) == 50 * 30 * 4 and part[20 * 200 + 3] == 0 and part[20 * 200 + 49 * 4 + 3] == 255 and part[49 * 4 + 3] < 40
+
+
+def test_the_worlds_file_stays_off_github():
+    ignored = open(os.path.join(os.path.dirname(core.__file__), ".gitignore"), encoding="utf-8").read().split()
+    assert "reliquary_world_now.json" in ignored

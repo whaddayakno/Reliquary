@@ -2,6 +2,43 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.48 (2026-12-25)
+- **Today, a new page:** trades you have left, what's wrong with your listings, when Baro and Varzia are next, what you sold for today and
+  this week, and your spares that are selling high right now, each with its picture and what it went for in the last year.
+- **Search everything:** press Ctrl+F on any page and type anything, like "wisp neuro" or "axi c6". You see what it sells for and how many you
+  have, and Enter opens it. Search a prime and the relics that have it are listed too.
+- **Deals, a new page:** what people just listed on warframe.market for a lot less than it goes for, with the whisper to copy. It looks once
+  a minute while the page is open, and can beep (PC).
+- **What's going on in Warframe, at the bottom of every page:** arbitrations with their tier, the fastest open fissures with Omnia and Tau, the
+  Circuit, the Archon Hunt, a to-do list for the week, Baro, Varzia and alerts, with pictures. The arrow makes it one line: the next good arbitration and
+  the fissures. Click something for more, right-click to add day and night, the sortie, invasions and more, or take something out. The × hides it.
+- **Arbitration schedule:** click the arbitration at the bottom. Click a row to copy it for Discord, where everyone sees it in their own time. It can notify
+  you before a good one starts, and hide the hours you're asleep.
+- **Fissures:** click them at the bottom for everything that's open, the fastest first. That goes by the mission and its tileset, with the Vaulted Relic
+  Community's best ones before the rest. A running man marks the fast ones, and you can mark any other one too. Pick which ones you want, and you get a
+  notification over the game when one opens. Click it to close it.
+- **Planner, What to crack:** your best relics, all of them or only Lith, Meso, Neo or Axi, what one gets you on average, and what refining adds. My best
+  relics in the Fissures window takes you there.
+- **WTB relics know what Varzia sells next:** those parts count 10% less in "Pay up to", since they'll get cheaper. In Trade Chat you can also
+  skip relics you already have plenty of, and see how many you have.
+- **Relic Runs reads recruiting chat:** press Start and open the Recruiting tab in game. You see who's hosting, which of those relics
+  you have, and what the best part goes for. Send whispers them "inv", or whatever you change it to, and Copy copies it. Icebind, bounties and the rest: tick
+  "Show other groups". It can beep for relics with a part over a price, or for words you pick. Newest at the bottom, with how many
+  of each relic you own. Click a line to see their message. You can hide relics under a price, and Clear empties the list.
+- **Relic Runs, Lately:** which relics people have been running and at which refinement, how fast the spots fill, and a host message to copy.
+- **Check lines has recruiting chat too:** with "Learn from what it sees" on, Relic Runs also saves the lines it isn't sure about.
+- **Popular relics stay right by themselves:** how many people sell each relic is counted once a day for everyone, so Trade Chat no longer has to
+  look them up one by one (PC).
+- **Automatic posting (F10) only posts while the Trade tab is open,** never in a DM. F9 still works on any tab. Start auto-post again after updating.
+- **An eye beside Trade Watch and Relic Runs in the sidebar:** click it to turn them on or off from any page. Green = on.
+- **They turn themselves off when you forget them:** without chat on screen they look less and less often, and stop after 3 minutes. One click
+  turns them back on, and your list stays.
+- **Trade Watch and Relic Runs use much less CPU,** so your game gets more of it. They read the same as before.
+- **Listings, You own and Can rank up:** how many you have of everything you listed, and how many more you could still rank up. "More than I
+  own" shows what has too many up. The box with +10 plat is gone.
+- **Listings as cards:** List / Cards, top right, like on the other pages.
+- **The icon looks cleaner:** a smoother R, with a purple gem on top of the shrine.
+
 ## 2.47 (2026-12-24)
 - **New icon:** a gold R in a shrine.
 - **Insights, a new page:** are prices up or down and why, sets that sell for more than their parts cost, Varzia's relics by plat per

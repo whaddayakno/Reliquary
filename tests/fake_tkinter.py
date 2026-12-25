@@ -280,6 +280,7 @@ class Treeview(_W):
             self.delete(*self.get_children(i))           # like Tk: rows underneath go too
             self.rows.pop(i)
             self.row_tags.pop(i, None)
+            self.images.pop(i, None)
             self.parents.pop(i, None)
             self.order.remove(i)
             self.sel = tuple(s for s in self.sel if s != i)

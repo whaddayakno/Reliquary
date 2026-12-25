@@ -30,6 +30,22 @@ GETTING STARTED
   i icons explain the details. Everything else is below.
 
 THE PAGES (the list on the left)
+  Today         What's worth doing right now: trades left, listings to fix, when Baro and Varzia are
+                next, and your spares that are selling high. Click a box to go there. The small graph
+                on a card is what it went for in the last year, double-click a card to open it.
+  At the bottom What's going on in Warframe right now, on every page: arbitrations with their tier,
+                the fastest open fissure of every era, Omnia and Tau too, the Circuit, the Archon
+                Hunt, your week, Baro, Varzia and alerts. The arrow at the right makes it one line,
+                with only the next good arbitration and the fissures. Click something for more: all
+                the open fissures, the fast ones first, or what you still have to do this week, to
+                tick off (Edit list... changes what's on it). The running man marks the fast
+                fissures, click beside a mission to put it on or take it off. Pick in Notifications
+                which fissures to tell you about when they open, over the game (a click closes
+                that). Click the arbitration for the whole schedule: pick the tiers you want to see,
+                click a row to copy it for Discord (everyone sees it in their own time), get a
+                notification before a good one, or hide the hours you're asleep. Right-click to pick
+                what's in the strip: there's also day and night, the sortie, the daily reset and
+                invasions. The x hides it, and "World state" at the bottom right brings it back.
   ITEMS
   Relics        Mine: every relic you have, its best part and what one crack is worth. History... shows
                 what changed each update (bought, cracked, refined, traded). Share your list with a
@@ -53,17 +69,21 @@ THE PAGES (the list on the left)
                 projected price, and what it really came to. The first ones come due 3 months after your
                 first price check.
   Planner       Finish sets: the sets you're closest to, and which of your relics have the missing parts.
+                What to crack: your best relics, all of them or one era, what one gets you on
+                average, and what refining adds. My best relics in the Fissures window takes you there.
                 Rank up: mods and arcanes that sell for more once they're maxed. Baro: which spare prime
                 parts to turn into ducats, and what's worth buying from him. Vosfor: which spare arcanes
                 to dissolve.
-  Listings      Your warframe.market listings next to the cheapest seller who's online, and what yours
-                would be at +10 plat, or any amount you type.
+  Deals         What people just listed on warframe.market for a lot less than it goes for, with the
+                whisper to copy. It looks once a minute while the page is open (PC).
+  Listings      Your warframe.market listings next to the cheapest seller who's online, and how many you
+                own and can still rank up. As a list or as cards (top right).
   IN GAME
   Trade Chat    Builds trade chat messages (relics, sets, parts, your rivens and listings) to
                 copy into the game - or let the auto-poster send them.
   Trade Watch   Reads your screen while you play: prices the relics someone puts in a trade, or finds
                 people in chat who want something you have.
-  Relic Runs    Paste hosts' messages from recruiting chat to see which runs you can join with
+  Relic Runs    Reads recruiting chat, or paste hosts' messages, to see which runs you can join with
                 the relics you have.
   HISTORY
   Trades        Your trades, from Warframe's log and AlecaFrame, ranked Bad / OK / Good / Great.
@@ -90,6 +110,9 @@ GETTING AROUND
     under it.
   - Click a column title to sort. Drag its edge to make it wider. In a narrow window the least needed
     columns are left out; make the window wider and they come back.
+  - Ctrl+F searches everything: any relic, part, set, mod or arcane, your rivens and the pages. It shows what it
+    sells for and how many you have. For a prime, the relics that have its parts are under it, yours first.
+    Enter opens it.
   - Ctrl+Tab goes to the next page. Reliquary opens on the page you left it on, at the size you left it.
   - Right-click any list of parts or relics to copy one, copy everything shown (as names or as chat
     links like [Ash Prime Systems]), or send everything shown (or the ones you selected, with Ctrl or Shift
@@ -187,7 +210,8 @@ RELICS, All
   that has it. Click a relic to see every part, chance and price.
   Saved prices show instantly, then any older than 2 hours update live as they come in.
   "Check prices" gets every part live.
-  "Pay up to" = the most to pay per relic (and for 6) that's still a Good deal (see Trades below).
+  "Pay up to" = the most to pay per relic (and for 6) that's still a Good deal (see Trades below). Parts that Varzia
+  sells next count 10% less in it, since they'll get cheaper.
 
 SETS, MODS, ARCANES, MISC
   Everything tradable you have, from AlecaFrame's saved inventory (turn it on in Settings). That's from your
@@ -264,6 +288,10 @@ TRADE WATCH
   2. Open Trade Watch and press Start. The first time, press "Pick chat..." and drag a box around the messages. Do the same
      with "Pick trade window..." when you're in a trade: a box around all six slots on the other player's side.
      Both are remembered; Options has the same two buttons.
+  The eye beside its name in the sidebar turns it on and off too, from any page: green = on, crossed out = off.
+  When it can't see chat it looks less and less often, and after 3 minutes without chat it turns itself off, so you can't leave
+  it on by accident. The eye is orange then, and a line at the bottom of every page has a button to turn it back on. Your list
+  stays. Any chat tab counts. Relic Runs does the same.
   3. There are two tabs, and both go on whichever is open. Buyers: who wants something you have. Price check: every relic it
      sees, and where. The ones on screen now come first, then a private message you have open, then trade chat, best price
      first. Click a relic to see everything in it, and again to close it.
@@ -365,8 +393,8 @@ TRADE WATCH
   area you pick doesn't need the tabs in it, as long as they're right above it.
   Names are read exactly with the game at 1920x1080. At another size Buyers uses Windows' text recognition:
   slower, and now and then a name is a letter off.
-  Learning: tick "Learn from what it sees" in Settings (off at first) and Buyers gets better at the game's letters
-  while it reads, at 1920x1080. By itself it only learns from item names and times it is certain of. Lines it isn't
+  Learning: tick "Learn from what it sees" in Settings (off at first) and Buyers and Relic Runs get better at the game's
+  letters while they read, at 1920x1080. By itself it only learns from item names and times it is certain of. Lines it isn't
   sure about are saved, up to 300: "Check lines" in Settings shows each one, and you fix the text or say it's right.
   They have players' names in them. All of it stays on your PC, in reliquary_chat_lines.json and
   reliquary_chat_font.json. "Forget everything" there deletes both.
@@ -452,7 +480,8 @@ TRADE CHAT
   on the right. Click an item to leave it out, and again to put it back ("Untick all" helps when you only want a few).
   Click a message to copy it, or press "Copy next" for one after the other, and paste it in game with Ctrl+V. The next one
   is marked, and the ones you copied have a check mark.
-  Relics: every relic with a part worth your minimum or more. "up to 5p" is your Pay up to price.
+  Relics: every relic with a part worth your minimum or more. "up to 5p" is your Pay up to price. "x6" on the picture
+  = you have 6. More filters has "Skip ones I have", for the ones you have plenty of.
   Prime parts: parts worth your minimum or more, or whole sets (the first drop-down).
   Custom messages: your own, one per line, sent exactly as typed (Copy and Auto-post work the same). Lines too long for
   trade chat are flagged. What you send here from other pages lands there too. Untick "Add prices" to take the prices
@@ -467,8 +496,8 @@ TRADE CHAT
   and the market price after sets / parts.
   "Short names" (relics) writes WTB Lith C3,C4,C8 Meso C4,K4: many more fit in one message, but they
   aren't links in game. For one price for all of them, type e.g. 6:15p (15p for any 6) in "End".
-  Sellers = how many people sell the item on warframe.market (counted with the prices, kept for a
-  day). "Most sellers first" (the default) puts common relics in the first messages and rare ones
+  Sellers = how many people sell the item on warframe.market, counted once a day for everyone (PC): you
+  don't have to check anything. "Most sellers first" (the default) puts common relics in the first messages and rare ones
   at the end; switch to "Highest price first" to order by price.
   "More filters": only Warframes / Weapons / Companions & other, vaulted or not, and "Popular" (relics): for each part
   worth your min, the relic with the most trades in 90 days and the one with the most sellers (often the same). Relics
@@ -483,11 +512,41 @@ TRADE CHAT
   Settings > Auto-post keys if they clash with your other AutoHotkey scripts (e.g. ^F9 = Ctrl+F9).
   F9 sends straight away: in trade chat press it at most once per 2 minutes (the game drops messages
   sent sooner); in a DM, tap it for each message. F10 never sends faster than trade chat allows.
+  F10 only posts while Trade is the open tab in chat. On another tab (a DM, Recruiting), or when it can't tell, it posts
+  nothing and a note says why. F9 sends to whatever tab is open. To let F10 post on other tabs too, untick that under Settings > Auto-post keys.
   It cycles through every message. Warframe's rules
   forbid automation that plays for you: F10 is at your own risk, and only while you watch.
   Closing Reliquary closes the auto-post script too (only that script, not your other ones).
 
 RELIC RUNS
+  IN CHAT
+  Press Start (or click the eye beside Relic Runs in the sidebar) and open chat on the Recruiting tab. It reads the
+  messages off your screen while you play, and types nothing unless you press Send. "Pick chat..." shows it where your
+  chat is (the same spot as Trade Watch uses).
+  Each player has one line per relic, from their last message, for 5 minutes: is it Hosting, Looking (they want
+  someone else to host) or Either ("lf/h"), what you have, and its best part.
+  The newest is at the bottom, like in chat, and the list follows along unless you scroll up. Click Posted for newest first.
+  Send whispers them right away (needs AutoHotkey v2, like Auto-post): "inv" to a host, "i can host [relic]" to someone looking.
+  Change both under "Messages...". One click = one whisper.
+  Copy only copies the whisper, to paste yourself. Double-clicking the line does the same.
+  Click a line to see the message it comes from.
+  You have = how many of that relic you have. What to do: Ready = you have one, "Refine: 100" = refine one first for 100
+  traces, Host = they need someone to host it and you can. Best part leaves out "Prime", and bp = blueprint.
+  "Best part at least" hides relics whose best part sells for less than you type, on Lately too. Empty = everything.
+  Clear empties the list. New messages still show up, and Lately keeps what it counted.
+  Beep: a sound for new runs you have the relic for. Type a price to only hear it for a part worth that much, or words
+  like icebind to hear it for any group with one of those.
+  Only want relic runs? Search for "relic" in chat in game. Want the rest too, like Icebind or bounties? Tick
+  "Show other groups", and type words under "Only with" to see only those.
+
+  LATELY
+  What it has seen in Recruiting while it was on, for the last 3 hours, 24 hours or 7 days: how many people were looking
+  for a relic, how many spots filled (Joined) and how long a spot took, and how many hosted it. No names are saved.
+  One line per relic. Ref is how they run it: "Rad 27 · any 3" = 27 said rad, 3 didn't say. The first one is what gets run most,
+  and Avg/crack is for that one.
+  Click a relic to put it in the host message at the top, then Copy and paste it in Recruiting.
+
+  PASTE
   Paste hosts' messages from Discord LFG channels, or type what you see in the game's recruiting
   chat - one per line. Each becomes a run, checked against your relics:
   Ready (enough at that refinement for every cycle), refine first (with the void traces it takes),
@@ -534,8 +593,8 @@ Export CSV (bottom right) saves what the page you're on lists.
 Click the version number (bottom right) to see what changed in each version.
 
 PRIVACY
-  Reliquary only talks to warframe.market (prices), Warframe's own site and warframestat.us (drop tables, Varzia,
-  Baro, artwork), AlecaFrame (only if you add your token), GitHub (new versions and the daily price files) and Google
+  Reliquary only talks to warframe.market (prices), Warframe's own site and server (item names, open fissures, what's going on in the game),
+  warframestat.us (drop tables, Varzia, Baro, artwork), AlecaFrame (only if you add your token), GitHub (new versions and the daily price files) and Google
   Sheets (only when you get the sheet of best riven rolls). Your token, relics and settings
   stay in Reliquary's folder on your PC. So do the trades it reads from Warframe's log: of the other player only the
   first 3 letters are kept. It never changes that log, or anything else of the game.

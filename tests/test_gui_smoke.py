@@ -15,7 +15,7 @@ from fake_tkinter import build_modules
 import os
 
 import reliquary_core as core
-from conftest import CATALOGUE
+from conftest import CATALOGUE, world_fissure
 
 
 @pytest.fixture
@@ -29,6 +29,8 @@ def gui(monkeypatch, data_dir, web, tmp_path):
     import ctypes
     monkeypatch.delattr(ctypes, "windll", raising=False)
     monkeypatch.setattr(g, "game_at", lambda *a: True)                  # (whatever is on this PC's screen)
+    g.real_art = g.GameArt.get                                          # (the strip's pictures: a thread and messages of their own)
+    monkeypatch.setattr(g.GameArt, "get", lambda self, key, size, kind=None: None)
     # most tests were written for the live "Typical sell price"; the steady price has its own tests
     g.core.save_settings(gui={"by": "avg", "steady_default": True})
     before = set(threading.enumerate())
@@ -60,8 +62,15 @@ def run(app):
 
 
 def run_queue(app):
-    while not app.q.empty():
-        app._poll()
+    while True:
+        while not app.q.empty():
+            app._poll()
+        counting = app._count_thread                                 # Trade Chat's seller counts come in by themselves
+        if counting is None or not counting.is_alive():
+            if app.q.empty():
+                return
+            continue
+        counting.join(10)
 
 
 def open_page(app, name, mine=None):
@@ -1542,6 +1551,7 @@ def test_relic_runs_from_host_messages(gui, web):
                               ("Lith G1", "Intact", 5)], "AlecaFrame")
     app = gui.App()
     open_page(app, "Relic Runs")
+    app.set_runs_view("paste")
     assert app.b_search.cget("text") == "Check prices"
     app.runs_text.insert("1.0", ":Gem:-Mira hosts: Axi A1 4b4 Radiant (20+ Cycles) 3/4\n"
                                 "Tenno42 hosts: Lith G1 2b2 Intact (4 cycles) 2/4\n"
@@ -1592,6 +1602,7 @@ def test_relic_runs_list_of_primes(gui, web):
     core.record_relic_update({"Axi A1": 5}, [("Axi A1", "Radiant", 5)], "AlecaFrame")
     app = gui.App()
     open_page(app, "Relic Runs")
+    app.set_runs_view("paste")
     app.runs_text.insert("1.0", "Ash, Akst & Soma, Frost\n")             # short names work
     app._runs_changed()
     assert app._runs == [] and app._prime_list
@@ -1615,6 +1626,7 @@ def test_relic_runs_mixed_message(gui, web):
     core.record_relic_update({"Axi A1": 2}, [("Axi A1", "Radiant", 2)], "AlecaFrame")
     app = gui.App()
     open_page(app, "Relic Runs")
+    app.set_runs_view("paste")
     app.runs_text.insert("1.0", "Lith G1, Ash 4b4r\n")                  # a relic and a Prime, Radiant
     app._runs_changed()
     assert [r["relic"] for r in app._runs] == ["Lith G1"]               # Primes need the drop tables first
@@ -1757,6 +1769,7 @@ def test_history_is_a_window_opened_from_my_relics(gui):
     app.open_history()                                          # already open: the same window comes forward
     assert app.history is first
     open_page(app, "Relic Runs")
+    app.set_runs_view("paste")
     assert app.lbl_page.cget("text") == "Relic Runs"
 
 
@@ -1879,6 +1892,7 @@ def test_relic_runs_traces_farm(gui):
                               ("Axi A1", "Intact", 2)], "AlecaFrame")
     app = gui.App()
     open_page(app, "Relic Runs")
+    app.set_runs_view("paste")
     app.runs_text.insert("1.0", "Someone hosts: @Traces Lith 4b4 Intact 1/4 | 8 Daily TennoBaum\n")
     app._runs_changed()
     row = app.runs.rows[app.runs.order[0]]
@@ -1963,7 +1977,8 @@ def wait_for(app, kind, timeout=5):
     end = time.time() + timeout
     while time.time() < end:
         msg = app.q.get(timeout=timeout)
-        app.q.put(msg)
+        with app.q.mutex:
+            app.q.queue.appendleft(msg)                              # (first in line again: at the end, its old prices would come after newer ones)
         run_queue(app)
         if msg[0] == kind:
             return msg
@@ -1991,7 +2006,7 @@ def test_trade_watch_reads_and_prices_relics(gui, monkeypatch):
     app.toggle_trade_watch()
     tw = app.trade_watch
     assert tw.view == "prices"                                       # chat has no place yet
-    assert tw is not None and app.b_watch.cget("text") == "Trade Watch · on"
+    assert tw is not None and app.b_watch.cget("style") == "NavLive.TButton"
 
     wait_for(app, "watch_read")
     assert FakeReader.areas[-1] == (100, 200, 400, 300)
@@ -2042,7 +2057,7 @@ def test_trade_watch_reads_and_prices_relics(gui, monkeypatch):
 
     app.toggle_trade_watch()                                         # off again
     assert app.trade_watch is None and tw.stop_evt.is_set()
-    assert app.b_watch.cget("text") == "Trade Watch"
+    assert app.b_watch.cget("style") != "NavLive.TButton"
     app.toggle_trade_watch()                                         # area remembered: straight on
     assert app.trade_watch is not None
     app.stop_trade_watch()
@@ -2214,6 +2229,25 @@ def test_trade_watch_looks_at_chat_and_the_trade(gui, monkeypatch):
     app.stop_trade_watch()
 
 
+def test_trade_watch_remembers_it_can_read_trades(gui, monkeypatch):
+    """Or Windows' reader, which is slow, looks for a trade over and over after every Start, and after it turned itself off."""
+    app, tw, look, _ = buyers_window(gui, monkeypatch, [], watch_area=[1, 1, 50, 50])
+    monkeypatch.setattr(gui.TradeWatch, "_loop", lambda self: None)
+    found = [{"relic": "Axi A1", "ref": None, "box": None, "name_box": None, "tier": "Axi", "maybe": None, "raw": "Axi A1"}]
+    tw.reader.by_shape = True
+    tw.on_trade([], [])
+    assert not app.cfg.get("watch_names")                                  # nothing read yet
+    tw.on_trade(["Axi A1 Relic"], found)
+    assert app.cfg["watch_names"]
+    tw.rest()
+    tw.wake()
+    assert tw.reader.by_shape
+    tw.reader.by_shape = False                                             # only Windows' reader could read this one
+    tw.on_trade(["Axi A1 Relic"], found)
+    assert not app.cfg["watch_names"]
+    app.stop_trade_watch()
+
+
 def test_trade_watch_says_it_needs_windows(gui, monkeypatch):
     monkeypatch.setattr(gui.sys, "platform", "linux")
     app = gui.App()
@@ -2241,7 +2275,7 @@ def test_trade_watch_labels_go_under_each_relic(gui, monkeypatch):
     tw = app.trade_watch
     end = time.time() + 5
     texts = lambda: [t.text for t in tw.tags if t.shown]
-    while not (len(texts()) == 2 and "Ash Prime Systems BP" in texts()[0]) and time.time() < end:
+    while not (len(texts()) == 2 and "Ash Prime Systems BP" in texts()[0] and "Akstiletto" in texts()[1]) and time.time() < end:
         time.sleep(0.02)
         run_queue(app)
     def centre_top(g):
@@ -3772,7 +3806,7 @@ def test_trade_watch_is_a_page_or_a_window(gui, monkeypatch):
     app, tw, look, places = buyers_window(gui, monkeypatch, [A, B])
     start = app.b_watch_run
     assert not tw.own and app._page() != "Trade Watch"                           # a page unless you want it otherwise
-    assert app.b_watch.cget("text") == "Trade Watch · on" and app.b_watch.cget("style") == "NavLive.TButton"
+    assert app.b_watch.cget("style") == "NavLive.TButton"
     app.nav["Trade Watch"].cget("command")()
     assert app._page() == "Trade Watch" and app.b_watch.cget("style") == "NavOpen.TButton" and app.trade_watch is tw
     assert start.cget("text") == "Stop"
@@ -3804,7 +3838,7 @@ def test_trade_watch_is_a_page_or_a_window(gui, monkeypatch):
     tw._show_in_shots()
     app.stop_trade_watch()
     assert hidden[4:] == [(app, True), (app, False)]                         # stopped: Reliquary is in screenshots again
-    assert start.cget("text") == "Start" and app.b_watch.cget("text") == "Trade Watch" and "off" in app.lbl_watch_off.cget("text")
+    assert start.cget("text") == "Start" and not app._watches("Trade Watch") and "off" in app.lbl_watch_off.cget("text")
     app.v_watch_own.set(True)                                                # off: how it opens the next time
     app._watch_own()
     app.start_trade_watch()
@@ -4363,6 +4397,161 @@ def test_sidebar_opens_every_page(gui):
     assert gui.App()._page() == "Relics"
 
 
+def test_the_eyes_in_the_sidebar_turn_the_tools_on_and_off(gui, monkeypatch):
+    monkeypatch.setattr(gui.RunWatch, "_loop", lambda self: None)
+    monkeypatch.setattr(gui.TradeWatch, "_loop", lambda self: None)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    app = gui.App()
+    assert list(app.eyes) == ["Trade Watch", "Relic Runs"]
+    app.cfg["watch_area_chat"] = [10, 600, 500, 300]
+    for page in app.eyes:
+        app.go("Relics")
+        click, look = app.eyes[page].cget("command"), lambda: (app.nav[page].cget("style"), app.eyes[page].cget("style"))
+        off = str(app.eyes[page].cget("image"))
+        click()
+        assert app._watches(page) and app._page() == "Relics"                                   # on, and you stay where you were
+        assert look() == ("NavLive.TButton", "Eye.NavLive.TButton") and str(app.eyes[page].cget("image")) != off
+        app.nav[page].cget("command")()                                                         # its name opens the page, as always
+        assert app._watches(page) and app._page() == page and look() == ("NavOpen.TButton", "Eye.NavOpen.TButton")
+        app.go("Relics")
+        click()
+        assert not app._watches(page) and app._page() == "Relics"
+        assert look() == ("Nav.TButton", "Eye.Nav.TButton") and str(app.eyes[page].cget("image")) == off
+
+
+def test_a_tool_turns_itself_off_after_3_minutes_without_chat(gui, web, monkeypatch):
+    app, look = recruiting(gui, monkeypatch)
+    app.go("Relics")
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    now = [time.monotonic()]
+    monkeypatch.setattr(gui.time, "monotonic", lambda: now[0])
+    app.quiet_bar.pack_forget = lambda: app.quiet_bar.__dict__.pop("_pack", None)
+    there = lambda: "_pack" in app.quiet_bar.__dict__
+    eye = lambda name: app.nav[name].cget("style")
+
+    def later(minutes):
+        now[0] += minutes * 60
+        app._rest_quiet()
+    look(("13:00", "Ann", "H [Axi A1 Relic] rad 1/4"))
+    w, first = app.run_watch, app.run_watch.stop_evt
+    later(2)
+    app.chat_seen()                                                                              # (its thread saw chat)
+    later(2.9)
+    assert not there() and eye("Relic Runs") == "NavLive.TButton" and not first.is_set()
+    later(0.2)
+    assert there() and app.lbl_quiet.cget("text") == "Relic Runs turned itself off, no chat for 3 min"
+    assert eye("Relic Runs") == "NavQuiet.TButton" and first.is_set() and app.b_run_watch.cget("text") == "Start"
+    assert app.run_watch is w and w.posts and app._runs_say() == gui.WATCH_RESTED                # what it saw stays
+    app.q.put(("recruits", [("13:00", "Bob", "H [Axi A1 Relic]")], "on"))                        # a look that was still going on
+    run_queue(app)
+    assert len(w.posts) == 1
+    app.b_quiet_on.cget("command")()
+    assert not there() and eye("Relic Runs") == "NavLive.TButton" and app.b_run_watch.cget("text") == "Stop"
+    assert app.run_watch is w and w.posts and w.stop_evt is not first and not w.stop_evt.is_set()
+    later(3)
+    app.b_quiet_ok.cget("command")()
+    assert not there() and eye("Relic Runs") == "Nav.TButton" and w.asleep
+    later(5)
+    assert not there()                                                                           # it says so once
+    app.click_eye("Relic Runs")
+    assert not w.asleep and eye("Relic Runs") == "NavLive.TButton"
+    app.cfg["watch_area_chat"] = None
+    later(4)
+    assert not w.asleep                                                                          # you're still showing it where chat is
+
+
+def test_both_tools_turn_off_and_on_together(gui, web, monkeypatch):
+    app, tw, look, _ = buyers_window(gui, monkeypatch, [])
+    monkeypatch.setattr(gui.RunWatch, "_loop", lambda self: None)
+    monkeypatch.setattr(gui.TradeWatch, "_loop", lambda self: None)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    app.toggle_run_watch()
+    look([("13:00", "Ann", "WTB [Akstiletto Prime Barrel]")])
+    rows = len(tw.buy_tree.get_children())
+    now = [time.monotonic() + 170]
+    monkeypatch.setattr(gui.time, "monotonic", lambda: now[0])
+    app._rest_quiet()
+    app.chat_seen()                                                                              # one of them saw it, that counts for both
+    now[0] += 170
+    app._rest_quiet()
+    assert not app._rested
+    now[0] += 20
+    app._rest_quiet()
+    assert app.lbl_quiet.cget("text") == "Trade Watch and Relic Runs turned themselves off, no chat for 3 min"
+    assert app.trade_watch is tw and tw.asleep and tw.stop_evt.is_set() and len(tw.buy_tree.get_children()) == rows > 0
+    assert tw.lbl.cget("text") == gui.WATCH_RESTED and tw.b_own_run.cget("text") == app.b_watch_run.cget("text") == "Start"
+    assert app.b_quiet_on.cget("text") == "Turn them back on"
+    app.b_quiet_on.cget("command")()
+    assert not tw.asleep and not app.run_watch.asleep and not tw.stop_evt.is_set() and not app._rested
+    assert tw.lbl.cget("text") != gui.WATCH_RESTED and tw.b_own_run.cget("text") == "Stop"
+    app.cfg.update(watch_area_chat=None, watch_area=[1, 1, 50, 50])                        # only trades: while the game runs it stays on
+    monkeypatch.setattr(core, "game_running", lambda: True)
+    now[0] += 700
+    app._rest_quiet()
+    assert not tw.asleep
+    monkeypatch.setattr(core, "game_running", lambda: False)
+    now[0] += 200
+    app._rest_quiet()
+    assert tw.asleep
+    app.stop_trade_watch()
+    assert app.trade_watch is None and "Trade Watch" not in app._rested
+
+
+def test_the_longer_there_is_no_chat_the_less_often_it_looks(gui, web, monkeypatch):
+    loop = gui.RunWatch._loop
+    app, _ = recruiting(gui, monkeypatch)
+    w, now, seen, waits = app.run_watch, [1000.0], [False], []
+    monkeypatch.setattr(gui.time, "monotonic", lambda: now[0])
+    w.seen_at = now[0]
+    w.reader = types.SimpleNamespace(use_font=lambda f: None, close=lambda: None, tab_at=-1)
+
+    def look(reader, area):
+        reader.tab_at = now[0] if seen[0] else -1                                                # (chat's on another tab: that counts)
+    monkeypatch.setattr(core, "look_at_recruiting", look)
+
+    def wait(secs):
+        waits.append(secs)
+        now[0] += secs
+        seen[0] = now[0] > 1170
+        return now[0] > 1180
+    w.stop_evt = types.SimpleNamespace(wait=wait, is_set=lambda: False, set=lambda: None)
+    loop(w)
+    slow = [s for s in waits[1:] if s > 1]
+    assert waits[1:19] == [1.0] * 18 and slow == sorted(slow) and max(slow) == 5
+    assert waits[-3:] == [1.0] * 3                                                               # chat's back: at once every second again
+
+
+def test_relic_runs_has_a_copy_button(gui, web, monkeypatch):
+    app, look = recruiting(gui, monkeypatch)
+    look(("13:00", "Ann", "H [Axi A1 Relic] rad 1/4"))
+    copied = []
+    monkeypatch.setattr(app, "_copy", lambda text, what: copied.append(text))
+    app._copy_run(app.run_chat.order[0])
+    assert copied == ["/w Ann inv"] and app._run_copied == app.run_chat.order[0]
+    assert "double-click" in gui.PAGE_TIPS["Relic Runs"]
+
+
+def test_an_eye_opens_the_page_when_it_was_never_shown_where_chat_is(gui, monkeypatch):
+    monkeypatch.setattr(gui.RunWatch, "_loop", lambda self: None)
+    monkeypatch.setattr(gui.TradeWatch, "_loop", lambda self: None)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    app = gui.App()
+    app.cfg["runs_view"] = "paste"
+    app.go("Relics")
+    app.click_eye("Relic Runs")
+    assert app._page() == "Relic Runs" and app._runs_view == "chat" and "doesn't know where chat is" in app._runs_say()
+    app.click_eye("Relic Runs")
+    app.go("Relics")
+    app.click_eye("Trade Watch")
+    assert app._page() == "Trade Watch" and app.trade_watch.asks                                # (it asks where to look)
+    app.click_eye("Trade Watch")
+    app.go("Relics")
+    app.cfg["watch_area"] = [10, 10, 500, 300]                                                  # only trades: enough to start
+    app.click_eye("Trade Watch")
+    assert app._watches("Trade Watch") and app._page() == "Relics"
+    app.click_eye("Trade Watch")
+
+
 def test_mine_all_switch_is_remembered_and_keeps_your_search(gui):
     app = gui.App()
     app.go("Relics")
@@ -4574,6 +4763,43 @@ def test_typing_never_opens_the_long_check_window(gui, web, monkeypatch):
     assert answer(app, 0) and web.price_calls()
 
 
+def test_seller_counts_come_by_themselves(gui, web, monkeypatch):
+    app = gui.App()
+    app._preload()
+    run_queue(app)
+    core.save_cache("pc", {"akstiletto_prime_barrel": {"steady": 42, "n_steady": 90, "ts_steady": core.time.time(), "fmt_steady": core.STEADY_FORMAT}})
+    monkeypatch.setattr(core, "LONG_CHECK", -1)                    # anything that asks would ask now
+    monkeypatch.setattr(app, "_ask_first", lambda *a: pytest.fail("it asked"))
+    counted = lambda: [u.split("/")[-1] for u in web.calls if u.endswith("_relic") and "/orders/" in u]
+    sellers = lambda: {app.chat_items.rows[i]["name"]: app.chat_items.rows[i]["sellers"] for i in app.chat_items.order}
+    app.v_chat_kind.set(core.CHAT_KINDS[0])
+    app.v_chat_min.set(40)
+    app.v_chat_order.set("Name (A-Z)")
+    run_queue(app)
+    assert not counted()                                           # not on that page
+    open_page(app, "Trade Chat")
+    run_queue(app)
+    assert not counted() and sellers() == {"Axi A1 Relic": "?", "Lith G1 Relic": "?"}         # nothing here goes by them
+    app.v_chat_popular.set(True)
+    run_queue(app)
+    assert sorted(counted()) == ["axi_a1_relic", "lith_g1_relic"] and sellers() == {"Lith G1 Relic": 25}
+    app._fill_chat()
+    run_queue(app)
+    assert len(counted()) == 2
+
+    # the file from GitHub: no counting at all
+    made = int(core.steady_rollover()) + 60
+    monkeypatch.setattr(core, "SELLERS_URL", "https://example.com/seller-counts.json")
+    monkeypatch.setattr(core, "http_bytes", lambda *a, **k: json.dumps({"made": made, "sellers": {"axi_a1_relic": 90, "lith_g1_relic": 70}}).encode())
+    core._update_json(core.POPULARITY_FILE, lambda d: [e.update(ts=made - 9 * core.DAY) for e in d["pc"].values()])
+    app._counted.clear()
+    app._fill_chat()
+    run_queue(app)
+    assert len(counted()) == 2 and sellers() == {"Axi A1 Relic": 90}
+    app._on_close()
+    assert app._count_stop.is_set()
+
+
 def test_every_long_check_asks_once(gui, web, monkeypatch):
     app = gui.App()
     app._preload()
@@ -4585,8 +4811,8 @@ def test_every_long_check_asks_once(gui, web, monkeypatch):
     asks, real = [], app._ask_first
     monkeypatch.setattr(app, "_ask_first", lambda *a: (asks.append(a), real(*a))[1])
     app.start()
-    answer(app, 0)                                                 # prices, then sellers: one question
-    assert len(asks) == 1 and "Checked prices and sellers" in app.v_status.get()
+    answer(app, 0)                                                 # (sellers are counted by themselves, it never asks about those)
+    assert len(asks) == 1 and "Checked prices for this list" in app.v_status.get()
 
 
 def test_mods_are_all_checked_when_they_come_from_the_file(gui, monkeypatch):
@@ -4859,6 +5085,7 @@ def test_export_saves_what_the_page_lists(gui, monkeypatch, tmp_path):
     app.export()
     assert names[-1] == "trade_chat.csv" and read()[1][0] == "Axi A1 Relic"
     app.go("Relic Runs")
+    app.set_runs_view("paste")
     app.runs_text.insert("1.0", "Mira hosts: Axi A1 4b4 Radiant 3/4\n")
     app._runs_changed()
     app.export()
@@ -5077,6 +5304,31 @@ def test_learning_from_chat_follows_the_setting(gui, monkeypatch):
     tw._set_learner(app._data)
     assert tw.reader.learner is None and fonts == [core.CHAT_FONT] * 2
     app.stop_trade_watch()
+
+
+def test_relic_runs_learns_from_recruiting_chat(gui, web, monkeypatch):
+    loop = gui.RunWatch._loop
+    app, look = recruiting(gui, monkeypatch, chat_learn=True)
+    w, fonts, did = app.run_watch, [], []
+    w.reader = types.SimpleNamespace(use_font=fonts.append, close=lambda: None)
+    monkeypatch.setattr(core, "look_at_recruiting", lambda reader, area: did.append(bool(getattr(reader, "learner", None))))
+    monkeypatch.setattr(core.ChatLearner, "work", lambda self, reader: did.append("work"))
+    monkeypatch.setattr(core.ChatLearner, "save", lambda self: did.append("save"))
+
+    def once():
+        did.clear()
+        turns = iter([False, True])                                             # one look, then stop
+        w.stop_evt = types.SimpleNamespace(wait=lambda s: next(turns), is_set=lambda: False, set=lambda: None)
+        loop(w)
+        return did[:]
+    assert once() == [True, "work"] and once() == [True, "work"] and fonts == [core.CHAT_FONT]
+    app.trade_watch = types.SimpleNamespace(reader=types.SimpleNamespace(box_seen=True, tab="recruit"), blind=0, asleep=False)
+    assert once() == ["save"] and w.reader.learner is None                      # Trade Watch looks, and learns
+    app.trade_watch = None
+    assert once() == [True, "work"]
+    did.clear()
+    app.toggle_run_watch()
+    assert did == ["save"]                                                      # what it had when you pressed Stop
 
 
 def test_check_chat_lines_window(gui, monkeypatch):
@@ -5440,6 +5692,7 @@ def test_empty_pages_open_settings(gui, web, monkeypatch):
     t._settings_button.cget("command")()
     assert opened == [app]
     open_page(app, "Relic Runs")
+    app.set_runs_view("paste")
     assert "No runs yet" in app.runs._empty.cget("text") and app.lbl_runs.cget("text") == ""
     assert "_settings_button" not in vars(app.runs)
 
@@ -5554,7 +5807,7 @@ def test_trade_chat_opens_on_your_last_list_with_few_filters(gui, data_dir):
     names = lambda: [k for k, b in app._chat_boxes.items() if b in app.chat_bar.items]
     assert names() == ["min", "order", "more"]                           # the rest is behind More filters
     app._chat_more_filters()
-    assert names() == ["min", "order", "type", "vaulted", "popular", "more"]
+    assert names() == ["min", "order", "type", "vaulted", "popular", "have", "more"]
     app._chat_more_filters()
     app.v_chat_vaulted.set("Vaulted")
     app._chat_list(gui.CHAT_LISTS[1][1])
@@ -6141,7 +6394,9 @@ def test_listing_a_mod_from_its_card(gui, monkeypatch, market, data_dir):
     assert w.b_go.cget("text") == "Yes, list it for 5p" and "way under the 46p" in w.lbl_say.cget("text")
     w.v_price.set("50")
     w.v_count.set("2")
-    assert "You only have 1." in w.lbl_say.cget("text") and w.b_go.cget("text") == "List 2 for 50p each"
+    assert "1 of these isn't ready yet, you still have to rank it up." in w.lbl_say.cget("text") and w.b_go.cget("text") == "List 2 for 50p each"
+    w.v_count.set("400")
+    assert "You only have 1 and can rank up 300 more." in w.lbl_say.cget("text") and w.lbl_have.cget("text") == "you have 1, can rank up 300 more"
     w.v_count.set("1")
     w.go()
     w.go()                                                                              # twice pressed is still one listing
@@ -6155,6 +6410,15 @@ def test_listing_a_mod_from_its_card(gui, monkeypatch, market, data_dir):
     w.go()
     settle(app)
     assert market.orders[0]["platinum"] == 48 and len(market.orders) == 1
+    now = [100.0]
+    monkeypatch.setattr(gui.time, "monotonic", lambda: now[0])
+    w.take_down()
+    w.take_down()                                                                       # it can't be undone: asks once, a double click doesn't answer
+    assert w.b_down.cget("text") == "Yes, take it down" and "You can't undo that" in w.lbl_say.cget("text") and not w.busy
+    w.v_price.set("47")
+    assert w.b_down.cget("text") == "Take it down"                                      # something else first: it asks again
+    w.take_down()
+    now[0] += 1
     w.take_down()
     settle(app)
     assert market.orders == [] and "Taken down" in w.lbl_say.cget("text") and "Edit listing…" not in cards.cv.texts()
@@ -6213,6 +6477,8 @@ def test_an_answer_that_got_lost_never_lists_twice(gui, monkeypatch, market, dat
     w.go()
     settle(app)
     assert len(market.orders) == 1 and "didn't answer" in w.lbl_say.cget("text") and w.b_go.cget("text") == "Save the change"      # it found it
+    w.take_down()
+    w.down_at -= 1
     w.take_down()
     settle(app)
     # not even the look afterwards works: the button looks again first, it doesn't list
@@ -7114,6 +7380,171 @@ def test_a_planner_without_anything(gui, monkeypatch, data_dir):
     assert "Sync AlecaFrame" in app.planner.set_tree._empty.cget("text") and "Sync AlecaFrame" in app.planner.ducat_tree._empty.cget("text")
 
 
+def test_what_to_crack(gui, web, monkeypatch, data_dir):
+    # d, Dec 25: "the fissures are repeat info, I already basically chose a fissure to run and now its showing them all again"
+    app = planner_app(gui, monkeypatch)
+    core._write_json(core.MY_PARTS_FILE, {"traces": 1830})
+    app.go("Planner")
+    app.set_view("Planner", "What to crack")
+    page, relics = app.planner, app.planner.crack_tree
+    got = {c: relics.set("Axi K1", c) for c in relics._col_ids}
+    assert relics.get_children("") == ["Axi K1"] and relics.selection() == ("Axi K1",)
+    assert got["own"] == "3 (2 refined)" and got["avg"].endswith("p Rad") and got["best"] == "Kronen Prime Blade" and got["chance"] == "10%"
+    assert "You have 1,830 Void Traces." in page.crack_say.cget("text")
+    chips = page.crack_chips
+    assert [t for t in chips.cv.texts() if t in chips.eras or t == "All"] == ["All", "Lith", "Meso", "Neo", "Axi"]
+    click = lambda who, n: who.cv._binds["<Button-1>"](types.SimpleNamespace(x=n * who.wide // len(who.eras) + 9, y=9))
+    click(chips, 1)
+    assert page.crack_era == "Lith" and relics.get_children("") == [] and "You don't have any Lith relics" in relics._empty.cget("text") and page.crack_say.cget("text") == ""
+    # the Fissures window opens on that one, and My best relics comes back with the one you picked there
+    bar = app.world_bar
+    bar.show_fissures(page.crack_era)
+    assert bar.window.era == "Lith"
+    click(bar.window.chips, 4)
+    assert bar.window.era == "Axi" and page.crack_era == "Lith"
+    app.go("Relics")
+    bar.window.go()
+    assert app._page() == "Planner" and page.view() == "What to crack" and page.crack_era == "Axi" and relics.get_children("") == ["Axi K1"]
+    bar.show_fissures("Omnia")                                                                                          # (takes any relic)
+    bar.window.go()
+    assert page.crack_era == "" and relics.get_children("") == ["Axi K1"]
+    monkeypatch.setattr(relics, "identify_row", lambda y: "Axi K1")
+    app.mine_rows = [{"relic": "Axi K1", "qty": 3, "price": 2, "qualifies": False, "vaulted": False}]
+    monkeypatch.setattr(app, "_fill_mine", lambda: None)
+    page._open_crack(types.SimpleNamespace(y=5))
+    assert app._page() == "Relics" and app.v_mine_filter.get() == "Axi K1"
+
+
+def test_the_fissures_window_without_the_strip(gui, web, monkeypatch, data_dir):
+    now = time.time()
+    web.fissures = [world_fissure(4, "N1", "MT_CAPTURE", now - 60, now + 3000)]
+    app = planner_app(gui, monkeypatch)
+    bar, asked = app.world_bar, lambda: web.calls.count(core.WORLD_URL)
+    bar.set(False)
+    app.world.ask()
+    assert asked() == 0
+    app.go("Planner")
+    app.set_view("Planner", "What to crack")
+    assert asked() == 0                                                                                                 # (the relics don't need it)
+    bar.show_fissures()
+    until(app, lambda: not app.world.busy)
+    assert asked() == 1 and [f["id"] for f in bar.window.rows] == ["Axi N1 Normal"]
+    bar.close()
+    app.world.tried = 0
+    app.world.ask()
+    assert asked() == 1 and bar.window is None
+
+
+def test_the_fastest_fissures_first(gui, web, monkeypatch, data_dir):
+    app, now = planner_app(gui, monkeypatch), time.time()
+    f = lambda era, mission: {"id": f"{era} {mission}", "era": era, "mission": mission, "kind": "Normal", "where": "", "until": now + 3000}
+    bar = app.world_bar
+    bar.world["fissures"] = [f("Axi", "Defense"), f("Lith", "Capture"), f("Lith", "Survival")]
+    bar.show_fissures()
+    order = lambda: [x["mission"] for x in bar.window.rows]
+    assert order() == ["Capture", "Defense", "Survival"]
+    dlg = gui.SpeedOrderDialog(app)
+    assert str(dlg.tree.set("Extermination", "n")) == "1" and dlg.tree.selection() == ("Extermination",)
+    dlg.move(-1)
+    assert dlg.order[:2] == ["Extermination", "Capture"]
+    dlg.tree.selection_set("Survival")
+    for _ in range(30):
+        dlg.move(-1)
+    dlg.save()
+    assert app.cfg["fissure_speed"][:3] == ["Survival", "Extermination", "Capture"] and order() == ["Survival", "Capture", "Defense"]
+    dlg = gui.SpeedOrderDialog(app)
+    dlg.fill(core.speed_order())
+    dlg.save()
+    assert "fissure_speed" not in app.cfg and order() == ["Capture", "Defense", "Survival"]
+
+
+def test_a_notification_when_a_fissure_you_want_opens(gui, web, monkeypatch, data_dir):
+    now, beeps, playing = time.time(), [], [False]
+    f = lambda tier, node, mission, mins=50, **k: world_fissure(tier, node, mission, now - 60, now + mins * 60 + 5, **k)
+    web.fissures = [f(4, "N1", "MT_CAPTURE"), f(4, "N2", "MT_CAPTURE", hard=True), f(1, "N3", "MT_SURVIVAL")]
+    app = planner_app(gui, monkeypatch)
+    monkeypatch.setattr(gui, "beep", lambda: beeps.append(1))
+    monkeypatch.setattr(core, "game_running", lambda: playing[0])
+    page, asked = app.planner, lambda: web.calls.count(core.WORLD_URL)
+    app.cfg["world_bar"] = False                                                                                        # (the strip needs it too)
+    app.world.ask()
+    assert asked() == 0                                                                                                 # it's off: nothing is looked up
+    app.world_bar.show_fissures("Axi")
+    until(app, lambda: page.fissures is not None)
+    dlg = gui.FissureNotifyDialog(app)
+    assert dlg.v_on.get() and dlg.rules() == [{"era": "Axi", "mission": "Capture"}]                                      # the first time: Captures, of what you're looking at
+    dlg.add({"era": "Axi", "mission": "Capture", "kind": "Normal"})
+    dlg.remove(dlg.rows[0][0])
+    dlg.example()
+    assert page.card.shown and "Axi Capture" in page.card.text and not page.told
+    page.card.hide()
+    dlg.add({"era": "Lith"})
+    dlg.add()
+    assert dlg.rules()[1:] == [{"era": "Lith"}, {}]
+    dlg.remove(dlg.rows[-1][0])
+    beeps.clear()
+    dlg.save()
+    win = app.world_bar.window
+    win.pick("")
+    green = gui.PALETTES[gui.current_mode()]["green"]
+    assert app.cfg["fissure_notify"] and [f["id"] for f in win.rows][:2] == ["Axi N1 Normal", "Lith N3 Normal"]
+    assert sum(1 for _kind, _at, k in win.list.cv.items.values() if k.get("fill") == green) == 2 and "Green = you get a notification" in win.hint.cget("text")
+    assert not beeps and asked() == 1                                                                                   # the game isn't open
+    app.world_bar.close()
+    playing[0], app.world.tried = True, 0
+    app.world.ask()
+    until(app, lambda: not app.world.busy)
+    assert asked() == 2 and len(beeps) == 1 and page.card.shown and page.card.text.count("\n") == 1
+    assert "Axi Capture 50 min left  ·  your best: Axi K1, " in page.card.text and "Lith Survival 50 min left" in page.card.text
+    app.world.ask()
+    assert asked() == 2                                                                                                 # that was just now
+    app.world.tried = 0
+    web.fissures = [f(4, "N1", "MT_CAPTURE"), f(1, "N4", "MT_SPY"), f(4, "N5", "MT_SPY")]
+    app.world.ask()
+    until(app, lambda: not app.world.busy)
+    assert len(beeps) == 2 and page.card.text.startswith("Lith Spy ") and "\n" not in page.card.text                    # each one once
+    page.show_card([{"id": str(n), "era": "Axi", "mission": "Spy", "kind": "Steel Path", "where": "Mot (Void)", "until": now + 900} for n in range(6)])
+    assert page.card.text.count("\n") == 3 and any("and 2 more" in str(k.get("text")) for _kind, _at, k in page.card.cv.items.values())
+    app.world.tried = 0
+    app.cfg["fissure_notify"] = False
+    app.world.ask()
+    assert asked() == 3
+
+
+def test_closing_a_notification_yourself(gui, monkeypatch, data_dir):
+    # d, Dec 25: "for these notifications, there should be a button to dismiss them faster if you want to"
+    from test_core import SEEN
+    game, main = 77, 5
+    front, went, passes, later, now = [game], [], [], [], time.time()
+    monkeypatch.setattr(gui, "click_through", lambda win, clicks=False: passes.append(not clicks))
+    monkeypatch.setattr(gui, "window_in_front", lambda: front[0])
+    monkeypatch.setattr(gui, "beep", lambda: None)
+    app = planner_app(gui, monkeypatch)
+    back = gui.back_to
+    monkeypatch.setattr(gui, "back_to", lambda win: went.append((win, front[0])))
+    page, bar = app.planner, app.world_bar
+    f = {"id": "", "era": "Axi", "mission": "Capture", "kind": "Normal", "where": "Ukko (Void)", "until": now + 3600}
+    page.show_card([f, f])
+    bar.show_card(gui.reliquary_world.arbitrations(SEEN, 1)[0])
+    a, b = page.card, bar.card
+    monkeypatch.setattr(a, "after", lambda ms, do: later.append(do))
+    assert passes == [False, False] and a.shown and b.shown and "×" in a.cv.texts() and "×" in b.cv.texts()
+    assert b.place[0] == a.place[1] + 8                                                                                 # both at once: under each other
+    # a click closes that one, and you're back in the game when Windows went to another window for it
+    a.cv._binds["<Enter>"](None)
+    front[0] = main
+    a.cv._binds["<Button-1>"](None)
+    assert not a.shown and b.shown and went == [(game, main)]
+    later.pop()()
+    assert went == [(game, main)] * 2
+    page.show_card([f])
+    assert a.shown and a.place[1] <= b.place[0]                                                                         # there's room on top again
+    b.close()
+    assert not b.shown and a.shown
+    back(None)                                                                                                          # (not known: nothing to go back to)
+    assert gui.RelicTag(app) and passes[-1] is True                                                                     # the prices over a trade still let every click through
+
+
 def test_what_goes_to_baro(gui, web, monkeypatch, data_dir):
     iso, now = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t)), time.time()
     web.baro = {"activation": iso(now + 2 * 86400 + 60), "expiry": iso(now + 4 * 86400), "location": "Kronia Relay (Saturn)", "inventory": []}
@@ -7201,24 +7632,16 @@ def listings_page(gui, monkeypatch, market, web, sign_in=True):
 def test_your_listings_page(gui, web, monkeypatch, market, data_dir):
     app = listings_page(gui, monkeypatch, market, web)
     page, t = app.listings, app.listings.tree
-    key = {"max": "serration rank=10 #", "r0": "serration rank=0 #", "set": "kronen_prime_set #"}
-    row = lambda name: next(i for i in t.get_children("") if i.startswith(key[name]))
+    row = lambda name: {"max": "serration rank=10", "r0": "serration rank=0", "set": "kronen_prime_set"}[name]
     get = lambda name, *cols: tuple(t.set(row(name), c) for c in cols)
-    assert get("max", "name", "of", "ask", "low", "new") == ("Serration", "R10", "75p", "", "") and page.lbl_when.cget("text") == ""
+    assert get("max", "name", "of", "ask", "low") == ("Serration", "R10", "75p", "") and page.lbl_when.cget("text") == ""
     # Check prices: your listings, then who else sells them
     monkeypatch.setattr(app, "_update_prices", lambda: ("", False))
     app.start()
     run(app)
-    assert get("max", "low", "over", "usual", "new") == ("45p", "30p", "46p", "55p") and page.lbl_when.cget("text") == "Checked just now"
-    assert get("r0", "low", "new") == ("2p", "12p") and "odd" in t.item(row("r0"), "tags")                            # +10 on a 2p mod
-    assert get("set", "low", "new") == ("90p", "100p")
+    assert get("max", "low", "over", "usual") == ("45p", "30p", "46p") and page.lbl_when.cget("text") == "Checked just now"
+    assert get("r0", "low") == ("2p",) and get("set", "low") == ("90p",) and "new" not in t._col_ids                 # d: "The new price column isnt needed"
     assert [m for m, *_ in market.asked if m != "GET"] == []                                                         # looking changes nothing
-    # another amount, kept for next time
-    page.v_amount.set("-1")
-    assert get("max", "new") == ("44p",) and app.cfg["list_amount"] == "-1"
-    page.v_amount.set("lots")
-    assert get("max", "new") == ("",) and "That amount doesn't work" in page.say.cget("text") and app.cfg["list_amount"] == "-1"
-    page.v_amount.set("+10")
     page.v_find.set("kronen")
     assert len(t.get_children("")) == 1
     page.v_find.set("")
@@ -7226,59 +7649,164 @@ def test_your_listings_page(gui, web, monkeypatch, market, data_dir):
     t.selection_set((row("set"),))
     page.picked()
     assert page.say.cget("text") == "Kronen Prime Set: the cheapest ones online are 3p, 2× 90p. The cheapest one doesn't count, way under the usual 100p."
-    t.selection_set((row("r0"),))
-    page.picked()
-    assert "12p is far off the usual 2.5p" in page.say.cget("text") and app.b_change_prices.cget("text") == "Change 1 price…"
     page.pick_all()
-    assert set(t.selection()) == {row("max"), row("set")} and app.b_change_prices.cget("text") == "Change 2 prices…"
+    assert len(t.selection()) == 3 and app.b_adjust.cget("state") == "normal" and page.say.cget("text") == "3 picked."
     saved = []
     monkeypatch.setattr(app, "_export_table", lambda *a: saved.append(a))
     app.export()
     assert saved == [(t, gui.LISTINGS_COLS, "my_listings.csv")]
 
 
-def test_new_prices_go_out_when_you_press_the_button(gui, web, monkeypatch, market, data_dir):
+def test_adjust_prices_by_any_plat_or_percent(gui, web, monkeypatch, market, data_dir):
+    # d, Dec 24: "i think there should just be an "adjust prices" button where you can adjust by any plat or percent you want"
     app = listings_page(gui, monkeypatch, market, web)
     page = app.listings
     core.fetch_listing_sellers([("serration", {"rank": 10}), ("serration", {"rank": 0}), ("kronen_prime_set", {})], "pc", app.market_names())
     page.show()
-    assert page.change() is None                                                                                    # nothing picked
-    page.pick_all()
     market.asked.clear()
-    d = page.change()
-    assert d.b_go.cget("text") == "Change 2 prices" and "Nothing changes there until you press" in d.lbl_say.cget("text") and market.asked == []
-    assert sorted(d.tree.set(i, "price") for i in d.tree.get_children("")) == ["100p", "55p"]
+    new = lambda: {i: d.tree.set(i, "new") for i in d.tree.get_children("")}
+    d = page.adjust()                                                                                                # nothing picked: all of them
+    assert d.v_from.get() == "My price" and d.v_amount.get() == "" and set(new().values()) == {""}
+    assert d.lbl_say.cget("text") == "Type how much, like +10, -5 or 10%." and (d.b_go.cget("text"), d.b_go.cget("state")) == ("Change prices", "disabled")
+    d.v_amount.set("-10%")
+    assert new() == {"serration rank=10": "68p", "serration rank=0": "same", "kronen_prime_set": "117p"} and d.b_go.cget("text") == "Change 2 prices"
+    assert "Nothing changes there until you press" in d.lbl_say.cget("text")
+    d.v_amount.set("lots")
+    assert "That amount doesn't work" in d.lbl_say.cget("text") and d.b_go.cget("state") == "disabled"
+    d.v_amount.set("+10")                                                                                            # 13p for a 2.5p mod: only when you say so
+    assert new()["serration rank=0"] == "13p" and "odd" in d.tree.item("serration rank=0", "tags") and d.b_go.cget("text") == "Change 2 prices"
+    assert d.lbl_say.cget("text") == "1 would end up far off what it usually goes for (orange), so it stays the way it is." and d.b_odd.cget("text") == "Change that one too"
+    d.v_odd.set(True)
+    d.fill()
+    assert d.b_go.cget("text") == "Change 3 prices" and "stays" not in d.lbl_say.cget("text")
+    d.v_odd.set(False)
+    # from the cheapest seller, with the amount you had last
+    d.v_from.set("Cheapest seller")
+    assert d.v_amount.get() == "+10" and new() == {"serration rank=10": "55p", "serration rank=0": "12p", "kronen_prime_set": "100p"} and app.cfg["list_from"] == "low"
+    d.v_amount.set("-1")
+    assert new()["serration rank=10"] == "44p" and app.cfg["list_amount"] == "-1"
+    d.v_amount.set("+10")
+    assert market.asked == [] and d.b_go.cget("text") == "Change 2 prices"
     market.orders[2]["platinum"] = 125                                                                               # you changed that one on the site meanwhile
     d.go()
     d.go()                                                                                                           # twice pressed is still one time
     settle(app)
     assert [(p, b["platinum"]) for m, p, b in market.asked if m == "PATCH"] == [("/v2/order/o0", 55)]
-    assert [o["platinum"] for o in market.orders] == [55, 3, 125] and d.b_go.cget("state") == "disabled"
+    assert [o["platinum"] for o in market.orders] == [55, 3, 125] and (d.b_go.cget("text"), d.b_go.cget("state")) == ("Done", "disabled")
     assert d.lbl_say.cget("text") == "Changed 1 price.\nLeft Kronen Prime Set alone: it's 125p there now, not 130p."
-    rows = {r["name"]: (r["price"], r["why"]) for r in page.rows.values() if r["of"] != {"rank": 0}}
-    assert rows == {"Serration": (55, "same"), "Kronen Prime Set": (125, "")}                                        # the page has what's really up now
+    assert {r["name"]: r["price"] for r in page.rows.values() if r["of"] != {"rank": 0}} == {"Serration": 55, "Kronen Prime Set": 125}     # the page has what's really up now
+    # another amount in the same window goes on top of what's there now
+    d.v_from.set("My price")
+    d.v_amount.set("+5")
+    assert (new()["serration rank=10"], new()["kronen_prime_set"]) == ("60p", "130p") and [d.tree.set("kronen_prime_set", "ask")] == ["125p"]
     d.close()
+    # only the ones you picked, and one that's far off by itself just says so
+    page.tree.selection_set(("serration rank=0",))
+    page.picked()
+    d = page.adjust()
+    d.v_amount.set("+10")
+    assert list(new()) == ["serration rank=0"] and d.b_go.cget("text") == "Change 1 price" and d.lbl_say.cget("text") == "1 would end up far off what it usually goes for (orange)."
     # signed out by the site: it says so, asks for your password, and nothing changed
-    page.pick_all()
-    d = page.change()
     market.ended = True
     d.go()
     settle(app)
-    assert app.market is None and d.b_go.cget("text") == "Sign in…" and market.orders[2]["platinum"] == 125
+    assert app.market is None and d.b_go.cget("text") == "Sign in…" and market.orders[1]["platinum"] == 3
     d.close()
-    # old prices of the others: it says that first
-    d = gui.PriceChangeDialog(app, page.to_change(), 200)
+    # old prices of the others: it says that first, when they matter
+    d = gui.AdjustPricesDialog(app, "price", list(page.rows.values()), 200)
+    d.v_amount.set("+1")
+    assert "from 3 h ago" not in d.lbl_say.cget("text")
+    d.v_from.set("Cheapest seller")
     assert "from 3 h ago" in d.lbl_say.cget("text")
     d.close()
 
 
+def test_deals_page(gui, monkeypatch, data_dir):
+    app = planner_app(gui, monkeypatch)
+    page, t, looks, beeps, later = app.deals, app.deals.tree, [], [], []
+    deal = lambda n, price, saves, **k: {"id": f"o{n}", "slug": "serration", "name": "Serration", "of": {"rank": 10}, "price": price, "qty": 1, "usual": price + saves, "sold": 70, "next": None,
+                                         "saves": saves, "seller": "Some One", "in_game": True, "ts": time.time() - 60 * n, **k}
+    found = [deal(1, 20, 30.4), deal(2, 40, 10, in_game=False, next=50.0), deal(3, 10, 3)]
+
+    def look(catalogue, platform, me=()):
+        looks.append(me)
+        if isinstance(found, str):
+            raise RuntimeError(found)
+        return list(found), 99
+    monkeypatch.setattr(page.finder, "look", look)
+    monkeypatch.setattr(gui, "beep", lambda: beeps.append(1))
+    monkeypatch.setattr(app, "after", lambda ms, fn: later.append((ms, fn)) or len(later))
+    monkeypatch.setattr(app, "after_cancel", lambda job: None)
+    monkeypatch.setattr(app, "state", lambda *a: "normal")
+    core.save_settings(wfm_user="tenno.")
+    app.go("Deals")
+    until(app, lambda: page.deals)
+    assert looks == [["tenno."]] and t.get_children("") == ["o1", "o2"]                                              # (the third one only saves 3p)
+    assert [t.set("o1", c) for c in ("of", "price", "saves", "usual", "next", "who", "ago")] == ["R10", "20p", "30p (60%)", "50p", "nobody", "Some One", "1 min ago"]
+    assert "good" in t.item("o1", "tags") and "none" in t.item("o2", "tags") and page.lbl_when.cget("text") == "Looked just now"
+    page.v_saves.set("3p")
+    page.filter()
+    assert len(t.get_children("")) == 3 and app.cfg["deal_saves"] == "3p"
+    page.v_under.set("50%")
+    page.filter()
+    assert t.get_children("") == ["o1"]
+    # the whisper
+    assert page.b_copy.cget("state") == "disabled"
+    t.selection_set(("o1",))
+    page.picked()
+    said = "/w 'Some One' Hi! I want to buy: \"Serration (rank 10)\" for 20 platinum. (warframe.market)"
+    assert page.say.cget("text") == said and page.b_copy.cget("state") == "normal"
+    page.copy()
+    assert app._last_copied == said and app.v_status.get() == "Copied the whisper for Serration. Paste it with Ctrl+V."
+    opened = []
+    monkeypatch.setattr(gui.webbrowser, "open", opened.append)
+    page.open()
+    assert opened == ["https://warframe.market/items/serration"]
+    # again after a minute, not sooner. It only beeps for a new one that's shown
+    assert 50_000 < [ms for ms, fn in later if fn == page.look][-1] <= 60_000 and len(looks) == 1
+    page.v_beep.set(True)
+    page.filter()
+    found[:] = [found[0], deal(4, 50, 10)]
+    page.again()
+    until(app, lambda: len(looks) == 2 and not page.busy)
+    assert beeps == [] and t.selection() == ("o1",)                                                                  # (what you picked stays picked)
+    page.at = time.time() - page.LOOK_SECS
+    found.append(deal(0, 5, 45))
+    page.look()
+    until(app, lambda: len(looks) == 3 and not page.busy)
+    assert beeps == [1] and t.get_children("")[0] == "o0"
+    # offline: it says so, and keeps what it had
+    found = "Couldn't get the new listings from warframe.market"
+    page.again()
+    until(app, lambda: page.wrong)
+    assert page.lbl_when.cget("text") == found + ". Trying again in a minute" and len(t.get_children("")) == 2
+    # minimized, or on another page: it doesn't ask anything
+    page.at = 0
+    page.v_beep.set(False)
+    monkeypatch.setattr(app, "state", lambda *a: "iconic")
+    page.look()
+    app.go("Mods")
+    monkeypatch.setattr(app, "state", lambda *a: "normal")
+    page.look()
+    assert len(looks) == 4 and not page.busy
+    saved = []
+    monkeypatch.setattr(app, "_export_table", lambda *a: saved.append(a))
+    app.go("Deals")
+    app.export()
+    assert saved == [(t, gui.DEALS_COLS, "deals.csv")]
+    until(app, lambda: not page.busy)
+
+
 def test_changing_prices_asks_you_to_sign_in(gui, web, monkeypatch, market, data_dir):
     app = listings_page(gui, monkeypatch, market, web, sign_in=False)
+    app.cfg["list_from"] = "low"
+    d = app.listings.adjust()
+    assert "Close this and press Check prices first" in d.lbl_say.cget("text")
+    d.close()
     core.fetch_listing_sellers([("serration", {"rank": 10})], "pc")
     app.listings.show()
-    app.listings.pick_all()
-    d, opened = app.listings.change(), []
-    assert d.b_go.cget("text") == "Sign in…"
+    d, opened = app.listings.adjust(), []
+    assert d.b_go.cget("text") == "Sign in…" and "2 aren't checked yet, press Check prices for those." in d.lbl_say.cget("text")
     monkeypatch.setattr(gui, "SignInDialog", lambda *a: opened.append(a))
     d.go()
     assert len(opened) == 1 and market.asked == []
@@ -7289,10 +7817,229 @@ def test_changing_prices_asks_you_to_sign_in(gui, web, monkeypatch, market, data
     # without listing turned on there are no buttons, only the comparison
     d.close()
     os.remove(core.LISTING_ON_FILE)
-    box, packed = app._head_boxes["Listings"], []
+    box, packed = app.listing_buttons, []
     box.pack = lambda **k: packed.append(1)
     app.go("Listings")
-    assert packed == [] and app.listings.change() is None
+    assert packed == [] and app.listings.adjust() is None
+
+
+def test_your_listings_next_to_what_you_own(gui, web, monkeypatch, market, data_dir):
+    # d, Dec 24: "can this show how many I own too, so I know how many I can list?", "also have a check for more things listed than I own"
+    app = listings_page(gui, monkeypatch, market, web)
+    page, t = app.listings, app.listings.tree
+    market.orders[0]["quantity"], market.orders[2]["quantity"] = 7, 2
+    core.market_note_orders(market.orders, "tenno.", "pc", app._data["catalogue"])
+    app.go("Mods")
+    app.go("Listings")
+    cells = lambda: [(t.set(i, "qty"), t.set(i, "own"), t.set(i, "rank_up"), "loss" in t.item(i, "tags")) for i in ("serration rank=10", "serration rank=0", "kronen_prime_set")]
+    assert cells() == [(7, "1", "299", False), (1, "300", "", False), (2, "2", "", False)]                           # (a mod only takes Endo; one's listed at R0)
+    assert page.say.cget("text") == "1 of your listings needs some ranked up first. What you own is from just now." and page.cb_extra.cget("text") == "More than I own"
+    app._inv_items["serration"]["ranks"][0] = 3
+    page.show()
+    assert cells()[:2] == [(7, "1", "2", True), (1, "3", "", False)]
+    assert page.cb_extra.cget("text") == "More than I own (1)" and page.b_edit.cget("state") == "disabled"
+    assert page.say.cget("text") == "1 of your listings has more up than you own and can rank up (red). What you own is from just now."
+    page.v_extra.set(True)
+    page.show()
+    assert t.get_children("") == ["serration rank=10"] and page.b_lower.cget("text") == "Lower 1 to what I own…"
+    page.pick_all()
+    assert t.selection() == ("serration rank=10",) and "You have 7 listed, 1 ready at R10, and can rank up 2 more. That's 4 too many." in page.say.cget("text")
+    # lower it: you see it first, and then only the number changes
+    market.asked.clear()
+    d = page.lower()
+    row = d.tree.get_children("")[0]
+    assert [d.tree.set(row, c) for c in ("name", "qty", "own", "rank_up", "to")] == ["Serration R10", "7", "1", "2", "3"] and market.asked == []
+    assert d.lbl_say.cget("text") == "What you own is from just now. The new numbers count the ones you still have to rank up." and d.b_go.cget("text") == "Change 1 listing"
+    d.go()
+    settle(app)
+    assert [b for m, _p, b in market.asked if m == "PATCH"] == [{"platinum": 75, "quantity": 3, "visible": True}]
+    assert d.lbl_say.cget("text") == "Changed how many you're selling on 1 listing." and d.b_go.cget("text") == "Done"
+    assert page.cb_extra.cget("text") == "More than I own" and t.get_children("") == [] and "You own everything" in t._empty.cget("text")
+    d.close()
+    # sold your only one: there's nothing to lower it to, so it gets hidden
+    app._inv_items["serration"]["ranks"] = {0: 1}
+    page.show()
+    d = page.lower()
+    assert d.tree.set("serration rank=10", "to") == "hidden" and "none of get hidden" in d.lbl_say.cget("text")
+    d.go()
+    settle(app)
+    d.close()
+    page.v_extra.set(False)
+    page.show()
+    assert market.orders[0]["visible"] is False and t.set("serration rank=10", "name") == "Serration (hidden)" and page.lower() is None
+
+
+def test_galvanized_mods_are_never_too_many(gui, web, monkeypatch, market, data_dir):
+    # d, Dec 24: "for the galvanized mods, I can buy them with vitus essence, and I always have enough endo and credits"
+    app = listings_page(gui, monkeypatch, market, web)
+    page, t = app.listings, app.listings.tree
+    item = {"id": "id-galvanized_hell", "slug": "galvanized_hell", "tags": ["mod"], "maxRank": 10, "i18n": {"en": {"name": "Galvanized Hell"}}}
+    app._data["catalogue"].append(item)
+    monkeypatch.setattr(app, "_item_of", lambda slug, was=app._item_of: item if slug == "galvanized_hell" else was(slug))
+    market.orders.append({"id": "o9", "itemId": item["id"], "type": "sell", "platinum": 75, "quantity": 7, "visible": True, "rank": 10})
+    core.market_note_orders(market.orders, "tenno.", "pc", app._data["catalogue"])
+    app._inv_items["galvanized_hell"] = {**app._inv_items["serration"], "slug": "galvanized_hell", "name": "Galvanized Hell", "item": item, "have": 4, "ranks": {10: 1, 0: 3},
+                                         "equipped": 0, "in_use": {}, "max_rank": 10}
+    page.show()
+    row = "galvanized_hell rank=10"
+    pick = lambda: (t.selection_set((row,)), page.picked(), page.say.cget("text"))[2]
+    assert (t.set(row, "own"), t.set(row, "rank_up")) == ("1", "3") and "loss" not in t.item(row, "tags") and page.cb_extra.cget("text") == "More than I own"
+    assert pick().endswith("You have 7 listed, 1 ready at R10, and can rank up 3 more. You can buy more with Vitus Essence.")
+    app._stats = {"points": [{"ts": 5, "vitus": 90}, {"ts": 9, "vitus": None}], "own_points": [{"ts": 7, "vitus": 2293}]}
+    page.show()
+    assert t.set(row, "rank_up") == "117" and pick().endswith("and can rank up 3 more. Your Vitus Essence buys 114 more.") and page.b_lower.cget("state") == "disabled"
+    w = page.edit()
+    settle(app)
+    assert w.lbl_have.cget("text") == "you have 1, can rank up 3 more, Vitus buys 114"
+    assert "6 of these aren't ready yet, you still have to buy some and rank them up." in w.lbl_say.cget("text")
+    w.v_count.set("2")
+    assert "1 of these isn't ready yet, you still have to rank it up." in w.lbl_say.cget("text")
+    w.v_count.set("1")
+    assert "ready yet" not in w.lbl_say.cget("text")
+    w.close()
+
+
+def test_listings_as_cards(gui, web, monkeypatch, market, data_dir):
+    # d, Dec 24: "listings should also be able to be shown in card form"
+    app = listings_page(gui, monkeypatch, market, web)
+    page, t, cards = app.listings, app.listings.tree, app.listings.cards
+    assert app._item_view("Listings") == "List" and not cards.on and page.sort_box not in page.bar.items            # it starts as a list
+    core.fetch_listing_sellers([("serration", {"rank": 10}), ("serration", {"rank": 0}), ("kronen_prime_set", {})], "pc", app.market_names())
+    market.orders[0]["quantity"] = 7
+    core.market_note_orders(market.orders, "tenno.", "pc", app._data["catalogue"])
+    app._inv_all_rows()
+    app._inv_items["serration"]["ranks"][0] = 3
+    page.show()
+    cards.cv.winfo_width, cards.cv.winfo_height = lambda: 900, lambda: 600
+    texts, make = [], cards.cv.create_text
+    cards.cv.create_text = lambda *a, **k: (texts.append((k.get("text"), k.get("fill"))), make(*a, **k))[1]
+    app.b_item_views["Listings", "Cards"].cget("command")()
+    assert cards.on and app.cfg["item_look"]["Listings"] == "Cards" and page.sort_box in page.bar.items and page.v_sort.get() == "Most over the cheapest"
+    assert list(cards.places) == list(t.get_children("")) == ["kronen_prime_set", "serration rank=10", "serration rank=0"]
+    said, red = dict(texts), gui.PALETTES[gui.current_mode()]["red"]
+    assert {"Serration R10", "75p", "Cheapest 45p  ·  30p over", "usually 46p", "Kronen Prime", "3p", "Cheapest 2p  ·  1p over"} <= set(said)
+    assert said["7 listed  ·  own 1  ·  can rank up 2"] == red == said["4 too many"] and said["1 listed  ·  own 3"] != red
+    # picking works like in the list: one, more with Ctrl, a range with Shift; the buttons go by it
+    cards.choose("serration rank=10")
+    page.picked()                                                                   # Tk does this by itself when the pick changes
+    assert t.selection() == ("serration rank=10",) and page.b_edit.cget("state") == "normal" and "That's 4 too many." in page.say.cget("text")
+    cards.choose("serration rank=0", "add")
+    page.picked()
+    assert set(t.selection()) == {"serration rank=10", "serration rank=0"} == cards.sel and page.say.cget("text") == "2 picked."
+    opened = []
+    monkeypatch.setattr(app, "open_listing_for", lambda slug, of: opened.append((slug, of)))
+    cards.choose("serration rank=0")
+    cards.open_it()
+    assert opened == [("serration", {"rank": 0})]
+    # hidden: it says so, and it goes to the end, whatever they're sorted by
+    cards.choose("kronen_prime_set")
+    texts.clear()
+    page.hide()
+    settle(app)
+    assert list(cards.places)[-1] == "kronen_prime_set" and "hidden" in dict(texts) and page.say.cget("text") == "Hid 1 listing." and cards.sel == {"kronen_prime_set"}
+    page.v_sort.set("What you ask")
+    page.sort()
+    assert list(cards.places) == ["serration rank=10", "serration rank=0", "kronen_prime_set"] and page.b_sort.cget("text") == "▼"
+    page.sort(turn=True)
+    assert list(cards.places) == ["serration rank=0", "serration rank=10", "kronen_prime_set"] and page.b_sort.cget("text") == "▲"
+    assert app._item_name(t, "kronen_prime_set") == "Kronen Prime Set"
+    # what the list shows, the cards show
+    page.v_extra.set(True)
+    page.show()
+    assert list(cards.places) == ["serration rank=10"]
+    app.set_item_view("Listings", "List")
+    assert not cards.on and page.sort_box not in page.bar.items
+
+
+def test_hiding_and_taking_down_listings(gui, web, monkeypatch, market, data_dir):
+    # d, Dec 24: "I should be able to change quantities and remove or hide/show listings too"
+    app = listings_page(gui, monkeypatch, market, web)
+    page, t = app.listings, app.listings.tree
+    market.asked.clear()
+    pick = lambda *rows: (t.selection_set(rows), page.picked())
+    pick("serration rank=0", "kronen_prime_set")
+    assert (page.b_edit.cget("state"), page.b_hide.cget("state"), page.b_hide.cget("text"), page.b_down.cget("state")) == ("disabled", "normal", "Hide", "normal")
+    page.hide()
+    assert page.b_hide.cget("state") == page.b_down.cget("state") == "disabled" and "Sending it" in page.say.cget("text")
+    page.hide()                                                                                                      # twice pressed is still one time
+    settle(app)
+    assert [o["visible"] for o in market.orders] == [True, False, False] and len([m for m, *_ in market.asked if m == "PATCH"]) == 2
+    assert page.say.cget("text") == "Hid 2 listings." and t.selection() == ("serration rank=0", "kronen_prime_set") or set(t.selection()) == {"serration rank=0", "kronen_prime_set"}
+    assert "none" in t.item("kronen_prime_set", "tags") and page.b_hide.cget("text") == "Show"
+    page.v_find.set("hidden")
+    assert len(t.get_children("")) == 2
+    page.v_find.set("")
+    # looked up again, signed in: they're still there
+    pick("kronen_prime_set")
+    page.hide()
+    settle(app)
+    assert page.say.cget("text") == "Buyers can see 1 listing again." and [o["visible"] for o in market.orders] == [True, False, True]
+    pick("serration rank=10")
+    assert page.say.cget("text") != "Buyers can see 1 listing again."
+    # taking down can't be undone: a window says so first
+    market.asked.clear()
+    pick("serration rank=0", "serration rank=10")
+    d = page.take_down()
+    assert "You can't undo this" in d.lbl_say.cget("text") and d.b_go.cget("text") == "Take down 2 listings" and market.asked == []
+    d.go()
+    settle(app)
+    assert [o["itemId"] for o in market.orders] == ["id-kronen_prime_set"] and d.lbl_say.cget("text") == "Took down 2 listings." and t.get_children("") == ["kronen_prime_set"]
+    d.close()
+    # one you have none of can still be changed
+    app._inv_items = {}
+    pick("kronen_prime_set")
+    w = page.edit()
+    settle(app)
+    assert w.v_price.get() == "130" and w.lbl_have.cget("text") == "you have 0" and w.b_go.cget("text") == "Save the change"
+    w.v_count.set("3")
+    w.go()
+    settle(app)
+    assert market.orders[0]["quantity"] == 3
+    w.close()
+
+
+def test_hiding_asks_you_to_sign_in_and_keeps_the_hidden_ones(gui, web, monkeypatch, market, data_dir):
+    app = listings_page(gui, monkeypatch, market, web, sign_in=False)
+    page, t, opened = app.listings, app.listings.tree, []
+    monkeypatch.setattr(gui, "SignInDialog", lambda *a: opened.append(a))
+    t.selection_set(("serration rank=0",))
+    page.hide()
+    assert len(opened) == 1 and market.asked == [] and not page.busy
+    app.set_market(core.market_sign_in(market.EMAIL, market.PASSWORD))
+    opened[0][2]()
+    settle(app)
+    assert market.orders[1]["visible"] is False
+    # Check prices reads your listings signed in, so a hidden one doesn't drop out, and it gets a price too
+    core.save_settings(wfm_user="tenno.")
+    saved = core.load_my_listings()
+    core._write_json(core.LISTINGS_FILE, {**saved, "ts": 0, "hidden": []})
+    monkeypatch.setattr(app, "_update_prices", lambda: ("", False))
+    monkeypatch.setattr(core, "fetch_my_listings", lambda *a: pytest.fail("not needed when you're signed in"))
+    app._get_my_listings("tenno.", app._data["catalogue"])
+    assert [r["slug"] for r in core.load_my_listings()["hidden"]] == ["serration"]
+    app.start()
+    run(app)
+    assert t.set("serration rank=0", "low") == "2p" and t.set("serration rank=0", "name") == "Serration (hidden)"
+    # something it won't do: it says so, and the rest goes on
+    news = gui.listing_news({"done": [{"what": "show", "to": True}], "left": [({"slug": "x", "of": {}}, "it isn't listed anymore")], "problem": None}, {"x": "X"})
+    assert news == ("Buyers can see 1 listing again.\nLeft X alone: it isn't listed anymore.", "orange")
+    # without listing turned on there are no buttons under the list
+    os.remove(core.LISTING_ON_FILE)
+    forgot = []
+    page.strip.pack_forget = lambda: forgot.append(1)
+    page.show()
+    assert forgot and page.take_down() is None
+
+
+def test_what_you_own_isnt_known_without_alecaframe(gui, web, monkeypatch, market, data_dir):
+    app = listings_page(gui, monkeypatch, market, web)
+    app._inv_items = {}
+    page, t = app.listings, app.listings.tree
+    page.show()
+    assert {t.set(i, "own") for i in t.get_children("")} == {""} and page.cb_extra.cget("text") == "More than I own"
+    page.v_extra.set(True)
+    page.show()
+    assert "AlecaFrame's saved inventory" in t._empty.cget("text")
 
 
 def test_listings_without_a_name_in_settings(gui, monkeypatch, data_dir):
@@ -7315,15 +8062,21 @@ def test_the_cheapest_seller_in_the_listing_window(gui, web, monkeypatch, market
     w = app.list_dlg
     settle(app)
     assert w.kind() == {"rank": 10} and w.v_price.get() == "75" and w.b_go.cget("text") == "Save the change"
-    assert w.lbl_low.cget("text") == "Cheapest seller right now: 45p" and w.b_low.cget("text") == "Use 55p (+10)"
+    assert w.lbl_low.cget("text") == "Cheapest seller right now: 45p" and w.b_low.cget("text") == "Use 55p" and w.v_low.get() == "+10"
     market.asked.clear()
+    # d, Dec 25: "a price confirmation screen where I can edit, do +5 over market, or whatever"
+    w.v_low.set("+5")
+    assert w.b_low.cget("text") == "Use 50p" and app.cfg["list_amount"] == "+5"
+    w.v_low.set("what")
+    assert w.b_low.cget("state") == "disabled" and app.cfg["list_amount"] == "+5"
+    w.v_low.set("+10")
     w.take_low()
     assert w.v_price.get() == "55" and market.asked == []                                                            # only in the box
     w.v_kind["rank"].set("Unranked, you have 300")
     settle(app)
     assert w.lbl_low.cget("text") == "Cheapest seller right now: 2p"
     w.close()
-    assert app.open_listing_for("not_yours", {}) is False
+    assert app.open_listing_for("not_an_item", {}) is False
 
 
 def test_a_riven_from_a_picture(gui, monkeypatch, data_dir):
@@ -7398,3 +8151,1256 @@ def test_ctrl_v_with_text_stays_text(gui, monkeypatch, data_dir):
     monkeypatch.setattr(dlg, "clipboard_get", lambda: (_ for _ in ()).throw(gui.tk.TclError("no text")), raising=False)
     dlg._pasted(None)
     assert pasted == [1]
+
+
+def recruiting(gui, monkeypatch, **cfg):
+    """Relic Runs reading Recruiting chat: (app, look([(time, who, text)]))."""
+    core.record_relic_update({"Axi A1": 32, "Lith G1": 5}, [("Axi A1", "Radiant", 2), ("Axi A1", "Intact", 30), ("Lith G1", "Intact", 5)],
+                             "AlecaFrame")
+    monkeypatch.setattr(core, "ScreenReader", FakeReader)
+    noon = time.mktime((2026, 12, 24, 13, 0, 30, 0, 0, -1)) - time.perf_counter()
+    monkeypatch.setattr(gui.time, "time", lambda: noon + gui.time.perf_counter())
+    monkeypatch.setattr(gui.RunWatch, "_loop", lambda self: None)
+    app = gui.App()
+    app._preload()
+    run_queue(app)
+    app.cfg.update(watch_area_chat=[10, 600, 500, 300], **cfg)
+    open_page(app, "Relic Runs")
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    app.toggle_run_watch()
+    monkeypatch.setattr(gui.sys, "platform", "linux")
+
+    def look(*lines, state="on"):
+        app.run_watch.on_read(list(lines) or None, state)
+        for _ in range(500):
+            if app.run_pricer.thread is None:
+                break
+            threading.Event().wait(0.01)
+        run_queue(app)
+    return app, look
+
+
+def run_lines(app):
+    return [(r["host"], r["relic"], r["ref"], r["slots"], r["what"]) for r in (app.run_chat.rows[i] for i in app.run_chat.order)]
+
+
+def test_runs_in_recruiting_chat(gui, web, monkeypatch):
+    app, look = recruiting(gui, monkeypatch)
+    look(("12:58", "Ann", "H [Lith G1 Relic] int 2/4"), ("12:59", "Bob", "lf [Axi A1 Relic] raad"), ("12:59", "Cat", "Lf icebind"),
+         ("12:59", "Dee", "H [Neo V9 Relic] rad 1/4"), ("13:00", "Eve", "hosting [Axi A1 Relic] rad need 1"), ("13:00", "Fay", "h axi a1 4/4"))
+    assert run_lines(app) == [("Ann", "Lith G1", "Int", "2/4", "Ready"), ("Bob", "Axi A1", "Rad", "", "Host"),
+                              ("Dee", "Neo V9", "Rad", "1/4", "Don't own"), ("Eve", "Axi A1", "Rad", "3/4", "Ready")]      # newest last (4/4 is hidden)
+    row = app.run_chat.rows[app.run_chat.order[-1]]
+    assert "Akstiletto" in row["best"] or "Ash" in row["best"]                                              # prices came by themselves
+    assert "4 runs, 1 hidden" in app.lbl_runs.cget("text") and "Reading Recruiting chat" in app.lbl_runs.cget("text")
+    first = app.run_chat.order[-1]
+    look(("12:58", "Ann", "H [Lith G1 Relic] int 2/4"), ("13:00", "Ann", "H [Lith G1 Relic] int 3/4"), ("13:00", "Eve", "full"))
+    assert [r[:4] for r in run_lines(app)] == [("Bob", "Axi A1", "Rad", ""), ("Dee", "Neo V9", "Rad", "1/4"), ("Ann", "Lith G1", "Int", "3/4")]
+    look(("13:00", "Ann", "3/4"), ("12:58", "Ann", "H [Lith G1 Relic] int 2/4"))                             # an older one doesn't bring 2/4 back
+    assert run_lines(app)[-1][3] == "3/4" and first not in app.run_chat.order
+    app._runs_keep["runs_looks"].set(False)
+    assert [r[0] for r in run_lines(app)] == ["Dee", "Ann"] and {r["kind"] for r in app.run_chat.rows.values()} == {"Hosting"} and app.cfg["runs_looks"] is False
+    look(state="other")
+    assert "Paused" in app.lbl_runs.cget("text") and len(app.run_chat.order) == 2                            # (what was there stays a while)
+    app.toggle_run_watch()
+    assert app.run_watch is None and not app.run_chat.order
+
+
+def test_what_to_do_beside_how_many_you_have(gui):
+    plan = lambda have, looks=False, ref="Radiant", cycles=None: gui.chat_plan_text(core.plan_run(
+        {"relic": "Axi A27", "refinement": ref, "cycles": cycles and str(cycles), "cycles_n": cycles}, have), looks)
+    assert plan({"Intact": 2}) == "Refine: 100" and plan({"Intact": 2}, True) == "Host: 100"
+    assert plan({"Radiant": 1}) == "Ready" and plan({"Radiant": 1}, True) == "Host" and plan({"Intact": 2}, ref=None) == "Ready"
+    assert plan({"Intact": 2}, cycles=2) == "Refine 2: 200" and plan({}) == "Don't own" and plan({"Radiant": 3}, ref="Intact") == "Only higher ones"
+
+
+def test_a_clicked_run_shows_its_message(gui, web, monkeypatch):
+    app, look = recruiting(gui, monkeypatch)
+    chat = [("12:59", "Ann", "H [Lith G1 Relic] int 2/4 fast pls"), ("13:00", "Bob", "h [Axi A1 Relic] rad 1/4 " + "bring your own snacks " * 12)]
+    look(*chat)
+    t = app.run_chat
+    monkeypatch.setattr(t, "winfo_width", lambda: 900, raising=False)
+    line = {app._chat_runs[i][0]["who"]: i for i in t.get_children()}
+    t.selection_set(line["Ann"])
+    app._run_picked()
+    assert app.run_msg.text.cget("text") == "Ann: H [Lith G1 Relic] int 2/4 fast pls" and t.get_children(line["Ann"]) == [line["Ann"] + "~0"]
+    look(*chat, ("13:00", "Cat", "H [Neo V9 Relic] rad 1/4"))                                               # the list changes: it stays there
+    assert t.selection() == (line["Ann"],) and t.get_children(line["Ann"]) and len(t.get_children()) == 3
+    app._sort(t, "host", False)
+    assert [app._chat_runs[i][0]["who"] for i in t.get_children()] == ["Ann", "Bob", "Cat"]
+    t.selection_set(line["Ann"] + "~0")                                                                     # Down: on to the next line
+    app._run_picked()
+    app._run_picked()
+    assert t.selection() == (line["Bob"],) and not t.get_children(line["Ann"]) and len(t.get_children(line["Bob"])) == 2       # (a long one)
+    app._clear_runs()
+    assert not t.order and app.run_msg.text.cget("text") == ""
+
+
+def test_runs_under_a_price_are_hidden(gui, web, monkeypatch):
+    app, look = recruiting(gui, monkeypatch)
+    look(("12:59", "Ann", "H [Lith G1 Relic] int 2/4"), ("12:59", "Bob", "H [Axi A1 Relic] rad 1/4"), ("12:59", "Cat", "h any axi rad 2/4"))
+    price = {r: app._chat_info[r]["price"] for r in ("Lith G1", "Axi A1")}
+    low, high = sorted(price, key=price.get)
+    assert price[low] < price[high]
+    app.v_runs_least.set(str(price[high]))
+    relics = lambda: {r[1] for r in run_lines(app)}
+    assert relics() == {high, "Any Axi"} and "1 hidden" in app.lbl_runs.cget("text") and app.cfg["runs_least"] == str(price[high])
+    assert app.run_watch._least() == price[high]                                                            # nothing hidden beeps
+    app.set_runs_view("lately")
+    assert {r["relic"] for r in app._late_rows.values()} == {high}
+    app.set_runs_view("chat")
+    app.v_runs_least.set("what")                                                                            # no number: everything
+    assert relics() == {low, high, "Any Axi"}
+
+
+def test_a_name_read_two_ways_is_one_player(gui, web, monkeypatch):
+    app, look = recruiting(gui, monkeypatch)
+    look(("12:59", "EmberOwI", "H [Axi A1 Relic] rad 1/4"))                                                 # (an I here, an l in the next looks)
+    look(("12:59", "EmberOwl", "H [Axi A1 Relic] rad 1/4"))
+    look(("12:59", "EmberOwl", "H [Axi A1 Relic] rad 1/4"))
+    assert [r[:2] for r in run_lines(app)] == [("EmberOwl", "Axi A1")]                                      # the way it was read most
+    app._clear_runs()
+    look(("12:59", "EmberOwI", "H [Axi A1 Relic] rad 1/4"))
+    assert not app.run_chat.order
+
+
+def test_runs_go_by_time_unless_you_sort_them(gui, web, monkeypatch):
+    app, look = recruiting(gui, monkeypatch)
+    chat = [("12:58", "Ann", "H [Axi A1 Relic] rad"), ("13:00", "Bob", "H [Lith G1 Relic] int"), ("13:00", "Cat", "H [Neo V9 Relic] rad")]
+    look(*chat)
+    hosts = lambda: [r[0] for r in run_lines(app)]
+    assert hosts() == ["Ann", "Bob", "Cat"]                                                                 # like chat: the newest at the bottom
+    look(*chat, ("13:00", "Ann", "H [Axi A1 Relic] rad 2/4"))                                               # posted again: down there
+    assert hosts() == ["Bob", "Cat", "Ann"] and app.run_chat.top == 1                                       # it follows along
+    monkeypatch.setattr(app.run_chat, "yview", lambda: (1 / 3, 2 / 3), raising=False)                       # you scrolled up, to Cat
+    app.run_chat._follow = False
+    look(*chat, ("13:00", "Ann", "H [Axi A1 Relic] rad 2/4"), ("13:00", "Dee", "H [Axi A1 Relic] rad 1/4"))
+    assert hosts() == ["Bob", "Cat", "Ann", "Dee"] and app.run_chat.top == 1 / 4                            # Cat's still at the top
+    app._sort(app.run_chat, "host", False)
+    look(*chat, ("13:00", "Abe", "H [Axi A1 Relic] rad 2/4"))
+    assert hosts() == ["Abe", "Ann", "Bob", "Cat", "Dee"]
+
+
+def test_run_columns_fit_their_text(gui, web, monkeypatch):
+    app, look = recruiting(gui, monkeypatch)
+    look(("13:00", "A_Player_With_A_Long_Name", "H [Axi A1 Relic] rad 1/4"))
+    t = app.run_chat
+    wide = lambda text: gui.text_width(app, text, gui.ui_font(9))
+    assert t._want["host"] >= wide("A_Player_With_A_Long_Name") + 8 and t._want["best"] >= wide(t.rows[t.order[0]]["best"]) + 8
+    got = {}
+    monkeypatch.setattr(app, "_set_widths", lambda tree, cols, width: (got.clear(), got.update(width)))
+    fit = lambda w: app._fit_text(t, w, list(t._show), list(t._give_way))
+    fit(2000)
+    assert all(got[c] >= t._want[c] for c in t._col_ids) and 1900 < sum(got.values()) <= 2000
+    fit(sum(t._want[c] for c in t._col_ids) - t._want["sets"] - t._want["ev"] - t._want["kind"] - 40)       # these go first, then the part's name gets shorter
+    assert not {"sets", "ev", "kind"} & set(got) and got["have"] == t._want["have"] and got["host"] == t._want["host"] and got["best"] < t._want["best"]
+
+
+def test_clear_empties_the_runs_and_keeps_lately(gui, web, monkeypatch):
+    app, look = recruiting(gui, monkeypatch, runs_others=True)
+    chat = [("12:58", "Ann", "H [Lith G1 Relic] int 1/4"), ("12:59", "Cat", "Lf icebind"), ("13:00", "Bob", "H [Axi A1 Relic] rad 1/4"),
+            ("13:00", "Bob", "H [Axi A1 Relic] rad 2/4"), ("13:00", "Ann", "2/4")]
+    look(*chat)
+    assert {r[0] for r in run_lines(app)} == {"Ann", "Bob"} and app.run_groups.order
+    log = json.dumps(app.run_log.hours, sort_keys=True)
+    assert "Axi A1|Radiant" in log
+    app.b_runs_clear.cget("command")()
+    assert not app.run_chat.order and not app.run_groups.order and app.run_watch is not None
+    look(*chat)                                                                                             # still on screen: they stay away
+    assert not app.run_chat.order and not app.run_groups.order and json.dumps(app.run_log.hours, sort_keys=True) == log
+    look(*chat, ("13:00", "Bob", "H [Axi A1 Relic] rad 3/4"), ("13:00", "Dee", "H [Neo V9 Relic] rad 1/4"))        # new ones come in
+    assert {(r[0], r[3]) for r in run_lines(app)} == {("Bob", "3/4"), ("Dee", "1/4")}
+    app.toggle_run_watch()
+    app.b_runs_clear.cget("command")()                                                                      # (off: nothing to clear)
+
+
+def test_run_whispers(gui, web, monkeypatch):
+    app, look = recruiting(gui, monkeypatch)
+    look(("13:00", "Some Player", "H [Axi A1 Relic] rad 1/4"), ("13:00", "Bob", "lf [Lith G1 Relic]"), ("13:00", "Cat", "h any axi rad 2/4"),
+         ("13:00", "Dee", "lf/h [Axi A1 Relic] rad"))
+    got = {app.run_chat.rows[i]["host"]: app._run_whisper(i) for i in app.run_chat.order}
+    assert got == {"Some Player": "/w 'Some Player' inv", "Bob": "/w Bob i can host [Lith G1 Relic]", "Cat": "/w Cat inv", "Dee": "/w Dee inv"}
+    app.cfg["run_messages"] = {"host": "inv {relic} pls"}
+    ids = {app.run_chat.rows[i]["host"]: i for i in app.run_chat.order}
+    assert app._run_whisper(ids["Some Player"]) == "/w 'Some Player' inv [Axi A1 Relic] rad pls" and app._run_whisper(ids["Cat"]) == "/w Cat inv axi rad pls"
+    app._copy_run(ids["Dee"])
+    assert app._last_copied == "/w Dee inv [Axi A1 Relic] rad pls"
+    d = gui.RunMessagesDialog(app)
+    d.v["host"].set("inv")
+    d.v["own"].set("hosting {relic} {squad}")
+    d.save()
+    assert app.cfg["run_messages"] == {"own": "hosting {relic} {squad}"}                                   # only what's different
+
+
+def test_run_send_right_away(gui, web, data_dir, monkeypatch):
+    app, look = recruiting(gui, monkeypatch)
+    started = []
+    monkeypatch.setattr(app, "_start_autopost", lambda: (started.append(1), setattr(app, "_autopost_live", True)))
+    look(("13:00", "Ann", "H [Axi A1 Relic] rad 1/4"), ("13:00", "Bob", "H [Lith G1 Relic] int 1/4"))
+    ann, bob = ({app.run_chat.rows[i]["host"]: i for i in app.run_chat.order}[n] for n in ("Ann", "Bob"))
+    says = lambda i: app.run_chat.rows[i]["copy"]
+    gui.messagebox.answer = False                                                                          # changed my mind at the explanation
+    app._send_run(ann)
+    assert not os.path.exists(core.RUN_WHISPER_FILE) and says(ann) == "Send" and not started
+    gui.messagebox.answer = True
+    app._send_run(ann)
+    app._send_run(ann)                                                                                     # clicked twice: once
+    (n, _at, text, click), = [l.split("\t") for l in open(core.RUN_WHISPER_FILE, encoding="utf-8").read().splitlines()]
+    assert text == "/w Ann inv" and n[1:] == click.split("|")[0] and says(ann) == "Sending…" and started == [1]
+    with open(core.WHISPER_SENT_FILE, "w", encoding="utf-8") as f:
+        f.write(n + "\n")
+    app._poll_run_sends()
+    assert says(ann) == "Sent ✓" and not os.path.exists(core.RUN_WHISPER_FILE) and not os.path.exists(core.WHISPER_FILE)
+    app._send_run(bob)
+    with open(core.WHISPER_SENT_FILE, "a", encoding="utf-8") as f:
+        f.write(f"-{app._run_clicks}\n")
+    app._poll_run_sends()
+    assert says(bob) == "Try again" and "didn't go out" in app.v_status.get()
+    app.run_watch.state, app.run_watch.blind = "", 9                                                       # a loading screen
+    app._send_run(bob)
+    assert not app._run_sends and "can't see chat" in app.v_status.get()
+
+
+def test_tab_helper_answers_the_autopost_script(gui, data_dir, monkeypatch):
+    class Reader:
+        def read_tab(self, *box):
+            return "private" if box == (10, 600, 500, 300) else ""
+
+        def read(self, *_box, passes=None):
+            raise core.OcrError("no reader")
+
+        def close(self):
+            pass
+    monkeypatch.setattr(core, "ScreenReader", Reader)
+
+    class App:
+        cfg = {"watch_area_chat": [10, 600, 500, 300]}
+    helper = gui.TabHelper(App())
+    for n, (area, tab) in enumerate((([10, 600, 500, 300], "private"), ([1, 1, 5, 5], ""))):              # (the second: the reader fails)
+        App.cfg["watch_area_chat"] = area
+        with open(core.CHAT_ASK_FILE, "w", encoding="utf-8") as f:
+            f.write(f"{n} 0 0 1920 1080\n")
+        end = time.monotonic() + 5
+        while time.monotonic() < end and not (os.path.exists(core.CHAT_TAB_FILE) and open(core.CHAT_TAB_FILE).read().split(" ")[0] == str(n)):
+            threading.Event().wait(0.02)
+        assert open(core.CHAT_TAB_FILE).read() == f"{n} {tab}"
+    helper.close()
+
+
+def test_runs_lately(gui, web, data_dir, monkeypatch):
+    app, look = recruiting(gui, monkeypatch)
+    look(("12:57", "Ann", "H [Lith G1 Relic] int 1/4"), ("12:58", "Bob", "lf [Axi A1 Relic] rad"), ("12:59", "Cat", "lf [Axi A1 Relic] radshare"),
+         ("12:59", "Eve", "lf [Axi A1 Relic]"), ("12:59", "Ann", "H [Lith G1 Relic] int 2/4"), ("13:00", "Dee", "H [Neo V9 Relic] rad 1/4"))
+    app.set_runs_view("lately")
+    rows = [app.run_late.rows[i] for i in app.run_late.order]
+    assert [(r["relic"], r["ref"], r["looks"], r["joined"], r["hosts"], r["wait"]) for r in rows] == \
+        [("Axi A1", "Rad 2 · any 1", 3, "", "", ""), ("Lith G1", "Int", "", 1, 1, "2 min"), ("Neo V9", "Rad", "", "", 1, "")]
+    assert rows[0]["best"] and rows[0]["ev"].endswith(" Rad") and rows[1]["ev"].endswith(" Int") and app.lbl_host.cget("text") == "Click a relic below to host it"
+    app.run_late.selection_set(app.run_late.order[1])
+    app._host_picked()
+    app.v_host_squad.set("2/4")
+    assert app.lbl_host.cget("text") == "H [Lith G1 Relic] int 2/4"
+    app._copy_host()
+    assert app._last_copied == "H [Lith G1 Relic] int 2/4"
+    app.v_host_relic.set("axi a1")
+    app.v_host_ref.set("Radiant")
+    assert app._host_says() == "H [Axi A1 Relic] rad 2/4"
+    app.v_runs_hide_none.set(True)
+    assert [app.run_late.rows[i]["relic"] for i in app.run_late.order] == ["Axi A1", "Lith G1"]
+    app._on_close()
+    assert "Ann" not in open(core.RUN_LOG_FILE, encoding="utf-8").read()
+
+
+def test_runs_beep_over_a_price_or_for_words(gui, web, monkeypatch):
+    app, look = recruiting(gui, monkeypatch)
+    app._runs_keep["runs_beep"].set(True)
+    beeps = []
+    monkeypatch.setattr(gui, "beep", lambda: beeps.append(1))
+    app.v_beep_words.set("icebind, orb")
+    look(("13:00", "Ann", "H [Axi A1 Relic] rad 1/4"), ("13:00", "Bob", "LF icebind"))
+    assert not beeps                                                                                       # not a word, and someone without a group
+    look(("13:00", "Cat", "H ice bind 1/6"))
+    look(("13:00", "Cat", "H ice bind 1/6"))
+    assert len(beeps) == 1
+    app.v_beep_words.set("")
+    app.v_beep_price.set("100000")
+    look(("13:00", "Dee", "H [Axi A1 Relic] rad 1/4"))
+    assert len(beeps) == 1
+    app.v_beep_price.set("1")
+    look(("13:00", "Eve", "H [Axi A1 Relic] rad 1/4"))
+    assert len(beeps) == 2
+
+
+def test_other_groups_in_recruiting_chat(gui, web, monkeypatch):
+    app, look = recruiting(gui, monkeypatch)
+    look(("13:00", "Ann", "H Icebind 1/6"), ("13:00", "Bob", "LF ice bind"), ("13:00", "Cat", "lf bounties on fornax"), ("13:00", "Dee", "H [Lith G1 Relic]"))
+    assert not app.run_groups.frame.winfo_manager() and [r[0] for r in run_lines(app)] == ["Dee"]            # off at first
+    app._runs_keep["runs_others"].set(True)
+    seen = lambda: [(r["host"], r["kind"], r["slots"]) for r in (app.run_groups.rows[i] for i in app.run_groups.order)]
+    assert seen() == [("Ann", "Hosting", "1/6"), ("Bob", "Looking", ""), ("Cat", "Looking", "")]
+    app.v_runs_words.set("icebind, kuva")
+    assert [r[0] for r in seen()] == ["Ann", "Bob"] and app.cfg["runs_words"] == "icebind, kuva"
+
+
+def test_runs_beep_only_for_a_new_run_you_can_join(gui, web, monkeypatch):
+    app, look = recruiting(gui, monkeypatch, runs_beep=True)
+    app._runs_keep["runs_beep"].set(True)
+    beeps = []
+    monkeypatch.setattr(gui, "beep", lambda: beeps.append(1))
+    look(("13:00", "Ann", "H [Neo V9 Relic] rad 1/4"), ("13:00", "Bob", "lf [Axi A1 Relic]"), ("13:00", "Cat", "H [Axi A1 Relic] rad 4/4"))
+    assert not beeps
+    look(("13:00", "Dee", "H [Axi A1 Relic] rad 1/4"))
+    look(("13:00", "Dee", "H [Axi A1 Relic] rad 2/4"))
+    assert len(beeps) == 1
+
+
+def test_trade_watch_passes_recruiting_chat_on(gui, web, monkeypatch):
+    app, tw, look, who = buyers_window(gui, monkeypatch, [])
+    tw.reader.tab = "recruit"
+    assert tw.paused                                                          # no buyers are read there
+    app.run_watch = gui.RunWatch.__new__(gui.RunWatch)
+    got, app.run_watch.asleep = [], False
+    app.run_watch.on_read, app.run_watch.close = lambda *a: got.append(a), lambda: None
+    app.q.put(("recruits", [("13:00", "Ann", "H [Axi A1 Relic]")], "on"))
+    run_queue(app)
+    assert got == [([("13:00", "Ann", "H [Axi A1 Relic]")], "on")]
+    app.stop_trade_watch()
+
+
+def test_trade_chat_skips_relics_you_have_enough_of(gui, web, monkeypatch, data_dir):
+    app = gui.App()
+    open_page(app, "Trade Chat")
+    app.start()
+    run(app)
+    names = lambda: {app.chat_items.rows[i]["name"] for i in app.chat_items.order}
+    monkeypatch.setattr(core, "current_inventory", lambda: ({"Lith G1": 25, "Axi A1": 3}, {}, time.time(), "test"))
+    app._fill_chat()
+    assert names() == {"Axi A1 Relic", "Lith G1 Relic"} and {c["title"]: c["own"] for c in app.chat_cards.cards.values()} == {"Axi A1": 3, "Lith G1": 25}
+    app.v_chat_have.set(True)
+    app._fill_chat()
+    assert names() == {"Axi A1 Relic"} and app._chat_messages == ["WTB [Axi A1 Relic]"]
+    app.v_chat_have_min.set(30)
+    app._fill_chat()
+    assert len(names()) == 2
+    app._on_close()                                                                  # kept for next time
+    again = gui.App()
+    assert again.v_chat_have.get() and again.v_chat_have_min.get() == 30
+
+
+def ledger(app):
+    """The listings of listings_page, as if they've been up for three days and nothing came off."""
+    saved, now = core.load_my_listings(), time.time()
+    seen = {r["id"]: {"qty": r["qty"], "since": now - 3 * core.DAY, "down": 0, "drop": 0} for r in [*saved["items"], *saved["hidden"]]}
+    core._write_json(core.LISTINGS_FILE, {**saved, "ts": now, "seen": seen})
+
+
+def test_sales_alecaframe_missed(gui, web, monkeypatch, market, data_dir):
+    # d, Dec 24: "it would be nice for reliquary to go through and make sure it was all accounted for". Dec 25: "this should only show things that are listed
+    # more than I own", "Highlight the things that i have 0 of that are still listed"
+    app = listings_page(gui, monkeypatch, market, web)
+    page, now = app.listings, time.time()
+    market.orders[1]["quantity"] = 5
+    core.market_note_orders(market.orders, "tenno.", "pc", app._data["catalogue"])
+    ledger(app)
+    monkeypatch.setattr(core, "sold_in", lambda t, rater: t["sold"])
+    page.show()
+    assert page.missed == [] and page.b_sales.cget("text") == "Missed sales…"
+    sale = lambda hours, *sold: {"ts": now - hours * 3600, "user": "Buyer", "plat_in": 5, "plat_out": 0, "gave": [], "got": [], "sold": list(sold)}
+    app._stats["trades"] = [sale(30, ("serration", 0, 2)), sale(2, ("kronen_prime_set", None, 1))]
+    page.show()
+    assert page.missed == [] and page.b_sales.cget("text") == "Missed sales…"          # you have enough left for what's listed
+    app._inv_items["serration"]["ranks"][0] = 3
+    app._inv_items["kronen_prime_set"].update(complete=0, have=0, built=0)
+    page.show()
+    assert page.b_sales.cget("text") == "Missed sales (2)…" and page.tree.item("kronen_prime_set", "tags") == ("gone",)
+    assert page.tree.item("serration rank=0", "tags") == ("loss",) and page.say.cget("text") == (
+        "2 of your listings have more up than you own and can rank up (red). You have none left of 1. What you own is from just now.")
+    app.go("Today")
+    card = next(c for c in app.today.cards.what if c["id"] == "Listings")
+    assert card["number"] == "2 to fix" and card["lines"][:2] == ["2 with more up than you own", "You have none left of 1"]
+    app.go("Listings")
+    # pressed: it looks at your listings as they are first
+    looked, opened = [], []
+    monkeypatch.setattr(app, "_get_my_listings", lambda *a: looked.append(a))
+    real = gui.MissedSalesDialog
+    monkeypatch.setattr(gui, "MissedSalesDialog", lambda *a: opened.append(real(*a)) or opened[-1])
+    market.asked.clear()
+    page.check_sales()
+    assert page.busy and page.b_sales.cget("state") == "disabled"
+    page.check_sales()
+    settle(app)
+    d = opened[0]
+    assert len(looked) == len(opened) == 1 and not page.busy and market.asked == []
+    cell = lambda key, *cols: [d.tree.set(key, c) for c in cols]
+    assert d.tree.get_children("") == ["kronen_prime_set", "serration rank=0"]
+    assert cell("kronen_prime_set", "tick", "name", "qty", "own", "gone", "to") == ["✓", "Kronen Prime Set", "1", "0", "1", "take down"]
+    assert cell("serration rank=0", "tick", "name", "qty", "own", "gone", "to") == ["✓", "Serration R0", "5", "3", "2", "3"]
+    assert [d.tree.item(i, "tags") for i in d.tree.get_children("")] == [("gone",), ("stripe",)] and d.b_go.cget("text") == "Fix 2 listings"
+    assert d.lbl_say.cget("text") == ("You have none left of the red ones, but people can still buy them. Click one to leave it alone."
+                                      "\nWhat you own is from just now.")
+    # you'll get another one of the set, so that listing stays
+    monkeypatch.setattr(d.tree, "identify_row", lambda y: "kronen_prime_set")
+    d.click(types.SimpleNamespace(x=5, y=5))
+    assert cell("kronen_prime_set", "tick") == [""] and d.tree.item("kronen_prime_set", "tags") == ("none",) and d.b_go.cget("text") == "Fix 1 listing"
+    d.go()
+    settle(app)
+    assert [(m, b) for m, _p, b in market.asked if m != "GET"] == [("PATCH", {"platinum": 3, "quantity": 3, "visible": True})]
+    assert d.tree.get_children("") == ["kronen_prime_set"] and page.b_sales.cget("text") == "Missed sales (1)…"
+    d.tick_all()
+    d.leave()                                                                        # "Leave them listed": it doesn't come back
+    assert d.closed and page.missed == [] and len(market.orders) == 3
+    page.check_sales()
+    settle(app)
+    assert len(opened) == 1 and page.say.cget("text") == "All good, you still have everything that's listed. What you own is from just now."
+    app._inv_ts -= 2 * core.DAY
+    page.check_sales()
+    settle(app)
+    assert page.say.cget("text").endswith("What you own is from 2 d ago, open AlecaFrame for a newer one.") and page.say.cget("foreground") == gui.PALETTES["light"]["orange"]
+    monkeypatch.setattr(app, "_get_my_listings", lambda *a: (_ for _ in ()).throw(OSError("no internet")))
+    page.check_sales()
+    settle(app)
+    assert "Couldn't load your listings" in page.say.cget("text")
+
+
+def several_cells(d, key, *cols):
+    return [d.tree.set(key, c) for c in cols]
+
+
+def sellers(web):
+    """What was asked about who sells something right now."""
+    return [url for url in web.calls if "/top" in url]
+
+
+def pick(d, key):
+    """A click on one of its rows."""
+    d.tree.identify_row = lambda y: y
+    d.click(types.SimpleNamespace(x=1, y=key, x_root=0, y_root=0))
+
+
+def test_listing_several_spares(gui, web, monkeypatch, market, data_dir):
+    # d, Dec 24, on the picture of it: "add it". Dec 25: "it starts looking up cheapest sellers", "just use steady price maybe?"
+    app = listings_page(gui, monkeypatch, market, web)
+    page = app.listings
+    market.orders.clear()
+    core.market_note_orders([], "tenno.", "pc", app._data["catalogue"])
+    monkeypatch.setattr(core, "MANY_SOLD", 5)
+    cache = core.load_cache("pc")
+    cache["serration"].update(steady=20)
+    core.save_cache("pc", cache)
+    web.tops = {"serration?rank=0": [(18, 9, "Someone")], "arcane_energize?rank=0": [(1, 1, "Someone")], "kronen_prime_set": [(300, 1, "Greedy")]}
+    market.asked.clear()
+    web.calls.clear()
+    d = page.list_several()
+    cell = lambda key, *cols: several_cells(d, key, *cols)
+    assert sellers(web) == [] and market.asked == [] and d.b_go.cget("text") == "List 2 things" and d.b_go.cget("state") == "normal"   # there at once
+    assert set(d.tree.get_children("")) == {"kronen_prime_set", "serration rank=0"}  # (the arcane goes for 8p, and it's 15p or more)
+    assert cell("serration rank=0", "tick", "name", "own", "n", "ask", "usual", "low") == ["✓", "Serration R0", "300", "3", "20p", "20p", ""]
+    assert "2 picked, about 260p if it all sells" in d.lbl_say.cget("text")
+    # another amount, and how many
+    d.v_amount.set("+2")
+    d.v_most.set("1")
+    assert cell("serration rank=0", "n", "ask") == ["1", "22p"] and app.cfg["many_amount"] == "+2" and app.cfg["many_most"] == 1
+    d.v_amount.set("what")
+    assert "That amount doesn't work" in d.lbl_say.cget("text") and app.cfg["many_amount"] == "+2"
+    d.v_amount.set("+2")
+    # the cheapest sellers, when you ask for them
+    d.v_from.set("Cheapest seller")
+    assert sellers(web) == [] and "2 have the steady price until you press Check cheapest sellers." in d.lbl_say.cget("text")
+    d.check()
+    assert d.b_low.cget("text") == "Stop checking" and d.b_go.cget("state") == "disabled" and "Looking up the cheapest sellers" in d.lbl_say.cget("text")
+    settle(app)
+    assert cell("serration rank=0", "tick", "ask", "low") == ["✓", "20p", "18p"] and app.cfg["many_start"] == "low"
+    assert cell("kronen_prime_set", "tick", "ask") == ["", "302p"] and "odd" in d.tree.item("kronen_prime_set", "tags")          # 3 times the usual price: up to you
+    assert "The orange one is far off the steady price, so it isn't picked." in d.lbl_say.cget("text")
+    n = len(sellers(web))
+    d.check()
+    assert len(sellers(web)) == n and "from the last 30 minutes" in d.lbl_say.cget("text")
+    # a price of your own
+    monkeypatch.setattr(d.tree, "bbox", lambda *a: (0, 0, 50, 20))
+    d.edit("kronen_prime_set", "ask")
+    d.editor[2].set("110")
+    d.end_edit(True, True)
+    assert cell("kronen_prime_set", "tick", "ask", "n") == ["✓", "110p", "1"] and d.b_go.cget("text") == "List 2 things"
+    assert [m for m, *_ in market.asked if m != "GET"] == []                         # nothing goes up by looking at it
+    d.go()
+    settle(app)
+    assert sorted((o["itemId"], o["platinum"], o["quantity"]) for o in market.orders) == [("id-kronen_prime_set", 110, 1), ("id-serration", 20, 1)]
+    assert d.tree.get_children("") == [] and "Listed 2 things." in d.lbl_say.cget("text")
+    d.close()
+    app._inv_items = {}
+    page.list_several()
+    assert "don't have any spares" in page.say.cget("text") or "AlecaFrame's saved inventory" in page.say.cget("text")
+    os.remove(core.LISTING_ON_FILE)
+    assert page.list_several() is None
+
+
+def test_sorting_the_things_to_list(gui, web, monkeypatch, market, data_dir):
+    # d, Dec 25: "for the list several menu, i should be able to sort by price or spares or any of the columns"
+    app = listings_page(gui, monkeypatch, market, web)
+    row = lambda slug, own, usual, sold: {"slug": slug, "name": slug.title(), "of": {}, "item": {"slug": slug}, "own": own, "usual": usual, "sold": sold}
+    d = gui.ListSeveralDialog(app, [row("b", 9, 40, 90), row("a", 100, 20.4, 80), row("c", 20, 100, 700)])
+    order, click = lambda: "".join(d.tree.get_children("")), lambda col: app._sort(d.tree, col, col in d.tree._numeric)
+    assert order() == "bac"
+    for col, want in (("ask", "cba"), ("own", "acb"), ("sold", "cba"), ("name", "abc"), ("usual", "cba")):
+        click(col)
+        assert (col, order()) == (col, want)
+    pick(d, "b")
+    assert order() == "cba" and d.tree.set("b", "tick") == "" and d.b_go.cget("text") == "List 2 things"                       # it stays where it is
+    click("tick")
+    assert order()[-1] == "b"
+    d.v_amount.set("+5")                                                             # sorted again, the way you left it
+    assert order()[-1] == "b" and d.tree.set("a", "ask") == "25p"
+    d.close()
+
+
+def pick_menu(app, tree, *iids):
+    tree.selection_set(iids)
+    app._row_menu(tree, types.SimpleNamespace(x_root=0, y_root=0, y=iids[0]))
+    return app.row_menu
+
+
+def test_list_what_you_picked(gui, web, monkeypatch, market, data_dir):
+    # d, Dec 25, on the Sets page with 4 picked: "put an option in the right click menu, which brings me to a price confirmation screen where I can edit"
+    app = listings_page(gui, monkeypatch, market, web)
+    monkeypatch.setattr(core, "MANY_SOLD", 5)
+    app.go("Mods")
+    t = app.inv_trees["Mods"]
+    monkeypatch.setattr(t, "identify_row", lambda y: y)
+    m = pick_menu(app, t, "serration")
+    assert "List on warframe.market…" in m.labels()
+    m.pick("List on warframe.market…")
+    settle(app)
+    assert isinstance(app.list_dlg, gui.ListingDialog)
+    app.list_dlg.close()
+    market.asked.clear()
+    web.calls.clear()
+    made = []
+    real = gui.ListSeveralDialog.__init__
+    monkeypatch.setattr(gui.ListSeveralDialog, "__init__", lambda self, *a, **k: made.append(self) or real(self, *a, **k))
+    app.list_picked([app._inv_items["serration"], app._inv_items["arcane_energize"]], [], [])
+    d = made[-1]
+    assert sellers(web) == [] and market.asked == [] and d.kind == "picked" and d.v_least.get() and len(d.boxes) == 2          # no "Worth at least" for what you picked
+    # both ranks are up already: they show, and stay the way they are
+    assert several_cells(d, "serration rank=0", "tick", "name", "ask") == ["", "Serration R0 (listed)", "3p"]
+    pick(d, "serration rank=0")
+    assert d.tree.set("serration rank=0", "tick") == "" and "listed already" in d.lbl_say.cget("text")
+    d.tree.bbox = lambda *a: (0, 0, 50, 20)
+    d.double(types.SimpleNamespace(x=1, y="serration rank=0"))
+    assert d.editor is None
+    d.close()
+    # not up: ticked, at the steady price, and only sent when you press it
+    market.orders.clear()
+    core.market_note_orders([], "tenno.", "pc", app._data["catalogue"])
+    app.go("Sets")
+    sets = app.inv_trees["Sets"]
+    monkeypatch.setattr(sets, "identify_row", lambda y: y)
+    m = pick_menu(app, sets, *sets.get_children(""))
+    m.pick(f"List {len(sets.get_children(''))} on warframe.market…")
+    d = made[-1]
+    assert several_cells(d, "kronen_prime_set", "tick", "own", "n", "ask") == ["✓", "2", "2", "100p"] and market.asked == []
+    d.go()
+    settle(app)
+    assert [(o["itemId"], o["platinum"], o["quantity"]) for o in market.orders] == [("id-kronen_prime_set", 100, 2)]
+    d.close()
+    # the same menu on a card
+    app.go("Sets")
+    m = pick_menu(app, sets, "kronen_prime_set")
+    assert "List on warframe.market…" in m.labels()
+    # not where it's up already, and not without listing
+    app.go("Listings")
+    lt = app.listings.tree
+    monkeypatch.setattr(lt, "identify_row", lambda y: y)
+    assert not any("List on" in x for x in pick_menu(app, lt, lt.get_children("")[0]).labels())
+    os.remove(core.LISTING_ON_FILE)
+    assert not any("warframe.market" in x for x in pick_menu(app, sets, "kronen_prime_set").labels())
+
+
+def test_list_the_relics_you_picked(gui, web, monkeypatch, market, data_dir):
+    from test_core import INV_CATALOGUE
+    app = listings_page(gui, monkeypatch, market, web)
+    relic = lambda name: {"slug": name.lower().replace(" ", "_") + "_relic", "id": "id-" + name, "tags": ["relic"], "i18n": {"en": {"name": name + " Relic"}},
+                          "subtypes": ["intact", "exceptional", "flawless", "radiant"]}
+    app._data["catalogue"] = [*INV_CATALOGUE, relic("Axi A1"), relic("Lith G1")]
+    app.mine_rows = [{"relic": "Axi A1", "qty": 12}, {"relic": "Lith G1", "qty": 3}]
+    app._inv_detail = {"Axi A1": {"Intact": 10, "Radiant": 2}, "Lith G1": {"Radiant": 3}}
+    monkeypatch.setattr(core, "kind_steady", lambda items, platform="pc": {"axi_a1_relic subtype=intact": (11.4, 900), "axi_a1_relic subtype=radiant": (30, 40)})
+    t = app.mine
+    for iid in "ab":
+        t.insert("", "end", iid=iid, values=("",) * len(t.cols))
+    monkeypatch.setattr(app, "_item_name", lambda tree, iid: {"a": "Axi A1", "b": "Lith G1"}[iid])
+    monkeypatch.setattr(t, "identify_row", lambda y: y)
+    made = []
+    real = gui.ListSeveralDialog.__init__
+    monkeypatch.setattr(gui.ListSeveralDialog, "__init__", lambda self, *a, **k: made.append(self) or real(self, *a, **k))
+    pick_menu(app, t, "a", "b").pick("List 2 on warframe.market…")
+    d = made[-1]
+    assert several_cells(d, "axi_a1_relic subtype=intact", "tick", "name", "own", "n", "ask") == ["✓", "Axi A1 Intact", "10", "3", "11p"]
+    assert several_cells(d, "axi_a1_relic subtype=radiant", "tick", "ask") == ["", "30p"]
+    assert several_cells(d, "lith_g1_relic subtype=radiant", "tick", "ask", "usual") == ["", "", "none"] and "1 has no steady price" in d.lbl_say.cget("text")
+    pick(d, "lith_g1_relic subtype=radiant")                                          # no price, so there's nothing to tick yet
+    assert d.tree.set("lith_g1_relic subtype=radiant", "tick") == "" and d.b_go.cget("text") == "List 1 thing"
+    d.close()
+    # just one: which refinement, and what that goes for
+    pick_menu(app, t, "a").pick("List on warframe.market…")
+    w = app.list_dlg
+    settle(app)
+    assert w.kind() == {"subtype": "intact"} and w.v_price.get() == "11" and "you have 10" in w.v_kind["subtype"].get()
+    w.v_kind["subtype"].set(next(x for x in w.v_kind["subtype"].box["values"] if "Radiant" in x) if hasattr(w.v_kind["subtype"], "box") else "Radiant, you have 2")
+    assert w.kind() == {"subtype": "radiant"} and w.usual()[0] == 30
+    w.close()
+
+
+def test_list_ayatans_you_picked(gui, web, monkeypatch, market, data_dir):
+    # d, Dec 25: "Ayatans and a few Misc things have to be listed one at a time." "why is that" "isn't that similar to a mod's rank?"
+    app = listings_page(gui, monkeypatch, market, web)
+    market.orders.clear()
+    core.market_note_orders([], "tenno.", "pc", app._data["catalogue"])
+    slug = "ayatan_anasa_sculpture"
+    monkeypatch.setattr(core, "kind_steady", lambda items, platform="pc": {f"{slug} amberStars=2": (8, 900), f"{slug} amberStars=0": (6, 40)})
+    made = []
+    real = gui.ListSeveralDialog.__init__
+    monkeypatch.setattr(gui.ListSeveralDialog, "__init__", lambda self, *a, **k: made.append(self) or real(self, *a, **k))
+    things = [app._inv_items[slug], app._inv_items["kronen_prime_set"]]
+    app.list_picked(things, [], [])
+    d, key = made[-1], slug + " ?"
+    assert several_cells(d, key, "tick", "kind", "ask", "usual") == ["", "Pick… ▾", "", ""] and "Pick the kind for 1 of them first" in d.lbl_say.cget("text")
+    d.tick_all()
+    d.tick_all()                                                                     # (off and on again: still nothing to list of that one)
+    assert d.tree.set(key, "tick") == "" and d.b_go.cget("text") == "List 1 thing"
+    pick(d, key)                                                                     # a click asks which one it is, with what each goes for
+    assert d.menu.labels() == ["Full (2 amber), 8p", "Empty, 6p", "1 amber"]
+    d.menu.pick("Empty, 6p")
+    assert several_cells(d, key, "tick", "kind", "own", "ask") == ["✓", "Empty ▾", "2", "6p"] and d.b_go.cget("text") == "List 2 things"
+    d.go()
+    settle(app)
+    assert sorted((o["itemId"], o["platinum"], o.get("amberStars")) for o in market.orders) == [("id-" + slug, 6, 0), ("id-kronen_prime_set", 100, None)]
+    assert list(d.tree.get_children("")) == [] and "Listed 2 things." in d.lbl_say.cget("text")
+    d.close()
+    # your inventory says which ones they are: two rows, nothing to pick. The full ones are up now
+    app._inv_items[slug]["kinds"] = [[{"amberStars": 0}, 1], [{"amberStars": 2}, 1]]
+    app.list_picked(things, [], [])
+    d = made[-1]
+    assert several_cells(d, slug + " amberStars=2", "tick", "name", "kind", "own", "ask") == ["✓", "Ayatan Anasa Sculpture", "Full", "1", "8p"]
+    assert several_cells(d, slug + " amberStars=0", "tick", "name", "kind") == ["", "Ayatan Anasa Sculpture (listed)", "Empty"]
+    d.close()
+    # by itself: the same prices, and the ones you have the most of
+    app._inv_items[slug]["kinds"] = [[{"amberStars": 2}, 2]]
+    w = app._open_listing(app._inv_items[slug], core.item_values(app._inv_items[slug], core.load_cache("pc")))
+    settle(app)
+    assert w.kind() == {"amberStars": 2} and w.v_price.get() == "8" and "Goes for about 8p." in w.lbl_price.cget("text")
+    w.close()
+
+
+def test_list_the_rivens_you_picked(gui, monkeypatch, market, data_dir):
+    from test_core import INV_CATALOGUE, INV_DAT, INV_INFO, RIVEN_DAT, RIVEN_INFO
+    open(core.LISTING_ON_FILE, "w").close()
+    core.save_my_items(core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO), time.time(), core.inventory_rivens(RIVEN_DAT, RIVEN_INFO))
+    lows = core.rivens_you_have()
+    monkeypatch.setattr(core, "load_riven_lows", lambda: {r["weapon"]: {"low": 29} for r in lows})
+    monkeypatch.setattr(core, "market_riven_weapons", lambda platform: [
+        {"slug": core.riven_slug(r["weapon"]), "i18n": {"en": {"name": r["weapon"]}}} for r in lows])
+    app = gui.App()
+    app._data = {"catalogue": INV_CATALOGUE, "platform": "pc"}
+    app.cfg["aleca_dat"] = True
+    app.nb.select(gui.TAB_INV)
+    app._inv_open_page("Rivens", True)
+    app._fill_inv()
+    app.set_market(core.market_sign_in(market.EMAIL, market.PASSWORD))
+    core.save_settings(wfm_user="tenno.")
+    t = app.inv_trees["Rivens"]
+    monkeypatch.setattr(t, "identify_row", lambda y: y)
+    made = []
+    real = gui.ListSeveralDialog.__init__
+    monkeypatch.setattr(gui.ListSeveralDialog, "__init__", lambda self, *a, **k: made.append(self) or real(self, *a, **k))
+    market.asked.clear()
+    n = len(t.get_children(""))
+    pick_menu(app, t, *t.get_children("")).pick(f"List {n} on warframe.market…")
+    d = made[-1]
+    assert isinstance(d, gui.ListRivensDialog) and market.asked == [] and d.b_low is None and d.cb_from is None and "Rivens have no steady price" in d.lbl_say.cget("text")
+    sobek = next(i for i in d.tree.get_children("") if d.tree.set(i, "name").startswith("Sobek"))
+    assert several_cells(d, sobek, "ask", "usual") == ["29p", "29p"]
+    for i in d.tree.get_children(""):
+        d.picked[i] = i == sobek
+    d.v_amount.set("+5")
+    assert d.tree.set(sobek, "ask") == "34p" and d.b_go.cget("text") == "List 1 riven" and "many_amount" not in {k for k, v in app.cfg.items() if v == "+5"}
+    d.go()
+    settle(app)
+    assert [(a["starting_price"], a["buyout_price"]) for a in market.auctions] == [(34, 34)] and "Listed 1 riven." in d.lbl_say.cget("text")
+    assert next(r["price"] for r in core.rivens_you_have() if r["weapon"] == "Sobek") == 34
+    d.close()
+
+
+def test_search_everything(gui, web, monkeypatch, market, data_dir):
+    app = listings_page(gui, monkeypatch, market, web)
+    app._data.update(contents={"Axi A1": {}, "Lith G1": {}}, relic_data=[])
+    app.open_search()
+    d, t = app.find_dlg, app.find_dlg.tree
+    assert t.get_children("") == [] and "Relics, parts, sets, mods" in t._empty.cget("text")
+    app.open_search()
+    assert app.find_dlg is d                                                         # one at a time
+    d.v_find.set("kron")
+    rows = lambda: [[t.set(i, c) for c in ("name", "page", "have", "price", "more")] for i in t.get_children("")]
+    assert rows() == [["Kronen Prime Set", "Sets", "2", "100p", "you list 1 for 130p"], ["Kronen Prime Blade", "Prime Parts", "4", "20p", ""],
+                      ["Kronen Prime Handle", "Prime Parts", "5", "10p", ""]]
+    d.v_find.set("serr")
+    assert rows() == [["Serration", "Mods", "301", "2.5p", "46p at max rank, you list 1 for 75p, you list 1 for 3p"]]
+    d.v_find.set("zzz")
+    assert rows() == [] and t._empty.cget("text") == "Nothing like that"
+    d.open()                                                                         # Enter with nothing found does nothing
+    assert app.find_dlg is d
+    # Down, then Enter
+    d.v_find.set("kron")
+    d.step(1)
+    d.open()
+    assert app.find_dlg is None and app._page() == "Prime Parts" and app.v_inv_find.get() == "Kronen Prime Blade"
+    for text, page in (("kronen set", "Sets"), ("planner", "Planner"), ("serration", "Mods"), ("axi a1", "Relics")):
+        app.open_search()
+        app.find_dlg.v_find.set(text)
+        app.find_dlg.open()
+        assert app._page() == page and app.find_dlg is None
+
+
+def test_search_everything_lists_the_relics_too(gui, web, monkeypatch, market, data_dir):
+    app = listings_page(gui, monkeypatch, market, web)
+    blade, handle = "Kronen Prime Blade", "Kronen Prime Handle"
+    app._data.update(contents={"Axi A1": {"Intact": {blade: 2, handle: 11}}, "Lith G1": {"Intact": {handle: 25.33, "Forma Blueprint": 11}},
+                               "Meso K2": {"Intact": {handle: 2, blade: 11}}, "Neo Z1": {"Intact": {"Forma Blueprint": 11}}}, relic_data=[])
+    monkeypatch.setattr(core, "current_inventory", lambda: ({"Meso K2": 3}, {}))
+    app.open_search()
+    d, t = app.find_dlg, app.find_dlg.tree
+    rows = lambda: [[t.set(i, c) for c in ("name", "page", "have", "price", "more")] for i in t.get_children("")]
+    d.v_find.set("kronen")
+    assert [r[0] for r in rows()] == ["Kronen Prime Set", blade, handle, "Meso K2", "Lith G1", "Axi A1"]        # under the parts, yours first
+    assert rows()[3:5] == [["Meso K2", "Relics", "3", "20p", "best part: Kronen Blade, also Kronen Handle"], ["Lith G1", "Relics", "", "10p", f"best part: {handle}"]]
+    d.v_find.set("kronen handle")
+    assert rows()[1:3] == [["Meso K2", "Relics", "3", "20p", "has Kronen Handle, best part: Kronen Blade"], ["Lith G1", "Relics", "", "10p", f"best part: {handle}"]]
+    assert "more relics" not in d.lbl_say.cget("text")
+    # too many: it says so. One you search by its own name is there once
+    monkeypatch.setattr(d, "MOST_RELICS", 1)
+    d.v_find.set("kronen")
+    assert [r[0] for r in rows()][3:] == ["Meso K2"] and "2 more relics have it" in d.lbl_say.cget("text")
+    d.v_find.set("axi a1")
+    assert [r[0] for r in rows()] == ["Axi A1"] and "more relics" not in d.lbl_say.cget("text")
+    d.v_find.set("lith kronen")
+    d.open()
+    assert app._page() == "Relics" and app.v_lookup.get() == "Lith G1" and app.find_dlg is None
+
+
+def test_today_shows_whats_worth_doing(gui, web, monkeypatch, market, data_dir):
+    app = listings_page(gui, monkeypatch, market, web)
+    assert gui.App()._page() != "Today"                                              # new here: you still start on Relics
+    now = time.time()
+    monkeypatch.setattr(app.planner, "ask_baro", lambda: None)
+    settle(app)
+    web.status = "offline"
+    core.save_settings(wfm_slugs={"tenno.": "tenno-1234"})
+    app.wfm_status_at = 0
+    app.go("Today")
+    settle(app)
+    page = app.today
+    card = lambda name: next(c for c in page.cards.what if c["id"] == name)
+    assert card("Baro")["number"] == "Don't know when" and card("Varzia")["id"] == "Varzia"
+    assert card("Listings")["number"] == "3 up, all good" and card("Listings")["lines"][-1] == "Loaded just now, you show as offline"
+    app.planner.baro = {"from": now + 2 * core.DAY, "until": now + 4 * core.DAY, "where": "Kronia Relay (Saturn)", "stock": []}
+    page.show()
+    assert card("Baro")["number"].startswith("Comes ") and card("Baro")["lines"][0] == "Kronia Relay (Saturn)"
+    app.planner.baro["from"] = now - 60
+    page.show()
+    assert card("Baro")["number"].startswith("Here until ") and card("Baro")["color"] == "green"
+    # too many up
+    app._inv_items["kronen_prime_set"].update(complete=0, have=0, built=0)
+    page.show()
+    assert card("Listings")["number"] == "1 to fix" and card("Listings")["color"] == "orange" and "1 with more up than you own" in card("Listings")["lines"]
+    # what's good to sell, and a double-click on it
+    sell_days(gui)
+    app._inv_all_rows()
+    page.show_sells()
+    sells(app)
+    t = page.tree
+    assert [t.set(t.get_children("")[0], c) for c in ("name", "page", "price", "why")] == ["Serration", "Mods", "40p", "Highest in a year"]
+    assert page.head.cget("text") == "Good to sell now" and page.head_note.cget("text").startswith("1 thing, 1 up already. ")
+    page.open_item(t.get_children("")[0])
+    assert app._page() == "Mods"
+    # a box is a way to its page
+    for box, where in (("Baro", "Baro"), ("Varzia", "Varzia"), ("Listings", None), ("Trades", None)):
+        app.go("Today")
+        page.open(box)
+        assert app._page() == {"Baro": "Planner", "Varzia": "Insights"}.get(box, box)
+        assert where is None or app.cfg[gui.VIEW_PAGES[app._page()][0]] == where
+    # somebody else's PC: no name in Settings, nothing from AlecaFrame
+    core.save_settings(wfm_user="")
+    app._inv_items, app._inv_ts = {}, None
+    app.go("Today")
+    assert card("Listings")["number"] == "Not loaded yet"
+
+
+def test_listing_whats_good_to_sell_from_today(gui, web, monkeypatch, market, data_dir):
+    # d, Dec 25: "relics shouldn't be included on the good to sell now. we buy relics not sell them", "I should be able to list all the one's i have directly from this page"
+    app = listings_page(gui, monkeypatch, market, web)
+    settle(app)
+    market.asked.clear()
+    line = [(d, 20 + d % 7) for d in range(360, 0, -7)] + [(0, 40)]
+    sig = lambda rank=None: {"kind": "high", "good": True, "top": True, "over": 20, "usual": 20, "pct": 100, "why": "highest in a year", "line": line, "rank": rank}
+    got = {"kronen_prime_set": sig(), "kronen_prime_blade": sig(), "aeolak_barrel_blueprint": sig(), "serration": sig(0), ("Axi A1", "Intact"): sig()}
+    monkeypatch.setattr(app, "_sells", lambda *a: got)
+    monkeypatch.setattr(app, "_sell_known", True, raising=False)
+    page = app.today
+    app.go("Today")
+    settle(app)
+    # no relics, and what's up already comes last
+    t, rows = page.tree, {s["name"]: s for s in page.sells.values()}
+    assert list(rows) == ["Kronen Prime Blade", "Aeolak Barrel Blueprint", "Kronen Prime Set", "Serration"]
+    assert [bool(r["listed"]) for r in rows.values()] == [False, False, True, True] and not any(r["in_set"] for r in rows.values())
+    assert page.head_note.cget("text").startswith("4 things, 2 up already. ") and page.b_all.cget("text") == "List all 2…"
+    # each on its card: how much, why, and a button
+    monkeypatch.setattr(page.sell_cards.cv, "winfo_width", lambda: 1000)
+    monkeypatch.setattr(page.sell_cards.cv, "winfo_height", lambda: 600)
+    page.sell_cards.lay_out()
+    texts = page.sell_cards.cv.texts()
+    assert {"Kronen Prime Blade", "Highest in a year", "40p", "3 spare, 120p"} <= set(texts) and texts.count("List…") == 2 and "Listed for 130p" in texts
+    # all of them in the window that asks first: the blades in the set that's up already aren't in there
+    d = page.list_all()
+    assert d.kind == "picked" and [(r["slug"], r["spare"]) for r in d.all] == [("kronen_prime_blade", 2), ("aeolak_barrel_blueprint", 1)] and market.asked == [] and sellers(web) == []
+    d.close()
+    # only a few of them, or one
+    t.selection_set("s0", "s2", "s3")
+    page._button()
+    assert page.b_all.cget("text") == "List the one that isn't up…"
+    t.selection_set("s0", "s1")
+    page._button()
+    assert page.b_all.cget("text") == "List the 2 you picked…"
+    opened = []
+    monkeypatch.setattr(app, "_open_listing", lambda row, values, of=None: opened.append((row["slug"], of)))
+    page.sell_cards.sell("s1")
+    page.sell_cards.sell("s3")
+    assert opened == [("aeolak_barrel_blueprint", None), ("serration", {"rank": 0})] and market.asked == []
+    # a part whose copies all go in sets you're about to list
+    app._inv_items["kronen_prime_set"].update(complete=1, have=1, built=0)
+    app._inv_items["kronen_prime_blade"].update(have=2)
+    page.show()
+    assert not any(r["slug"] == "kronen_prime_blade" for r in page.up)
+    # for everyone else there's no listing in the app: the cards, without buttons
+    monkeypatch.setattr(core, "listing_on", lambda: False)
+    page.show()
+    assert page.sells and page.up == [] and not any(s.get("listed") for s in page.sells.values())
+    page.sell_cards.lay_out()
+    assert "List…" not in page.sell_cards.cv.texts()
+
+
+def test_your_status_on_warframe_market(gui, web, monkeypatch, market, data_dir):
+    app = listings_page(gui, monkeypatch, market, web)
+    page, sent = app.listings, []
+    monkeypatch.setattr(core, "market_set_status", lambda account, status, seconds=None: sent.append((account.name, status, seconds)))
+    settle(app)
+    core.save_settings(wfm_slugs={"tenno.": "tenno-1234"})
+    web.status, app.wfm_status_at = "offline", 0
+    page.show()
+    settle(app)
+    assert page.b_status.cget("text") == "Offline ▾" and sent == []
+    n = len(web.calls)
+    page.show()
+    settle(app)
+    assert len(web.calls) == n                                                       # (not looked up again right away)
+    app.pick_status("ingame", 3600)
+    settle(app)
+    assert sent == [("tenno.", "ingame", 3600)] and page.b_status.cget("text") == "In game ▾" and "in game on warframe.market for the next hour" in page.say.cget("text")
+    app.pick_status("invisible")
+    settle(app)
+    app._status_in("offline")
+    assert page.b_status.cget("text") == "Invisible ▾"                               # that's how it looks to others
+    # keeping you in game is off until you turn it on, and then it only does something while Warframe's open
+    sent.clear()
+    app._keep_status()
+    settle(app)
+    monkeypatch.setattr(core, "game_running", lambda: True)
+    app._keep_status()
+    settle(app)
+    assert sent == [] and not app.cfg.get("wfm_in_game")
+    web.status = "ingame"
+    app.keep_in_game(True)
+    settle(app)
+    assert sent == [] and app.cfg["wfm_in_game"] and page.b_status.cget("text") == "In game ▾"        # AlecaFrame did it
+    web.status, app._keeper.next = "offline", 0
+    app._keep_status()
+    settle(app)
+    assert sent == [("tenno.", "ingame", 600)] and page.b_status.cget("text") == "In game ▾"
+    app.keep_in_game(False)
+    app._keeper.next = 0
+    app._keep_status()
+    settle(app)
+    assert len(sent) == 1 and not app.cfg["wfm_in_game"]
+    # it didn't work: it says so
+    monkeypatch.setattr(core, "market_set_status", lambda *a: (_ for _ in ()).throw(core.MarketError("offline", "Couldn't change your status.")))
+    app.pick_status("online", 3600)
+    settle(app)
+    assert page.say.cget("text") == "Couldn't change your status." and page.b_status.cget("text") != "Online ▾"
+    # not signed in: that comes first
+    opened = []
+    monkeypatch.setattr(gui, "SignInDialog", lambda *a: opened.append(a))
+    app.set_market(None)
+    app.pick_status("ingame", 3600)
+    app.keep_in_game(True)
+    assert len(opened) == 2 and not app.cfg["wfm_in_game"]
+
+
+# ---------------------------------------------------------------- the world state strip at the bottom of the window
+
+def fissures_now(now):
+    """core.open_fissures' answer, made up."""
+    row = lambda era, mission, mins, kind="Normal", where="Ares (Mars)": {"id": f"{era} {mission} {kind}", "era": era, "mission": mission, "kind": kind, "where": where,
+                                                                          "until": now + mins * 60}
+    return [row("Lith", "Survival", 80), row("Lith", "Capture", 40), row("Lith", "Capture", 30, "Railjack"), row("Meso", "Capture", 1), row("Meso", "Spy", 50, "Steel Path"),
+            row("Axi", "Defense", 5), row("Requiem", "Capture", 60), row("Omnia", "Capture", 60)]
+
+
+def test_world_state_strip(gui, monkeypatch, data_dir):
+    from test_core import SEEN, world_now
+    app = gui.App()
+    bar, now = app.world_bar, [SEEN]
+    monkeypatch.setattr(gui.time, "time", lambda: now[0])
+    bar.arbies = (None, [], None, [])
+    monkeypatch.setattr(bar.cv, "winfo_width", lambda: 1700)
+    app.cfg["world_boxes"] = [w for w in bar.BOXES if w != "circuit"]                                                  # (a lot of them: two rows)
+    bar.draw()
+    ids = lambda: [b[4] for b in bar.boxes if not b[4].startswith("era:")]
+    assert not bar.tall and ids() == ["arby", "fissures", *bar.picked(), "x", "size"]
+    said, there = lambda name: bar.shown[name][1], lambda: bar.cv.texts()
+    assert said("cetus").startswith("Day ") and said("baro") == "…" and "F" in there() and "Survival" in " ".join(there())                 # (nothing downloaded yet)
+    app.world.got(world_now(), fissures_now(SEEN))
+    core._world.update(data=world_now(), at=now[0])
+    assert said("cetus").startswith("Day 11m") and said("baro") == "In 15h 0m" and said("invasions") == "1 good" and said("alerts") == "1h 0m"
+    assert said("gone") == "19s" and said("arby 1") == "in 19s" and "Yursa, Neptune" in " ".join(there())
+    now[0] += 20
+    bar.tick()
+    assert said("gone") == "59m 59s" and "Titan, Saturn" in " ".join(there())
+    # the fastest of every era that you can still get into. Steel Path like What to crack has it, Railjack only when that's on there
+    assert {era: f and (f["mission"], f["kind"]) for era, f in bar.best_fissures(now[0]).items()} == {
+        "Lith": ("Capture", "Normal"), "Meso": ("Spy", "Steel Path"), "Neo": None, "Axi": ("Defense", "Normal"),
+        "Omnia": ("Capture", "Normal")}
+    assert said("era:Lith") == "39m" and said("fissures") == "5 open" and "None open" in there()
+    app.cfg["crack_steel"] = False
+    bar.tick()
+    assert bar.best_fissures(now[0])["Meso"] is None and "era:Meso" not in bar.shown
+    # a fissure you want a notification for goes first
+    app.cfg.update(fissure_notify=True, fissure_rules=[{"era": "Lith", "mission": "Survival", "kind": ""}])
+    assert bar.best_fissures(now[0])["Lith"]["mission"] == "Survival"
+    app.cfg.update(fissure_notify=False)
+    # it's kept for the next start
+    assert core._read_json(core.WORLD_FILE, {})["baro"]["where"] == "Kronia Relay (Saturn)" and core._read_json(core.WORLD_FILE, {})["fissures"]
+    app.world.got(world_now(), None)                                                                                   # (no fissures in this one: the ones from before)
+    assert bar.best_fissures(now[0])["Lith"]
+    # how old it can get: less once something in it is over, and it doesn't matter while nobody sees it
+    core._world.update(at=now[0])
+    assert bar.need() == bar.AGAIN
+    now[0] += 5 * 60
+    assert bar.need() == bar.SOON
+    monkeypatch.setattr(app, "state", lambda: "iconic")
+    assert bar.need() is None
+    monkeypatch.setattr(app, "state", lambda: "normal")
+    # hidden, and back
+    middle = lambda who: next(((x0 + x1) / 2, (y0 + y1) / 2) for x0, y0, x1, y1, w in bar.boxes if w == who)
+    assert bar.at(*middle("x")) == "x" and bar.at(*middle("size")) == "size" and bar.at(*middle("era:Neo")) == "era:Neo"
+    bar.click("x")
+    assert app.cfg["world_bar"] is False and core.load_settings()["gui"]["world_bar"] is False and bar.need() is None
+    asked = []
+    monkeypatch.setattr(app.world, "ask", lambda: asked.append(1))
+    bar.set(True)
+    assert bar.need() is not None and asked
+    # what's in it is up to you. A pick from before there were an Archon Hunt and a week gets those too
+    app.cfg["world_boxes"] = ["baro", "cetus"]
+    assert bar.picked() == ["archon", "weekly", "baro", "cetus"]
+    for who in ("archon", "weekly", "baro"):
+        bar.pick(who)
+    assert app.cfg["world_boxes"] == ["cetus"] and ids() == ["arby", "fissures", "cetus", "x", "size"]
+    bar.pick("cetus")
+    assert bar.picked() == [] and ids() == ["arby", "fissures", "x", "size"]
+    bar.pick("circuit")
+    assert core.load_settings()["gui"]["world_boxes"] == ["circuit"]
+
+
+def test_small_world_state(gui, monkeypatch, data_dir):
+    from test_core import SEEN, world_now
+    app = gui.App()
+    bar = app.world_bar
+    monkeypatch.setattr(gui.time, "time", lambda: SEEN)
+    monkeypatch.setattr(bar.cv, "winfo_width", lambda: 1084)
+    bar.got(world_now(), fissures_now(SEEN))
+    assert bar.big() and bar.picked() == ["circuit", "archon", "weekly", "baro", "varzia", "alerts"]
+    bar.click("size")                                                                                                  # one line: arbitrations and fissures
+    assert app.cfg["world_size"] == "small" == core.load_settings()["gui"]["world_size"]
+    assert sorted(b[4] for b in bar.boxes) == ["arby", "era:Axi", "era:Lith", "era:Meso", "era:Neo", "era:Omnia", "fissures", "size", "x"]
+    said = lambda name: bar.shown[name][1]
+    assert said("arby 0").startswith("in 19s, Titan") and said("era:Lith") == "Lith · 40m" and said("era:Omnia") == "Omnia · 1h 0m" and "None open" in bar.cv.texts()
+    now = [SEEN + 19 + 1800]                                                                                           # the good one's on: until there's hardly any left of it
+    monkeypatch.setattr(gui.time, "time", lambda: now[0])
+    bar.update()
+    assert said("arby 0").startswith("30m 0s left, Titan")
+    now[0] += 1300
+    bar.update()
+    assert said("arby 0").startswith("in ") and "Titan" not in said("arby 0")
+    now[0] = SEEN
+    monkeypatch.setattr(bar.cv, "winfo_width", lambda: 780)
+    bar.draw()
+    core._world.update(data=world_now(), at=SEEN)
+    assert bar.need() == bar.AGAIN
+    for b in list(bar.boxes):
+        bar.hover(b[4])
+        bar.show_tip()
+        bar.update()
+        bar.hover(None)
+    rows = [[text for text, _color in row if isinstance(text, str)] for row in bar.more("era:Lith", SEEN)[2]]
+    assert rows == [["Capture", "Ares (Mars)", "40m"], ["Survival", "Ares (Mars)", "1h 20m"]] and bar.more("fissures", SEEN)[1] == "5 open"
+    bar.click("size")
+    assert bar.big() and "circuit" in [b[4] for b in bar.boxes]
+
+
+def test_pictures_in_the_world_state(gui, monkeypatch, data_dir):
+    from test_core import SEEN, world_now
+    app, gone, asked = gui.App(), {"nova"}, []
+    bar = app.world_bar
+
+    def card_art(rel, size):
+        asked.append((rel, size))
+        return None if any(rel == gui.reliquary_world.art(key) for key in gone) else bytes(size * size * 4)
+    monkeypatch.setattr(core, "card_art", card_art)
+    monkeypatch.setattr(gui.GameArt, "get", gui.real_art)
+    monkeypatch.setattr(gui.time, "time", lambda: now[0])
+    now = [SEEN]
+    monkeypatch.setattr(bar.cv, "winfo_width", lambda: 1700)
+    bar.art = gui.GameArt(app)
+    pictures = lambda: sum(1 for kind, _c, how in bar.cv.items.values() if kind == "image" and how["image"] in bar.art.photos.values())
+
+    def wait():
+        for t in [t for t in threading.enumerate() if t.name == "Game art"]:
+            t.join(10)
+        bar.art_landed()
+    bar.got(world_now(), fissures_now(SEEN))
+    assert bar.tall and "Saryn" in bar.cv.texts() and "Nova" in bar.cv.texts() and "1 open" in bar.cv.texts()          # the names until they're there
+    wait()
+    assert "Saryn" in bar.cv.texts() and "1 open" not in bar.cv.texts() and pictures() >= 8                            # one is missing: names for both
+    tries = len(asked)
+    bar.draw()
+    wait()
+    assert len(asked) == tries
+    gone.clear()
+    now[0] += bar.art.AGAIN + 1
+    bar.draw()                                                                                                         # tried again later
+    wait()
+    assert "Saryn" not in bar.cv.texts()
+    bar.hover("circuit")
+    bar.show_tip()
+    wait()
+    assert (gui.reliquary_world.art("namisolo"), bar.TIP_ART) in asked
+    bar.hover(None)
+
+
+def test_more_about_the_world_state(gui, monkeypatch, data_dir):
+    from test_core import SEEN, world_now
+    app = gui.App()
+    bar = app.world_bar
+    monkeypatch.setattr(gui.time, "time", lambda: SEEN)
+    said = lambda who: [" | ".join(text for text, _color in row if isinstance(text, str)) for row in bar.more(who, SEEN)[2]]
+    assert said("sortie") == [] and "tries again" in bar.more("sortie", SEEN)[3]
+    bar.got(world_now())
+    assert said("sortie") == ["Rescue | Larissa (Neptune) | Snipers only", "Disruption | Tau | More magnetic damage"]
+    assert said("archon") == ["Crimson shard", "Defense | Tharsis (Mars) | "] and bar.more("archon", SEEN)[0] == "Archon Hunt: Amar"
+    assert said("invasions")[0] == "Pallas (Ceres) | Snipetron Vandal Receiver or 3x Fieldron | 16% done"
+    assert said("circuit") == ["", "Warframes | Saryn | Nova", "", "Steel Path | Nami Solo"] and said("alerts") == ["Disruption | Olympus (Mars) | Umbra Forma | 1h 0m left"]
+    assert said("arby")[0] == "Now | F | Defection | Yursa (Neptune) | Infested" and len(said("arby")) > 8
+    app.cfg["world_boxes"] = list(bar.BOXES)
+    bar.draw()
+    for b in list(bar.boxes):                                                                                                # every one of them opens
+        bar.hover(b[4])
+        bar.show_tip()
+        bar.update()
+        bar.hover(None)
+    assert bar.tip is None
+
+
+def test_windows_over_the_strip(gui, monkeypatch, data_dir):
+    from test_core import SEEN, world_now
+    app, now = gui.App(), [SEEN]
+    bar = app.world_bar
+    monkeypatch.setattr(gui.time, "time", lambda: now[0])
+    bar.got(world_now(), fissures_now(SEEN))
+    bar.click("era:Lith")                                                                                              # only the Lith ones
+    win = bar.window
+    ids = lambda: [f["id"] for f in win.rows]
+    assert win.era == "Lith" and ids() == ["Lith Capture Normal", "Lith Survival Normal"] and win.list.shown[0][1] == "40m"
+    win.pick("")
+    assert ids() == ["Omnia Capture Normal", "Lith Capture Normal", "Meso Spy Steel Path", "Axi Defense Normal", "Lith Survival Normal"]
+    win.ticks["crack_steel"].set(False)
+    win.tick("crack_steel")
+    assert "Meso Spy Steel Path" not in ids() and app.cfg["crack_steel"] is False
+    now[0] += 240
+    win.times(now[0])
+    assert "Axi Defense Normal" not in ids()                                                                           # too late for that one
+    bar.click("era:Lith")                                                                                              # the same one again: closed
+    assert bar.window is None
+    for who in bar.BOXES:
+        bar.click(who)
+        assert bar.window.who == who and bar.window.shown is not None
+        bar.window.times(now[0] + 1)
+    bar.click("baro")
+    bar.window.go()
+    bar.window = None
+    assert app._page() == "Planner" and app.planner.view() == "Baro"
+    bar.click("fissures")
+    bar.window.go()
+    assert app.planner.view() == "What to crack"
+
+
+def test_the_running_man_on_fast_fissures(gui, web, monkeypatch, data_dir):
+    from types import SimpleNamespace as At
+    from test_core import world_now
+    app = planner_app(gui, monkeypatch)
+    bar, page, now = app.world_bar, app.planner, time.time()
+    monkeypatch.setattr(gui.GameArt, "get", lambda self, key, size, kind=None: f"runner {kind}" if key == "fast" else None)
+    row = lambda era, mission, where, mins=50, kind="Normal": {"id": f"{era} {mission} {kind}", "era": era, "mission": mission, "kind": kind, "where": where,
+                                                               "until": now + mins * 60}
+    lex, puck, spy = row("Lith", "Capture", "Lex (Ceres)"), row("Lith", "Extermination", "Puck (Uranus)"), row("Axi", "Spy", "Cambria (Earth)", kind="Steel Path")
+    bar.got(world_now(), [lex, puck, spy])
+    runners = lambda cv, faint=False: [k for _kind, _at, k in cv.items.values() if str(k.get("image")).startswith("runner") and (k.get("state") == "hidden") == faint]
+    assert [page.is_fast(f) for f in (lex, puck, spy)] == [True, False, False] and not runners(bar.cv)                 # (Puck is the fastest Lith one, it hasn't got one)
+    assert [row[2][0] for row in bar.more("fissures", now)[2]] == [(), ("fast",), ("steelessence",)]
+    bar.click("fissures")
+    win, at = bar.window, lambda n: win.ROW * n + 5
+    assert [f["id"] for f in win.rows] == [puck["id"], lex["id"], spy["id"]] and len(runners(win.list.cv)) == 1 and len(runners(win.list.cv, True)) == 2
+    # a click there puts it on or takes it off, everywhere
+    win.point(200, at(2))
+    assert win.over is spy and win.list.cv.cget("cursor") == "hand2"
+    win.point(20, at(2))
+    assert win.list.cv.cget("cursor") == ""
+    win.mark(at(2))
+    win.mark(at(1))
+    win.mark(at(7))                                                                                                    # (no row there)
+    assert app.cfg["fissure_fast"] == {"Spy, Cambria (Earth)": True, "Capture, Lex (Ceres)": False} == core.load_settings()["gui"]["fissure_fast"]
+    assert len(runners(win.list.cv)) == 1 and len(runners(bar.cv)) == 1 and bar.more("era:Axi", now)[2][0][1][0] == ("fast", "steelessence")
+    page.mark_fast(lex)                                                                                                # as usual again: not kept
+    assert app.cfg["fissure_fast"] == {"Spy, Cambria (Earth)": True}
+    page.mark_fast({**spy, "where": ""})
+    assert list(app.cfg["fissure_fast"]) == ["Spy, Cambria (Earth)"]
+    # and with a right-click
+    page.fast_menu(puck, At(x_root=0, y_root=0))
+    page.menu.pick("Mark Puck as a fast one")
+    assert page.is_fast(puck) and len(runners(win.list.cv)) == 3
+    page.fast_menu(puck, At(x_root=0, y_root=0))
+    page.menu.pick("Take the runner off Puck")
+    assert not page.is_fast(puck) and len(runners(win.list.cv)) == 2
+    # and a notification for only those
+    dlg = gui.FissureNotifyDialog(app)
+    dlg.remove(dlg.rows[0][0])
+    dlg.add({"era": "Lith", "fast": True})
+    assert dlg.rules() == [{"era": "Lith", "fast": True}]
+    dlg.save()
+    assert win.rows[0] is lex
+    page.show_card([lex, puck])
+    assert len(runners(page.card.cv)) == 1
+
+
+def test_your_week(gui, monkeypatch, data_dir):
+    from test_core import SEEN
+    app, now = gui.App(), [SEEN]
+    bar = app.world_bar
+    monkeypatch.setattr(gui.time, "time", lambda: now[0])
+    usual = list(gui.reliquary_world.WEEKLY_USUAL)
+    assert bar.weekly(SEEN) == (usual, [])
+    bar.window = None
+    bar.click("weekly")
+    win = bar.window
+    bar.tick_weekly("Netracells")
+    bar.tick_weekly("Archon Hunt")
+    bar.tick_weekly("Archon Hunt")
+    box = lambda: next(c for c in bar.cells(now[0]) if c["id"] == "weekly")
+    assert bar.weekly(SEEN)[1] == ["Netracells"] and box()["say"][0] == "5 to do" and "Netracells" not in box()["lines"]
+    win.toggle_edit()
+    win.change([*usual[3:], "Buy Kuva", "Buy Kuva"])
+    assert bar.weekly(SEEN) == ([*usual[3:], "Buy Kuva"], ["Netracells"]) and core.load_settings()["gui"]["weekly_list"][-1] == "Buy Kuva"
+    for what in [*usual[4:], "Buy Kuva"]:
+        bar.tick_weekly(what)
+    assert box()["say"] == ["All done"]
+    now[0] += 7 * 86400                                                                                                # another week
+    assert bar.weekly(now[0])[1] == [] and box()["say"][0] == "4 to do"
+    win.change([])
+    assert box()["say"] == ["Nothing"]
+
+
+def test_a_notification_before_a_good_arbitration(gui, monkeypatch, data_dir):
+    from test_core import SEEN
+    app, now, beeps, playing = gui.App(), [SEEN - 1500], [], [False]
+    bar = app.world_bar
+    monkeypatch.setattr(gui.time, "time", lambda: now[0])
+    monkeypatch.setattr(gui, "beep", lambda: beeps.append(1))
+    monkeypatch.setattr(core, "game_running", lambda: playing[0])
+
+    def later(secs):
+        now[0] += secs
+        bar.notify(now[0])
+        return len(beeps)
+    playing[0] = True
+    assert later(1200) == 0                                                                                            # it's off until you turn it on
+    app.cfg.update(arby_notify=True, arby_minutes=5)
+    assert later(0) == 0 and later(60) == 1 and "SP Survival Titan" in bar.card.text                                   # (Titan starts 19 seconds after SEEN)
+    assert later(60) == 1                                                                                              # once
+    bar.told, playing[0] = 0, False
+    assert later(30) == 1                                                                                              # Warframe isn't open
+    playing[0] = True
+    app.cfg["arby_notify_tiers"] = "Only S"
+    assert later(30) == 1
+    app.cfg["arby_notify_tiers"] = "Only SP"
+    assert later(30) == 2
+
+
+def test_arbitrations_window(gui, monkeypatch, data_dir):
+    from test_core import SEEN
+    app, now = gui.App(), [SEEN]
+    monkeypatch.setattr(gui.time, "time", lambda: now[0])
+    app.world_bar.click("arby")
+    win = app.world_bar.schedule
+    monkeypatch.setattr(win.list.cv, "canvasy", lambda y: 0)
+    win.fill()
+    first = lambda n: [(a["tier"], a["mission"], a["name"]) for a in win.rows[:n]]
+    assert first(2) == [("F", "Defection", "Yursa"), ("SP", "Survival", "Titan")] and len(win.rows) == win.MOST
+    assert "Now" in win.list.cv.texts() and "Today" in win.list.cv.texts() and win.list.shown[0][1] == "1m left"
+    assert len([i for i in win.drawn if isinstance(i, int)]) < 30                                                      # (only what's in view)
+    assert [a["tier"] for a in win.next] == ["SP", "S", "A"] and win.next[0]["start"] > now[0]
+    now[0] += 3600
+    win.tick()
+    assert first(1) == [("SP", "Survival", "Titan")] and win.top.shown["gone"][1] == "19s"
+    win.pick(1)                                                                                                        # only S, then S and A
+    assert {a["tier"] for a in win.rows} == {"S"}
+    win.pick(2)
+    assert {a["tier"] for a in win.rows} == {"S", "A"} and core.load_settings()["gui"]["arby_tiers"] == ["S", "A"]
+    win.v_find.set("cinxia")
+    win.fill()
+    assert {a["name"] for a in win.rows} == {"Cinxia"}
+    win.v_find.set("nowhere")
+    win.fill()
+    assert win.rows == [] and "None like that" in " ".join(win.list.cv.texts())
+    # a click copies it for Discord
+    win.v_find.set("")
+    win.fill()
+    copied = []
+    monkeypatch.setattr(win, "clipboard_clear", copied.clear, raising=False)
+    monkeypatch.setattr(win, "clipboard_append", copied.append, raising=False)
+    monkeypatch.setattr(win.list.cv, "winfo_width", lambda: 700)
+    a = win.rows[1]
+    win.copy(win.list, 200, win.places[1] + 5)
+    assert copied == [f"{a['name']} {core.discord_time(a['start'], now[0])}"] and "Copied" in win.list.cv.texts()
+    win._wipe()
+    win.copy(win.list, 200, 2)                                                                                         # (the line with the day)
+    assert len(copied) == 1 and win.wiping is None
+    monkeypatch.setattr(win.top.cv, "winfo_width", lambda: 700)
+    win.copy(win.top, 690, 20)
+    assert copied[0].startswith(win.next[2]["name"] + " ")
+    # the hours you're asleep
+    win.v_from.set("23:00")
+    win.v_to.set("07:00")
+    win.v_hide.set(True)
+    win.save_options()
+    hours = {gui.time.localtime(a["start"]).tm_hour for a in win.rows if a["start"] > now[0]}
+    assert hours and not hours & {23, 0, 1, 2, 3, 4, 5, 6} and core.load_settings()["gui"]["arby_hide"] == {"on": True, "from": 23, "to": 7}
+    win._closed(types.SimpleNamespace(widget=win))
+    assert app.world_bar.schedule is None
+
+

@@ -39,6 +39,10 @@ reliquary_autopost_last.txt
 reliquary_whispers.txt
 reliquary_whispers_sent.txt
 reliquary_chat_box.txt
+reliquary_chat_ask.txt
+reliquary_chat_tab.txt
+reliquary_run_whispers.txt
+reliquary_run_history.json
 reliquary_chat_lines.json
 reliquary_chat_font.json
 reliquary_resurgence.json
@@ -71,6 +75,8 @@ reliquary_my_items.json
 reliquary_de_items.json
 reliquary_item_effects.json
 reliquary_relic_drops.json
+reliquary_fissure_nodes.json
+reliquary_world_now.json
 
 # Notes for Claude on this PC, not for GitHub
 /CLAUDE.md
