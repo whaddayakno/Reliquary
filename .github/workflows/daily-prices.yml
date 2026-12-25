@@ -1,7 +1,7 @@
 name: daily-prices
 
 # Once a day: add yesterday's prices (one file from relics.run) to the packed file the app downloads, attached to the
-# release "prices", and make the small file with every weapon's trash riven price beside it. That release is a pre-release, so it never becomes the "latest" release the app updates itself to.
+# release "prices", and make the small files with every weapon's trash riven price and how many people sell each item beside it. That release is a pre-release, so it never becomes the "latest" release the app updates itself to.
 
 on:
   schedule:
@@ -94,3 +94,27 @@ jobs:
           fi
           if [ "$code" != 0 ]; then exit "$code"; fi
           gh release upload prices riven-sales.json.gz --clobber
+
+  sellers:                  # how many people sell each relic, prime part and set: once a day, about 10 minutes
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Count today's sellers and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          gh release download prices --pattern seller-counts.json || echo "None yet, making the first one"
+          code=0
+          python tools/seller_counts.py seller-counts.json || code=$?
+          if [ "$code" = 3 ]; then exit 0; fi
+          if [ "$code" != 0 ] && [ "$SCHEDULE" != "" ] && [ "$SCHEDULE" != "42 15 * * *" ]; then
+            echo "::warning::That didn't work, a later run tries again"
+            exit 0
+          fi
+          if [ "$code" != 0 ]; then exit "$code"; fi
+          gh release upload prices seller-counts.json --clobber
