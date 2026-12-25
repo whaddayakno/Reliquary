@@ -95,9 +95,9 @@ jobs:
           if [ "$code" != 0 ]; then exit "$code"; fi
           gh release upload prices riven-sales.json.gz --clobber
 
-  sellers:                  # how many people sell each relic, prime part and set: once a day, about 10 minutes
+  sellers:                  # how many people sell each relic, prime part, set, mod and arcane: once a day, about 17 minutes
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -118,3 +118,22 @@ jobs:
           fi
           if [ "$code" != 0 ]; then exit "$code"; fi
           gh release upload prices seller-counts.json --clobber
+      - name: Keep the counts of every day, a file per month
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f seller-counts.json ]; then exit 0; fi
+          day=$(python -c "import json, time; print(time.strftime('%Y-%m', time.gmtime(json.load(open('seller-counts.json'))['made'])))")
+          file="seller-history-$day.json.gz"
+          # Only without that month's file on the release does a new one start: a download that fails ends it here, or it would replace the whole month
+          names=$(gh release view prices --json assets --jq '.assets[].name')
+          if grep -qxF "$file" <<< "$names"; then gh release download prices --pattern "$file"; fi
+          code=0
+          python tools/seller_counts.py seller-counts.json --keep "$file" || code=$?
+          if [ "$code" = 3 ]; then exit 0; fi
+          if [ "$code" != 0 ]; then exit "$code"; fi
+          for wait in 10 30 60 0; do                # (--clobber takes the old one away first, so don't give up after one try)
+            if gh release upload prices "$file" --clobber; then exit 0; fi
+            sleep "$wait"
+          done
+          exit 1

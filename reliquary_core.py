@@ -3362,6 +3362,12 @@ def count_sellers(reply):
     return {"sellers": len(sells), "online": online}
 
 
+def count_ranked(reply, top):
+    """[how many sell a mod or arcane unranked, how many maxed] from /orders/item/{slug}."""
+    ranks = [o.get("rank") or 0 for o in (reply or {}).get("data") or [] if o.get("type") == "sell" and o.get("visible", True)]
+    return [ranks.count(0), ranks.count(top)]
+
+
 def count_trades(payload):
     """Sales in the last 90 days from warframe.market's price history (/v1/items/{slug}/statistics)."""
     days = (((payload or {}).get("payload") or payload or {}).get("statistics_closed") or {}).get("90days") or []
