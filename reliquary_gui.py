@@ -122,6 +122,11 @@ PAGE_TIPS = {
     "Trades": "Your trades from Warframe's log and AlecaFrame, rated Bad to Great by what the price was that day. Click one to see what was in it.",
     "Stats": "What you have, and what came in and went out. Click a box for its graph, hover over the graph for exact numbers.",
 }
+TODAY_HELP = ("The boxes: trades you have left, what's wrong with your listings, when Baro and Varzia are next. Click one to go there.\n\n"
+              "Good to sell now = your spares that sell for more than usual right now, or that will likely drop soon. The dashed line in a graph is what it usually "
+              "goes for.")
+TIP_TIMES = 3             # how many times you open a page before the line that says what it's for goes away
+PRICES_AGAIN = 2 * 3600   # seconds before Check prices is blue again after it found nothing newer (today's prices can be hours late)
 CHAT_HELP = """Makes messages for trade chat. Pick a list at the top. What goes in is on the left, the messages are on the right.
 
 Relics: every relic with a part worth your min or more. "up to 5p" = the most you can pay for one and still get a good deal, and the number on its picture is how many you have. Prime parts: parts or whole sets worth that much. If your min is 0, stuff without a price is in there too. It uses your saved prices, Check prices gets new ones.
@@ -209,11 +214,12 @@ QUICK_START = """Reliquary shows what your relics, prime parts and other Warfram
 
 EVERY PAGE WORKS THE SAME
 •  Pick a page on the left. Items, Market and History have more pages, as tabs on top. Mine = what you have, All = everything.
-•  You see the saved prices. Check prices (top right) gets today's, for every page at once.
+•  You see the saved prices. Check prices (top right) gets today's, for every page at once. It's blue when there are new ones.
+•  More filters shows the ones you don't need that often.
 •  Right-click a list to copy it or send it to Trade Chat. Click a column title to sort.
 •  Ctrl+F finds any relic, part, set, mod, arcane or riven of yours, from any page.
 •  ⓘ explains the page. Hover over it, or click it to keep the text open.
-•  The strip at the bottom is what's going on in Warframe right now: arbitrations, fissures, the Circuit, the Archon Hunt, your week, Baro, Varzia, alerts. Click something for more, right-click to pick what's in it. The arrow makes it small, × hides it.
+•  The strip at the bottom is what's going on in Warframe right now: arbitrations, fissures, the Circuit, the Archon Hunt, your week, Baro, Varzia, alerts. Click something for more, right-click to pick what's in it. It's small on every page except Today, the arrow makes it big. × hides it.
 
 FIRST TIME
 1.  Settings, AlecaFrame: tick "Read AlecaFrame's saved inventory", and paste your public token for your trades and stats. Then press Sync AlecaFrame (bottom left).
@@ -228,6 +234,7 @@ WHERE TO FIND STUFF
 •  Are prices up or down? What should I sell before Varzia has it?  Insights
 •  Which relics finish a set? What are my best relics to crack? What's worth ranking up? What goes to Baro or into Vosfor?  Planner
 •  Is somebody selling something way too cheap right now?  Deals. Want something for a certain price?  Deals, Wanted: you get a notification
+•  Which sets can I put together and sell for more?  Deals, Set flips
 •  Is somebody cheaper than me on warframe.market? Which of mine don't sell?  Listings
 •  Is this riven worth buying?  Rivens: Check a riven
 •  I need WTB / WTS messages  Trade Chat
@@ -894,6 +901,8 @@ def style_ttk(root, mode):
                                          ("active", p["accent_hi"])],
            foreground=[("disabled", p["grey"])], lightcolor=[("active", p["accent_hi"])],
            darkcolor=[("active", p["accent_hi"])])
+    # the same button when there's no need to press it: gray, and just as big (App._color_check)
+    st.configure("Calm.TButton", font=ui_font(10, "bold"), padding=(16, 6))
     # quiet buttons (Settings, ?): no frame until you hover
     st.configure("Ghost.TButton", background=p["bg"], foreground=p["muted"], lightcolor=p["bg"], darkcolor=p["bg"],
                  bordercolor=p["bg"], padding=(8, 4))
@@ -4334,12 +4343,10 @@ class TradeDetail:
 # ---------------------------------------------------------------- the Insights page
 
 INSIGHT_VIEWS = {"Prices": "Are prices up or down, and why",
-                 "Set flips": "Sets that sell for more than the parts cost",
                  "Varzia": "Which of her relics are worth it, and what she's selling next",
                  "Rivens": "Which weapons' rivens go for the most",
                  "Projections": "How close the projected prices were"}
 INSIGHT_TIPS = {"Prices": PAGE_TIPS["Insights"],
-                "Set flips": "Buy the parts, sell the set. Click a set to see what each part costs, double-click to open it on Sets.",
                 "Varzia": "What her relics are worth, and what you should sell before she has it too.",
                 "Rivens": "What each weapon's rivens go for. Click one for the stats that sell, double-click for its rivens on warframe.market.",
                 "Projections": "Every projected price, and what it really ended up at."}
@@ -4372,7 +4379,7 @@ WEAPON_HELP = ("Trash price = what the cheapest unrolled rivens for that weapon 
                "really sold for last week, from Warframe's own numbers.\nRolled = what rolled ones usually went for, good and bad rolls together.\nBest "
                "= the most expensive one that likely sold.\nLikely sold/wk = how many went a week, rolled or not.\n\nWarframe.market doesn't say if a "
                "riven sold. Rolled, Best and Likely sold are listings that disappeared, and about 1 in 3 of those might not have sold. PC only.")
-INSIGHT_HELP = {"Prices": MARKET_HELP, "Set flips": FLIP_HELP, "Varzia": STOCK_HELP, "Rivens": WEAPON_HELP, "Projections": PROJECTED_HELP}
+INSIGHT_HELP = {"Prices": MARKET_HELP, "Varzia": STOCK_HELP, "Rivens": WEAPON_HELP, "Projections": PROJECTED_HELP}
 PLAN_VIEWS = {"Finish sets": "Which relics to crack to finish a set",
               "What to crack": "Your best relics, and what's in them",
               "Rank up": "Mods and arcanes that sell for more once they're maxed",
@@ -4611,13 +4618,13 @@ class ViewPage:
 
 
 class Insights(ViewPage):
-    """The Insights page: how the market is doing, sets worth putting together, and Varzia. All from saved prices."""
+    """The Insights page: how the market is doing, Varzia, and rivens. All from saved prices."""
     PAGE = "Insights"
 
     def __init__(self, app, tab):
         super().__init__(app, tab)
         self.market, self.kind, self.busy, self.stamp = None, next(iter(core.MARKET_KINDS)), False, None
-        self.flips, self._places = {}, []
+        self._places = []
         page = self.views["Prices"]
         self.lead = self._words(page, "Page")
         self.tiles = StatTiles(page, self._pick, plain=True)
@@ -4630,12 +4637,6 @@ class Insights(ViewPage):
         cv.bind("<Configure>", lambda e: self.draw())
         cv.bind("<Motion>", self._hover)
         cv.bind("<Leave>", lambda e: cv.delete("hover"))
-
-        page = self.views["Set flips"]
-        self.flip_parts = self._words(page, bottom=True)
-        self.flip_tree = app._tree(page, FLIP_COLS, give_way=("pct", "sold"))
-        self.flip_tree.bind("<<TreeviewSelect>>", lambda e: self._flip_picked())
-        self.flip_tree.bind("<Double-1>", lambda e: self._open_flip(e))
 
         page = self.views["Varzia"]
         self.now = self._words(page)
@@ -4678,7 +4679,7 @@ class Insights(ViewPage):
             self._show_projections(d)
         else:
             self.app._inv_all_rows()                     # (reads what you have, if that's not done yet)
-            {"Set flips": self._show_flips, "Rivens": self._show_weapons}.get(view, self._show_varzia)(d)
+            {"Rivens": self._show_weapons}.get(view, self._show_varzia)(d)
 
     # ----- market
     def _show_market(self, d):
@@ -4782,39 +4783,6 @@ class Insights(ViewPage):
                 "" if went is None else f"{off}% off" + (", in range" if inside else "" if right else ", wrong way")))
         self.app._reapply_sort(tree)
 
-    # ----- set flips
-    def _show_flips(self, d):
-        tree, was = self.flip_tree, self.flip_tree.selection()
-        rows = core.set_flips(d["catalogue"], core.load_cache(self.app.cfg["platform"]), self.app._inv_items) if d else []
-        self.flips = {f["slug"]: f for f in rows}
-        tree.delete(*tree.get_children(""))
-        for f in rows:
-            values = {"name": f["name"].removesuffix(" Set"), "gain": f"{plat_text(f['gain'])}p", "pct": f"{f['pct']}%", "cost": f"{plat_text(f['cost'])}p",
-                      "price": f"{plat_text(f['price'])}p", "sold": f["sold"], "have": f"{f['have']} of {f['kinds']}" if f["have"] else ""}
-            tree.insert("", "end", iid=f["slug"], values=[values[c] for c in tree._col_ids])
-        self.app._reapply_sort(tree)
-        self.app._set_empty(tree, "" if rows else "Loading the item list…" if not d else "No sets worth flipping right now, or there's no saved "
-                                                                                           "prices yet. Press Check prices.")
-        first = tree.get_children("")[:1]
-        if first:
-            tree.selection_set(was if was and tree.exists(was[0]) else first)
-        self._flip_picked()
-
-    def _flip_picked(self):
-        f = self.flips.get((self.flip_tree.selection() or ("",))[0])
-        if f is None:
-            self.flip_parts.config(text="")
-            return
-        base = f["name"].removesuffix(" Set") + " "
-        parts = [f"{'%d× ' % q['need'] if q['need'] > 1 else ''}{core.short_name(q['name']).removeprefix(base)} {plat_text(q['price'])}p"
-                 + (" (have it)" if q["have"] >= q["need"] else "") for q in f["parts"]]
-        self.flip_parts.config(text=f"{base.strip()}: " + "  ·  ".join(parts))
-
-    def _open_flip(self, e):
-        slug = self.flip_tree.identify_row(e.y)
-        if slug in self.flips:
-            self.app.open_set(self.flips[slug]["name"], slug)
-
     # ----- which weapons' rivens go for the most
     def _show_weapons(self, d):
         app = self.app
@@ -4858,7 +4826,7 @@ class Insights(ViewPage):
 
     def export(self):
         """The table on screen: (tree, its columns, a name for the file), or None on Market."""
-        return {"Set flips": (self.flip_tree, FLIP_COLS, "set_flips.csv"), "Varzia": (self.stock_tree, STOCK_COLS, "varzia.csv"),
+        return {"Varzia": (self.stock_tree, STOCK_COLS, "varzia.csv"),
                 "Rivens": (self.weapon_tree, WEAPON_COLS, "riven_weapons.csv"),
                 "Projections": (self.record_tree, PROJECTED_COLS, "projections.csv")}.get(self.view())
 
@@ -5237,8 +5205,8 @@ class EraChips(Boxes):
 class WorldBar(Boxes):
     """
     What's going on in the game, at the bottom of every page: the arbitration that's on, the next one and the next S, the fastest open fissure of every
-    era, and a box each for the Circuit, the Archon Hunt, your week, Baro, Varzia and the alerts. The arrow makes it small: then it's one line, with the next
-    good arbitration and the fissures only. Hovering over something shows the rest of it, a click opens it in a small window (WorldWindow), a right-click
+    era, and a box each for the Circuit, the Archon Hunt, your week, Baro, Varzia and the alerts. That's on Today; on the other pages it's small: one line, with
+    the next good arbitration and the fissures only. The arrow changes that, for Today or for all the others. Hovering over something shows the rest of it, a click opens it in a small window (WorldWindow), a right-click
     picks which boxes there are. The × hides it (then "World state" in the bottom line brings it
     back). reliquary_world works everything out; what isn't from the clock comes with App.world.
     """
@@ -5298,13 +5266,24 @@ class WorldBar(Boxes):
         if on:
             self.app.world.ask()
 
+    def _size(self):
+        """(the setting for how big it is on this page, what it is until you change it)"""
+        return ("world_size", "big") if self.app._page() == "Today" else ("world_size_pages", "small")
+
     def big(self):
-        return self.app.cfg.get("world_size") != "small"
+        key, usual = self._size()
+        return self.app.cfg.get(key, usual) != "small"
+
+    def page_opened(self):
+        """Another page: it can have another size there."""
+        if self.on() and str(self.cv.cget("height")) != str(self.BIG if self.big() else self.SMALL):
+            self.hover(None)
+            self.draw()
 
     def resize(self):
         """Big or small."""
         self.hover(None)
-        self.app.cfg["world_size"] = "small" if self.big() else "big"
+        self.app.cfg[self._size()[0]] = "small" if self.big() else "big"
         self.app.save_cfg()
         self.draw()
 
@@ -5768,7 +5747,8 @@ class WorldBar(Boxes):
         if who == "x":
             return "Hide this", "", [], "\"World state\" at the bottom right brings it back. Right-click the strip to pick what's in it"
         if who == "size":
-            return ("Make it small", "", [], "Only the next good arbitration and the fissures, on one line") if self.big() else ("Make it big", "", [], "With everything else")
+            where = "Today" if self.app._page() == "Today" else "every page except Today"
+            return ("Make it small", "", [], f"Only the next good arbitration and the fissures, on {where}") if self.big() else ("Make it big", "", [], f"With everything else, on {where}")
         if self.kind(who) == "fissures":
             era = who.partition(":")[2]
             found = self.open_fissures(now, era or None)
@@ -7630,13 +7610,15 @@ WANTED_HELP = ("Put what you want to buy on here with the most you'd pay. When s
                "Sold/wk = from the last 7 days.\nGreen = somebody in game sells it for your price. Gray = they do, but they aren't in game right now, so a whisper won't get there.\n\n"
                "New listings show up within a minute. For older ones it looks up each thing on your list every half hour, in case somebody just came online.\n\nIt only looks while "
                "Reliquary is open. It tells you about each listing once, or again when it gets cheaper. PC only.")
-DEAL_VIEWS = {"Just listed": "What people just put up for a lot less than it goes for", "Wanted": "Things you want to buy, with a notification when they're cheap enough"}
-DEAL_TIPS = {"Just listed": PAGE_TIPS["Deals"], "Wanted": "What you want to buy and the most you'd pay. You get a notification when somebody in game sells it for that."}
-VIEW_PAGES["Deals"] = ("deal_view", DEAL_VIEWS, DEAL_TIPS, {"Just listed": DEALS_HELP, "Wanted": WANTED_HELP})
+DEAL_VIEWS = {"Just listed": "What people just put up for a lot less than it goes for", "Wanted": "Things you want to buy, with a notification when they're cheap enough",
+              "Set flips": "Sets that sell for more than the parts cost"}
+DEAL_TIPS = {"Just listed": PAGE_TIPS["Deals"], "Wanted": "What you want to buy and the most you'd pay. You get a notification when somebody in game sells it for that.",
+             "Set flips": "Buy the parts, sell the set. Click a set to see what each part costs, double-click to open it on Sets."}
+VIEW_PAGES["Deals"] = ("deal_view", DEAL_VIEWS, DEAL_TIPS, {"Just listed": DEALS_HELP, "Wanted": WANTED_HELP, "Set flips": FLIP_HELP})
 
 
 class Deals(ViewPage):
-    """The Deals page: what was just listed on warframe.market for a lot less than it goes for. Looks by itself while it's open. Its other view is the wanted list."""
+    """The Deals page: what was just listed on warframe.market for a lot less than it goes for. Looks by itself while it's open. Its other views are the wanted list and set flips."""
     PAGE = "Deals"
     LOOK_SECS = 60
     UNDER, SAVES = {f"{n}%": n for n in (15, 20, 25, 35, 50)}, {f"{n}p": n for n in (3, 5, 10, 20, 50)}
@@ -7646,6 +7628,7 @@ class Deals(ViewPage):
         self.recent = core.RecentOrders()
         self.finder, self.deals, self.rows = core.DealFinder(self.recent), [], {}
         self.wanted = Wanted(app, self.views["Wanted"], self.recent)
+        self.set_flips = SetFlips(app, self.views["Set flips"])
         self.at, self.busy, self.job = 0, False, None    # when it last looked, whether it's looking, the timer for the next time
         self.first, self.wrong, self.said = True, "", ""       # (nothing beeps at the first look, everything is new then)
         page = self.page = self.views["Just listed"]
@@ -7692,8 +7675,9 @@ class Deals(ViewPage):
         return [d for d in deals if d["saves"] >= saves and self.under(d) >= under]
 
     def show(self):
-        if self.bring() == "Wanted":
-            self.wanted.show()
+        view = self.bring()
+        if view != "Just listed":
+            (self.wanted if view == "Wanted" else self.set_flips).show()
             return
         self.app._inv_all_rows()                         # (reads what you have, if that isn't done yet)
         self.fill_list()
@@ -7799,7 +7783,53 @@ class Deals(ViewPage):
             webbrowser.open(f"https://warframe.market/items/{d['slug']}")
 
     def export(self):
-        return (self.wanted.tree, WANTED_COLS, "wanted.csv") if self.view() == "Wanted" else (self.tree, DEALS_COLS, "deals.csv")
+        return {"Wanted": (self.wanted.tree, WANTED_COLS, "wanted.csv"), "Set flips": (self.set_flips.tree, FLIP_COLS, "set_flips.csv")}.get(
+            self.view(), (self.tree, DEALS_COLS, "deals.csv"))
+
+
+class SetFlips(ViewPage):
+    """Deals > Set flips: sets that sell for more than their parts cost. From saved prices."""
+
+    def __init__(self, app, page):
+        self.app, self.flips = app, {}
+        self.parts = self._words(page, bottom=True)
+        self.tree = app._tree(page, FLIP_COLS, give_way=("pct", "sold"))
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.picked())
+        self.tree.bind("<Double-1>", lambda e: self.open(e))
+
+    def show(self):
+        d = self.app._data
+        self.app._inv_all_rows()                         # (reads what you have, if that isn't done yet)
+        tree, was = self.tree, self.tree.selection()
+        rows = core.set_flips(d["catalogue"], core.load_cache(self.app.cfg["platform"]), self.app._inv_items) if d else []
+        self.flips = {f["slug"]: f for f in rows}
+        tree.delete(*tree.get_children(""))
+        for f in rows:
+            values = {"name": f["name"].removesuffix(" Set"), "gain": f"{plat_text(f['gain'])}p", "pct": f"{f['pct']}%", "cost": f"{plat_text(f['cost'])}p",
+                      "price": f"{plat_text(f['price'])}p", "sold": f["sold"], "have": f"{f['have']} of {f['kinds']}" if f["have"] else ""}
+            tree.insert("", "end", iid=f["slug"], values=[values[c] for c in tree._col_ids])
+        self.app._reapply_sort(tree)
+        self.app._set_empty(tree, "" if rows else "Loading the item list…" if not d else "No sets worth flipping right now, or there's no saved "
+                                                                                           "prices yet. Press Check prices.")
+        first = tree.get_children("")[:1]
+        if first:
+            tree.selection_set(was if was and tree.exists(was[0]) else first)
+        self.picked()
+
+    def picked(self):
+        f = self.flips.get((self.tree.selection() or ("",))[0])
+        if f is None:
+            self.parts.config(text="")
+            return
+        base = f["name"].removesuffix(" Set") + " "
+        parts = [f"{'%d× ' % q['need'] if q['need'] > 1 else ''}{core.short_name(q['name']).removeprefix(base)} {plat_text(q['price'])}p"
+                 + (" (have it)" if q["have"] >= q["need"] else "") for q in f["parts"]]
+        self.parts.config(text=f"{base.strip()}: " + "  ·  ".join(parts))
+
+    def open(self, e):
+        slug = self.tree.identify_row(e.y)
+        if slug in self.flips:
+            self.app.open_set(self.flips[slug]["name"], slug)
 
 
 class Wanted(ViewPage):
@@ -8273,13 +8303,17 @@ class HelpChip(ttk.Label):
 
     def __init__(self, parent, text, label="Help"):
         super().__init__(parent, text="ⓘ", style="HelpChip.TLabel", cursor="hand2")
-        self._hover = Tooltip(self, "")
+        self._hover, self.about = Tooltip(self, ""), lambda: ""
         self.set(text)
-        self.bind("<Button-1>", lambda e: show_help(self, self.help_text))
+        self.bind("<Button-1>", lambda e: show_help(self, self.whole()))
 
     def set(self, text):
         self.help_text = text
-        self._hover.text = text + "\n\n(Click to keep this open.)"
+        self._hover.text = lambda: self.whole() + "\n\n(Click to keep this open.)"
+
+    def whole(self):
+        """Its text, after what the page is for while that isn't under the page's name (App._show_tip)."""
+        return "\n\n".join(t for t in (self.about(), self.help_text) if t)
 
     def pack(self, *a, **k):
         super().pack(*a, **{"padx": 6, **k})  # a little room next to the controls it explains
@@ -10675,7 +10709,7 @@ class SettingsDialog(tk.Toplevel):
         # --- how it looks
         f = group(right, "Look")
         line(f, "Theme", choice(self.v_theme, [l for l, _ in THEME_CHOICES]))
-        line(f, tick("Show what each page is for under its name", self.v_tips))
+        line(f, tick("Show what a page is for, the first few times you open it", self.v_tips))
 
         # --- prices
         f = group(right, "Prices")
@@ -11369,6 +11403,7 @@ class App(tk.Tk):
         run.pack(side="right")
         self.b_search = ttk.Button(run, text=CHECK, command=self.start, style="Accent.TButton", width=15)
         self.b_search.pack(side="right")
+        Tooltip(self.b_search, self._check_tip)
         self.b_stop = ttk.Button(run, text="Stop", command=self.stop, state="disabled")   # only while it runs
         self.head_more = ttk.Frame(h)                # the page's own buttons (_build_head_more), if it has any
         self.lbl_page = ttk.Label(h, text="", style="Page.TLabel")
@@ -11395,8 +11430,7 @@ class App(tk.Tk):
         self.lbl_tip.pack(side="left", fill="x", expand=True)
         x.bind("<Button-1>", lambda e: self.show_tips(False))
         Tooltip(x, "Hide these lines (Settings brings them back)")
-        if self.cfg.get("show_tips", True):
-            self.tip_bar.pack(fill="x", padx=12, pady=(0, 2))
+        self._tip_for, self._tip_new = None, True    # the line that's up (_show_tip), and is it still new to you?
 
     def _build_head_more(self):
         """Buttons only some pages have, left of the big one."""
@@ -11449,7 +11483,12 @@ class App(tk.Tk):
                 b.pack(side="left")
                 Tooltip(b, tip)
             self.view_help[page] = help_icon(box, "")
+            self.view_help[page].about = self._hidden_tip
             self.view_help[page].pack(side="left")
+        box = self._head_boxes["Today"] = ttk.Frame(self.head_more)
+        chip = help_icon(box, TODAY_HELP)
+        chip.about = self._hidden_tip
+        chip.pack(side="left")
         box = self._head_boxes["Listings"] = ttk.Frame(self.head_more)
         self._item_views(box, "Listings")
         box = self.listing_buttons = ttk.Frame(box)      # (only with listing turned on: _update_head)
@@ -11478,12 +11517,38 @@ class App(tk.Tk):
         self.b_watch_run.pack(side="left")
 
     def show_tips(self, on):
+        """The lines that say what a page is for: on (from the start again if they were off) or off."""
+        if on and not self.cfg.get("show_tips", True):
+            self.cfg["tips_seen"], self._tip_new = {}, True
         self.cfg["show_tips"] = on
         self.save_cfg()
-        if on and not self.tip_bar.winfo_manager():
+        self._place_tip()
+
+    def _show_tip(self, page, which, text):
+        """What this page is for, under its name, the first TIP_TIMES times you open it. Then it's in the page's ⓘ. which: a page can have
+        a few of them, for its views."""
+        self.lbl_tip.config(text=text)
+        name = f"{page}, {which}" if which else page
+        if name != self._tip_for:
+            self._tip_for = name
+            seen = self.cfg.get("tips_seen")
+            seen = dict(seen) if isinstance(seen, dict) else {}
+            times = seen.get(name) if isinstance(seen.get(name), int) else 0
+            self._tip_new = times < TIP_TIMES
+            if self._tip_new and self.cfg.get("show_tips", True):
+                self.cfg["tips_seen"] = {**seen, name: times + 1}
+        self._place_tip()
+
+    def _place_tip(self):
+        show = self._tip_new and self.cfg.get("show_tips", True)
+        if show and not self.tip_bar.winfo_manager():
             self.tip_bar.pack(fill="x", padx=12, pady=(0, 2), after=self.head)
-        elif not on:
+        elif not show:
             self.tip_bar.pack_forget()
+
+    def _hidden_tip(self):
+        """For the page's ⓘ: the line under its name, when that's not there anymore."""
+        return "" if self.tip_bar.winfo_manager() else self.lbl_tip.cget("text")
 
     # ---------- pages ----------
 
@@ -11743,13 +11808,15 @@ class App(tk.Tk):
             self.head_more.pack(side="right", padx=(0, 8), after=self.run_box)
         else:
             self.head_more.pack_forget()             # (an emptied frame would keep its width)
-        text, tip = CHECK, PAGE_TIPS.get((page, mine)) or PAGE_TIPS[page]
+        text, tip, which = CHECK, PAGE_TIPS.get((page, mine)) or PAGE_TIPS[page], ""         # (which: _show_tip's)
+        if (page, mine) in PAGE_TIPS:
+            which = "Mine" if mine else "All"
         if page in ("Stats", "Trade Watch"):
             text = ""                                # nothing to price: Sync AlecaFrame is in the sidebar, Start has its own button
         elif page == "Relic Runs":
             for view, b in self.b_run_views.items():
                 b.config(style="ScopeOn.TButton" if view == self._runs_view else "Scope.TButton")
-            tip = {"lately": RUNS_LATE_TIP, "paste": RUNS_PASTE_TIP}.get(self._runs_view, tip)
+            tip, which = {"lately": RUNS_LATE_TIP, "paste": RUNS_PASTE_TIP}.get(self._runs_view, tip), self._runs_view
         elif page == "Trade Chat":
             kind = self.v_chat_kind.get()
             if kind == core.RIVEN_KIND:
@@ -11758,11 +11825,12 @@ class App(tk.Tk):
                 text, tip = CHAT_LOAD_LISTINGS, CHAT_TIP_LISTINGS
             elif kind == core.CUSTOM_KIND:
                 text, tip = "", CHAT_TIP_CUSTOM                 # nothing to check
+            which = kind if tip != PAGE_TIPS["Trade Chat"] else ""
         elif page == "Trades" and self._trade_view() == TRADE_BEST:
-            tip = TRADE_TIP_BEST
+            tip, which = TRADE_TIP_BEST, TRADE_BEST
         elif page in VIEW_PAGES:
             view = {"Insights": self.insights, "Planner": self.planner, "Deals": self.deals}[page].view()
-            tip = VIEW_PAGES[page][2][view]
+            tip, which = VIEW_PAGES[page][2][view], view
             self.view_help[page].set(VIEW_PAGES[page][3][view])
             for name, b in self.view_buttons[page].items():
                 if page in VIEW_TABS:
@@ -11770,14 +11838,39 @@ class App(tk.Tk):
                     self._tab_lines[name].config(style="TabOpen.TFrame" if name == view else "Tab.TFrame")
                 else:
                     b.config(style="ScopeOn.TButton" if name == view else "Scope.TButton")
-        self.lbl_tip.config(text=tip)
+        self._show_tip(page, which, tip)
         if text:
             self.b_search.config(text=text)
+            self._color_check()
             if not self.b_search.winfo_manager():
                 self.b_search.pack(side="right")
         else:
             self.b_search.pack_forget()
             self.run_box.config(width=1)             # (the same here)
+
+    def _prices_old(self):
+        """Are there newer prices than the saved ones, as far as the clock can tell? They change once a day."""
+        got, now = self.cfg.get("prices_got"), time.time()
+        if self.cfg["by"] != "steady" or not isinstance(got, dict) or got.get("platform") != self.cfg["platform"]:
+            return True
+        if got.get("day") is None:                       # (checked one by one)
+            return got.get("ts", 0) < core.steady_rollover(now)
+        return got["day"] < core.daily_wanted(now) and not 0 <= now - got.get("ts", 0) < PRICES_AGAIN
+
+    def _color_check(self):
+        """Check prices: blue when the prices are old, gray when they're the newest there are. On Listings the sellers count too, and what
+        loads your rivens or listings on Trade Chat stays blue."""
+        calm = self.b_search.cget("text") == CHECK and not self._prices_old()
+        if calm and self._page() == "Listings":
+            calm = self.listings.when is not None and self.listings.mins() < Listings.OLD_MINS
+        self.b_search.config(style="Calm.TButton" if calm else "Accent.TButton")
+
+    def _check_tip(self):
+        if self.b_search.cget("text") != CHECK:
+            return ""
+        if self.b_search.cget("style") == "Accent.TButton":
+            return "Gets today's prices, for every page at once"
+        return "You have the newest prices. They change once a day, this turns blue when there are new ones"
 
     # ---------- My tools: the user's own programs / scripts ----------
 
@@ -12333,6 +12426,8 @@ class App(tk.Tk):
     def _list_bar(self, parent, help_text, var=None, tip=None):
         """The row above every list (FilterBar): Search first, then the page's own filters."""
         bar = FilterBar(parent, help_text)
+        if help_text:
+            bar.help.about = self._hidden_tip
         bar.pack(fill="x", pady=(6, 8))
         if var is not None:
             f = bar.box()
@@ -12367,6 +12462,27 @@ class App(tk.Tk):
         if tip:
             Tooltip(cb, tip)
         return cb
+
+    def _more_button(self, bar, page, show):
+        """The button after a page's filters that brings the rest of them, or puts them away again (_more_filters). page: gives its name,
+        show: shows the page's filters again. Returns its box."""
+        box = bar.box(show=False)
+
+        def turn():
+            on = self.cfg.get("more_filters")
+            self.cfg["more_filters"] = sorted(set(on if isinstance(on, list) else ()) ^ {page()})
+            show()
+            self.save_cfg()
+        box.button = ttk.Button(box, text="More filters", command=turn)
+        box.button.pack(side="left")
+        return box
+
+    def _more_filters(self, page, button, more):
+        """The boxes behind More filters that show now, and the button's. more: [(its box, is it in use?)]"""
+        on = page in (self.cfg.get("more_filters") or ())
+        button.button.config(text="Fewer filters" if on else "More filters")
+        # (all of them in use: nothing more to show, and nothing it could hide)
+        return [box for box, used in more if on or used] + ([button] if more and not all(used for _box, used in more) else [])
 
     def _worth_box(self, bar, least, under, note="", show=True):
         """'Worth at least [30] under [  ] plat', the same on every page: an empty box doesn't count. least, under: what's
@@ -12481,21 +12597,26 @@ class App(tk.Tk):
             "Add:  >30 = best part 30p+  ·  int / exc / flaw / rad  ·  vaulted / unvaulted / resurgence\n"
             "e.g.  lith >30 rad")
         self.v_refine = tk.StringVar(value=REFINE_FILTERS[0])
-        self._pick(bar, self.v_refine, REFINE_FILTERS, self._fill_mine,
+        refine, vaulted = bar.box(show=False), bar.box(show=False)
+        self._pick(refine, self.v_refine, REFINE_FILTERS, self._fill_mine,
                    "Only relics you have at this refinement")
         self.v_mine_vaulted = tk.StringVar(value=VAULTED_ANY[0])
-        self._pick(bar, self.v_mine_vaulted, VAULTED_ANY, self._fill_mine)
+        self._pick(vaulted, self.v_mine_vaulted, VAULTED_ANY, self._fill_mine)
         self.v_only_worth = tk.BooleanVar(value=True)      # what you want most of the time (False: the box is empty)
         self.v_mine_under, self.v_mine_more = tk.StringVar(value=""), tk.StringVar(value="")
         for v in (self.v_mine_under, self.v_mine_more, self.v_only_worth):
             v.trace_add("write", lambda *_: self._fill_mine())
         self._minimum_box(bar, self.v_only_worth, self.v_mine_under)
         # d, Dec 24: "it'd be good to have an option for "more than x copies" in the my relics tab too"
-        self._copies_box(bar, self.v_mine_more, "e.g. 5 = you have 6 or more. With a refinement picked it only counts those")
+        copies = self._copies_box(bar, self.v_mine_more, "e.g. 5 = you have 6 or more. With a refinement picked it only counts those", show=False)
         self.v_mine_good = tk.BooleanVar(value=False)
         self._tick(bar, self.v_mine_good, SELL, on_change=self._good_ticked,
                    tip="Only relics that are selling high right now, best first. The ⓘ says how it picks them")
         self.v_show_inside, attach = self._inside_box(bar, "mine_inside", False, self._fill_contents)
+        usual, fold = list(bar.items), self._more_button(bar, lambda: "Relics", lambda: self._show_mine_filters())
+        self._show_mine_filters = lambda: bar.show(usual + self._more_filters("Relics", fold, [
+            (refine, self.v_refine.get() != REFINE_FILTERS[0]), (vaulted, self.v_mine_vaulted.get() != VAULTED_ANY[0]), (copies, bool(self.v_mine_more.get().strip()))]))
+        self._show_mine_filters()
 
         self.mine = self._tree(top, MINE_COLS, multi=True)
         self.mine.bind("<<TreeviewSelect>>", lambda e: self._fill_contents())
@@ -12939,6 +13060,10 @@ class App(tk.Tk):
                    "Mods": ("listed", "min", "more", "spares", "good"), "Arcanes": ("listed", "min", "more", "spares", "good"),
                    "Misc": ("listed", "min", "more", "spares", "good"),
                    "Rivens": ("rate", "has", "neg", "shape", "clear", "listed", "min", "unequipped", "good")}
+    # the ones behind More filters (d, Dec 25). One that's in use shows anyway
+    INV_MORE = {"Prime Parts": ("vaulted", "listed", "more"), "Sets": ("vaulted", "prime", "mastered", "listed", "min", "complete"),
+                "Mods": ("listed", "min", "more"), "Arcanes": ("listed", "min", "more"), "Misc": ("listed", "min", "more"),
+                "Rivens": ("neg", "shape", "listed", "min", "unequipped", "good")}
     # what each list's cards can be sorted by: {column: what Sort by calls it}, the first one to start with (the table: any column
     # title). d, Dec 23: "the sort by options are a bit vague", and the three ways to rank mods: one copy, all copies, how many
     # d, Dec 24: "there's too many options in here. try to simplify". So only these: the tick does what's good to sell, and the table
@@ -13035,6 +13160,7 @@ class App(tk.Tk):
         self.b_card_sort = ttk.Button(f, text="▲", width=2, style="Ghost.TButton", command=lambda: self._sort_cards(turn=True))
         self.b_card_sort.pack(side="left", padx=(4, 0))
         Tooltip(self.b_card_sort, "The other way around")
+        boxes["fold"] = self._more_button(bar, lambda: self._inv_page, self._show_inv_filters)
         self._look, self._effects_busy = None, False     # the big picture (LookView), are the effects being downloaded?
         self._item_cards, self.item_panes = {}, {}       # list -> its ListCards, its ItemPane
         self.inv_nb = ttk.Notebook(tab, style="Pages.TNotebook")
@@ -13512,7 +13638,8 @@ class App(tk.Tk):
 
     def _show_inv_filters(self):
         page = self._inv_page
-        keys = ("find",) + self.INV_FILTERS.get(page, ())
+        more = self.INV_MORE.get(page, ())
+        keys = ("find",) + tuple(k for k in self.INV_FILTERS.get(page, ()) if k not in more)
         picked = {v.get() for v in [*self.v_riven_stats, self.v_riven_neg, self.v_riven_shape, self.v_riven_rate]} \
             - set(self.RIVEN_ANY.values())
         if not core.riven_rolls():                   # nothing has a rating without the sheet or a roll of your own
@@ -13526,7 +13653,18 @@ class App(tk.Tk):
         if self._item_view(page) == "Cards":
             keys += ("sort",)
             self._show_card_sort(self.inv_trees[page])   # (each list has its own ways to sort)
-        self.inv_bar.show([self._inv_boxes[k] for k in keys if k != "clear" or picked])
+        self.inv_bar.show([self._inv_boxes[k] for k in keys if k != "clear" or picked]
+                          + self._more_filters(page, self._inv_boxes["fold"], [(self._inv_boxes[k], self._inv_used(k)) for k in more]))
+
+    def _inv_used(self, key):
+        """Does this filter leave anything out right now?"""
+        if key in self.INV_ANY:
+            return self.v_inv[key].get() != self.INV_ANY[key][0]
+        if key in ("neg", "shape"):
+            return {"neg": self.v_riven_neg, "shape": self.v_riven_shape}[key].get() != self.RIVEN_ANY[key]
+        if key == "min":
+            return bool(self.v_inv_min.get().strip() or self.v_inv_under.get().strip())
+        return bool({"more": self.v_inv_more, "complete": self.v_inv_complete, "unequipped": self.v_inv_spares, "good": self.v_inv_good}[key].get())
 
     RIVEN_ANY = {"stat": "Any stat", "neg": "Any negative", "shape": "Any +/-", "rate": "Any rating"}
 
@@ -13871,6 +14009,7 @@ class App(tk.Tk):
         self.ask_sellers()
         self.check_backup()
         self.deals.wanted.look()
+        self._color_check()
         self.after(60_000, self._world_clock)
 
     def check_backup(self):
@@ -15301,7 +15440,9 @@ class App(tk.Tk):
 
         pick = ttk.Frame(tab)
         pick.pack(fill="x", pady=(6, 10))
-        help_icon(pick, CHAT_HELP).pack(side="right")
+        chip = help_icon(pick, CHAT_HELP)
+        chip.about = self._hidden_tip
+        chip.pack(side="right")
         self.b_chat_lists = {}
         for name, kinds, tip in CHAT_LISTS:
             b = self.b_chat_lists[name] = ttk.Button(pick, text=name, command=lambda k=kinds: self._chat_list(k))
@@ -17649,6 +17790,7 @@ class App(tk.Tk):
             step("trades", lambda: self._get_trade_prices(trades, not_now))
         if platform == "pc":
             new += step("projected prices", lambda: core.save_projections(catalogue, self._game_data(platform, log)[1], cache)) or 0
+        self.q.put(("prices_got", platform, day))
         sales = f" (sales up to {self._day_name((day + 0.5) * core.DAY)})" if day else ""
         note = f"Updated {len(todo):,} prices{sales}" if todo else f"Prices are up to date{sales}"
         return note + (f". Not updated: {', '.join(missed)}." if missed else "."), bool(todo or new)
@@ -17911,6 +18053,7 @@ class App(tk.Tk):
             self.v_status.set("")                        # the last page's message says nothing about this one
         self._shown = here
         self._update_head()
+        self.world_bar.page_opened()
         page = self._page()
         for tab, label in self._notes.items():
             if tab == here[0]:
@@ -18711,6 +18854,10 @@ class App(tk.Tk):
                 elif kind == "chat_priced":
                     if self._chat_tab_active():
                         self._fill_chat()
+                elif kind == "prices_got":
+                    self.cfg["prices_got"] = {"platform": msg[1], "day": msg[2], "ts": time.time()}
+                    self.save_cfg()
+                    self._color_check()
                 elif kind == "all_checked":
                     self._all_note = msg[1]                  # goes before what the page's own check says (_finish)
                     if msg[2]:
@@ -18981,6 +19128,7 @@ class App(tk.Tk):
         self.b_sync.config(state="normal")
         if not self._rivens_busy():
             self._hide_stop()
+        self._color_check()
         self.pb.config(value=0)
         self.pb.pack_forget()
 
@@ -21409,6 +21557,7 @@ class TradeWatch(tk.Frame, tk.Wm):
         self.lbl = ttk.Label(bar, text="Starting…", font=ui_font(11, "bold"))
         self.lbl.pack(side="left")
         opts = self.opts = FilterBar(body, WATCH_HELP)   # (_show_bar)
+        opts.help.about = lambda: app._hidden_tip() if app._page() == "Trade Watch" else ""        # (its own window can be over another page)
         opts.configure(width=640)
         opts.pack(fill="x", pady=(6, 0))
         views, self.b_views = opts.box(), {}

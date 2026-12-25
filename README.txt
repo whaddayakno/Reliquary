@@ -36,8 +36,9 @@ the one you had last)
                 on a card is what it went for in the last year, double-click a card to open it.
   At the bottom What's going on in Warframe right now, on every page: arbitrations with their tier,
                 the fastest open fissure of every era, Omnia and Tau too, the Circuit, the Archon
-                Hunt, your week, Baro, Varzia and alerts. The arrow at the right makes it one line,
-                with only the next good arbitration and the fissures. Click something for more: all
+                Hunt, your week, Baro, Varzia and alerts. On every page except
+                Today it's one line, with only the next good arbitration and the fissures. The arrow at
+                the right makes it big or small. Click something for more: all
                 the open fissures, the fast ones first, or what you still have to do this week, to
                 tick off (Edit list... changes what's on it). The running man marks the fast
                 fissures, click beside a mission to put it on or take it off. Pick in Notifications
@@ -73,8 +74,9 @@ the one you had last)
                 one for that or less you get a notification over the game, with the whisper to copy.
                 Right-click anything to add it, or press the button on Planner's Finish sets for the parts
                 you're missing. Reliquary has to be open.
-  Insights      Prices: are prices up or down, and why. Set flips: sets that sell for more than their
-                parts cost. Varzia: her relics by plat per Aya, and what to sell before she sells it too.
+                Set flips (top right): sets that sell for more than their parts cost.
+  Insights      Prices: are prices up or down, and why. Varzia: her relics by plat per Aya, and what to
+                sell before she sells it too.
                 Rivens: which weapons' rivens go for the most, and which stats sell. Projections: every
                 projected price, and what it really came to. The first ones come due 3 months after your
                 first price check.
@@ -104,10 +106,13 @@ IN DETAIL
 
 GETTING AROUND
   - Every page works the same way. Mine = what you have, All = everything there is. Under the name is
-    what the page is for (× hides that line; Settings brings it back), then the filters, then the list.
+    what the page is for, then the filters, then the list. That line goes away once you've opened a page 3 times,
+    after that it's in the page's ⓘ (× hides it right away, Settings brings it back).
+  - "More filters" shows the filters you don't need that often. One you're using always shows.
   - Lists show the prices saved so far straight away. "Check prices" (top right) gets today's for every
-    page. Press it again and it only gets what's new since: prices change once a day, your own warframe.market
-    listings any time. In boxes like the minimum price, Enter does the same.
+    page. It's blue when there are new ones, gray when you have the newest. Press it again and it only
+    gets what's new since: prices change once a day, your own warframe.market listings any time.
+    In boxes like the minimum price, Enter does the same.
   - Without the day's price file (consoles, or GitHub can't be reached) it only checks the page you're on.
   - When that would take over 2 minutes, Reliquary asks first and says how long. On Mods, Arcanes, Sets, Misc
     and your Prime Parts it then checks what's worth your "Worth at least" or has no price yet, and the rest

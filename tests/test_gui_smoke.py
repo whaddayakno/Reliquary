@@ -4623,11 +4623,124 @@ def test_each_list_keeps_its_own_filters(gui):
     on = lambda: {k for k, b in app._inv_boxes.items() if b in app.inv_bar.items}
     assert "more" in on() and "mastered" not in on() and "has" not in on()
     app.go("Rivens")
-    assert {"find", "has", "neg", "shape"} <= on() and "more" not in on() and "clear" not in on()
+    assert {"find", "has", "fold"} <= on() and "more" not in on() and "clear" not in on()
     app.v_riven_shape.set("2p1n")
     assert "clear" in on()
     app._clear_riven_filters()
     assert app.v_riven_shape.get() == "Any +/-" and "clear" not in on()
+
+
+def test_more_filters(gui, data_dir):
+    # d, Dec 25: the filters you rarely touch go behind a button, like on Trade Chat, and one that's in use always shows
+    app = gui.App()
+    app.go("Sets")
+    on = lambda: [k for b in app.inv_bar.items for k, box in app._inv_boxes.items() if box is b]
+    fold = app._inv_boxes["fold"].button
+    few = ["find", "spares", "good", "sort", "fold"]
+    assert on() == few and fold.cget("text") == "More filters"
+    fold.cget("command")()
+    assert on() == ["find", "spares", "good", "sort", "vaulted", "prime", "mastered", "listed", "min", "complete", "fold"]
+    assert fold.cget("text") == "Fewer filters" and core.load_settings()["gui"]["more_filters"] == ["Sets"]
+    app.go("Mods")                                                          # every page has its own
+    assert on() == few and fold.cget("text") == "More filters"
+    app.go("Sets")
+    app.v_inv["mastered"].set("Mastered")
+    app.v_inv_under.set("20")
+    fold.cget("command")()
+    assert on() == ["find", "spares", "good", "sort", "mastered", "min", "fold"]
+    app.v_inv["mastered"].set("Mastered or not")
+    app.go("Mods")
+    app.go("Sets")                                                          # (it doesn't go away while you're at it)
+    assert on() == ["find", "spares", "good", "sort", "min", "fold"]
+    for page, keys in app.INV_MORE.items():                                 # each of them is a filter of that page, and knows if it's in use
+        app.go(page)
+        app.v_inv_min.set("")
+        app.v_inv_under.set("")
+        assert set(keys) <= set(app.INV_FILTERS[page]) and not any(app._inv_used(k) for k in keys)
+    app.cfg["more_filters"] = None                                          # (an odd setting)
+    app.go("Sets")
+    fold.cget("command")()
+    assert "prime" in on()
+
+
+def test_more_filters_on_relics(gui, monkeypatch, data_dir):
+    app = gui.App()
+    open_page(app, "Relics", mine=True)
+    shown, real = [], gui.FilterBar.show
+    monkeypatch.setattr(gui.FilterBar, "show", lambda self, boxes: (shown.append(len(boxes)), real(self, boxes))[1])
+    app._show_mine_filters()
+    app.v_mine_more.set("5")
+    app._show_mine_filters()
+    app.cfg["more_filters"] = ["Relics"]
+    app._show_mine_filters()
+    assert shown == [5, 6, 8]                                               # Search, Worth, Good, Show what's inside, the button; + copies; all of them
+
+
+def test_what_a_page_is_for_goes_away(gui, data_dir):
+    app = gui.App()
+    bar, there = app.tip_bar, []
+    bar.pack, bar.pack_forget, bar.winfo_manager = lambda **k: there.append(1), there.clear, lambda: "pack" if there else ""
+    up = lambda: bool(there)
+    app.cfg["tips_seen"] = {}
+    for _ in range(gui.TIP_TIMES):
+        app.go("Trades")
+        app.go("Sets")
+        app._update_head()                                                  # (the same visit)
+        assert up() and app._inv_help.whole() == app._inv_help.help_text
+    app.go("Trades")
+    app.go("Sets")
+    assert not up() and app.cfg["tips_seen"]["Sets"] == gui.TIP_TIMES
+    assert app._inv_help.whole().startswith(gui.PAGE_TIPS["Sets"])          # then it's in the ⓘ
+    app.go("Insights")
+    assert up()                                                             # a page you didn't have yet
+    app.set_view("Insights", "Varzia")
+    assert up() and app.cfg["tips_seen"]["Insights, Varzia"] == 1
+    app.show_tips(False)
+    assert not up()
+    app.go("Planner")
+    assert not up() and not any(k.startswith("Planner") for k in app.cfg["tips_seen"])
+    app.show_tips(True)                                                     # on again in Settings: from the start
+    app.go("Sets")
+    assert up()
+    app.cfg["tips_seen"] = "odd"
+    app.go("Trades")
+    assert up()
+
+
+def test_check_prices_is_blue_when_prices_are_old(gui, monkeypatch, data_dir):
+    app = gui.App()
+    app.go("Sets")
+    style = lambda: (app._color_check(), app.b_search.cget("style"))[1]
+    at = [core.steady_rollover() + 3600]
+    monkeypatch.setattr(gui.time, "time", lambda: at[0])
+    assert style() == "Accent.TButton"                                      # never checked
+    app.q.put(("prices_got", "pc", core.daily_wanted(at[0])))
+    run_queue(app)
+    assert app.b_search.cget("style") == "Calm.TButton" and core.load_settings()["gui"]["prices_got"]["platform"] == "pc"
+    assert "newest" in app._check_tip()
+    at[0] += core.DAY                                                       # the next day's are out
+    assert style() == "Accent.TButton"
+    app.q.put(("prices_got", "pc", core.daily_wanted(at[0]) - 1))           # GitHub doesn't have them yet
+    run_queue(app)
+    assert style() == "Calm.TButton"
+    at[0] += gui.PRICES_AGAIN
+    assert style() == "Accent.TButton"
+    app.q.put(("prices_got", "pc", core.daily_wanted(at[0])))
+    run_queue(app)
+    app.go("Listings")                                                      # the sellers there are from right now
+    assert app.b_search.cget("style") == "Accent.TButton"
+    app.listings.when = at[0] - 60
+    assert style() == "Calm.TButton"
+    app.go("Trade Chat")
+    app.v_chat_kind.set(core.RIVEN_KIND)
+    app._update_head()
+    assert app.b_search.cget("text") == "Load my rivens" and app.b_search.cget("style") == "Accent.TButton"
+    app.go("Sets")
+    app.cfg["platform"] = "xbox"
+    assert style() == "Accent.TButton"
+    app.q.put(("prices_got", "xbox", None))                                 # checked one by one
+    run_queue(app)
+    assert style() == "Calm.TButton"
 
 
 def test_lists_show_saved_prices_without_a_check(gui, web, monkeypatch):
@@ -6294,6 +6407,7 @@ def test_riven_card_says_what_its_prices_are(gui, monkeypatch, data_dir):
     app._sort_cards(turn=True)
     assert app.v_card_sort.get() == "Name (A to Z)"
     assert {"Trash price", "Sold price", "Listed price"} <= set(app.cb_card_sort.cget("values"))
+    app._inv_boxes["fold"].button.cget("command")()
     assert app._inv_boxes["unequipped"] in app.inv_bar.items and app._inv_boxes["spares"] not in app.inv_bar.items
     have[0]["equipped"], have[1]["equipped"], have[2]["equipped"] = True, False, False
     app.v_inv_spares.set(True)
@@ -7157,13 +7271,15 @@ def test_set_flips_and_what_varzia_sells_next(gui, monkeypatch, data_dir):
         cache[slug]["n_steady"] = 40
     core.save_cache("pc", cache)
     app._data = {**app._data, "contents": {}}
-    app.go("Insights")
-    app.set_view("Insights", "Set flips")
+    app.go("Deals")                                                       # (d, Dec 25: "Move set flips to deals")
+    app.set_view("Deals", "Set flips")
+    page = app.deals.set_flips
+    assert "Set flips" not in gui.INSIGHT_VIEWS and app.deals.export()[2] == "set_flips.csv" and not app.deals.on_screen()
+    assert page.tree.get_children("") == ["kronen_prime_set"] and page.tree.set("kronen_prime_set", "gain") == "40p"
+    assert page.parts.cget("text").startswith("Kronen Prime: 2× Blade 20p") and "Buy the parts" in app.lbl_tip.cget("text")
+    monkeypatch.setattr(page.tree, "identify_row", lambda y: "kronen_prime_set")
+    page.open(types.SimpleNamespace(y=5))
     page = app.insights
-    assert page.flip_tree.get_children("") == ["kronen_prime_set"] and page.flip_tree.set("kronen_prime_set", "gain") == "40p"
-    assert page.flip_parts.cget("text").startswith("Kronen Prime: 2× Blade 20p") and "Buy the parts" in app.lbl_tip.cget("text")
-    monkeypatch.setattr(page.flip_tree, "identify_row", lambda y: "kronen_prime_set")
-    page._open_flip(types.SimpleNamespace(y=5))
     assert app._page() == "Sets" and not app._is_mine("Sets") and app.inv_trees["Sets"].selection() == ("kronen_prime_set",)
     # Varzia: your spares of what she sells next
     for r in app._inv_items.values():
@@ -9430,6 +9546,7 @@ def test_world_state_strip(gui, monkeypatch, data_dir):
     from test_core import SEEN, world_now
     app = gui.App()
     bar, now = app.world_bar, [SEEN]
+    app.cfg["world_size_pages"] = "big"
     monkeypatch.setattr(gui.time, "time", lambda: now[0])
     bar.arbies = (None, [], None, [])
     monkeypatch.setattr(bar.cv, "winfo_width", lambda: 1700)
@@ -9497,6 +9614,16 @@ def test_small_world_state(gui, monkeypatch, data_dir):
     bar = app.world_bar
     monkeypatch.setattr(gui.time, "time", lambda: SEEN)
     monkeypatch.setattr(bar.cv, "winfo_width", lambda: 1084)
+    assert app._page() != "Today" and not bar.big()                                                                    # d, Dec 25: small everywhere but on Today
+    app.go("Today")
+    assert bar.big() and bar.cv.cget("height") == bar.BIG
+    app.go("Sets")
+    assert not bar.big() and bar.cv.cget("height") == bar.SMALL
+    bar.click("size")                                                                                                  # the arrow: for all the other pages
+    app.go("Mods")
+    assert bar.big() and app.cfg["world_size_pages"] == "big" and "world_size" not in app.cfg
+    bar.click("size")
+    app.go("Today")
     bar.got(world_now(), fissures_now(SEEN))
     assert bar.big() and bar.picked() == ["circuit", "archon", "weekly", "baro", "varzia", "alerts"]
     bar.click("size")                                                                                                  # one line: arbitrations and fissures
@@ -9531,6 +9658,7 @@ def test_pictures_in_the_world_state(gui, monkeypatch, data_dir):
     from test_core import SEEN, world_now
     app, gone, asked = gui.App(), {"nova"}, []
     bar = app.world_bar
+    app.cfg["world_size_pages"] = "big"
 
     def card_art(rel, size):
         asked.append((rel, size))

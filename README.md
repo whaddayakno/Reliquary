@@ -33,9 +33,9 @@ your token and data stay on your PC.
 ## The pages
 
 Pick one on the left. **Items**, **Market** and **History** have their pages as tabs on top. They all work the same way: *Mine* is what you have and *All* is everything there is, lists show
-the prices saved so far, and **Check prices** gets today's for every page (PC). It asks first when that would take over 2 minutes. **Ctrl+F** finds
+the prices saved so far, and **Check prices** gets today's for every page (PC); it's blue when there are new ones. *More filters* has the rest of a page's filters. It asks first when that would take over 2 minutes. **Ctrl+F** finds
 any item from any page. The strip at the bottom shows what's going on in Warframe: arbitrations, the fastest open fissures, the Circuit, Baro and more.
-Click a box for more, × hides it.
+Click a box for more, the arrow makes it bigger or smaller, × hides it.
 
 | Page | What it's for |
 |---|---|
@@ -45,8 +45,8 @@ Click a box for more, × hides it.
 | Sets, Mods, Arcanes, Misc | Everything else tradable you have, with prices, spares and WTS messages. Sets, mods and arcanes come as a list or as cards; click one for its price graph, or a mod's or arcane's picture for what it does. "Good to sell now" shows the spares whose price is high for them |
 | Rivens | Your unveiled rivens: every stat graded F to S, filters by stat and by 2p / 2p1n / 3p / 3p1n, rerolls, and each weapon's trash price, now and before. Any riven opens as a card like the game's. Best rolls rates them and shows what to look for on each weapon. Check a riven… does the same for one someone else is selling, from a screenshot or the stats you type in. Picture… makes one image of the ones you're selling |
 | Listings | Your warframe.market listings next to the cheapest seller who's online, how many you own and can still rank up, what sells fast or slow, and what hasn't sold for weeks. As a list or as cards |
-| Deals | What people just listed on warframe.market for a lot less than it goes for, with the whisper to copy. Looks once a minute while it's open. *Wanted*: things you want with the most you'd pay, and you get a notification when someone lists one for that (PC) |
-| Insights | *Prices*: are prices up or down, and why (PC). *Set flips*: sets that sell for more than their parts cost. *Varzia*: her relics by plat per Aya, and what to sell before she sells it too. *Rivens*: which weapons' rivens go for the most (PC). *Projections*: every projected price, and what it really came to |
+| Deals | What people just listed on warframe.market for a lot less than it goes for, with the whisper to copy. Looks once a minute while it's open. *Wanted*: things you want with the most you'd pay, and you get a notification when someone lists one for that (PC). *Set flips*: sets that sell for more than their parts cost |
+| Insights | *Prices*: are prices up or down, and why (PC). *Varzia*: her relics by plat per Aya, and what to sell before she sells it too. *Rivens*: which weapons' rivens go for the most (PC). *Projections*: every projected price, and what it really came to |
 | Planner | *Finish sets*: the sets you're closest to, and which of your relics have the missing parts. *What to crack*: your best relics, per era too, and what's in them. *Rank up*: mods and arcanes that sell for more once they're maxed. *Baro*: which spare prime parts to turn into ducats, and what's worth buying from him. *Vosfor*: which spare arcanes to dissolve |
 | Trade Chat | Builds trade chat messages to copy or post |
 | Trade Watch | Prices what's in a trade, and shows who in trade chat wants what you have |

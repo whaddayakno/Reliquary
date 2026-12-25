@@ -2,6 +2,14 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.51 (2026-12-25)
+- **More room for the lists:** the world state strip is one line on every page except Today (the arrow still makes it big), and the line that says what a page
+  is for goes away once you've opened it 3 times. It's in the page's ⓘ after that.
+- **More filters:** on Relics, Prime Parts, Sets, Mods, Arcanes, Rivens and Misc, the filters you don't need that often are behind a button. One you're
+  using always shows.
+- **Check prices is only blue when there are new prices,** and gray when you have the newest ones.
+- **Set flips moved** from Insights to Deals.
+
 ## 2.50 (2026-12-25)
 - **Planner has its own place in the sidebar,** with Finish sets, What to crack, Rank up, Baro and Vosfor as tabs on top.
 - **Market is clearer:** Listings comes first, then Deals and Insights, and each tab says what it's for.

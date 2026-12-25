@@ -65,7 +65,7 @@ import urllib.request
 import zipfile
 import zlib
 
-__version__ = "2.50.0"
+__version__ = "2.51.0"
 
 # Where the app looks for new releases (shows "Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
