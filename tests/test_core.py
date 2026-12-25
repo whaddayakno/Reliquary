@@ -13,6 +13,7 @@ import time
 import types
 import urllib.error
 import urllib.parse
+import zipfile
 import zlib
 
 REAL_SLEEP = time.sleep  # captured before fixtures stub it out
@@ -22,6 +23,7 @@ from conftest import CATALOGUE, DROP_TABLES, aleca_body, aleca_record, mk_item, 
 
 import reliquary_cards as cards
 import reliquary_core as core
+import reliquary_rewards as rewards
 import reliquary_world as world
 
 
@@ -996,8 +998,11 @@ def test_seller_counts_come_from_one_file(web, data_dir, monkeypatch):
     core._write_json(core.POPULARITY_FILE, {"pc": {"axi_a1_relic": {"ts": made - core.DAY, "sellers": 1, "online": 1, "trades": 7, "ts_trades": now},
                                                    "lith_g1_relic": {"ts": now, "sellers": 3}}, "xbox": {"a": {"sellers": 2}}})
     core._sellers_failed["ts"] = 0
-    there.update(sellers={"axi_a1_relic": 12, "lith_g1_relic": 20, "ash_prime_set": 0})
-    assert core.sellers_ready("pc")
+    there.update(sellers={"axi_a1_relic": 12, "lith_g1_relic": 20, "ash_prime_set": 0}, ranked={"fury": [5]})
+    assert not core.sellers_ready("pc") and core.load_popularity("pc")["axi_a1_relic"]["sellers"] == 1
+    core._sellers_failed["ts"] = 0
+    there.update(ranked={"fury": [50, 7]})                           # (a mod or arcane: unranked and maxed)
+    assert core.sellers_ready("pc") and core.load_popularity("pc")["fury"] == {"ts": made, "ranked": [50, 7], "file": True}
     pop = core.load_popularity("pc")
     assert pop["axi_a1_relic"] == {"ts": made, "sellers": 12, "file": True, "trades": 7, "ts_trades": now}
     assert (pop["lith_g1_relic"]["sellers"], pop["ash_prime_set"]["sellers"]) == (3, 0)           # counted here after it: stays
@@ -1012,22 +1017,87 @@ def test_seller_counts_come_from_one_file(web, data_dir, monkeypatch):
     assert "axi_c1_relic" not in got and not web.price_calls()       # nothing one by one
 
 
-def test_the_job_counts_sellers(web, data_dir, monkeypatch, tmp_path):
+def sellers_job():
     sys.path.insert(0, os.path.join(os.path.dirname(core.__file__), "tools"))
     try:
         import seller_counts as job
     finally:
         sys.path.pop(0)
+    return job
+
+
+def test_the_job_counts_sellers(web, data_dir, monkeypatch, tmp_path):
+    job = sellers_job()
     monkeypatch.setattr(core, "setup_logging", lambda: None)
     path = tmp_path / "seller-counts.json"
     assert job.main([str(path)]) == 1 and not path.exists()          # far too few: no file
     monkeypatch.setattr(job, "LEAST", 1)
-    get = core.get
-    monkeypatch.setattr(core, "get", lambda p, platform: {"data": []} if p.startswith("/orders/item/") and not p.endswith("_relic") else get(p, platform))
+    get, catalogue = core.get, [*core.fetch_catalogue("pc"), mk_item("fury", "Fury", ["mod"], id="id-fury", maxRank=5)]
+    order = lambda rank, **k: {"type": "sell", "visible": True, "rank": rank, "platinum": 5, **k}
+    fury = [order(0), order(0), order(3), order(5), order(0, type="buy"), order(5, visible=False)]
+    monkeypatch.setattr(core, "fetch_catalogue", lambda platform: catalogue)
+    monkeypatch.setattr(core, "get", lambda p, platform: {"data": fury} if p == "/orders/item/fury" else {"data": []} if p.startswith("/orders/item/") and not p.endswith("_relic") else get(p, platform))
     assert job.main([str(path)]) == 0
     made = json.loads(path.read_text(encoding="utf-8"))
     assert made["sellers"]["axi_a1_relic"] == 4 and made["sellers"]["lith_g1_relic"] == 25 and made["sellers"]["ash_prime_set"] == 0
-    assert "primed_continuity" not in made["sellers"] and job.main([str(path)]) == 3              # once a day
+    assert "primed_continuity" not in made["sellers"] and made["ranked"] == {"fury": [2, 1]} and job.main([str(path)]) == 3              # once a day
+
+
+def test_the_job_only_counts_mods_and_arcanes_that_sell(monkeypatch, tmp_path):
+    job = sellers_job()
+    catalogue, *_ = deals_market(monkeypatch, tmp_path)
+    catalogue.append(mk_item("dust", "Dust", ["mod"], id="id-dust", maxRank=3))
+    monkeypatch.setattr(core, "daily_newest", lambda platform: int(time.time() // core.DAY) - 1)
+    assert job.ranked(catalogue) == {"fury": 5}
+    monkeypatch.setattr(core, "daily_ready", lambda platform: False)  # no prices to go by: all of them
+    assert job.ranked(catalogue) == {"fury": 5, "dust": 3}
+
+
+def test_the_job_keeps_the_counts_of_every_day(monkeypatch, tmp_path):
+    job = sellers_job()
+    monkeypatch.setattr(core, "setup_logging", lambda: None)
+    path, history = tmp_path / "seller-counts.json", tmp_path / "seller-history-2026-12.json.gz"
+
+    def day(n, sellers, ranked):
+        path.write_text(json.dumps({"made": n * core.DAY + 9000, "sellers": sellers, "ranked": ranked}), encoding="utf-8")
+        return job.main([str(path), "--keep", str(history)])
+    kept = lambda: json.loads(gzip.decompress(history.read_bytes()))
+    assert day(20000, {"a": 4, "b": 2}, {"m": [3, 1]}) == 0 and day(20000, {"a": 9}, {}) == 3         # once a day
+    assert day(20002, {"a": 5, "c": 7}, {"n": [8, 0]}) == 0
+    got = kept()
+    assert got["days"] == [20000, 20002] and got["sellers"] == {"a": [4, 5], "b": [2, None], "c": [None, 7]}
+    assert got["ranked"] == {"m": [[3, 1], None], "n": [None, [8, 0]]}
+    history.write_bytes(b"cut off")                                  # one that can't be read isn't replaced by an empty one
+    with pytest.raises((OSError, EOFError)):
+        day(20003, {"a": 1}, {})
+    assert history.read_bytes() == b"cut off"
+
+
+def test_what_sells_fast_or_slow():
+    speed = lambda sold, sellers: (core.sell_speed(sold, sellers) or {"speed": None})["speed"]
+    assert speed(6239, 447) == "fast" and speed(113, 586) == "slow" and speed(300, 600) == ""
+    assert speed(20, 10) == ""                                       # (few sold: not fast, however few people sell it)
+    assert speed(4, None) == speed(0, 3) == "slow"                   # it hardly sells: slow without a count too
+    assert speed(300, None) is None and speed(None, 40) is None
+    assert core.speed_text(core.sell_speed(6239, 447)) == "6,239 sold in the last week, 447 listings are up"
+    assert core.speed_text(core.sell_speed(3, None)) == "3 sold in the last week" and core.speed_text(None) == ""
+    now = time.time()
+    pop = {"ash_prime_set": {"ts": now, "sellers": 40}, "fury": {"ts": now, "ranked": [90, 7]}, "old": {"ts": now - 5 * core.DAY, "sellers": 3}, "axi_a1_relic": {"ts": now, "sellers": 5}}
+    count = lambda slug, of, **k: core.sellers_of(pop, mk_item(slug, slug, k.pop("tags", []), **k), of)
+    assert count("ash_prime_set", {}) == 40 and [count("fury", {"rank": r}, maxRank=5) for r in (0, 3, 5)] == [90, None, 7]
+    assert count("old", {}) is None and count("axi_a1_relic", {}, tags=["relic"]) is None and count("nope", {}) is None
+
+
+def test_how_long_a_listing_goes_without_a_sale():
+    now, day = 1_800_000_000, core.DAY
+    row = {"slug": "fury", "of": {"rank": 5}, "created": now - 40 * day}
+    idle = lambda row, last=(), seen=None: core.listing_idle(row, dict(last), seen, now)
+    assert idle(row) == 40 * day and idle(row, {("fury", 0): now - day}) == 40 * day                 # (another rank sold)
+    assert idle(row, {("fury", 5): now - 3 * day}) == 3 * day and idle(row, (), {"drop": now - 9 * day}) == 9 * day
+    assert idle({**row, "created": None}) is None and idle({**row, "hidden": True}) is None
+    got = core.parse_listings({"data": [{"id": "o1", "itemId": "id-fury", "type": "sell", "platinum": 5, "rank": 5, "createdAt": "2026-11-20T00:00:00Z", "updatedAt": "2026-12-20T00:00:00Z"}]},
+                              [mk_item("fury", "Fury", ["mod"], id="id-fury", maxRank=5)])
+    assert got[0]["created"] == core._iso_ts("2026-11-20T00:00:00Z") and got[0]["updated"] > got[0]["created"]
 
 
 def test_riven_names_and_messages():
@@ -2269,8 +2339,7 @@ def test_import_aleca_dat_only_when_it_changed(data_dir, web, monkeypatch):
     monkeypatch.setattr(core, "de_relic_names", lambda: DE_NAMES)
     got = core.import_aleca_dat(CATALOGUE, path=str(path))
     assert got["totals"] == {"Axi A1": 5, "Lith G1": 4} and got["plat"] == 1234
-    assert core.my_parts() == {"Akstiletto Prime Barrel": 5} and core.my_traces() is None
-    assert core.aleca_dat_kuva({"MiscItems": [{"ItemType": core.TRACES_PATH, "ItemCount": 830}]}, core.TRACES_PATH) == 830
+    assert core.my_parts() == {"Akstiletto Prime Barrel": 5}
     assert core.import_aleca_dat(CATALOGUE, path=str(path), last_mtime=got["mtime"]) is None
     path.write_text(json.dumps({"MiscItems": "nope"}), encoding="utf-8")
     with pytest.raises(ValueError):
@@ -5909,7 +5978,7 @@ def test_a_reason_never_says_highest_when_it_was_dearer_since():
     old = [(ago, 20) for ago in range(31, 800)]
     say = lambda price, recent, **k: core.sell_signal(_weekly(20), price, seen=old + recent, **k)
     s = say(27.2, [(12, 34.3), (1, 27.9), (30, 19)])
-    assert s["good"] and not s["top"] and s["why"] == "down from 34p" and core.sell_text(s) == "down from 34p (+7p)"
+    assert s["good"] and not s["top"] and (s["why"], s["peak"]) == ("still 7p over usual, was 34p", 34) and core.sell_text(s) == s["why"]
     s = say(27.2, [(12, 28.4), (1, 27)])
     assert not s["top"] and s["why"] == "near its 2-year high" and say(27.2, [(12, 28.4)], first=799)["why"] == "near its all-time high"
     s = say(27.2, [(12, 27.4), (1, 26)])                                                    # 27p is 27p: what the card and the graph show
@@ -5925,7 +5994,19 @@ def test_the_days_of_the_last_two_weeks_count_for_the_reason(data_dir):
     core._save_weeks({"hornet#0": {last - 7 * k: (20, 20, 50) for k in range(2, 200)}})
     _sell_file([("id-hornet", last - d, p, 40, {"mod_rank": 0}) for d, p in ((0, 30), (1, 31), (5, 38), (9, 30))], last)
     s = core.sell_signals("pc", [("x", items["hornet"], 0, 30, 1)])["x"]
-    assert s["good"] and s["why"] == "down from 38p"
+    assert s["good"] and s["why"] == "still 10p over usual, was 38p"
+
+
+def test_why_something_is_good_to_sell_says_what_it_usually_goes_for():
+    # d, Dec 25: "it's saying good to sell now, but price is down from 34p. make better explanations"
+    old = [(ago, 20) for ago in range(31, 800)]
+    lines = lambda price, recent=(): core.sell_lines(core.sell_signal(_weekly(20), price, seen=old + list(recent)))
+    assert lines(27.2, [(12, 34.3)]) == ["still 7p over its usual 20p, already down from 34p", "still 7p over usual, already down from 34p", "still 7p over usual, was 34p"]
+    assert lines(30) == ["highest in 2 years, usually 20p", "highest in 2 years"] and lines(27.2, [(12, 28.4)])[0] == "near its 2-year high, usually 20p"
+    assert lines(27.2, [(45, 40), (12, 26)]) == ["36% over its usual 20p"]
+    soon = core.soon_signal(core.sell_signal(_weekly(20), 20), {"from": 0}, True)
+    assert core.sell_lines(soon) == [soon["why"] + ", so it'll likely drop", soon["why"]]
+    assert all(line for sig in (core.sell_signal(_weekly(20), 15), core.sell_signal(_weekly(20), 20)) for line in core.sell_lines(sig))
 
 
 def test_how_a_sell_reason_reads():
@@ -5990,7 +6071,8 @@ def test_something_new_thats_getting_cheaper_is_good_to_sell(data_dir):
     core._save_weeks({"other#0": {last - 7 * k: (5, 5, 5) for k in range(100)}})            # so what's saved goes back further
     _sell_file([("id-ash_set", last - d, 60 + 2 * d, 30, {}) for d in range(20)], last)
     ask = lambda price: core.sell_signals("pc", [("x", items["ash_set"], 0, price, 1)]).get("x")
-    assert (ask(60)["kind"], ask(60)["good"], ask(60)["why"]) == ("new", True, "new and falling")
+    assert (ask(60)["kind"], ask(60)["good"], ask(60)["why"]) == ("new", True, "new and getting cheaper")
+    assert core.sell_lines(ask(60))[0] == "it's new, and those keep getting cheaper"
     assert ask(90) is None                                                                  # not falling, and too new for a usual price
 
 
@@ -6895,10 +6977,7 @@ def test_what_to_crack(data_dir):
                 "Axi F1": {"Intact": {"Forma Blueprint": 100}}}
     owned = {"Axi K1": 3, "Lith K2": 4, "Neo K3": 1, "Meso K4": 0, "Requiem I": 9, "Vanguard C1": 1, "Axi F1": 2, "Axi Z9": 1}
     rows = core.crack_rows(owned, {"Axi K1": {"Intact": 1, "Radiant": 2}, "Lith K2": {"Exceptional": 4}}, contents, cat, "pc", "steady", cache)
-    assert [(r["relic"], r["at"], r["avg"], r["low"], r["adds"], r["traces"]) for r in rows] == [
-        ("Axi K1", "Radiant", 11.7, "Intact", 7.2, 100), ("Neo K3", "Intact", 7.6, "Intact", -2.6, 100), ("Lith K2", "Exceptional", 6.3, "Exceptional", 5.4, 75)]
-    all_rad = core.crack_rows({"Axi K1": 2}, {"Axi K1": {"Radiant": 2}}, contents, cat, "pc", "steady", cache)[0]
-    assert (all_rad["low"], all_rad["adds"], all_rad["traces"]) == (None, None, None)
+    assert [(r["relic"], r["at"], r["avg"]) for r in rows] == [("Axi K1", "Radiant", 11.7), ("Neo K3", "Intact", 7.6), ("Lith K2", "Exceptional", 6.3)]
     assert core.crack_rows({"Axi K1": 2}, None, contents, cat, "pc", "steady", cache)[0]["refs"] == {"Intact": 2}        # a typed list has no refinements
     # the quick missions first, then the best relic, then the ones open the longest; Omnia takes any of them
     f = lambda era, mission, until: {"id": f"{era} {mission}", "era": era, "mission": mission, "where": "", "kind": "Normal", "until": until}
@@ -7633,6 +7712,129 @@ def test_a_deal_goes_after_half_an_hour_and_two_at_once_are_both_deals(monkeypat
         finder.look(catalogue, "pc")
 
 
+def test_wanted_things_are_found_at_your_price(monkeypatch, tmp_path, data_dir):
+    catalogue, recent, asked, sellers, order = deals_market(monkeypatch, tmp_path)
+    by = {i["slug"]: i for i in catalogue}
+    assert core.wanted_kinds(by["fury"]) == [{"rank": 0}, {"rank": 5}, {}] and core.wanted_kinds(by["ash_prime_set"]) == [{}]
+    assert core.wanted_kinds(mk_item("axi_a1_relic", "Axi A1 Relic", ["relic"], subtypes=["intact", "radiant"])) == [{"subtype": "intact"}, {"subtype": "radiant"}, {}]
+    assert core.wanted_usual(by["fury"], {"rank": 5}) == (50, 54) and core.wanted_usual(by["fury"], {})[0] == 10 and core.wanted_most(50) == 42 and core.wanted_most(None) is None
+    wanted = core.add_wanted([], [{"slug": "ash_prime_set", "of": {}, "most": 80}, {"slug": "fury", "of": {"rank": 5}, "most": 40}])
+    core.save_wanted(wanted)
+    assert core.load_wanted() == wanted and [w["most"] for w in core.add_wanted(wanted, [{"slug": "fury", "of": {"rank": 5}, "most": 45}])] == [80, 45]
+    # the first look asks about each of them. Your own listing, a buyer and a pack of six don't count
+    sellers["ash_prime_set"] = [order(1, "ash_prime_set", 75, "Away", "online"), order(2, "ash_prime_set", 78, "Here"), order(3, "ash_prime_set", 60, "tenno."), order(4, "ash_prime_set", 70, perTrade=6),
+                                order(5, "ash_prime_set", 90, "Other")]
+    sellers["fury?rank=5"] = [order(6, "fury", 49, "Other", rank=5)]
+    finder = core.WantedFinder()
+    state = finder.look(wanted, catalogue, "pc", ["tenno."])
+    assert sorted(asked) == ["/orders/item/ash_prime_set/top", "/orders/item/fury/top?rank=5", "/orders/recent"]
+    hits = finder.hits(wanted[0], state["ash_prime_set"])
+    assert [(h["seller"], h["price"], h["in_game"]) for h in hits] == [("Here", 78, True), ("Away", 75, False)]                      # who's in game comes first
+    assert state["fury rank=5"]["low"] == 49 and finder.hits(wanted[1], state["fury rank=5"]) == []
+    # only about who's in game, once. Cheaper, or in game now: again
+    found, wanted = core.wanted_news(wanted, state)
+    assert [(w["slug"], a["seller"]) for w, a in found] == [("ash_prime_set", "Here")] and core.wanted_news(wanted, state)[0] == []
+    asked.clear()
+    sellers["ash_prime_set"] = [order(1, "ash_prime_set", 75, "Away"), order(2, "ash_prime_set", 74, "Here")]
+    state = finder.look(wanted, catalogue, "pc", ["tenno."])
+    assert sorted(asked) == ["/orders/item/ash_prime_set/top", "/orders/recent"]                   # (the other one was looked up a minute ago)
+    found, wanted = core.wanted_news(wanted, state)
+    assert [a["price"] for _w, a in found] == [74] and wanted[0]["told"] == {"o1": 75, "o2": 74}
+    # somebody lists the other one: seen right away. Another rank isn't it
+    recent.append(order(7, "fury", 3, rank=0))
+    asked.clear()
+    finder.look(wanted, catalogue, "pc")
+    assert "/orders/item/fury/top?rank=5" not in asked
+    recent.append(order(8, "fury", 39, rank=5))
+    sellers["fury?rank=5"].insert(0, recent[-1])
+    assert finder.hits(wanted[1], finder.look(wanted, catalogue, "pc")["fury rank=5"])[0]["id"] == "o8"
+    # no answer: what's known stays. Half an hour later everything is looked up again. Off the list: forgotten
+    sellers["fury?rank=5"] = sellers["ash_prime_set"] = None
+    assert finder.look(wanted, catalogue, "pc")["fury rank=5"]["low"] == 39
+    for st in finder.state.values():
+        st.update(ts=st["ts"] - core.WANTED_AGAIN, asks=[])
+    asked.clear()
+    recent.clear()
+    assert len(finder.look(wanted, catalogue, "pc")) == 2 and len(asked) == 3
+    assert list(finder.look(wanted[1:], catalogue, "pc")) == ["fury rank=5"]
+    with pytest.raises(RuntimeError, match="only works on PC"):
+        finder.look(wanted, catalogue, "xbox")
+
+
+def test_deals_and_the_wanted_list_share_a_request(monkeypatch, tmp_path):
+    catalogue, _recent, asked, _sellers, _order = deals_market(monkeypatch, tmp_path)
+    both = core.RecentOrders()
+    core.DealFinder(both).look(catalogue, "pc")
+    core.WantedFinder(both).look([], catalogue, "pc")
+    assert asked == ["/orders/recent"]
+    both.forget()
+    both.get("pc")
+    both.ts -= 51
+    both.get("pc")
+    assert len(asked) == 3
+    monkeypatch.setattr(core, "get", lambda path, platform: None)
+    both.forget()
+    with pytest.raises(RuntimeError, match="Couldn't get the new listings"):
+        both.get("pc")
+
+
+# ---------- the weekly backup ----------
+
+def test_the_weekly_backup(data_dir):
+    noon = lambda day: time.mktime((2026, 12, day, 12, 0, 0, 0, 0, -1))
+    core._write_json(core.WORTH_FILE, {"days": [1, 2]})
+    core._write_json(core.LOG_TRADES_FILE, {"trades": []})
+    core.save_settings(aleca_token="SECRET-TOKEN", gui={"theme": "dark"}, wfm_user="someone")
+    with open(core.STATS_FILE, "w", encoding="utf-8") as f:
+        f.write('{"cut off')                                         # a broken file never looks like a good backup
+    assert core.backup_due(now=noon(1)) and core.backups() == []
+    path, names = core.make_backup(now=noon(1))
+    assert os.path.basename(path) == "reliquary-backup-2026-12-01.zip" and sorted(names) == ["gui.json", "reliquary_log_trades.json", "reliquary_my_worth.json"]
+    with zipfile.ZipFile(path) as z:
+        assert b"SECRET" not in b"".join(z.read(n) for n in z.namelist()) and json.loads(z.read("gui.json")) == {"theme": "dark"}
+    assert not core.backup_due(now=noon(7)) and core.backup_due(now=noon(8))
+    # put it back: at the next start, and what you have now is backed up first
+    core._write_json(core.WORTH_FILE, {"days": [9]})
+    core.save_settings(gui={"theme": "light"})
+    assert core.finish_restore() is None
+    core.restore_later(path)
+    assert core._read_json(core.WORTH_FILE, 0) == {"days": [9]}
+    assert core.finish_restore() == (True, "2026-12-01") and core.finish_restore() is None
+    assert core._read_json(core.WORTH_FILE, 0) == {"days": [1, 2]}
+    assert core.load_settings() == {"aleca_token": "SECRET-TOKEN", "gui": {"theme": "dark"}, "wfm_user": "someone"}
+    before = next(b for b in core.backups() if b["before"])
+    assert json.loads(core.read_backup(before["path"])["reliquary_my_worth.json"]) == {"days": [9]}
+    assert core.backup_due(now=noon(30))                             # (that one doesn't count as the weekly one)
+
+
+def test_a_backup_that_is_not_one(data_dir, tmp_path):
+    bad, other = tmp_path / "reliquary-backup-2026-12-02.zip", tmp_path / "reliquary-backup-2026-12-03.zip"
+    bad.write_bytes(b"not a zip")
+    with zipfile.ZipFile(other, "w") as z:
+        z.writestr("../reliquary_settings.json", '{"aleca_token": "x"}')
+        z.writestr("reliquary_settings.json", '{"aleca_token": "x"}')
+    for path in (bad, other):
+        with pytest.raises(ValueError):
+            core.restore_later(str(path))
+    core._write_json(core.WORTH_FILE, {"days": [9]})
+    core._write_json(core.RESTORE_FILE, {"path": str(bad)})          # it broke after it was picked
+    assert core.finish_restore() == (False, "2026-12-02") and core._read_json(core.WORTH_FILE, 0) == {"days": [9]}
+    with open(tmp_path / "file", "w"):
+        pass
+    with pytest.raises(OSError):
+        core.make_backup(str(tmp_path / "file"))
+
+
+def test_old_backups_go(data_dir):
+    core._write_json(core.WORTH_FILE, {"days": []})
+    start = time.mktime((2025, 6, 2, 12, 0, 0, 0, 0, -1))
+    for week in range(80):
+        core.make_backup(now=start + week * 7 * core.DAY + 3600)
+    left = [time.localtime(b["ts"])[:3] for b in core.backups()]
+    assert len(left) == core.BACKUP_KEEP + core.BACKUP_MONTHS and len({d[:2] for d in left[core.BACKUP_KEEP:]}) == core.BACKUP_MONTHS
+    assert left[0][0] == 2026 and all(8 >= (time.mktime((*a, 12, 0, 0, 0, 0, -1)) - time.mktime((*b, 12, 0, 0, 0, 0, -1))) / core.DAY > 6 for a, b in zip(left, left[1:core.BACKUP_KEEP]))
+
+
 # ---------- your status on warframe.market ----------
 
 class SocketServer(threading.Thread):
@@ -7864,3 +8066,134 @@ def test_a_box_with_round_corners():
 def test_the_worlds_file_stays_off_github():
     ignored = open(os.path.join(os.path.dirname(core.__file__), ".gitignore"), encoding="utf-8").read().split()
     assert "reliquary_world_now.json" in ignored
+
+
+# ---------- the relic reward screen (reliquary_rewards) ----------
+
+GOT_REWARDS = "{:.3f} Script [Info]: ProjectionRewardChoice.lua: Got rewards\r\n"
+REWARDS_SHUT = "{:.3f} Script [Info]: ProjectionRewardChoice.lua: Relic reward screen shut down\r\n"
+
+
+def test_reward_log_says_when_the_screen_opens_and_how_late_the_log_was(data_dir):
+    _write_log(_log_head() + GOT_REWARDS.format(50) + REWARDS_SHUT.format(60))
+    log, at = rewards.RewardLog(), lambda t: LOG_BEGAN + t
+    assert log.look(at(70)) is None and log.look(at(71)) is None    # what was in it before is over
+    _write_log(GOT_REWARDS.format(100)[:-20], "ab")
+    assert log.look(at(100.2)) is None                              # half a line
+    _write_log(GOT_REWARDS.format(100)[-20:], "ab")
+    assert log.look(at(101.5)) == "open" and log.late == pytest.approx(1.5)
+    assert log.look(at(102)) is None
+    _write_log(REWARDS_SHUT.format(110), "ab")
+    assert log.look(at(110)) == "closed"
+    _write_log(GOT_REWARDS.format(200) + "209.000 Sys [Info]: x\r\n", "ab")
+    assert log.look(at(209)) == "open" and log.late == pytest.approx(9)
+    _write_log(GOT_REWARDS.format(300), "ab")
+    assert log.look(at(314)) is None                                # nothing left to pick
+    _write_log(GOT_REWARDS.format(400) + REWARDS_SHUT.format(410), "ab")
+    assert log.look(at(411)) == "closed"                            # both at once: too late
+
+
+def test_reward_log_doesnt_believe_a_clock_thats_off_and_follows_a_restart(data_dir):
+    _write_log(_log_head())
+    log = rewards.RewardLog()
+    log.look(LOG_BEGAN)
+    _write_log(GOT_REWARDS.format(100) + "102.000 Sys [Info]: x\r\n", "ab")
+    assert log.look(LOG_BEGAN + 5000) == "open" and log.late == pytest.approx(2)            # the PC's clock was changed: only the log's own times count
+    _write_log(_log_head("Wed Dec 23 06:26:40 2026") + GOT_REWARDS.format(8))                # the game was started again
+    assert log.look(LOG_BEGAN + 7200 + 9) == "open" and log.late == pytest.approx(1)
+    os.remove(core.GAME_LOG)
+    with pytest.raises(FileNotFoundError):
+        log.look()
+
+
+def test_where_the_reward_names_are():
+    assert rewards.names_area(0, 0, 1920, 1080) == (400, 300, 1120, 250)
+    assert rewards.names_area(100, 50, 2560, 1440) == (633, 450, 1493, 333)
+    assert rewards.names_area(0, 0, 3440, 1440)[2:] == (1493, 333)              # ultrawide: as big as in 16:9, in the middle
+    assert rewards.card_places((400, 300, 1120, 250), [{"name_box": (544, 429, 178, 33)}]) == [(633, 552)]
+
+
+def _reward(slug, price, ducats=15, **more):
+    return {"slug": slug, "name": slug, "price": price, "thin": False, "sales": 50, "ducats": ducats, "outlook": ("", "", ""), "set": None,
+            "later": None, "past": None, **more}
+
+
+def _its_set(price=50, done=False, left=2, need=False, extra=0):
+    return {"name": "X Prime", "price": price, "done": done, "left": left, "need": need, "extra": extra, "parts": [], "built": None, "mastered": None}
+
+
+def test_which_reward_to_take():
+    pick = lambda *rows: rewards.choose(list(rows))
+    assert pick(_reward("a", 5), _reward("b", 20), None) == (1, "most plat")
+    assert pick(_reward("a", 20), _reward("b", 21)) == (1, "a bit more")
+    assert pick(_reward("a", 15), _reward("b", 9, set=_its_set(done=True, left=0, extra=20))) == (1, "finishes a set")
+    assert pick(_reward("a", 60), _reward("b", 9, set=_its_set(done=True, left=0, extra=20)))[0] == 0              # not when that's worth less
+    assert pick(_reward("a", 3), _reward("b", 2, ducats=100)) == (1, "most ducats")
+    assert pick(_reward("a", 20), _reward("b", 2, ducats=100))[0] == 0
+    assert pick(_reward("a", 20), _reward("b", 18, later={"price": 40, "when": "June"})) == (1, "going up")
+    assert pick(_reward("a", 20, thin=True), _reward("b", 19)) == (1, "safer price")
+    assert pick(_reward("a", 10), _reward("b", 10, set=_its_set(need=True)))[0] in (0, 1)
+    assert pick(_reward("a", 7), _reward("a", 7)) == (0, "")                     # all the same
+    assert pick(None, None) == (None, "") and pick() == (None, "")
+    assert pick(_reward("a", None, ducats=0)) == (None, "")
+    soon = ("↓ Varzia from Jan 7", "", "soon")
+    assert pick(_reward("a", 20, outlook=soon, later={"price": 90, "when": "June"}), _reward("b", 21))[0] == 1
+
+
+def test_what_a_reward_card_says():
+    says = lambda **more: rewards.says(_reward("a", more.pop("price", 20), **more))
+    assert says() == []
+    assert says(outlook=("↓ Varzia from Jan 7", "", "soon"), sales=3) == [("Varzia from Jan 7", "down"), ("3 sold a week", "")]
+    assert says(outlook=("▼20% Dec 12", "", "drop")) == [("down 20% since Dec 12", "down")]
+    assert says(outlook=("↓ falling (-12%)", "", "falling")) == [("down 12% lately", "down")]
+    assert says(outlook=("▲80% Dec 20", "", "jump"), price=2) == []             # cheap ones go up and down for no reason
+    assert says(later={"price": 33, "when": "late June"}) == [("about 33p by late June", "up")]
+    assert says(past={"kind": "low", "usual": 26.2, "why": ""}) == [("usually 26p", "")]
+
+
+def test_knows_what_a_part_does_for_its_set(data_dir, web):
+    cat = CATALOGUE + [mk_item("ash_prime_blueprint", "Ash Prime Blueprint", ["prime", "warframe", "blueprint"], ducats=15, id="id-ash-bp")]
+    core.save_cache("pc", {"ash_prime_set": {"steady": 90, "n_steady": 40}, "ash_prime_systems_blueprint": {"steady": 50, "n_steady": 30},
+                           "ash_prime_blueprint": {"steady": 10, "n_steady": 30}, "akstiletto_prime_barrel": {"steady": 40, "n_steady": 1}})
+    assert rewards.Knows(cat, core.load_relic_data()).rows(["ash_prime_blueprint"])[0]["set"]["parts"] == []              # it isn't known what you have
+    core.save_my_items({"ash_prime_blueprint": {"have": 1}, "ash_prime_set": {"have": 0, "built": 0, "mastered": True}}, time.time())
+    knows = rewards.Knows(cat, core.load_relic_data())
+    systems, bp, barrel, nothing = knows.rows(["ash_prime_systems_blueprint", "ash_prime_blueprint", "akstiletto_prime_barrel", "forma"])
+    assert systems["price"] == 50 and systems["ducats"] == 100 and nothing is None
+    parts = [{"name": "Ash Prime Systems Blueprint", "have": 0, "need": 1, "this": True}, {"name": "Ash Prime Blueprint", "have": 1, "need": 1, "this": False}]
+    assert systems["set"] == {"name": "Ash Prime", "price": 90, "parts": parts, "built": False, "mastered": True, "done": True, "left": 0, "need": False, "extra": 30}
+    assert not bp["set"]["done"] and bp["set"]["left"] == 1 and not bp["set"]["need"]      # you have one already
+    assert barrel["thin"] and barrel["set"] is None
+    assert knows.names["Akstiletto Prime Barrel"] == "akstiletto_prime_barrel"
+    assert rewards.choose([systems, bp, barrel, nothing]) == (0, "finishes a set")
+    assert knows.rows([]) == []
+
+
+def test_forma_has_how_many_you_own_and_no_price(data_dir, web):
+    inv = {"MiscItems": [{"ItemType": "/Lotus/Types/Items/MiscItems/Forma", "ItemCount": 31}, {"ItemType": "/Lotus/Types/Items/MiscItems/FormaUmbra", "ItemCount": 2}],
+           "Recipes": [{"ItemType": "/Lotus/Types/Recipes/Components/FormaBlueprint", "ItemCount": 81}]}
+    have = core.aleca_dat_forma(inv)
+    assert have == {"built": 31, "blueprints": 81} and core.aleca_dat_forma({}) == {"built": 0, "blueprints": 0}
+    core.save_my_items({}, 1.0)
+    assert core.load_forma() is None
+    assert rewards.Knows(CATALOGUE, core.load_relic_data()).rows([rewards.FORMA]) == [None]         # not known: no card
+    core.save_my_items({}, 1.0, (), have)
+    core.save_cache("pc", {"soma_prime_barrel": {"steady": 5, "n_steady": 30}})
+    knows = rewards.Knows(CATALOGUE, core.load_relic_data())
+    assert knows.names["Forma Blueprint"] == rewards.FORMA
+    forma, soma = knows.rows([rewards.FORMA, "soma_prime_barrel"])
+    assert forma["forma"] == have and forma["price"] is None
+    assert rewards.choose([forma, soma])[0] == 1 and rewards.choose([forma]) == (None, "")
+
+
+def test_read_names_finds_forma_when_asked_to():
+    r = core.ScreenReader()
+    r._tell = lambda line: {"ok": True} if line.startswith("names ") else {"names": [["Forma Blueprint", 10, 90, 129, 14, 139, ""]]}
+    found, = r.read_names(100, 200, 500, 300, (), {"Forma Blueprint": "forma"})
+    assert (found["slug"], found["name_box"]) == ("forma", (110, 290, 129, 14))
+
+
+def test_made_up_rewards_come_out_of_the_relics():
+    names = {"Akstiletto Prime Barrel": "akstiletto_prime_barrel"}
+    contents = {"Axi A1": {"Radiant": {"Akstiletto Prime Barrel": 20, "Forma Blueprint": 80}}}
+    assert rewards.made_up(["Axi A1"], contents, names) == ["akstiletto_prime_barrel"] * 4

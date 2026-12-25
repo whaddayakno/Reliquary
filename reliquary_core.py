@@ -62,9 +62,10 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 import zlib
 
-__version__ = "2.48.0"
+__version__ = "2.49.0"
 
 # Where the app looks for new releases (shows "Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -2270,15 +2271,17 @@ def span_text(days):
     return f"{days // 365} years" if days >= 730 else "a year" if days >= 365 else f"{days // 30} months" if days >= 60 else f"{days} days"
 
 
-def _high_text(price, seen, always):
-    """Where a high price stands among all the days before it: (why, is it at its top, how far it's down from its top of the last weeks).
+def _high_text(price, usual, seen, always):
+    """Where a high price stands among all the days before it: (why, is it at its top, how far it's down from its top of the last weeks, that top
+    when "why" is about it).
     seen: [(days ago, price)], always: they go back to when it was first sold. In whole plat, as the graph and the card show it.
-    d's Auger Strike, Dec 23: it said "highest in a year" at 27p, 12 days after it went for 34p."""
+    d's Auger Strike, Dec 23: it said "highest in a year" at 27p, 12 days after it went for 34p. And Dec 25, about "down from 34p": "it's saying good to
+    sell now, but price is down from 34p"."""
     plat, oldest = int(price + 0.5), max(ago for ago, _p in seen)
     since = lambda least: min((ago for ago, p in seen if int(p + 0.5) > plat and p > least), default=None)
     peak = max((p for ago, p in seen if ago <= SELL_PEAK_DAYS), default=price)
     top, down = int(peak + 0.5) <= plat, 1 - price / max(peak, price)
-    last, near = since(0), since(price / SELL_NEAR)
+    last, near, was = since(0), since(price / SELL_NEAR), None
     if last is None and always:
         why = "all-time high"
     elif (last or oldest) >= 60:
@@ -2288,9 +2291,17 @@ def _high_text(price, seen, always):
     elif (near or oldest) >= 60:
         days = near or oldest
         why = f"near its {f'{days // 365}-year' if days >= 365 else f'{days // 30}-month'} high"
+    elif down > 1 - SELL_NEAR:
+        was = int(peak + 0.5)
+        why = f"still {_one_plat(price - usual)}p over usual, was {was}p"
     else:
-        why = f"down from {int(peak + 0.5)}p" if down > 1 - SELL_NEAR else ""
-    return why, top, down
+        why = ""
+    return why, top, down, was
+
+
+def _one_plat(plat):
+    """At least 1p."""
+    return max(1, int(plat + 0.5))
 
 
 def sell_signal(past, price, first=None, step=7, up=SELL_UP, seen=None, a_set=False):
@@ -2299,7 +2310,7 @@ def sell_signal(past, price, first=None, step=7, up=SELL_UP, seen=None, a_set=Fa
     first: how many days ago it was first sold, when what's saved goes back further than that (so then it's all of its past).
     seen: [(days ago, price)], every day there is up to yesterday, for what it says about them (None: past).
     {"kind": "high" (sell), "low" or "", "good", "top": at its highest of the last weeks, "over": plat over the usual price, "usual", "pct",
-    "why"}, None if there's too little.
+    "why", "peak": what it went for in the last weeks, when "why" is about that}, None if there's too little.
     """
     year = sorted(p for k, p in past.items() if k * step <= 371)
     if not price or len(year) < 8:
@@ -2310,13 +2321,13 @@ def sell_signal(past, price, first=None, step=7, up=SELL_UP, seen=None, a_set=Fa
     pct, most = round((price / usual - 1) * 100), year[-1 - len(year) // 20]         # (not one odd week)
     high = price >= up * usual and price >= SELL_NEAR * most
     kind = "high" if high else "low" if price <= SELL_LOW * usual else ""
-    why, top = f"{abs(pct)}% {'over' if pct > 0 else 'under'} usual" if pct else "its usual price", False
+    why, top, was = f"{abs(pct)}% {'over' if pct > 0 else 'under'} usual" if pct else "its usual price", False, None
     if high:
-        text, top, down = _high_text(price, seen or [(k * step, p) for k, p in past.items()], first)
+        text, top, down, was = _high_text(price, usual, seen or [(k * step, p) for k, p in past.items()], first)
         why = text or why
         if a_set and down > 1 - SELL_NEAR:               # a set that's past its top got cheaper no more often than any other
             high, kind = False, ""
-    return {"kind": kind, "good": high, "top": top, "over": round(price - usual, 1), "usual": round(usual, 1), "pct": pct, "why": why}
+    return {"kind": kind, "good": high, "top": top, "over": round(price - usual, 1), "usual": round(usual, 1), "pct": pct, "why": why, "peak": was}
 
 
 def _middle_sale(rows):
@@ -2346,17 +2357,17 @@ def _year_line(points, price, last):
     return [*((k * 7 + 3, statistics.median(weeks[k])) for k in sorted(weeks, reverse=True)), (0, price)]
 
 
-def _sell_of_item(points, price, last, start, a_set=False):
+def _sell_of_item(points, price, last, start, a_set=False, least=SELL_MIN):
     """sell_signal of a set, part, mod... with "line" (_year_line's). points: [(day, 7-day avg, sales)], oldest first. last: today, start: how far back it could go."""
     week = [(d, n) for d, _p, n in points if last - 7 < d <= last]
-    if not price or price < SELL_MIN or sum(n for _d, n in week) < SELL_SALES:
+    if not price or price < least or sum(n for _d, n in week) < SELL_SALES:
         return None
     first, age = points[0][0], last - points[0][0]
     if first - start > 14 and 4 <= age <= SELL_NEW_DAYS:              # it came out not long ago
         before = [p for d, p, _n in points if (age // 2 if age < 14 else 7) <= last - d <= 14]
         if sum(last - d <= 14 for d, _p, _n in points) < min(age, 10) or not before or price > 0.95 * statistics.median(before):
             return None
-        return {"kind": "new", "good": True, "top": True, "over": round(price * 0.2, 1), "usual": None, "pct": None, "why": "new and falling",
+        return {"kind": "new", "good": True, "top": True, "over": round(price * 0.2, 1), "usual": None, "pct": None, "why": "new and getting cheaper",
                 "line": _year_line(points, price, last)}
     past = _in_steps(points, last, 7, lambda rows: statistics.median(p for p, _n in rows))
     sig = sell_signal(past, price, last - first if first - start > 60 else None, seen=[(last - d, p) for d, p, _n in points if d < last], a_set=a_set)
@@ -2376,8 +2387,8 @@ def _sell_of_relic(points, copies, last, start):
     return got and {**got, "price": price}
 
 
-def sell_signals(platform, wanted):
-    """{key: sell_signal} for [(key, item, rank, its price now, how many you can sell)], from what's saved on this PC. A relic's has its own
+def sell_signals(platform, wanted, least=SELL_MIN):
+    """{key: sell_signal} for [(key, item, rank, its price now, how many you can sell)], from what's saved on this PC. Nothing under `least` plat. A relic's has its own
     "price". For a working thread: over 1,000 mods take a second or two."""
     out, dbs = {}, []
     try:
@@ -2405,7 +2416,7 @@ def sell_signals(platform, wanted):
             if not points or time.time() / DAY - today > 14:            # (old prices say nothing about now)
                 continue
             out[key] = \
-                _sell_of_relic(points, copies, today, start or points[0][0]) if relic else _sell_of_item(points, price, today, start or points[0][0], "set" in (item.get("tags") or []))
+                _sell_of_relic(points, copies, today, start or points[0][0]) if relic else _sell_of_item(points, price, today, start or points[0][0], "set" in (item.get("tags") or []), least)
     except sqlite3.Error as e:                                          # locked by a long write: none this time
         logger.info("good to sell: %s", e)
     finally:
@@ -3139,8 +3150,7 @@ def discord_time(ts, now=None):
 def crack_rows(owned, detail, contents, catalogue, platform, by, cache=None):
     """
     Your Lith to Axi relics, what you get the most plat from first: relic_report's rows with "refs" {refinement: how many you have}, "at" (your
-    copy that gets you the most, by its refinement), "avg" (plat per crack of that one), and for the ones that aren't Radiant yet "low" (the lowest
-    you have), "adds" (plat per crack more once that's Radiant) and "traces" (what that takes); those three are None when all of them are.
+    copy that gets you the most, by its refinement) and "avg" (plat per crack of that one).
     owned, detail: current_inventory's. Relics without a price aren't in it.
     """
     out = []
@@ -3151,9 +3161,7 @@ def crack_rows(owned, detail, contents, catalogue, platform, by, cache=None):
         have = sorted(refs, key=RUN_REFINEMENTS.index)
         avg = lambda ref: r["ev_by"].get(ref, r["ev_intact"])
         at = max(have, key=avg)                                      # (as good refined as not: the one that cost no traces)
-        low = have[0] if have[0] != "Radiant" and r["ev_radiant"] is not None else None
-        out.append({**r, "refs": refs, "at": at, "avg": avg(at), "low": low, "adds": round(r["ev_radiant"] - avg(low), 1) if low else None,
-                    "traces": TRACES["Radiant"] - TRACES[low] if low else None})
+        out.append({**r, "refs": refs, "at": at, "avg": avg(at)})
     return sorted(out, key=lambda r: (-r["avg"], -r["qty"], _relic_sort_key(r["relic"])))
 
 
@@ -3203,8 +3211,23 @@ def sell_text(sig, max_rank=None, always=False):
     if not sig or not (sig["good"] or always):
         return ""
     lead = f"{int(sig['price'] + 0.5)}p, " if sig.get("price") else f"R{sig['rank']}: " if max_rank and not always else ""
-    extra = f" (+{max(1, int(sig['over'] + 0.5))}p)" if sig["kind"] == "high" else ""
+    extra = f" (+{_one_plat(sig['over'])}p)" if sig["kind"] == "high" and not sig.get("peak") else ""
     return lead + sig["why"] + extra
+
+
+def sell_lines(sig):
+    """Why something is good to sell now, for where there's more room: [the longest text, ... the shortest]. d, Dec 25: "some of this text is confusing",
+    "make better explanations"."""
+    why, over, usual = sig["why"], _one_plat(sig["over"]), f"{_one_plat(sig['usual'])}p" if sig["usual"] else ""
+    if sig["kind"] == "soon":
+        return [f"{why}, so it'll likely drop", why]
+    if sig["kind"] == "new":
+        return ["it's new, and those keep getting cheaper", why]
+    if sig["kind"] != "high" or not usual:
+        return [sell_text(sig, always=True), why]
+    if sig.get("peak"):
+        return [f"still {over}p over its usual {usual}, already down from {sig['peak']}p", f"still {over}p over usual, already down from {sig['peak']}p", why]
+    return [why.replace(" usual", f" its usual {usual}")] if why.endswith(" usual") else [f"{why}, usually {usual}", why]
 
 
 def riven_sell(row, low, today=None):
@@ -3326,9 +3349,10 @@ def sellers_ready(platform, now=None):
         return False
     try:
         data = json.loads(http_bytes(SELLERS_URL, timeout=60))
-        made, sellers = data["made"], data["sellers"]
+        made, sellers, ranked = data["made"], data["sellers"], data.get("ranked") or {}
         whole = lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 0
-        if not whole(made) or made > now + DAY or not sellers or not all(whole(n) for n in sellers.values()):
+        if not whole(made) or made > now + DAY or not sellers or not all(whole(n) for n in sellers.values()) or \
+                not all(isinstance(two, list) and len(two) == 2 and all(map(whole, two)) for two in ranked.values()):
             raise ValueError("not a list of seller counts")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException) as e:
         logger.warning("seller counts from GitHub: %s", e)
@@ -3343,6 +3367,8 @@ def sellers_ready(platform, now=None):
         for slug, n in sellers.items():
             if made > pop.get(slug, {}).get("ts", 0):                # (counted here after that: that one stays)
                 pop[slug] = {**{k: v for k, v in pop.get(slug, {}).items() if k != "online"}, "ts": made, "sellers": n, "file": True}
+        for slug, two in ranked.items():                             # (mods and arcanes: only from this file)
+            pop[slug] = {"ts": made, "ranked": two, "file": True}
         d["file"] = {"made": made}
         new.append(made)
     _update_json(POPULARITY_FILE, add)
@@ -3418,6 +3444,45 @@ def fetch_popularity(slugs, platform, progress=None, stop=None, trades=False, it
     _fetch_many(jobs, request, lambda j, r: (handle if j[1] == "sellers" else handle_trades)(j[0], r),
                 save, progress, stop)
     return pop
+
+
+# ----- does it sell fast or slow (d picked it on Dec 25): the listings that are up against how many sell in a week
+SPEED_FAST = 1.0          # no more listings than sell in a week. On Dec 25 that was 1 in 8 prime sets and parts, and about 1 in 4 unranked mods and arcanes
+SPEED_SURE = 30           # ...and this many a week have to sell, so a good day of something rare doesn't count as fast
+SPEED_SLOW = 4.0          # this many weeks' worth of listings are up
+SPEED_WORDS = {"fast": "Fast", "slow": "Slow", "": "Normal"}
+
+
+def sellers_of(pop, item, of, now=None):
+    """How many listings of exactly this are up, by the day's count (pop: load_popularity's). None when that isn't known: relics by refinement, a rank in between,
+    a count that's days old."""
+    e = pop.get(item["slug"]) or {}
+    if not e or (now or time.time()) - e.get("ts", 0) > SELLERS_LATE or of.get("subtype") not in (None, "regular") or "relic" in (item.get("tags") or []):
+        return None
+    if item.get("maxRank"):
+        at = {0: 0, item["maxRank"]: 1}.get(of.get("rank") or 0)
+        return e["ranked"][at] if at is not None and e.get("ranked") else None
+    return e.get("sellers")
+
+
+def sell_speed(sold, sellers):
+    """
+    How fast something sells -> {"speed": "fast", "slow" or "" in between, "sold": a week, "sellers", "weeks": how long the listings that are up would last}.
+    None when that can't be told: how many sold isn't known, or how many sell it. What hardly sells is slow, however few people sell it.
+    """
+    if sold is None or sellers is None and sold >= MANY_SOLD:
+        return None
+    weeks = None if sellers is None else sellers / max(sold, 0.5)
+    speed = "slow" if sold < MANY_SOLD or weeks >= SPEED_SLOW else "fast" if weeks <= SPEED_FAST and sold >= SPEED_SURE else ""
+    return {"speed": speed, "sold": sold, "sellers": sellers, "weeks": weeks}
+
+
+def speed_text(speed):
+    """'6,239 sold in the last week, 447 listings are up', for the small text over a tag."""
+    if speed is None:
+        return ""
+    return f"{speed['sold']:,} sold in the last week" + ("" if speed["sellers"] is None else
+                                                         f", {speed['sellers']:,} listing{' is' if speed['sellers'] == 1 else 's are'} up")
 
 
 # ---------- search ----------
@@ -6090,6 +6155,7 @@ public static class RqName {
     static string[] codes = new string[0], eras = new string[0];
     static readonly System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<string>> parts = new System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<string>>();     // "Rhino": "Blueprint", "Systems Blueprint", ...
     static System.Collections.Generic.Dictionary<string, bool> known = new System.Collections.Generic.Dictionary<string, bool>();
+    static bool forma;                                   // look for "Forma Blueprint" too: only on the relic reward screen
     static double size; static int misses;               // the letters' size on screen (1 em), looks in a row without a name
     static readonly System.Collections.Generic.List<double> sizes = new System.Collections.Generic.List<double>();      // the ones it has seen
     static System.Collections.Generic.List<Label> before = new System.Collections.Generic.List<Label>();
@@ -6108,10 +6174,11 @@ public static class RqName {
     // Every relic and prime part there is, and mods and arcanes as "Vitality*10" (or "Vitality*10/2": what it drains at rank 0) and "Arcane Grace*5a", ';' between, and how high the screen is: the names are 19.58 px at 1080, in a trade 22.03.
     public static void Known(string names, int high) {
         if (sizes.Count == 0) foreach (double s in new[] { 19.58, 22.03 }) sizes.Add(Math.Round(s * high / 1080, 2));
-        known = new System.Collections.Generic.Dictionary<string, bool>(); parts.Clear(); deck.Clear(); dealt.Clear();
+        known = new System.Collections.Generic.Dictionary<string, bool>(); parts.Clear(); deck.Clear(); dealt.Clear(); forma = false;
         var a = new System.Collections.Generic.Dictionary<string, bool>(); var b = new System.Collections.Generic.Dictionary<string, bool>();
         foreach (var name in names.Split(';')) {
             int k = name.LastIndexOf(' '); bool can = k > 0;
+            if (name == "Forma Blueprint") { forma = true; continue; }
             int star = name.IndexOf('*');
             if (star > 0) { Deck(name.Substring(0, star), name.Substring(star + 1)); continue; }
             foreach (char c in name) if (c != ' ' && !font.ContainsKey(c)) can = false;
@@ -6175,7 +6242,7 @@ public static class RqName {
         double sum = 0, all = 0;
         for (int i = 0; i < t.Length; i++) t[i] = Math.Min(1f, t[i] * 1.2f);
         var bright = new System.Collections.Generic.List<int>(); var dark = new System.Collections.Generic.List<int>();
-        if (text == "Relic" || text == "Prime" || text == Tax) for (int y = 1; y < w.H - 1; y += 2) for (int x = 1, last = -9; x < w.W - 4; x++)       // a letter's pixel and an empty one next to it
+        if (text == "Relic" || text == "Prime" || text == "Forma" || text == Tax) for (int y = 1; y < w.H - 1; y += 2) for (int x = 1, last = -9; x < w.W - 4; x++)       // a letter's pixel and an empty one next to it
             if (x - last > 3) foreach (int to in new[] { 3, -3, 2, -2 }) {
                 if (x + to < 0 || t[y * w.W + x] < 0.95f || t[y * w.W + x + to] > 0.02f) continue;
                 bright.Add(y << 16 | x); dark.Add(y << 16 | x + to); last = x; break;
@@ -6232,6 +6299,7 @@ public static class RqName {
         var hits = new System.Collections.Generic.List<Hit>();
         if (codes.Length > 0) hits.AddRange(Find(v, edges, W, H, size, quick, "Relic"));
         if (parts.Count > 0) hits.AddRange(Find(v, edges, W, H, size, quick, "Prime"));
+        if (forma) hits.AddRange(Find(v, edges, W, H, size, quick, "Forma"));
         return hits;
     }
     static System.Collections.Generic.List<Hit> Find(byte[] v, ushort[] edges, int W, int H, double size, bool quick, string word) {
@@ -6728,12 +6796,21 @@ public static class RqName {
         InRows(v, edges, W, H, hits);
         var now = new Label[hits.Count]; var old = before;
         System.Threading.Tasks.Parallel.For(0, hits.Count, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 4 }, n => {
-            var h = hits[n]; if (h.Fit < 0.7) Settle(v, W, H, h); if (h.Fit < (h.Word == "Prime" ? 0.45 : 0.7)) return;     // (the words around Prime have to fit too)
+            var h = hits[n]; if (h.Fit < 0.7) Settle(v, W, H, h); if (h.Fit < (h.Word == "Prime" ? 0.45 : h.Word == "Forma" ? 0.6 : 0.7)) return;     // (the words around Prime have to fit too)
             bool part = h.Word == "Prime";
             int x0 = Math.Max(0, (int)(h.X - size * 7.5)), y0 = Math.Max(0, (int)(h.Y - size * 0.9)), x1 = Math.Min(W, (int)(h.X + size * 7.5)), y1 = Math.Min(H, (int)(h.Y + size * 1.8));
             var one = new Label { X = x0, Y = y0, W = x1 - x0, H = y1 - y0, Px = new byte[(x1 - x0) * (y1 - y0)] };
             for (int y = 0; y < one.H; y++) Buffer.BlockCopy(v, (y0 + y) * W + x0, one.Px, y * one.W, one.W);
             foreach (var was in old) if (was.Said != null && Same(was, one)) { one.Said = was.Said; one.Mid = was.Mid; one.Base = was.Base; }
+            if (one.Said == null && h.Word == "Forma") {
+                Settle(v, W, H, h); one.Said = "";
+                double at, from = h.X, to = h.X + Wide("Forma Blueprint", size), tall = size * 0.72;
+                if (Best(v, W, H, "Blueprint", h, h.X + Wide("Forma ", size), 2, out at) > 0.6) {
+                    if (Best(v, W, H, "2X", h, h.X - Wide("2X ", size), 2, out at) > 0.6) from = at;
+                    one.Mid = (from + to) / 2; one.Base = h.Y;
+                    one.Said = string.Format(System.Globalization.CultureInfo.InvariantCulture, "[\"Forma Blueprint\",{0:0},{1:0},{2:0},{3:0},{4:0},\"\"]", from, h.Y - tall, to - from, tall, to);
+                }
+            }
             if (one.Said == null) {
                 Settle(v, W, H, h);
                 var name = part ? Part(v, W, H, h) : Name(v, W, H, h);
@@ -7252,11 +7329,11 @@ class ScreenReader:
                 found.append({"relic": its, "slug": slug, "ref": None, "box": box, "name_box": box, "tier": its, "maybe": None,
                               "raw": f"{its} R{'?' if rank is None else rank}", "rank": rank, "top": most, "kind": kind})
                 continue
-            if " Prime " in name:
+            if " Prime " in name or name in (parts or {}):       # (or FORMA)
                 if not any(overlap(box, f["box"]) for f in found if "slug" in f):        # (the surest come first)
                     slug = (parts or {}).get(name)
                     found.append({"relic": name if slug else None, "slug": slug, "ref": None, "box": box, "name_box": box,
-                                  "tier": name[:name.index(" Prime ") + 6], "maybe": None, "raw": name})
+                                  "tier": name[:name.index(" Prime ") + 6] if " Prime " in name else name, "maybe": None, "raw": name})
                 continue
             tier, code = name.rsplit(" ", 1)
             found.append({"relic": None if code == "?" else name, "ref": ref or None, "box": box, "name_box": (*box[:2], end - left, high),
@@ -9900,19 +9977,27 @@ def aleca_dat_parts(inv, catalogue):
     return out
 
 
+FORMA = "Forma Blueprint"
+FORMA_PATHS = {"built": ("MiscItems", "/Lotus/Types/Items/MiscItems/Forma"), "blueprints": ("Recipes", "/Lotus/Types/Recipes/Components/FormaBlueprint")}
+
+
+def aleca_dat_forma(inv):
+    """How much Forma is in a lastData.dat inventory: {"built", "blueprints"}."""
+    return {k: sum(int(m.get("ItemCount") or 0) for m in inv.get(where) or [] if m.get("ItemType") == path) for k, (where, path) in FORMA_PATHS.items()}
+
+
+def load_forma():
+    """How much Forma you have, as aleca_dat_forma gives it. None when that isn't saved yet."""
+    return _read_json(MY_ITEMS_FILE, {}).get("forma")
+
+
 KUVA_PATH = "/Lotus/Types/Items/MiscItems/Kuva"
 KUVA_POINTS_MAX = 10000
-TRACES_PATH = "/Lotus/Types/Items/MiscItems/VoidTearDrop"
 
 
-def aleca_dat_kuva(inv, path=KUVA_PATH):
-    """How much Kuva (or what `path` says) is in a lastData.dat inventory, None if it isn't in there."""
-    return next((int(m.get("ItemCount") or 0) for m in inv.get("MiscItems") or [] if m.get("ItemType") == path), None)
-
-
-def my_traces():
-    """How many Void Traces you had at the last lastData.dat read, None if that isn't known."""
-    return _read_json(MY_PARTS_FILE, {}).get("traces")
+def aleca_dat_kuva(inv):
+    """How much Kuva is in a lastData.dat inventory, None if it isn't in there."""
+    return next((int(m.get("ItemCount") or 0) for m in inv.get("MiscItems") or [] if m.get("ItemType") == KUVA_PATH), None)
 
 
 def load_kuva():
@@ -9961,14 +10046,14 @@ def import_aleca_dat(catalogue, path=None, last_mtime=None):
     parts = aleca_dat_parts(inv, catalogue)
     plat = inv.get("PremiumCredits")
     synced = inventory_time(inv, mtime)
-    _write_json(MY_PARTS_FILE, {"ts": synced, "parts": parts, "plat": plat, "traces": aleca_dat_kuva(inv, TRACES_PATH)})
+    _write_json(MY_PARTS_FILE, {"ts": synced, "parts": parts, "plat": plat})
     try:
         note_kuva(aleca_dat_kuva(inv), synced)
     except Exception:  # noqa: BLE001 - only for Stats
         logger.exception("Kuva not saved")
     try:                                          # Sets, Mods, Arcanes, Rivens, Misc
         info = de_item_info()
-        save_my_items(inventory_items(inv, catalogue, info), synced, inventory_rivens(inv, info))
+        save_my_items(inventory_items(inv, catalogue, info), synced, inventory_rivens(inv, info), aleca_dat_forma(inv))
     except Exception:  # noqa: BLE001 - the relic list still counts
         logger.exception("inventory items not saved")
     return {"mtime": mtime, "synced": synced, "totals": totals, "detail": detail, "parts": parts, "plat": plat, "unknown": unknown}
@@ -10633,9 +10718,9 @@ def inv_vaulted(catalogue, relic_data):
     return out
 
 
-def save_my_items(items, ts, rivens=()):
+def save_my_items(items, ts, rivens=(), forma=None):
     keep = ("have", "ranks", "equipped", "in_use", "built", "mastered", "complete", "parts", "owned", "kinds")
-    _write_json(MY_ITEMS_FILE, {"ts": ts, "rivens": list(rivens),
+    _write_json(MY_ITEMS_FILE, {"ts": ts, "rivens": list(rivens), "forma": forma,
                                 "items": {slug: {k: r[k] for k in keep if k in r} for slug, r in items.items()}})
 
 
@@ -10948,7 +11033,7 @@ def parse_listings(reply, catalogue, hidden=False):
                      "rank": rank, "kind": kind, "slug": it.get("slug"),
                      "type": "Mods & arcanes" if kind == "mod" else item_type(it),
                      "of": {k: o[k] for k in ("rank", "subtype", "amberStars", "cyanStars") if o.get(k) is not None}, "per": o.get("perTrade") or 1,
-                     **({"id": o["id"], "updated": _iso_ts(o.get("updatedAt"))} if o.get("id") else {})})
+                     **({"id": o["id"], "updated": _iso_ts(o.get("updatedAt")), "created": _iso_ts(o.get("createdAt"))} if o.get("id") else {})})
     return sort_listings(rows)
 
 
@@ -11549,6 +11634,28 @@ def adjust_price(row, base, amount):
     return new, "same" if new == now else "high" if usual and now < new > max(1, usual) * LISTING_HIGH else ""
 
 
+LISTING_SITS = 14 * DAY          # up this long without selling one: "Not selling"
+
+
+def last_sales(trades, rater, since=0):
+    """{(slug, rank or None: no ranks): when you last sold one}, from your trades after `since`."""
+    out = {}
+    for t in trades:
+        if t["ts"] > since:
+            for slug, rank, _n in sold_in(t, rater):
+                out[slug, rank] = max(out.get((slug, rank), 0), t["ts"])
+    return out
+
+
+def listing_idle(row, last, seen=None, now=None):
+    """How long (seconds) a listing of yours has been up without selling one: since you listed it, or since the last sale. last: last_sales'. seen: _seen_orders' of
+    it, for a sale AlecaFrame took off that isn't in your trades. None when that isn't known (listings saved before 2.49), or for a hidden one."""
+    if not row.get("created") or row.get("hidden"):
+        return None
+    rank = listing_of(row).get("rank")
+    return max(0, (now or time.time()) - max(row["created"], last.get((row["slug"], rank), 0), last.get((row["slug"], None), 0), (seen or {}).get("drop") or 0))
+
+
 def compare_listings(listings, sellers, cache, stock=None):
     """
     Your warframe.market listings next to the cheapest seller: load_my_listings' items with "low" (the cheapest seller who's online and isn't
@@ -11625,22 +11732,42 @@ def deal_saves(price, usual, others=()):
     return round(saves, 1) if saves >= DEAL_SAVES and saves >= worth * DEAL_UNDER else 0
 
 
+class RecentOrders:
+    """Everyone's new and changed orders of about the last 8 minutes (/orders/recent). Deals and the wanted list both look once a minute, so they share an answer.
+    get() is for a working thread."""
+
+    def __init__(self, keep=50):
+        self.keep, self.ts, self.orders, self._lock = keep, 0.0, None, threading.Lock()              # (keep: seconds an answer is good for)
+
+    def get(self, platform):
+        with self._lock:
+            if self.orders is None or not 0 <= time.time() - self.ts < self.keep:
+                _LIMITER.wait()
+                reply = get("/orders/recent", platform)
+                if not isinstance((reply or {}).get("data"), list):
+                    raise RuntimeError("Couldn't get the new listings from warframe.market")
+                self.orders, self.ts = reply["data"], time.time()
+            return self.orders
+
+    def forget(self):
+        """Ask again the next time, however short ago the last one was."""
+        self.ts = 0.0
+
+
 class DealFinder:
     """What was just listed on warframe.market for a lot less than it goes for (PC). look() is for a working thread."""
 
-    def __init__(self):
+    def __init__(self, recent=None):
+        self.recent = recent or RecentOrders(keep=0)
         self.deals, self._known = {}, set()              # {order id: deal}; the orders that were looked at already, as (id, when it was changed)
 
     def look(self, catalogue, platform, me=(), stop=None):
         """Ask what's new, and if the deals from before are still up -> (the deals, newest first, how many new things were for sale). me: your names there."""
         if not daily_ready(platform, stop):
             raise RuntimeError("Deals only works on PC" if platform != "pc" else "Couldn't get today's prices, so there's nothing to compare with")
-        _LIMITER.wait()
-        reply = get("/orders/recent", platform)
-        if not isinstance((reply or {}).get("data"), list):
-            raise RuntimeError("Couldn't get the new listings from warframe.market")
+        recent = self.recent.get(platform)
         now, by_id, me = time.time(), {i["id"]: i for i in catalogue if i.get("id")}, {str(m).lower() for m in me if m}
-        orders = [o for o in reply["data"] if o.get("type") == "sell" and o.get("visible", True) and o.get("platinum") and (o.get("perTrade") or 1) == 1]
+        orders = [o for o in recent if o.get("type") == "sell" and o.get("visible", True) and o.get("platinum") and (o.get("perTrade") or 1) == 1]
         version = lambda o: (o.get("id"), o.get("updatedAt"))
         maybe = {k: d for k, d in self.deals.items() if now - d["ts"] < DEAL_KEEP}
         db = _daily_db()
@@ -11682,17 +11809,157 @@ class DealFinder:
         asks = [{"slug": ds[0]["slug"], "of": ds[0]["of"], "key": key} for key, ds in same.items()]
         _fetch_many(asks, lambda a: get(f"/orders/item/{urllib.parse.quote(a['slug'])}/top" + ("?" + urllib.parse.urlencode(a["of"]) if a["of"] else ""), platform),
                     handle, lambda: None, stop=stop)
-        there = {version(o) for o in reply["data"]}
+        there = {version(o) for o in recent}
         self._known = {k for k in self._known if k in there}                                            # (the others can't come by again)
         self.deals = found
         return sorted(found.values(), key=lambda d: -d["ts"]), len(orders)
 
 
 def deal_whisper(deal):
-    """The whisper warframe.market's own Buy button copies: '/w Name Hi! I want to buy: "Serration (rank 10)" for 45 platinum. (warframe.market)'"""
+    """The whisper warframe.market's own Buy button copies: '/w Name Hi! I want to buy: "Serration (rank 10)" for 45 platinum. (warframe.market)'
+    deal: {"name", "of", "price", "seller"}"""
     of = deal["of"]
     kind = f" (rank {of['rank']})" if of.get("rank") is not None else f" ({of['subtype']})" if of.get("subtype") not in (None, "regular") else ""
     return f"{whisper_to(deal['seller'])} Hi! I want to buy: \"{deal['name']}{kind}\" for {deal['price']} platinum. (warframe.market)"
+
+
+# ----- the wanted list: what you want to buy, the most you'd pay, and a notification when somebody lists it for that (d picked it on Dec 25)
+# The same /orders/recent as Deals, so what's listed or gets cheaper is seen within a minute. A seller who only comes online with an old listing isn't in there: each
+# thing on the list is also looked up by itself every half hour, one request each, and what was found every minute to see if it's still up.
+WANTED_FILE = os.path.join(HERE, "reliquary_wanted.json")
+WANTED_UNDER = 0.15              # the price a new one starts with is this far under what it goes for
+WANTED_AGAIN = 1800              # seconds until something is looked up by itself again
+WANTED_CHECKS = 25               # so many are looked up each time at most
+
+
+def load_wanted():
+    """[{"slug", "of" (which kind: listing_of's, {} = any), "most": what you'd pay for one, "ts": when you added it, "told": {order id: price} you know of}]"""
+    got = _read_json(WANTED_FILE, {})
+    rows = got.get("items") if isinstance(got, dict) else None
+    return [{"ts": 0, "told": {}, **w} for w in rows or [] if isinstance(w, dict) and w.get("slug") and isinstance(w.get("of"), dict) and isinstance(w.get("most"), int)]
+
+
+def save_wanted(items):
+    _write_json(WANTED_FILE, {"items": items})
+
+
+def wanted_key(w):
+    return listing_key(w["slug"], w["of"])
+
+
+def wanted_kinds(item):
+    """Which kinds of an item you can want, the usual one first: [{"rank": 0}, {"rank": 10}, {}], every refinement of a relic, or only {} (any)."""
+    kinds = market_kinds(item)
+    if "rank" in kinds:
+        return [{"rank": 0}, {"rank": kinds["rank"][-1]}, {}]
+    subs = kinds.get("subtype") or []
+    return [{"subtype": sub} for sub in subs] + [{}] if len(subs) > 1 and "regular" not in subs else [{}]
+
+
+def wanted_usual(item, of, platform="pc"):
+    """(what this goes for, how many sold in a week), (None, 0) when that isn't known. Any kind: the one that's usually the cheapest."""
+    kinds = market_kinds(item)
+    of = of or ({"rank": 0} if "rank" in kinds else {"subtype": kinds["subtype"][0]} if "subtype" in kinds else {})
+    if platform == "pc" and item.get("id") and os.path.exists(DAILY_DB):
+        try:
+            db = sqlite3.connect(DAILY_DB, timeout=2)
+            try:
+                price, sold = usual_price(db, item, of)
+            finally:
+                db.close()
+            if price is not None:
+                return price, sold or 0
+        except sqlite3.Error as e:                       # a new file is being saved
+            logger.info("wanted: %s", e)
+    e = load_cache(platform).get(item["slug"]) or {}
+    top = of.get("rank") and of["rank"] == item.get("maxRank")
+    return item_price(e, "max" if top else None) if not of.get("subtype") else None, ((e.get("max") or {}) if top else e).get("n_steady") or 0
+
+
+def wanted_most(usual):
+    """The top price a new one starts with, None when it isn't known what it goes for."""
+    return None if not usual else max(1, int(usual * (1 - WANTED_UNDER)))
+
+
+def add_wanted(items, new):
+    """The list with these ({"slug", "of", "most"}) in it. One that's in there already gets the new price."""
+    out, by = list(items), {wanted_key(w): i for i, w in enumerate(items)}
+    for w in new:
+        key, w = wanted_key(w), {"ts": time.time(), "told": {}, **w}
+        if key in by:
+            out[by[key]] = {**out[by[key]], "most": w["most"], "told": {}}
+        else:
+            by[key] = len(out)
+            out.append(w)
+    return out
+
+
+class WantedFinder:
+    """Looks for what's on your wanted list (PC). look() is for a working thread."""
+
+    def __init__(self, recent=None):
+        self.recent = recent or RecentOrders(keep=0)
+        self.state = {}                                  # {wanted_key: {"ts": last looked up, "low": the cheapest one online, "asks": [an order, cheapest first]}}
+
+    @staticmethod
+    def _order(o):
+        user = o.get("user") or {}
+        return {"id": o.get("id"), "price": o["platinum"], "qty": o.get("quantity") or 1, "seller": str(user.get("ingameName") or ""), "in_game": user.get("status") == "ingame",
+                "ts": _iso_ts(o.get("updatedAt")) or time.time(), "of": {k: o[k] for k in ("rank", "subtype", "amberStars", "cyanStars") if o.get(k) is not None}}
+
+    @staticmethod
+    def hits(w, state):
+        """The orders in a state that are cheap enough, who's in game first."""
+        return sorted((a for a in (state or {}).get("asks") or [] if a["price"] <= w["most"]), key=lambda a: (not a["in_game"], a["price"]))
+
+    def look(self, wanted, catalogue, platform, me=(), stop=None):
+        """Look for these (load_wanted's) -> {wanted_key: its state}. me: your names there. Raises RuntimeError when warframe.market doesn't answer."""
+        if platform != "pc":
+            raise RuntimeError("The wanted list only works on PC")
+        now, by_slug, me = time.time(), {i["slug"]: i for i in catalogue}, {str(m).lower() for m in me if m}
+        mine = lambda o: bool({str((o.get("user") or {}).get(k)).lower() for k in ("slug", "ingameName")} & me)
+        sells = lambda orders: [o for o in orders if o.get("type", "sell") == "sell" and o.get("visible", True) and o.get("platinum") and (o.get("perTrade") or 1) == 1 and not mine(o)]
+        fits = lambda o, of: all((o.get(k) or 0 if k == "rank" else o.get(k)) == v for k, v in of.items())
+        wanted = [w for w in wanted if w["slug"] in by_slug]
+        self.state = {key: st for key, st in self.state.items() if key in {wanted_key(w) for w in wanted}}
+        new = {}
+        for o in sells(self.recent.get(platform)):
+            new.setdefault(o.get("itemId"), []).append(o)
+        first, later = [], []
+        for w in wanted:
+            st, item = self.state.get(wanted_key(w)) or {}, by_slug[w["slug"]]
+            fresh = any(fits(o, w["of"]) and o["platinum"] <= w["most"] for o in new.get(item.get("id"), []))
+            if fresh or self.hits(w, st):
+                first.append(w)
+            elif now - st.get("ts", 0) >= WANTED_AGAIN:
+                later.append(w)
+        later.sort(key=lambda w: (self.state.get(wanted_key(w)) or {}).get("ts", 0))
+
+        def handle(w, reply):
+            if isinstance(reply.get("data"), dict):
+                asks = [self._order(o) for o in sells(reply["data"].get("sell") or []) if fits(o, w["of"])]
+                asks.sort(key=lambda a: a["price"])
+                self.state[wanted_key(w)] = {"ts": time.time(), "low": asks[0]["price"] if asks else None, "asks": asks}
+        _fetch_many((first + later)[:WANTED_CHECKS], lambda w: get(f"/orders/item/{urllib.parse.quote(w['slug'])}/top" + (
+            "?" + urllib.parse.urlencode(w["of"]) if w["of"] else ""), platform), handle, lambda: None, stop=stop)
+        return dict(self.state)
+
+
+def wanted_news(wanted, state):
+    """
+    What there is to tell about: ([(the wanted one, the order)] of sellers who are in game now and that you don't know of yet, the cheapest one of each thing, and the
+    list with those noted in "told"). An order that got cheaper counts again.
+    """
+    found, out = [], []
+    for w in wanted:
+        hits = [a for a in WantedFinder.hits(w, state.get(wanted_key(w))) if a["in_game"]]
+        new = [a for a in hits if w["told"].get(a["id"]) is None or a["price"] < w["told"][a["id"]]]
+        if new:
+            found.append((w, new[0]))
+            told = {**w["told"], **{a["id"]: a["price"] for a in new}}
+            w = {**w, "told": dict(list(told.items())[-30:])}
+        out.append(w)
+    return found, out
 
 
 # ----- sales that never came off your listings (d, Dec 24: "alecaframe already does this automatically. sometimes I don't have it open though and it misses
@@ -13936,6 +14203,16 @@ def _open_shared(path):
     return os.fdopen(msvcrt.open_osfhandle(h, os.O_RDONLY | os.O_BINARY), "rb")
 
 
+def log_began(line):
+    """When the game started (epoch), if this line of its log says what time it is; else None."""
+    m = _LOG_CLOCK.match(line)
+    if not m or m[2].decode() not in _MONTHS:
+        return None
+    from datetime import datetime, timezone
+    day, hour, minute, sec, year = map(int, m.groups()[2:])
+    return datetime(year, _MONTHS.index(m[2].decode()) + 1, day, hour, minute, sec, tzinfo=timezone.utc).timestamp() - float(m[1])
+
+
 class GameLog:
     """Reads trades from Warframe's log as it grows. It only ever reads."""
 
@@ -13985,11 +14262,8 @@ class GameLog:
             self.unread += 1
         elif b"Logged in " in line and (m := _LOG_LOGIN.match(line)):
             self.account = _plain_name(m[1].decode("utf-8", "replace"))
-        elif self.began is None and (m := _LOG_CLOCK.match(line)) and m[2].decode() in _MONTHS:
-            from datetime import datetime, timezone
-            day, hour, minute, sec, year = map(int, m.groups()[2:])
-            self.began = datetime(year, _MONTHS.index(m[2].decode()) + 1, day, hour, minute, sec,
-                                  tzinfo=timezone.utc).timestamp() - float(m[1])
+        elif self.began is None:
+            self.began = log_began(line)
         return None
 
     def _read_offer(self, lines):
@@ -15648,6 +15922,157 @@ def write_csv(path, rows, farmable_only=False, owned=None):
                         "relics_owned": sum((owned or {}).get(x["relic"], 0) for x in r["relics"]),
                         "vaulted": VAULTED_CSV[r["vaulted"]],
                         "relics": relic_str(r["relics"], farmable_only)})
+
+
+# ---------- the weekly backup ----------
+# d picked it on Dec 25: a zip a week of what can't be made again, next to the app or in a folder of your own. Prices, pictures and what you own come back by
+# themselves, so they aren't in it. Nor is anything secret: of the settings only "gui", never the AlecaFrame token.
+BACKUP_DIR = os.path.join(HERE, "reliquary_backups")
+RESTORE_FILE = os.path.join(HERE, "reliquary_restore.json")      # which backup to put back the next time Reliquary starts
+BACKUP_EVERY = 7 * DAY
+BACKUP_KEEP = 8                  # the newest ones, and of the older ones the last of each month, for a year
+BACKUP_MONTHS = 12
+BACKUP_MOST = 200 * 1024 * 1024  # a file in a backup that's bigger than this isn't ours
+_BACKUP_NAME = re.compile(r"reliquary-backup-(\d{4}-\d{2}-\d{2})(-before)?\.zip")
+_BACKUP_GUI = "gui.json"
+
+
+def backup_files():
+    """The files that go in a backup."""
+    return [WORTH_FILE, PROJECTIONS_FILE, KUVA_FILE, STATS_FILE, LOG_TRADES_FILE, HISTORY_FILE, INVENTORY_FILE, RIVEN_MY_ROLLS_FILE, RIVEN_BUILDS_FILE, PRIME_DATES_FILE,
+            RUN_LOG_FILE, CHAT_FONT_FILE, WANTED_FILE]
+
+
+def backups(folder=None):
+    """The backups in a folder, newest first: [{"path", "ts": the day it's from, "before": was it made right before another one was put back, "size"}]"""
+    folder, out = folder or BACKUP_DIR, []
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return out
+    for name in names:
+        m = _BACKUP_NAME.fullmatch(name)
+        try:
+            if m:
+                path = os.path.join(folder, name)
+                out.append({"path": path, "ts": time.mktime(time.strptime(m[1], "%Y-%m-%d")), "before": bool(m[2]), "size": os.path.getsize(path)})
+        except (OSError, ValueError, OverflowError):
+            continue
+    return sorted(out, key=lambda b: (b["ts"], b["before"]), reverse=True)
+
+
+def backup_due(folder=None, now=None):
+    """Is it a week since the last one? One made before putting another back doesn't count."""
+    last = next((b["ts"] for b in backups(folder) if not b["before"]), 0)
+    return time.time() - last >= BACKUP_EVERY if now is None else now - last >= BACKUP_EVERY
+
+
+def make_backup(folder=None, now=None, before=False):
+    """
+    Save what can't be made again as reliquary-backup-<day>.zip in a folder, and clear out the old ones -> (its path, the files that are in it). One of the same day is
+    replaced. A file that can't be read is left out, so a broken one never looks like a good backup. Raises OSError when the folder can't be written to.
+    """
+    now, folder, got = now or time.time(), folder or BACKUP_DIR, {}
+    for path in backup_files():
+        try:
+            with _file_lock, open(path, "rb") as f:
+                data = f.read()
+            if path.endswith(".json"):
+                json.loads(data)
+            got[os.path.basename(path)] = data
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as e:
+            logger.warning("backup: %s left out (%s)", os.path.basename(path), type(e).__name__)
+    gui = load_settings().get("gui")
+    if gui:
+        got[_BACKUP_GUI] = json.dumps(gui).encode()
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"reliquary-backup-{time.strftime('%Y-%m-%d', time.localtime(now))}{'-before' if before else ''}.zip")
+    try:
+        with zipfile.ZipFile(path + ".tmp", "w", zipfile.ZIP_DEFLATED) as z:
+            for name, data in got.items():
+                z.writestr(name, data)
+        os.replace(path + ".tmp", path)
+    except BaseException:
+        try:
+            os.remove(path + ".tmp")
+        except OSError:
+            pass
+        raise
+    logger.info("backup: %d files", len(got))
+    _thin_backups(folder)
+    return path, list(got)
+
+
+def _thin_backups(folder):
+    """Only the last BACKUP_KEEP stay, and the last one of each month before that."""
+    all_of_them = backups(folder)
+    weekly = [b for b in all_of_them if not b["before"]]
+    months = {}
+    for b in weekly[BACKUP_KEEP:]:
+        months.setdefault(time.localtime(b["ts"])[:2], b)
+    keep = weekly[:BACKUP_KEEP] + list(months.values())[:BACKUP_MONTHS] + [b for b in all_of_them if b["before"]][:2]
+    for b in all_of_them:
+        if b not in keep:
+            try:
+                os.remove(b["path"])
+            except OSError as e:
+                logger.info("old backup stays: %s", type(e).__name__)
+
+
+def read_backup(path):
+    """What's in a backup: {file name: its bytes}, only names that belong there. Raises OSError or ValueError when it isn't one."""
+    names, out = {os.path.basename(p) for p in backup_files()} | {_BACKUP_GUI}, {}
+    try:
+        with zipfile.ZipFile(path) as z:
+            for info in z.infolist():
+                if info.filename in names and info.file_size <= BACKUP_MOST:
+                    data = z.read(info)                  # (checks that it's whole)
+                    if info.filename.endswith(".json"):
+                        json.loads(data)
+                    out[info.filename] = data
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as e:
+        raise ValueError(f"not a backup that can be read ({e})") from e
+    if not out:
+        raise ValueError("there's nothing of Reliquary in it")
+    return out
+
+
+def restore_later(path):
+    """Put this backup back when Reliquary starts the next time: while it's open, it would save its own over it. Checks that it can be read first."""
+    read_backup(path)
+    _write_json(RESTORE_FILE, {"path": path})
+
+
+def finish_restore():
+    """What restore_later asked for, before anything else is read -> None, or what to tell: (did it work?, the backup's day)."""
+    asked = _read_json(RESTORE_FILE, {}).get("path")
+    if not asked:
+        return None
+    try:
+        os.remove(RESTORE_FILE)                          # (first: one that goes wrong isn't tried at every start)
+    except OSError:
+        return None
+    m = _BACKUP_NAME.fullmatch(os.path.basename(asked))
+    day = m[1] if m else os.path.basename(asked)
+    try:
+        got = read_backup(asked)
+        make_backup(os.path.dirname(asked), before=True)
+        for path in backup_files():
+            data = got.get(os.path.basename(path))
+            if data is not None:
+                with open(path + ".tmp", "wb") as f:
+                    f.write(data)
+                os.replace(path + ".tmp", path)
+        gui = json.loads(got[_BACKUP_GUI]) if _BACKUP_GUI in got else None
+        if isinstance(gui, dict):
+            save_settings(gui=gui)
+    except (OSError, ValueError) as e:
+        logger.warning("putting a backup back: %s", e)
+        return False, day
+    logger.info("put the backup of %s back", day)
+    return True, day
 
 
 # ---------- updates ----------

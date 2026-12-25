@@ -32,7 +32,7 @@ your token and data stay on your PC.
 
 ## The pages
 
-Pick one on the left. They all work the same way: *Mine* is what you have and *All* is everything there is, lists show
+Pick one on the left. **Items**, **Market** and **History** have their pages as tabs on top. They all work the same way: *Mine* is what you have and *All* is everything there is, lists show
 the prices saved so far, and **Check prices** gets today's for every page (PC). It asks first when that would take over 2 minutes. **Ctrl+F** finds
 any item from any page. The strip at the bottom shows what's going on in Warframe: arbitrations, the fastest open fissures, the Circuit, Baro and more.
 Click a box for more, × hides it.
@@ -45,9 +45,9 @@ Click a box for more, × hides it.
 | Sets, Mods, Arcanes, Misc | Everything else tradable you have, with prices, spares and WTS messages. Sets, mods and arcanes come as a list or as cards; click one for its price graph, or a mod's or arcane's picture for what it does. "Good to sell now" shows the spares whose price is high for them |
 | Rivens | Your unveiled rivens: every stat graded F to S, filters by stat and by 2p / 2p1n / 3p / 3p1n, rerolls, and each weapon's trash price, now and before. Any riven opens as a card like the game's. Best rolls rates them and shows what to look for on each weapon. Check a riven… does the same for one someone else is selling, from a screenshot or the stats you type in. Picture… makes one image of the ones you're selling |
 | Insights | *Market*: are prices up or down, and why (PC). *Set flips*: sets that sell for more than their parts cost. *Varzia*: her relics by plat per Aya, and what to sell before she sells it too. *Rivens*: which weapons' rivens go for the most (PC). *Projections*: every projected price, and what it really came to |
-| Planner | *Finish sets*: the sets you're closest to, and which of your relics have the missing parts. *What to crack*: your best relics, per era too, and what refining them adds. *Rank up*: mods and arcanes that sell for more once they're maxed. *Baro*: which spare prime parts to turn into ducats, and what's worth buying from him. *Vosfor*: which spare arcanes to dissolve |
-| Deals | What people just listed on warframe.market for a lot less than it goes for, with the whisper to copy. Looks once a minute while it's open (PC) |
-| Listings | Your warframe.market listings next to the cheapest seller who's online, and how many you own and can still rank up. As a list or as cards |
+| Planner | *Finish sets*: the sets you're closest to, and which of your relics have the missing parts. *What to crack*: your best relics, per era too, and what's in them. *Rank up*: mods and arcanes that sell for more once they're maxed. *Baro*: which spare prime parts to turn into ducats, and what's worth buying from him. *Vosfor*: which spare arcanes to dissolve |
+| Deals | What people just listed on warframe.market for a lot less than it goes for, with the whisper to copy. Looks once a minute while it's open. *Wanted*: things you want with the most you'd pay, and you get a notification when someone lists one for that (PC) |
+| Listings | Your warframe.market listings next to the cheapest seller who's online, how many you own and can still rank up, what sells fast or slow, and what hasn't sold for weeks. As a list or as cards |
 | Trade Chat | Builds trade chat messages to copy or post |
 | Trade Watch | Prices what's in a trade, and shows who in trade chat wants what you have |
 | Relic Runs | Reads recruiting chat on your screen (or paste hosts' messages) to see which runs you can join, and what people have been running |
@@ -74,14 +74,15 @@ Running from source instead: a recent Python 3 (standard library only), then dou
 | `reliquary_core.py` | Everything that isn't UI: API clients, caching, matching, reports, command-line version |
 | `reliquary_gui.py` | The tkinter window |
 | `reliquary_cards.py` | Draws mods and rivens as cards that look like the game's |
+| `reliquary_rewards.py` | The relic reward screen: when it opens, where the names are, which reward to take |
 | `reliquary_world.py` | What's going on in Warframe: arbitrations, the Circuit, Baro, day and night... (the strip at the bottom), and where its pictures are |
 | `Reliquary.pyw` | Double-click launcher (no console window) |
 | `build_exe.bat` | Build `Reliquary.exe` locally |
-| `reliquary.ico`, `reliquary.png` | App icon: a gold R in a shrine with a gem on top (exe, window, taskbar), bundled into the exe |
+| `reliquary.ico`, `reliquary.png` | App icon: a shrine with a gem in it (exe, window, taskbar), bundled into the exe |
 | `tools/backfill_history.py` | Loads years of price history from relics.run (run it once; it resumes) |
 | `tools/daily_prices.py`, `tools/riven_prices.py` | Make the daily price files, run by `.github/workflows/daily-prices.yml` |
 | `tools/make_world.py` | Gets the arbitration schedule, its tiers and the names of places again, into `reliquary_world.py` |
-| `tools/make_icon.py` | Draws the icon (needs Pillow + numpy; only to change it) |
+| `tools/make_icon.py`, `tools/icon.svg`, `tools/icon_small.svg` | The icon's drawings, and what makes the .ico and .png from them (needs Pillow and Edge or Chrome; only to change it) |
 | `CHANGELOG.md` | Version history |
 | `tests/` | pytest suite, including a headless GUI test using a fake tkinter |
 | `.github/workflows/build.yml` | Runs the tests on every push; builds and publishes the exe for version tags |
@@ -93,7 +94,8 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
 - **Prices:** warframe.market v2 API (`/items`, `/orders/item/{slug}/top`), top 5 orders from online users.
   Up to 3 requests in flight, but request starts are spaced by `DELAY` (0.35 s) so it never exceeds ~3/second.
 - **Deals (PC):** while that page is open, once a minute: one request for everyone's newest orders (`/v2/orders/recent`), and one for each possible deal,
-  to compare it with the other sellers and see if it's still up.
+  to compare it with the other sellers and see if it's still up. The wanted list uses the same request, also once a minute, as long as there's something on it.
+- **Sells fast or slow (PC):** sales per week next to how many are selling it now, which a job here (`tools/seller_counts.py`) counts once a day.
 - **What's going on in Warframe:** the game's own world state (`api.warframe.com`, about 30 KB), every 15 minutes while the strip at the bottom shows, more
   often while something in it just changed, and once a minute while you have fissure notifications on. Its pictures are the game's own too (`content.warframe.com`), each one downloaded once. Day and night, the resets and arbitrations are worked out without it. The arbitration
   schedule and the names of places come with the app, from [browse.wf](https://browse.wf) (MIT), and the tiers are based on the
@@ -129,6 +131,8 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
   Kuva isn't in there: it comes from AlecaFrame's saved inventory, noted at every sync in `reliquary_my_kuva.json`.
 - **Trades:** also from Warframe's log, `%LOCALAPPDATA%\Warframe\EE.log`, read-only (English game; can be turned off in Settings).
   A trade in both counts once. Of the other player only the first 3 letters are kept.
+- **Relic rewards:** with "Show prices on the relic reward screen" ticked in Settings (off at first), the same log says when the rewards are up. Then their names are
+  read off the screen, and cards show what they sell for, how many you have of each part of the set, and if you crafted and mastered it. It never clicks or types.
 - **Owned relics:** AlecaFrame relic inventory API (`/api/stats/public/getRelicInventory?publicToken=`), a JSON string of base64-encoded binary, decoded in `decode_aleca_relics`.
 
 ## Files the app creates (next to the script / exe, git-ignored)
@@ -136,7 +140,7 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
 `reliquary_settings.json` (preferences + AlecaFrame token), `reliquary_my_relics.txt`,
 `reliquary_price_cache.json`, `reliquary_drop_tables.json`, `reliquary_resurgence.json`, `reliquary_relic_history.json` (Relics' History),
 `reliquary_price_history.db` (price graphs), `reliquary_price_weeks.db` (one day a week of every item's price, for Good to sell now and older graphs), `reliquary_daily_prices.db` (today's prices of every item), `reliquary_riven_history.json.gz` (trash prices of every weapon, also past ones), `reliquary_history_archive/` (relics.run days, if you ran the
-backfill), `reliquary_images/` (part and relic pictures), `reliquary_stats.json` (Stats and Trades), `reliquary_log_trades.json` (trades from Warframe's log), `reliquary_my_worth.json` (Stats, Worth: a point a day), `reliquary_riven_weapons.json` (every weapon's kind of riven, from warframe.market), `Reliquary.log` (errors and tracebacks;
+backfill), `reliquary_images/` (part and relic pictures), `reliquary_stats.json` (Stats and Trades), `reliquary_log_trades.json` (trades from Warframe's log), `reliquary_my_worth.json` (Stats, Worth: a point a day), `reliquary_wanted.json` (your wanted list), `reliquary_backups/` (a zip a week of what can't be made again, never the AlecaFrame token), `reliquary_riven_weapons.json` (every weapon's kind of riven, from warframe.market), `Reliquary.log` (errors and tracebacks;
 "Open log" in the app), `reliquary_chat_lines.json` and `reliquary_chat_font.json` (learning chat letters, if ticked).
 
 The app used to be called "Prime Prices" and used `wfm_*` file names. On first launch,

@@ -186,7 +186,8 @@ def data_dir(tmp_path, monkeypatch):
                         ("_OLD_HISTORY_JSON", "reliquary_price_history.json"),
                         ("HISTORY_ARCHIVE_DIR", "reliquary_history_archive"),
                         ("WORLD_FILE", "reliquary_world_now.json"),
-                        ("LOG_TRADES_FILE", "reliquary_log_trades.json"),
+                        ("LOG_TRADES_FILE", "reliquary_log_trades.json"), ("WANTED_FILE", "reliquary_wanted.json"),
+                        ("BACKUP_DIR", "reliquary_backups"), ("RESTORE_FILE", "reliquary_restore.json"),
                         ("GAME_LOG", "Warframe/EE.log"),              # never the real game's log
                         ("ALECA_DAT_FILE", "AlecaFrame/lastData.dat")]:   # never the real AlecaFrame file
         monkeypatch.setattr(core, const, str(tmp_path / name))

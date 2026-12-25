@@ -250,7 +250,17 @@ class Treeview(_W):
         # (columns that start with ~ are always empty: the app's space between columns)
         self.cols, self.rows, self.order, self.sel, self.tags = [c for c in k["columns"] if c[0] != "~"], {}, [], (), {}
         self.row_tags, self.parents, self.opened = {}, {}, {}
-        self.headings, self.columns, self.images = {}, {}, {}
+        self.headings, self.columns, self.images, self.boxes = {}, {}, {}, {}      # (boxes: {row: its box}, the ones with "~tick")
+        self.own_tags = ()
+
+    def bindtags(self, tags=None):
+        """The app gives a table with boxes a tag of its own, whose bindings go first (bind_class)."""
+        if tags is None:
+            return self.own_tags or ("tree", "Treeview", ".", "all")
+        self.own_tags = tags
+
+    def bind_class(self, tag, ev, fn):
+        self._binds[f"own {ev}"] = fn
 
     def tag_configure(self, tag, **k):
         self.tags[tag] = k
@@ -280,6 +290,7 @@ class Treeview(_W):
             self.delete(*self.get_children(i))           # like Tk: rows underneath go too
             self.rows.pop(i)
             self.row_tags.pop(i, None)
+            self.boxes.pop(i, None)
             self.images.pop(i, None)
             self.parents.pop(i, None)
             self.order.remove(i)
@@ -300,6 +311,11 @@ class Treeview(_W):
         return f"#{list(shown).index(x) + 1}" if x in shown else ""
 
     def set(self, iid, col, value=None):
+        if col == "~tick":
+            assert iid in self.rows
+            if value is not None:
+                self.boxes[iid] = value
+            return self.boxes.get(iid, "")
         if value is None:
             return self.rows[iid][col]
         self.rows[iid][col] = value
@@ -394,6 +410,7 @@ def build_modules(save_path):
     fd = types.ModuleType("tkinter.filedialog")
     fd.asksaveasfilename = lambda **k: save_path
     fd.askopenfilename = lambda **k: ""
+    fd.askdirectory = lambda **k: ""
 
     mb = types.ModuleType("tkinter.messagebox")
     mb.shown = []

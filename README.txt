@@ -29,7 +29,8 @@ GETTING STARTED
   That's the basics. Help (bottom left) shows where to find what, and the small
   i icons explain the details. Everything else is below.
 
-THE PAGES (the list on the left)
+THE PAGES (the list on the left. Items, Market and History have their pages as tabs on top, and open
+the one you had last)
   Today         What's worth doing right now: trades left, listings to fix, when Baro and Varzia are
                 next, and your spares that are selling high. Click a box to go there. The small graph
                 on a card is what it went for in the last year, double-click a card to open it.
@@ -70,14 +71,20 @@ THE PAGES (the list on the left)
                 first price check.
   Planner       Finish sets: the sets you're closest to, and which of your relics have the missing parts.
                 What to crack: your best relics, all of them or one era, what one gets you on
-                average, and what refining adds. My best relics in the Fissures window takes you there.
+                average, and what's in the one you click. My best relics in the Fissures window takes you
+                there.
                 Rank up: mods and arcanes that sell for more once they're maxed. Baro: which spare prime
                 parts to turn into ducats, and what's worth buying from him. Vosfor: which spare arcanes
                 to dissolve.
   Deals         What people just listed on warframe.market for a lot less than it goes for, with the
                 whisper to copy. It looks once a minute while the page is open (PC).
+                Wanted (top right): a list of things you want and the most you'd pay. When someone lists
+                one for that or less you get a notification over the game, with the whisper to copy.
+                Right-click anything to add it, or press the button on Planner's Finish sets for the parts
+                you're missing. Reliquary has to be open.
   Listings      Your warframe.market listings next to the cheapest seller who's online, and how many you
-                own and can still rank up. As a list or as cards (top right).
+                own and can still rank up. As a list or as cards (top right). Sells says if something
+                goes fast or slow, and "Not selling" shows what's been up for 2 weeks without a sale.
   IN GAME
   Trade Chat    Builds trade chat messages (relics, sets, parts, your rivens and listings) to
                 copy into the game - or let the auto-poster send them.
@@ -115,14 +122,14 @@ GETTING AROUND
     Enter opens it.
   - Ctrl+Tab goes to the next page. Reliquary opens on the page you left it on, at the size you left it.
   - Right-click any list of parts or relics to copy one, copy everything shown (as names or as chat
-    links like [Ash Prime Systems]), or send everything shown (or the ones you selected, with Ctrl or Shift
-    + click) to Trade Chat. Parts go to its "Prime
+    links like [Ash Prime Systems]), or send everything shown (or the ones you ticked; Ctrl or Shift + click
+    works too) to Trade Chat. Parts go to its "Prime
     parts" list and relics to "Relics with a part worth", with the minimum set to match and anything you
     weren't looking at left out - e.g. filter Prime Parts to 30p+ and send it. Lists without prices go to
     Custom messages.
   - Hosting in Vaulted Relic Community (VRC)? Right-click relics on Relics or in
     Compare > "Host in VRC...", pick the method, refinement and squad size, and Copy - then paste it in
-    VRC's #recruitment ("@relicbot Neo S15", one host per line). Several relics selected (Ctrl+click) =
+    VRC's #recruitment ("@relicbot Neo S15", one host per line). Several relics ticked =
     one host each, in one message.
     For a traces farm ("@relicbot Traces Axi"), use Relic Runs > "Host a run..." and pick the era.
   - The small i icons explain things in detail: hover over them, or click to keep the text open.
@@ -131,9 +138,10 @@ GETTING AROUND
     theirs and shows the relics you both have (with refinements and values), to plan runs together.
   - "My tools" (optional, in the list on the left) starts your own programs and scripts (AutoHotkey
     scripts, tools...) and opens websites: "Add a program or script" or "Add a website" once, and it gets
-    its own button there. The menu under the buttons also has "Start all", and "Organize..." to set the
+    its own button there. The menu after them (...) also has "Start all", and "Organize..." to set the
     order, rename them, or take a button away (Pin / unpin; it stays in the menu). A button shows its
-    program's own icon, for a script the .ico file beside it. Right-click it to choose another.
+    program's own icon, for a script the .ico file beside it, or else its first letter. Hover over it for
+    the name, right-click it to choose another icon.
 
 PRIME PARTS
   All = every prime part:
@@ -238,8 +246,8 @@ SETS, MODS, ARCANES, MISC
   Right-click > "Send ... to Trade Chat" makes WTS messages for your spares, with prices or without. "Add
   prices" there takes them off or puts them back.
   Good to sell now: tick it for your spares whose price is high compared with their own past, best first. The card, the
-  list and what's beside it say why, like "highest in 2 years (+29p)": 29p over what it usually goes for. "Down from 34p" = it went for that in the last 30 days; those
-  come after the ones at their top. Relics (Mine), Prime Parts (Mine) and Rivens have the tick as well.
+  list and what's beside it say why, like "highest in 2 years (+29p)": 29p over what it usually goes for. "Still 7p over usual, was 34p" = it went for 34p in the last 30
+  days and has come down since, but not all the way, so you still get more than normal. Those come after the ones at their top. Relics (Mine), Prime Parts (Mine) and Rivens have the tick as well.
   Tried on 5 years of prices, these were cheaper a month later 7 times in 10, anything else 5 in 10. It helps least
   for sets, and it's no promise.
   Varzia sells it from ... = spares of what she sells next count as good to sell now too, whatever their price does.
@@ -277,7 +285,7 @@ RIVENS
   Right-click > "Send ... to Trade Chat" makes WTS messages with the prices you list them at, or pick
   "no prices" for the names only.
   Click the small picture of a riven's card to see it big, with its grades.
-  "Picture..." makes one picture of the rivens you select (or the list as you filtered it, 30 at most): their cards, with
+  "Picture..." makes one picture of the rivens you tick (or the list as you filtered it, 30 at most): their cards, with
   grades and your prices, to copy into Discord or save. "Copy as text" writes them out instead.
 
 TRADE WATCH
@@ -589,8 +597,25 @@ PRICES
 Hover over the little (i) icons in the app for more help.
 Settings (bottom left): AlecaFrame, Warframe's log, your warframe.market name and platform, light / dark theme, which
 prices are checked, auto-post keys.
+
+PRICES ON THE RELIC REWARD SCREEN
+  Tick "Show prices on the relic reward screen" in Settings (off at first). When you pick a reward after a fissure, every
+  prime part gets a card: what it and its set sell for, its ducats, and if the price is going up or down. The small
+  pictures are the parts of its set with how many you have, a red number is one you're missing. It also says if you
+  crafted and mastered it (from AlecaFrame's file). Forma shows how many you own, crafted and blueprints. The green one is the one to take, and it says why. "See an example..." beside the tick shows how it looks.
+  Drag a card in the example to move them all, in the game too. "Put them back" undoes that.
+  Warframe's log says when the rewards are up, and only then Reliquary reads their names off your screen. It never clicks
+  or types. Works in Borderless and Windowed, with the game in English. * after a price: only a few sales.
+
 Export CSV (bottom right) saves what the page you're on lists.
 Click the version number (bottom right) to see what changed in each version.
+
+BACKUP
+  Once a week Reliquary puts what can't be made again in a zip: your stats and trades, what your stuff was worth, kuva,
+  your relics and their history, projected prices, what people have been running, your own riven rolls, learned chat
+  letters, your wanted list, and how you have the pages set up. Your AlecaFrame token is never in it.
+  They stay on your PC, in reliquary_backups next to the app, or in another folder you pick in Settings > Backup.
+  "Put one back..." there brings an older one back the next time you start Reliquary.
 
 PRIVACY
   Reliquary only talks to warframe.market (prices), Warframe's own site and server (item names, open fissures, what's going on in the game),

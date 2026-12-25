@@ -2,6 +2,26 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.49 (2026-12-25)
+- **A shorter sidebar:** Items, Market and History are one row each now, with their pages as tabs on top. Each one opens the page you had last. My tools is a
+  row of icons.
+- **Wanted list:** on Deals, top right. Add what you want and the most you'd pay, and you get a notification when someone lists it for that, with
+  the whisper to copy. Planner's Finish sets adds the parts you're missing in one click (PC, while Reliquary is open).
+- **Sells fast or slow:** Today and Listings say how quickly something goes, by its sales per week and how many people are selling it. "Not selling" on
+  Listings shows yours that have been up for 2 weeks without a sale.
+- **Weekly backup:** what can't be made again, like your worth over time and relic history, goes in a zip on your PC once a week. Settings has the folder,
+  and puts one back.
+- **Prices on the relic reward screen:** every prime part gets a card with what it and its set sell for, its ducats and where the price is headed, and it
+  tells you which one to take. It also shows how many you have of each part of the set, and if you crafted and mastered it.
+  Forma shows how many you own. Turn it on in Settings, which also has an example where you can drag the cards to another place.
+- **New icon:** a shrine with a gem in it, and sharp on the taskbar now.
+- **Boxes to tick:** every list and card where you can pick more than one has a box now, so you don't need to know about Ctrl+click. The one above a list ticks
+  everything. On Today a click anywhere on a card ticks it.
+- **Good to sell now explains itself:** "Still 7p over usual, already down from 34p" instead of "Down from 34p", and "Highest in 2 years, usually 12p". The
+  graphs on Today have a dashed line for what it usually goes for.
+- **What to crack shows what's in a relic:** click one and its parts are below the list, with the chance, what they sell for and how many you have. "Refining
+  adds" is gone.
+
 ## 2.48 (2026-12-25)
 - **Today, a new page:** trades you have left, what's wrong with your listings, when Baro and Varzia are next, what you sold for today and
   this week, and your spares that are selling high right now, each with its picture and what it went for in the last year.

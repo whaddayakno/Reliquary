@@ -1419,8 +1419,8 @@ def test_launch_menu(gui, monkeypatch, tmp_path):
     for f in (ahk, ppink, ppink):                                             # the same one twice: kept once
         monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda f=f, **k: str(f))
         app.launch_menu.pick("Add a program or script…")
-    assert [b.cget("text") for b in app._tool_btns] == ["farm keys", "ppink"]   # each has its button straight away
-    assert app.b_launch.cget("text") == "Add / organize ▸"
+    assert [b.cget("text") for b in app._tool_btns] == ["F", "P"]             # each has its button straight away (no icon: its first letter)
+    assert app.b_launch.cget("text") == "⋯"
     app.show_launch_menu()
     assert app.launch_menu.labels() == ["farm keys", "ppink", "-", "Add a program or script…", "Add a website…",
                                         "Organize…", "-", "Start all"]
@@ -1464,15 +1464,15 @@ def test_organize_tools_order_rename_and_top_bar_buttons(gui, monkeypatch, tmp_p
     app.tools_tree.selection_set("t2")
     app.tool_toggle_button()                                        # and b
     assert app.tools_tree.rows["t0"]["button"] == "✓"
-    assert [b.cget("text") for b in app._tool_btns] == ["Farm keys", "b"]        # in the list's order
+    assert [b.cget("text") for b in app._tool_btns] == ["F", "B"]        # in the list's order
     app._tool_btns[1].cget("command")()
     assert started == [str(files[1])]
     saved = gui.core.load_settings()["gui"]["launchers"]
     assert [(i["name"], bool(i.get("button"))) for i in saved] == [("Farm keys", True), ("a", False), ("b", True)]
-    assert [b.cget("text") for b in gui.App()._tool_btns] == ["Farm keys", "b"]  # still there next time
+    assert [b.cget("text") for b in gui.App()._tool_btns] == ["F", "B"]  # still there next time
     app.tools_tree.selection_set("t0")
     app.tool_remove()                                               # removing a tool removes its button
-    assert [b.cget("text") for b in app._tool_btns] == ["b"] and rows() == ["a", "b"]
+    assert [b.cget("text") for b in app._tool_btns] == ["B"] and rows() == ["a", "b"]
     app.show_launch_menu()
     assert app.launch_menu.labels()[:2] == ["a", "b"]               # the menu follows the same order
 
@@ -1490,11 +1490,8 @@ def test_tools_show_their_own_icon(gui, monkeypatch, tmp_path):
     app = gui.App()
     data = lambda: gui.base64.b64decode(app._tool_btns[0].cget("image").opts["data"]).decode()
     assert data() == str(tmp_path / "scanner.ico")                  # a script: the icon beside it
-    start, site = app._tool_pics[gui.current_mode()]                # none of its own: a mark, another one for websites
-    assert start is not site and [b.cget("image") for b in app._tool_btns[1:]] == [start, site]
-    app.cfg["theme"] = "light" if gui.current_mode() == "dark" else "dark"
-    app.apply_theme()                                               # drawn afresh in the new theme's colours
-    assert app._tool_btns[1].cget("image") is app._tool_pics[gui.current_mode()][0] is not start
+    assert app._tool_btns[0].cget("compound") == "image"
+    assert [(b.cget("text"), b.cget("image")) for b in app._tool_btns[1:]] == [("L", ""), ("W", "")]      # none of its own: its first letter
 
     said, it = [], app.cfg["launchers"][0]
     monkeypatch.setattr(gui.messagebox, "showinfo", lambda _t, text: said.append(text))
@@ -1667,7 +1664,7 @@ def test_right_click_copy_and_send_to_trade_chat(gui):
     app.parts.selection_set("ash_prime_systems_blueprint")
     app._row_menu(app.parts, ev)
     labels = app.row_menu.labels()
-    assert labels == ["Copy Ash Prime Systems Blueprint", "Copy as chat link", "-", "Copy all 3 shown",
+    assert labels == ["Copy Ash Prime Systems Blueprint", "Copy as chat link", "-", "Add to your wanted list…", "-", "Copy all 3 shown",
                       "Copy all 3 shown as chat links", "Send all 3 shown to Trade Chat…"]
     app.row_menu.pick("Copy as chat link")
     assert app._last_copied == "[Ash Prime Systems]"
@@ -1811,7 +1808,7 @@ def test_host_traces_farm_in_vrc(gui):
     assert app._last_copied == "@relicbot Traces Meso 2/4"
     dlg = gui.VrcHostDialog(app, [])                               # nothing selected: straight to traces
     assert dlg.v_kind.get() == "Traces farm" and dlg.v_era.get() == "Meso"   # remembers the era
-    assert dlg.lbl_relics.cget("text").startswith("To host relics, pick them")
+    assert dlg.lbl_relics.cget("text").startswith("To host relics, tick them")
     dlg.v_era.set("Axi")
     assert dlg.lines() == ["Traces Axi 2/4"]
 
@@ -1916,7 +1913,7 @@ def test_my_tools_websites(gui, monkeypatch):
     assert app.cfg["launchers"] == [{"name": "warframe.market", "path": "https://www.warframe.market/profile/someone",
                                      "button": True},
                                     {"name": "Example", "path": "https://example.com/x", "button": True}]
-    assert [b.cget("text") for b in app._tool_btns] == ["warframe.market", "Example"]
+    assert [b.cget("text") for b in app._tool_btns] == ["W", "E"]
     app.show_launch_menu()
     app.launch_menu.pick("Example")
     assert opened == ["https://example.com/x"] and "Opened Example" in app.v_status.get()
@@ -4380,12 +4377,13 @@ def test_whispers_in_your_own_words(gui, monkeypatch):
 
 def test_sidebar_opens_every_page(gui):
     app = gui.App()
-    assert list(app.nav) == [p for _group, pages in gui.NAV for p in pages]
+    assert set(app.nav) == set(gui.PAGES) and list(app.nav_groups) == ["Items", "Market", "History"]
     assert app._page() == "Relics" and app.nb.cur == gui.TAB_MINE           # first start: your relics
     for name in gui.PAGES:
         app.go(name)
         assert app._page() == name and app.lbl_page.cget("text") == name
-        assert [n for n, b in app.nav.items() if b.cget("style") == "NavOpen.TButton"] == [name]
+        assert [n for n, b in app.nav.items() if b.cget("style") in ("NavOpen.TButton", "TabOpen.TButton")] == [name]
+        assert [g for g, b in app.nav_groups.items() if b.cget("style") == "NavOpen.TButton"] == [g for g in [gui.GROUP_OF.get(name)] if g]
         assert app.cfg["page"] == name
     app._next_page(1)                                                       # Ctrl+Tab goes round
     assert app._page() == gui.PAGES[0]
@@ -4395,6 +4393,32 @@ def test_sidebar_opens_every_page(gui):
     assert gui.App()._page() == gui.PAGES[-1]                               # opens where you left off
     core.save_settings(gui={**core.load_settings()["gui"], "page": "My Relics"})      # a page that's gone: the first one
     assert gui.App()._page() == "Relics"
+
+
+def test_pages_that_go_together_are_tabs(gui):
+    """d, Dec 25: "the side bar is getting a bit crowded", and on this version: "tabs on top looks great!"."""
+    app = gui.App()
+    for g, row in app.tab_rows.items():
+        row.pack_forget = lambda row=row: row.__dict__.pop("_pack", None)
+    there = lambda: [g for g, row in app.tab_rows.items() if "_pack" in row.__dict__]
+    app.go("Today")
+    assert there() == []
+    app.nav_groups["Items"].cget("command")()
+    assert app._page() == "Relics" and there() == ["Items"]                 # the last one you had there, at first the first one
+    app.nav["Mods"].cget("command")()                                       # its tab
+    assert app._page() == "Mods" and app._tab_lines["Mods"].cget("style") == "TabOpen.TFrame"
+    assert app._tab_lines["Relics"].cget("style") == "Tab.TFrame"
+    app.nav_groups["Market"].cget("command")()
+    assert app._page() == "Insights" and there() == ["Market"]
+    app.nav_groups["Items"].cget("command")()
+    assert app._page() == "Mods"
+    app.go("Trade Chat")
+    assert there() == []
+    app.save_cfg()
+    assert gui.App()._last_of("Items") == "Mods"                            # also after a restart
+    for odd in ("Mods", {"Items": "My Relics"}, {"Items": ["Mods"]}):       # a page that's gone, or a broken setting: the first one
+        app.cfg["tab_of"] = odd
+        assert app._last_of("Items") == "Relics"
 
 
 def test_the_eyes_in_the_sidebar_turn_the_tools_on_and_off(gui, monkeypatch):
@@ -5932,8 +5956,18 @@ def test_rivens_as_cards(gui, monkeypatch, data_dir):
     assert len(names) == 3 and all(n in texts for n in names) and any("reroll" in x for x in texts if x)
     # a click selects in the list underneath, so the pane, the picture and the menu follow
     ids = list(cards.places)
-    spot = lambda i, **k: types.SimpleNamespace(x=cards.places[i][0] + 5, y=cards.places[i][1] + 5, x_root=0, y_root=0, **k)
+    spot = lambda i, dx=150, dy=20: types.SimpleNamespace(x=cards.places[i][0] + dx, y=cards.places[i][1] + dy, x_root=0, y_root=0)
     cards.cv.canvasy = lambda y: 0
+    # the first one is on show beside the list, that doesn't make it ticked
+    assert t.selection() == (ids[0],) and cards.sel == {ids[0]} and cards.ticked == set()
+    # d, Dec 25: "can you add a select box so people know they can select more than one. its not obvious you can ctrl+click unless you know"
+    cards._click(spot(ids[1], 12, 12))
+    cards._click(spot(ids[2], 12, 12))
+    assert set(t.selection()) == {ids[1], ids[2]} == cards.ticked
+    cards._click(spot(ids[2], 12, 12))
+    assert t.selection() == (ids[1],) and cards.ticked == {ids[1]}
+    app._fill_inv()                                                                                 # (new prices: what's ticked stays ticked)
+    assert t.selection() == (ids[1],) and app._ticked(t) == {ids[1]}
     cards._click(spot(ids[1]))
     assert t.selection() == (ids[1],) and cards.sel == {ids[1]} and app._riven_auto is None
     app._show_riven_graph()
@@ -6015,6 +6049,45 @@ def test_riven_page_has_small_cards(gui, monkeypatch, data_dir):
     assert cards.tip_text == "See the card"
     cards._click(at(x0 + 5, y0 + 5))
     assert app._look.row is app._inv_rows[iid][0]
+
+
+def test_tables_have_a_box_to_tick(gui, monkeypatch, data_dir):
+    # d, Dec 25: "can you add a select box so people know they can select more than one. its not obvious you can ctrl+click unless you know"
+    app, _asked = item_page(gui, monkeypatch, "Sets")
+    app.set_item_view("Sets", "List")
+    app._fill_inv()
+    t = app.inv_trees["Sets"]
+    ids, on, off = t.get_children(""), gui.TICKED[1], gui.TICKED[0]
+    assert t.cget("displaycolumns")[0] == "~tick" and "~tick" not in app._shown_cols(t) and len(ids) > 1
+
+    def click(iid, col="~tick", how="Button", state=0):
+        got = t._binds[f"own <{how}-1>"](types.SimpleNamespace(x=col, y=iid, state=state))
+        if got != "break" and how == "Button":           # what Tk does with a plain click
+            t.selection_set(iid)
+        app._show_ticks(t)
+        return got
+    boxes = lambda: [i for i in ids if t.boxes[i] == on]
+    app._show_ticks(t)
+    assert t.selection() == (ids[0],) and boxes() == [] and set(t.boxes.values()) == {off}                 # that one is only on show beside the list
+    assert click(ids[1]) == "break" and boxes() == [ids[1]] and t.selection() == (ids[1],)
+    assert click(ids[0]) == "break" and boxes() == ids[:2] and app.v_status.get().startswith("2 picked. Right-click one of them to ")
+    assert click(ids[0], how="Double") == "break" and boxes() == [ids[1]] and app.v_status.get() == ""      # a second quick click: off again
+    # elsewhere in the row it's as before, and Shift+click is Tk's
+    assert click(ids[0], "name") is None and boxes() == [ids[0]] and click(ids[1], state=1) is None
+    # the box above them: all, or none
+    t.headings["~tick"]["command"]()
+    app._show_ticks(t)
+    assert boxes() == list(ids) and t.headings["~tick"]["text"] == on
+    t.headings["~tick"]["command"]()
+    app._show_ticks(t)
+    assert boxes() == [] and t.headings["~tick"]["text"] == off
+    # filled again: what's ticked stays ticked
+    click(ids[1])
+    app._fill_inv()
+    app._show_ticks(t)
+    assert boxes() == [ids[1]]
+    # a table for one at a time has none, nor has the one under Trade Chat's cards
+    assert "~tick" not in app.planner.crack_tree.cget("displaycolumns") and "~tick" not in app.chat_items.cget("displaycolumns")
 
 
 def item_page(gui, monkeypatch, page, mine=True):
@@ -6168,7 +6241,7 @@ def test_riven_card_says_what_its_prices_are(gui, monkeypatch, data_dir):
     assert sum(x.startswith("trash price 29p") for x in texts) == len(have)
     # d: "can we add a symbol for the polarity in the top right"; its name shows under the mouse
     cards = app._item_cards["Rivens"]
-    says = [t for _kind, _at, o in cards.cv.items.values() for t in o["tags"] if t.startswith("say:")]
+    says = [t for _kind, _at, o in cards.cv.items.values() for t in o["tags"] if t.startswith("say:") and t[4:] != gui.TICK_SAY]
     assert sorted(says) == sorted("say:" + r["polarity"] for r in have if r["polarity"]) and says
     cards.cv.canvasy, (x, y) = (lambda y: 0), next(iter(cards.places.values()))
     cards.cv.gettags = lambda tag: ("say:Naramon", "current")
@@ -6663,14 +6736,14 @@ def test_mods_show_whats_good_to_sell_now(gui, monkeypatch, data_dir):
     assert gui.SELL not in app.cb_card_sort.cget("values")                          # the tick does that (d, Dec 24: "too many options")
     app._sort(t, "sell", True)
     sells(app)
-    assert t.get_children("") and {"highest in a year (+20p)", "40p", "R0"} <= set(cards.cv.texts()) and "sell" in t._show
+    assert t.get_children("") and {"highest in a year, usually 20p", "40p", "R0"} <= set(cards.cv.texts()) and "sell" in t._show
     assert t.set("serration", "sell") == "R0: highest in a year (+20p)"
     assert "Good to sell now: R0: highest in a year, 20p over its usual 20p" in app.item_panes["Mods"].text.get("1.0", "end")
     assert "40p" in app.item_panes["Mods"].graph.cv.texts()                          # the graph is the R0 one, that's the one to sell
     # sorted by something else again: gone
     app.v_card_sort.set(app.CARD_SORTS["Mods"]["max"])
     app._sort_cards()
-    assert "highest in a year (+20p)" not in cards.cv.texts() and "sell" not in t._show
+    assert "highest in a year, usually 20p" not in cards.cv.texts() and "sell" not in t._show
 
 
 def test_the_good_to_sell_tick_leaves_the_rest_out_and_puts_the_sort_back(gui, monkeypatch, data_dir):
@@ -7322,6 +7395,11 @@ def test_sets_to_finish_and_the_relics_for_them(gui, monkeypatch, data_dir):
     text = page.set_say.cget("text")
     assert "buy the rest for about 40p, the set sells for 100p." in text and "Blade: refine to Radiant, that's 10% instead of 2%." in text
     assert "Handle: leave them Intact, that's 25% and Radiant is only 17%." in text and "mastered it already" in text
+    # what's missing goes on the wanted list with one button
+    assert page.b_want.cget("text") == "Add the 2 missing parts to your wanted list"
+    page.b_want.cget("command")()
+    assert [(w["slug"], w["of"], w["most"]) for w in app.deals.wanted.items] == [("kronen_prime_blade", {}, 17), ("kronen_prime_handle", {}, 8)]
+    assert app.v_status.get().startswith("2 things are on your wanted list now, each for 15% under") and page.b_want.cget("state") == "disabled"
     # the ticks are remembered. It's mastered, and without relics it can't be finished
     page.v_new.set(True)
     page.show()
@@ -7383,19 +7461,34 @@ def test_a_planner_without_anything(gui, monkeypatch, data_dir):
 def test_what_to_crack(gui, web, monkeypatch, data_dir):
     # d, Dec 25: "the fissures are repeat info, I already basically chose a fissure to run and now its showing them all again"
     app = planner_app(gui, monkeypatch)
-    core._write_json(core.MY_PARTS_FILE, {"traces": 1830})
+    core._write_json(core.MY_PARTS_FILE, {"parts": {"/R/KronenPrimeBlade": 4}})
+    monkeypatch.setattr(core, "my_parts", lambda catalogue=None: {"Kronen Prime Blade": 4})
     app.go("Planner")
     app.set_view("Planner", "What to crack")
     page, relics = app.planner, app.planner.crack_tree
     got = {c: relics.set("Axi K1", c) for c in relics._col_ids}
     assert relics.get_children("") == ["Axi K1"] and relics.selection() == ("Axi K1",)
     assert got["own"] == "3 (2 refined)" and got["avg"].endswith("p Rad") and got["best"] == "Kronen Prime Blade" and got["chance"] == "10%"
-    assert "You have 1,830 Void Traces." in page.crack_say.cget("text")
+    # what's in the one you picked, rare ones first (d: "it should show what's in the relic if I want to see")
+    inside = page.crack_parts
+    assert page.crack_say.cget("text") == "In Axi K1, with the chances for your Radiant ones"
+    assert [(q["name"], q["chance"]) for q in inside.parts] == [("Kronen Prime Blade", 10), ("Kronen Prime Handle", 16.67)]
+    monkeypatch.setattr(inside.cv, "winfo_width", lambda: 1000)
+    inside.draw()
+    assert {"Kronen Blade", "20p", "10%", "you have 4", "Kronen Handle", "17%", "you have none"} <= set(inside.cv.texts())
+    opened, spot = [], lambda x: types.SimpleNamespace(x=x, y=20, x_root=0, y_root=0)
+    monkeypatch.setattr(app, "open_item", lambda *a: opened.append(a))
+    inside.hover(spot(700))
+    assert inside.over == 1 and inside.tip is not None
+    inside.cv._binds["<Button-1>"](spot(700))
+    inside.hover(None)
+    assert opened == [("Prime Parts", "Kronen Prime Handle")] and inside.tip is None
     chips = page.crack_chips
     assert [t for t in chips.cv.texts() if t in chips.eras or t == "All"] == ["All", "Lith", "Meso", "Neo", "Axi"]
     click = lambda who, n: who.cv._binds["<Button-1>"](types.SimpleNamespace(x=n * who.wide // len(who.eras) + 9, y=9))
     click(chips, 1)
     assert page.crack_era == "Lith" and relics.get_children("") == [] and "You don't have any Lith relics" in relics._empty.cget("text") and page.crack_say.cget("text") == ""
+    assert inside.parts == [] and "you have 4" not in inside.cv.texts()
     # the Fissures window opens on that one, and My best relics comes back with the one you picked there
     bar = app.world_bar
     bar.show_fissures(page.crack_era)
@@ -7721,6 +7814,122 @@ def test_adjust_prices_by_any_plat_or_percent(gui, web, monkeypatch, market, dat
     d.close()
 
 
+def test_wanted_list(gui, monkeypatch, data_dir):
+    # picked by d on Dec 25: a list with a top price each, and a notification
+    app = planner_app(gui, monkeypatch)
+    page, looks, beeps, state = app.deals.wanted, [], [], {}
+    t = page.tree
+
+    def look(wanted, catalogue, platform, me=()):
+        looks.append([core.wanted_key(w) for w in wanted])
+        if isinstance(state.get("wrong"), str):
+            raise RuntimeError(state["wrong"])
+        return dict(state)
+    monkeypatch.setattr(page.finder, "look", look)
+    monkeypatch.setattr(app.deals.finder, "look", lambda *a: ([], 0))
+    monkeypatch.setattr(gui, "beep", lambda: beeps.append(1))
+    monkeypatch.setattr(core, "game_running", lambda: False)
+    monkeypatch.setattr(core, "wanted_usual", lambda item, of, platform="pc": (50.4, 70) if of.get("rank") else (None, 0) if item["slug"] == "kronen_prime_blade" else (3, 900))
+    app.go("Deals")
+    app.set_view("Deals", "Wanted")
+    settled = lambda: until(app, lambda: not page.busy)
+    assert "Nothing on your list yet" in t._empty.cget("text") and looks == [] and app.lbl_tip.cget("text") == gui.DEAL_TIPS["Wanted"]
+    assert page.b_copy.cget("state") == page.b_change.cget("state") == page.b_remove.cget("state") == "disabled"
+    # search for something, then its price. It starts 15% under what that kind goes for, until you type one
+    d = page.search()
+    d.v_find.set("serration")
+    assert [d.tree.set(i, "name") for i in d.tree.get_children("")] == ["Serration"] and "picks it" in d.lbl_say.cget("text")
+    ask = []
+    monkeypatch.setattr(gui, "WantDialog", lambda app, item, was=None, real=gui.WantDialog: ask.append(real(app, item, was)) or ask[-1])
+    d.open()
+    d = ask[-1]
+    assert list(d.kinds) == ["R0", "R10", "Any rank"] and (d.v_kind.get(), d.v_most.get()) == ("R0", "2")
+    d.v_kind.set("R10")
+    assert d.v_most.get() == "42" and d.lbl_say.cget("text") == "It usually goes for 50p. 70 sold in the last week."
+    d.v_most.set("lots")
+    assert d.b_go.cget("state") == "disabled"
+    d.v_most.set("40")
+    d.v_kind.set("R0")
+    d.v_kind.set("R10")
+    assert d.v_most.get() == "40"
+    order = lambda n, price, who="Some One", **k: {"id": f"o{n}", "price": price, "qty": 1, "seller": who, "in_game": True, "ts": time.time() - 120, "of": {"rank": 10}, **k}
+    state["serration rank=10"] = {"ts": time.time(), "low": 38, "asks": [order(1, 38), order(2, 39, "Other"), order(3, 44)]}
+    d.save()
+    settled()
+    # it's up already: you see that on the page, so no notification
+    get = lambda row, *cols: tuple(t.set(row, c) for c in cols)
+    assert looks == [["serration rank=10"]] and page.card is None and beeps == []
+    assert get("serration rank=10", "name", "of", "most", "low", "usual", "sold", "who", "ago") == ("Serration", "R10", "40p", "38p", "50p", "70", "Some One and 1 more", "2 min ago")
+    assert "good" in t.item("serration rank=10", "tags") and core.load_wanted()[0]["told"] == {"o1": 38, "o2": 39}
+    t.selection_set(("serration rank=10",))
+    page.picked()
+    said = "/w 'Some One' Hi! I want to buy: \"Serration (rank 10)\" for 38 platinum. (warframe.market)"
+    assert page.say.cget("text") == said
+    page.copy()
+    assert app._last_copied == said
+    # a minute later, on another page: a new one gives a notification over the game, with the whisper
+    app.go("Today")
+    page.look()
+    assert len(looks) == 1                               # (not sooner than a minute)
+    state["serration rank=10"]["asks"].insert(0, order(4, 30, "Cheap"))
+    page.at -= 61
+    page.look()
+    settled()
+    assert beeps == [1] and "30p Serration R10 Cheap" in page.card.text and page.card.shown
+    page.card.clicked(("copy:0",))
+    assert app._last_copied.startswith("/w Cheap Hi!") and not page.card.shown
+    page.at -= 61
+    page.look()
+    settled()
+    assert beeps == [1]                                  # told once
+    # not while the game is closed, when you say so. Nor without notifications, unless you look at the page
+    n = len(looks)
+    page.v_game.set(True)
+    page.at -= 61
+    page.keep()
+    assert len(looks) == n and app.cfg["want_in_game"]
+    page.v_game.set(False)
+    page.v_tell.set(False)
+    page.keep()
+    assert len(looks) == n
+    app.go("Deals")
+    settled()
+    assert len(looks) == n + 1
+    # several at once, from another list: with the price they'd start with. One that nobody knows a price for needs its own
+    items = {i["slug"]: i for i in app._data["catalogue"]}
+    page.add_items([items["serration"], items["kronen_prime_handle"], items["kronen_prime_blade"]])
+    settled()
+    assert [(core.wanted_key(w), w["most"]) for w in page.items] == [("serration rank=10", 40), ("serration rank=0", 2), ("kronen_prime_handle", 2)]
+    assert "2 things are on your wanted list" in app.v_status.get() and "Kronen Prime Blade goes for" in app.v_status.get()
+    assert get("kronen_prime_handle", "of", "low", "who") == ("", "…", "") and app.items_named(["Kronen Prime Handle", "Nope"]) == [items["kronen_prime_handle"]]
+    # another price, another kind, and off the list
+    t.selection_set(("serration rank=0",))
+    d = page.change()
+    assert d.b_go.cget("text") == "Save" and (d.v_kind.get(), d.v_most.get()) == ("R0", "2")
+    d.v_kind.set("Any rank")
+    d.save()
+    settled()
+    assert [core.wanted_key(w) for w in core.load_wanted()] == ["serration rank=10", "kronen_prime_handle", "serration"] and get("serration", "of") == ("Any rank",)
+    page.card.keys = ["serration"]
+    page.card.clicked(("off:0",))
+    t.selection_set(("serration rank=10", "kronen_prime_handle"))
+    page.picked()
+    assert page.b_remove.cget("text") == "Remove 2"
+    page.remove()
+    assert core.load_wanted() == [] and t.get_children("") == []
+    # offline: it says so
+    page.add([{"slug": "serration", "of": {"rank": 0}, "most": 5}])
+    settled()
+    state["wrong"] = "Couldn't get the new listings from warframe.market"
+    page.again()
+    settled()
+    assert page.lbl_when.cget("text") == state["wrong"] + ". Trying again in a minute"
+    saved = []
+    monkeypatch.setattr(app, "_export_table", lambda *a: saved.append(a))
+    app.export()
+    assert saved == [(t, gui.WANTED_COLS, "wanted.csv")]
+
+
 def test_deals_page(gui, monkeypatch, data_dir):
     app = planner_app(gui, monkeypatch)
     page, t, looks, beeps, later = app.deals, app.deals.tree, [], [], []
@@ -7917,7 +8126,7 @@ def test_listings_as_cards(gui, web, monkeypatch, market, data_dir):
     assert cards.on and app.cfg["item_look"]["Listings"] == "Cards" and page.sort_box in page.bar.items and page.v_sort.get() == "Most over the cheapest"
     assert list(cards.places) == list(t.get_children("")) == ["kronen_prime_set", "serration rank=10", "serration rank=0"]
     said, red = dict(texts), gui.PALETTES[gui.current_mode()]["red"]
-    assert {"Serration R10", "75p", "Cheapest 45p  ·  30p over", "usually 46p", "Kronen Prime", "3p", "Cheapest 2p  ·  1p over"} <= set(said)
+    assert {"Serration R10", "75p", "Cheapest 45p  ·  30p over", "Sells slow  ·  usually 46p", "Kronen Prime", "3p", "Cheapest 2p  ·  1p over"} <= set(said)
     assert said["7 listed  ·  own 1  ·  can rank up 2"] == red == said["4 too many"] and said["1 listed  ·  own 3"] != red
     # picking works like in the list: one, more with Ctrl, a range with Shift; the buttons go by it
     cards.choose("serration rank=10")
@@ -8917,7 +9126,7 @@ def test_today_shows_whats_worth_doing(gui, web, monkeypatch, market, data_dir):
     page.show_sells()
     sells(app)
     t = page.tree
-    assert [t.set(t.get_children("")[0], c) for c in ("name", "page", "price", "why")] == ["Serration", "Mods", "40p", "Highest in a year"]
+    assert [t.set(t.get_children("")[0], c) for c in ("name", "page", "price", "why")] == ["Serration", "Mods", "40p", "Highest in a year, usually 20p"]
     assert page.head.cget("text") == "Good to sell now" and page.head_note.cget("text").startswith("1 thing, 1 up already. ")
     page.open_item(t.get_children("")[0])
     assert app._page() == "Mods"
@@ -8932,6 +9141,107 @@ def test_today_shows_whats_worth_doing(gui, web, monkeypatch, market, data_dir):
     app._inv_items, app._inv_ts = {}, None
     app.go("Today")
     assert card("Listings")["number"] == "Not loaded yet"
+
+
+def test_what_sells_and_what_does_not_on_the_lists(gui, web, monkeypatch, market, data_dir):
+    # picked by d on Dec 25: sells fast or slow on Today, Listings and List several, and which of the listings sat for weeks
+    app = listings_page(gui, monkeypatch, market, web)
+    settle(app)
+    page, t, now = app.listings, app.listings.tree, time.time()
+    day = lambda n: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - n * core.DAY))
+    for o, n in zip(market.orders, (40, 40, 3)):
+        o["createdAt"] = day(n)
+        o["updatedAt"] = day(1)                          # (you changed its price yesterday: that doesn't count)
+    core.market_note_orders(market.orders, "tenno.", "pc", app._data["catalogue"])
+    cache = core.load_cache("pc")
+    cache["serration"].update(n_steady=600, max={**cache["serration"]["max"], "n_steady": 100})
+    cache["kronen_prime_set"].update(n_steady=70)
+    core._write_json(core.CACHE_FILE, {"pc": cache})
+    core._write_json(core.POPULARITY_FILE, {"pc": {"serration": {"ts": now, "ranked": [200, 900]}, "kronen_prime_set": {"ts": now, "sellers": 140}}})
+    monkeypatch.setattr(app, "last_sales", lambda: {("serration", 0): now - 2 * core.DAY})
+    page.show()
+    get = lambda col: {i: t.set(i, col) for i in t.get_children("")}
+    assert get("speed") == {"serration rank=10": "Slow", "serration rank=0": "Fast", "kronen_prime_set": "Normal"}
+    assert get("idle") == {"serration rank=10": "5 weeks", "serration rank=0": "2 days", "kronen_prime_set": "3 days"}
+    assert page.cb_idle.cget("text") == "Not selling (1)"
+    page.v_idle.set(True)
+    page.show()
+    assert t.get_children("") == ["serration rank=10"]
+    t.selection_set(("serration rank=10",))
+    page.picked()
+    assert "It's been up 5 weeks without selling (100 sold in the last week, 900 listings are up). It's a slow one, so that's not just your price." in page.say.cget("text")
+    page.v_idle.set(False)
+    page.show()
+    app._sort(t, "idle", True)
+    assert t.get_children("") == ["serration rank=10", "kronen_prime_set", "serration rank=0"]          # (weeks are longer than days)
+    # what you'd list
+    d = gui.ListSeveralDialog(app, [{"slug": s, "name": s, "of": of, "item": app._item_of(s), "own": 1, "usual": 20, "sold": n} for s, of, n in (
+        ("serration", {"rank": 0}, 600), ("kronen_prime_set", {}, 3), ("kronen_prime_blade", {}, 90))])
+    assert [d.tree.set(i, "speed") for i in ("serration rank=0", "kronen_prime_set", "kronen_prime_blade")] == ["Fast", "Slow", ""]       # (nobody counted that one)
+    d.close()
+    assert gui.long_time(13 * core.DAY) == "13 days" and gui.long_time(100 * core.DAY) == "3 months" and gui.long_time(None) == "" and gui.long_time(60) == "under a day"
+    # new counts come in by themselves, at most every half hour
+    asked = []
+    monkeypatch.setattr(core, "sellers_ready", lambda platform: asked.append(platform) or True)
+    app.ask_sellers()
+    until(app, lambda: not app._sellers_busy)
+    app.ask_sellers()
+    assert asked == ["pc"]
+
+
+def test_the_last_sale_of_each_thing(gui, monkeypatch, data_dir):
+    class Rater:
+        sets = {}
+
+        def without_presents(self, t):
+            return t
+
+        def things(self, trades, side):
+            return [({"slug": s, "maxRank": top}, n, rank) for s, top, n, rank in trades[0][side]], []
+    trades = [{"ts": 100, "plat_in": 5, "gave": [("fury", 5, 1, 0)]}, {"ts": 200, "plat_in": 5, "gave": [("fury", 5, 1, 0), ("ash_prime_set", None, 1, 0)]},
+              {"ts": 300, "plat_in": 0, "gave": [("fury", 5, 1, 0)]}]
+    assert core.last_sales(trades, Rater(), 0) == {("fury", 0): 200, ("ash_prime_set", None): 200} and core.last_sales(trades, Rater(), 200) == {}
+
+
+def test_backups_in_settings(gui, monkeypatch, data_dir):
+    core._write_json(core.WORTH_FILE, {"days": [1]})
+    app = gui.App()
+    d = gui.SettingsDialog(app)
+    assert d.v_backup.get() and d.lbl_backup.cget("text") == "In reliquary_backups, next to Reliquary. None yet."
+    d.back_up()
+    assert "The last one is from" in d.lbl_backup.cget("text") and len(core.backups()) == 1
+    app.check_backup()                                   # not a week yet
+    assert app._backup_tried == 0
+    # another folder, and the weekly one goes there by itself
+    monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **k: str(data_dir / "sync"))
+    d.pick_backup_dir()
+    d.save()
+    assert app.cfg["backup_dir"] == str(data_dir / "sync")
+    app.check_backup()
+    until(app, lambda: core.backups(app.cfg["backup_dir"]))
+    app.cfg["backup"], app._backup_tried = False, 0
+    monkeypatch.setattr(core, "make_backup", lambda folder: 1 / 0)
+    app.check_backup()
+    # one that can't be saved says so
+    app.cfg["backup"] = True
+
+    def full(folder):
+        raise OSError("disk full")
+    monkeypatch.setattr(core, "make_backup", full)
+    monkeypatch.setattr(core, "backup_due", lambda folder: True)
+    app.check_backup()
+    until(app, lambda: "Couldn't save the weekly backup" in app.v_status.get())
+    # put one back: it asks, and then it closes
+    closed, d = [], gui.SettingsDialog(app)
+    monkeypatch.setattr(app, "_on_close", lambda: closed.append(1))
+    r = gui.RestoreDialog(d, app, core.BACKUP_DIR)
+    assert r.b_go.cget("state") == "disabled" and len(r.rows) == 1
+    r.tree.selection_set(tuple(r.rows))
+    r.show()
+    gui.messagebox.answer = True
+    r.go()
+    assert closed == [1] and core._read_json(core.RESTORE_FILE, {})["path"] == next(iter(r.rows))
+    assert not gui.RestoreDialog(d, app, str(data_dir / "nowhere")).rows
 
 
 def test_listing_whats_good_to_sell_from_today(gui, web, monkeypatch, market, data_dir):
@@ -8957,23 +9267,51 @@ def test_listing_whats_good_to_sell_from_today(gui, web, monkeypatch, market, da
     monkeypatch.setattr(page.sell_cards.cv, "winfo_height", lambda: 600)
     page.sell_cards.lay_out()
     texts = page.sell_cards.cv.texts()
-    assert {"Kronen Prime Blade", "Highest in a year", "40p", "3 spare, 120p"} <= set(texts) and texts.count("List…") == 2 and "Listed for 130p" in texts
+    assert {"Kronen Prime Blade", "Highest in a year, usually 20p", "40p", "3 spare, 120p"} <= set(texts) and texts.count("List…") == 2 and "Listed for 130p" in texts
     # all of them in the window that asks first: the blades in the set that's up already aren't in there
     d = page.list_all()
     assert d.kind == "picked" and [(r["slug"], r["spare"]) for r in d.all] == [("kronen_prime_blade", 2), ("aeolak_barrel_blueprint", 1)] and market.asked == [] and sellers(web) == []
     d.close()
-    # only a few of them, or one
-    t.selection_set("s0", "s2", "s3")
+    # only the ones you tick: d, Dec 25, "can you add a select box so people know they can select more than one". A click anywhere on a card does it
+    cards, blade, barrel, kronen, mod = page.sell_cards, *page.sells
+    cards.cv.canvasy = lambda y: 0
+
+    def click(iid, dx=150, dy=60, how="", pill=False):
+        monkeypatch.setattr(cards.cv, "gettags", lambda what: ("sell:" + iid,) if pill else (), raising=False)
+        cards._click(types.SimpleNamespace(x=cards.places[iid][0] + dx, y=cards.places[iid][1] + dy, x_root=0, y_root=0), how)
+        page._button()
+    click(blade)
+    assert cards.ticked == {blade} and page.b_all.cget("text") == "List it…" and page.head_note.cget("text") == "1 picked. All your spares of it are worth about 120p"
+    assert [r["slug"] for r in page._picks()[0]] == ["kronen_prime_blade"]
+    click(kronen)
+    click(mod, 12, 12)
+    assert cards.ticked == {blade, kronen, mod} and page.b_all.cget("text") == "List the one that isn't up…" and page.head_note.cget("text").startswith("3 picked, 2 up already. ")
+    click(kronen)
+    click(blade)
+    assert cards.ticked == {mod} and page.b_all.cget("text") == "Already listed" and page.b_all.cget("state") == "disabled"
+    click(mod)
+    assert not cards.ticked and page.b_all.cget("text") == "List all 2…" and page.head_note.cget("text").startswith("4 things")
+    click(blade)
+    click(barrel, how="range")
+    assert cards.ticked == {blade, barrel} and page.b_all.cget("text") == "List the 2 you picked…"
+    # they stay ticked when the page is drawn again, and Clear takes them off
+    page.show_sells()
+    assert cards.ticked == {blade, barrel} and page.b_all.cget("text") == "List the 2 you picked…"
+    page.b_clear._opts["command"]()
+    cards.mark()
     page._button()
-    assert page.b_all.cget("text") == "List the one that isn't up…"
-    t.selection_set("s0", "s1")
-    page._button()
-    assert page.b_all.cget("text") == "List the 2 you picked…"
+    assert not cards.ticked and page.b_all.cget("text") == "List all 2…"
+    # a double-click opens it and leaves its tick as it was, and the button on a card doesn't tick it
+    gone = []
+    monkeypatch.setattr(page, "open_item", gone.append)
+    click(barrel)
+    cards._double(types.SimpleNamespace(x=cards.places[barrel][0] + 150, y=cards.places[barrel][1] + 60))
+    assert gone == [barrel] and not cards.ticked
     opened = []
     monkeypatch.setattr(app, "_open_listing", lambda row, values, of=None: opened.append((row["slug"], of)))
-    page.sell_cards.sell("s1")
-    page.sell_cards.sell("s3")
-    assert opened == [("aeolak_barrel_blueprint", None), ("serration", {"rank": 0})] and market.asked == []
+    click(barrel, pill=True)
+    click(mod, pill=True)
+    assert opened == [("aeolak_barrel_blueprint", None), ("serration", {"rank": 0})] and market.asked == [] and not cards.ticked
     # a part whose copies all go in sets you're about to list
     app._inv_items["kronen_prime_set"].update(complete=1, have=1, built=0)
     app._inv_items["kronen_prime_blade"].update(have=2)
@@ -9404,3 +9742,152 @@ def test_arbitrations_window(gui, monkeypatch, data_dir):
     assert app.world_bar.schedule is None
 
 
+def test_the_icon_is_big_enough_for_the_taskbar(gui, monkeypatch):
+    """d, Dec 25: 'why does this look so low quality compared to those': Windows stretched the 16 pixel one."""
+    import ctypes
+    import types
+    sent = []
+    user = types.SimpleNamespace(
+        LoadImageW=lambda _h, path, kind, w, h, how: 77 if (path, kind, w, h, how) == ("x.ico", 1, 72, 72, 0x8010) else 0,
+        GetParent=lambda hwnd: hwnd + 1, SendMessageW=lambda *a: sent.append(a))
+    for name in ("LoadImageW", "GetParent", "SendMessageW"):                # functions that take restype and argtypes
+        setattr(user, name, types.FunctionType(getattr(user, name).__code__, globals(), name, None, getattr(user, name).__closure__))
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name: user, raising=False)
+    monkeypatch.setattr(gui, "taskbar_icon_size", lambda: 72)               # 150% scaling
+    win = types.SimpleNamespace(winfo_id=lambda: 4)
+    assert gui.sharp_icon(win, "x.ico") is True
+    assert sent == [(5, 0x0080, 0, 77), (5, 0x0080, 1, 77)]                 # the small one and the big one
+    del sent[:]
+    assert gui.sharp_icon(win, "gone.ico") is False and sent == []          # no picture: Tk's stays
+
+
+def test_the_icon_file_has_every_size_the_taskbar_asks_for(gui):
+    with open(os.path.join(os.path.dirname(os.path.abspath(gui.__file__)), "reliquary.ico"), "rb") as f:
+        data = f.read()
+    sizes = {data[6 + 16 * i] or 256 for i in range(int.from_bytes(data[4:6], "little"))}
+    assert {16, 20, 24, 32, 48, 60, 72, 84, 96, 256} <= sizes
+
+
+# ---------- prices on the relic reward screen ----------
+
+def _named(name, x):
+    return {"relic": name, "slug": {"Akstiletto Prime Barrel": "akstiletto_prime_barrel", "Soma Prime Barrel": "soma_prime_barrel"}.get(name), "box": (x, 429, 170, 14),
+            "name_box": (x, 429, 170, 14)}
+
+
+def _reward_watch(gui, monkeypatch, looks, log):
+    """A RewardWatch that only does what the test asks: `looks` is what the reader sees, `log` what Warframe's log says, one after the other."""
+    app = gui.App()
+    app._preload()
+    run_queue(app)
+    monkeypatch.setattr(gui.threading.Thread, "start", lambda self: None)
+    watch = gui.RewardWatch(app)
+    monkeypatch.setattr(gui, "game_picture", lambda: (0, 0, 1920, 1080))
+    watch.stop_evt.wait = lambda s=None: watch.stop_evt.is_set()
+    watch.reader = types.SimpleNamespace(read_names=lambda *a: next(looks), close=lambda: None)
+    watch.log = types.SimpleNamespace(look=lambda: next(log, None), late=0.2)
+    d = app._data
+    watch.knows = gui.reliquary_rewards.Knows(d["catalogue"], d["relic_data"], "pc", {})
+    said = []
+    watch._say = lambda rows, places=(), scale=1.0: said.append((rows and [r["slug"] for r in rows], list(places), scale))
+    return app, watch, said
+
+
+def test_reward_prices_follow_the_screen(gui, monkeypatch):
+    a, b = _named("Akstiletto Prime Barrel", 500), _named("Soma Prime Barrel", 720)
+    looks = iter([[], [b], [b, a], [a], [a, b, {**a, "slug": None}], [a, b]])
+    _app, watch, said = _reward_watch(gui, monkeypatch, looks, iter([None] * 5 + ["closed"]))
+    watch._screen()
+    assert [s[0] for s in said] == [["soma_prime_barrel"], ["akstiletto_prime_barrel", "soma_prime_barrel"], None]     # left to right; one missed in a look stays
+    assert said[1][1:] == ([(585, 533), (805, 533)], 1.0)
+
+
+def test_reward_prices_go_when_the_names_do(gui, monkeypatch):
+    a = _named("Akstiletto Prime Barrel", 500)
+    _app, watch, said = _reward_watch(gui, monkeypatch, iter([[a], [], [], []]), iter([]))
+    watch._screen()                                                 # the log is late with "closed"
+    assert [s[0] for s in said] == [["akstiletto_prime_barrel"], None]
+
+
+def test_reward_cards_have_the_sets_price_and_one_to_take(gui):
+    app = gui.App()
+    its = {"name": "X Prime", "price": 50, "done": False, "left": 2, "need": False, "extra": 0, "built": True, "mastered": False,
+           "parts": [{"name": "A Prime Barrel", "have": 3, "need": 2, "this": True}, {"name": "A Prime Stock", "have": 0, "need": 1, "this": False}]}
+    row = {"slug": "a", "name": "A Prime Barrel", "price": 5, "thin": False, "sales": 50, "ducats": 15, "outlook": ("", "", ""), "set": its, "later": None, "past": None}
+    better = {**row, "slug": "b", "price": 20, "thin": True, "ducats": 0, "set": {**its, "done": True, "left": 0, "parts": [], "built": None, "mastered": None}}
+    cards = gui.RewardCards(app)
+    cards.show([row, None, better], [(10, 5), (20, 5), (30, 5)])
+    assert [c.text for c in cards.cards if c.shown] == ["5p  ·  15 ducats  ·  set 50p  ·  3/2  ·  0  ·  ✓ crafted  ·  not mastered",
+                                                              "20p*  ·  TAKE IT  ·  set 50p  ·  finishes a set"]
+    assert len({c.size for c in cards.cards if c.shown}) == 1       # all the same size
+    forma = {**row, "slug": "forma", "name": "Forma Blueprint", "price": None, "ducats": 0, "set": None, "forma": {"built": 31, "blueprints": 1}}
+    cards.show([row, forma], [(10, 5), (20, 5)])
+    assert cards.cards[1].text == "31 crafted  ·  1 blueprint" and cards.cards[0].size == cards.cards[1].size
+    cards.show([row], [(10, 5)])
+    assert [c.shown for c in cards.cards] == [True, False, False] and "TAKE IT" in cards.cards[0].text
+    cards.hide()
+    assert not any(c.shown for c in cards.cards)
+    cards.close()
+    assert cards.cards == []
+
+
+def test_reward_cards_go_where_you_drag_them(gui):
+    app = gui.App()
+    row = {"slug": "a", "name": "A Prime Barrel", "price": 5, "thin": False, "sales": 50, "ducats": 15, "outlook": ("", "", ""), "set": None, "later": None, "past": None}
+    at = []
+    ex, game = gui.RewardCards(app, can_drag=True), gui.RewardCards(app)
+    ex.show([row], [(500, 300)])
+    ex.cards[0].show = lambda x, y, r, why=None: at.append((x, y))
+    mouse = lambda x, y: types.SimpleNamespace(x_root=x, y_root=y)
+    ex._drag_from(mouse(10, 10))
+    ex._drag(mouse(30, 15))
+    ex._drag(mouse(60, -40))
+    assert at == [(520, 305), (550, 250)] and tuple(app.cfg["reward_moved"]) == (50, -50)
+    app.save_cfg()
+    assert tuple(core.load_settings()["gui"]["reward_moved"]) == (50, -50)
+
+    hidden = []
+    gui.exclude_from_capture = lambda win, hide=True: hidden.append(hide)
+    game.show([row], [(1000, 1100)], 2.0)                           # 4K: twice as far
+    game.cards[0].show = lambda x, y, r, why=None: at.append((x, y))
+    game.show([row], [(1000, 1100)], 2.0)
+    assert at[-1] == (1100, 1000) and hidden[-1] is True            # over the names: they have to stay readable
+    ex.move(0, 9999)
+    assert app.cfg["reward_moved"] == (0, 441)                      # never off the screen
+    game.show([row], [(1000, 1100)], 2.0)
+    assert hidden[-1] is False
+    app.cfg["reward_moved"] = "x"
+    assert game.moved() == (0, 0)
+
+
+def test_settings_turn_reward_prices_on(gui):
+    app = gui.App()
+    app.watch_rewards()
+    assert app.reward_watch is None                                 # off until you tick it
+    dlg = gui.SettingsDialog(app)
+    assert dlg.v_rewards.get() is False
+    dlg.v_rewards.set(True)
+    dlg.save()
+    watch = app.reward_watch
+    assert app.cfg["reward_prices"] is True and watch is not None
+    app.watch_rewards()
+    assert app.reward_watch is watch
+    app.cfg["reward_prices"] = False
+    app.watch_rewards()
+    assert app.reward_watch is None and watch.stop_evt.is_set()
+
+
+def test_the_example_shows_rewards_out_of_your_relics(gui):
+    app = gui.App()
+    app._preload()
+    run_queue(app)
+    ex = gui.RewardExample(app, app)
+    ex._wait()
+    for forma in (None, {"built": 1, "blueprints": 2}):
+        ex.knows.forma = forma
+        for _ in range(30):
+            ex.another()
+            assert len(ex.rows) == 4 and all(r["slug"] != "forma" or forma for r in ex.rows)
+    assert core.FORMA in {r["name"] for _ in range(30) for r in (ex.another(), ex.rows)[1]}
+    ex.close()
+    assert ex.cards.cards == []
