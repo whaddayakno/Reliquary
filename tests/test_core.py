@@ -993,6 +993,24 @@ def test_chat_sets_and_parts():
     assert [r["link"] for r in parts] == ["[Akstiletto Prime Barrel]"]
 
 
+def test_what_varzia_sells_now_counts_as_vaulted_in_trade_chat(monkeypatch):
+    # d, Dec 26: "Varzia's stuff should show as vaulted still, but also show that it's in varzia"
+    from conftest import DROP_TABLES
+    cat, index, contents, cache = _chat_setup()
+    ref = next(i["gameRef"] for i in cat if i["slug"] == "axi_a1_relic")
+    monkeypatch.setattr(core, "_resurgence", {"refs": [ref], "until": time.time() + 14 * core.DAY})
+    index = core.build_relic_index(DROP_TABLES["relics"], cat)
+    names = lambda kind, v: {r["name"]: r["vaulted"] for r in core.chat_candidates(kind, cat, index, contents, vaulted=v)}
+    kinds = ("Relics with a part worth", "Prime parts", "Prime sets")
+    assert [names(k, "Vaulted") for k in kinds] == [
+        {"Axi A1 Relic": core.RESURGENCE}, {"Ash Prime Systems Blueprint": core.RESURGENCE}, {"Ash Prime Set": core.RESURGENCE}]
+    assert not [n for k in kinds for n in names(k, "Not vaulted") if n.startswith(("Ash", "Axi"))]
+    for k in kinds[:2]:                                                      # nothing is under neither of them, or both
+        both = names(k, "Vaulted"), names(k, "Not vaulted")
+        assert {**both[0], **both[1]} == {n: v for n, v in names(k, "Vaulted or not").items() if v is not None} and not both[0].keys() & both[1].keys()
+    assert core.all_vaulted([None, True]) is True and core.all_vaulted([core.RESURGENCE, True, False]) is False and core.all_vaulted([None]) is None
+
+
 def test_chat_messages_fit_the_limit():
     links = [f"[Neo Z{i} Relic]" for i in range(1, 21)]       # 14-15 characters each
     msgs = core.chat_messages(links, "WTB", "3p each", max_len=80)
@@ -1650,6 +1668,8 @@ def test_plan_run():
     assert plan({})["status"] == "none"
     assert core.plan_run({**run, "refinement": "Flawless"}, {"Radiant": 9})["status"] == "higher"  # no refining down
     assert core.plan_run({**run, "refinement": None}, {"Intact": 25})["status"] == "ready"         # any refinement
+    assert plan({"Radiant": 1})["text"] == "Not enough: 1 relic for 20+ cycles"
+    assert core.plan_run({"refinement": None, "cycles": "1", "cycles_n": 1}, {"Intact": 1})["text"] == "Ready: 1 relic"
 
 
 def test_run_missions_and_alternatives():
@@ -2790,6 +2810,13 @@ def test_riven_trash_price(data_dir, monkeypatch):
     assert core.riven_market_url("Cobra & Crane").split("weapon_url_name=")[1].startswith("cobra_and_crane&")
 
 
+def test_buyers_two_relics_with_the_same_code_have_their_own_price():
+    book = core.BuyerBook([], {r: {"Intact": {}} for r in ("Lith B1", "Axi B1", "Lith A1", "Lith A12")})
+    offers = lambda text: {w["key"]: w["offer"] for w in book.wants(text)}
+    assert offers("WTB [Lith B1 Relic] 5p [Axi B1 Relic] 20p") == {"Lith B1": 5, "Axi B1": 20}
+    assert offers("WTB [Lith A12 Relic] 5p [Lith A1 Relic] 10p") == {"Lith A12": 5, "Lith A1": 10}
+
+
 def test_buyers_see_unlisted_rivens():
     mine = [dict(r, price=None, low=None) for r in core.inventory_rivens(RIVEN_DAT, RIVEN_INFO)]
     mine.append(dict(mine[0], weapon="Coda Bassocyst", name="Coda Bassocyst Satitis"))
@@ -3105,6 +3132,10 @@ def test_fetch_image_saves_once_and_skips_junk(data_dir, monkeypatch):
     assert core.fetch_image("items/bad.png") is None
     assert core.fetch_image("../../evil") is None
     assert got[0] == core.ASSET_URL + "items/good.png"
+    with monkeypatch.context() as m:                                      # it can't be saved: no picture, but no error either
+        m.setattr(core.os, "replace", lambda a, b: (_ for _ in ()).throw(PermissionError("in use")))
+        assert core.fetch_image("items/other/good.png") is None
+    assert core.fetch_image("items/other/good.png")
 
 
 def test_backfill_order_weekly_first_then_newest_years():
@@ -4633,6 +4664,22 @@ def test_prices_come_from_the_file_of_the_day(data_dir, web, monkeypatch):
     db = core._daily_db()
     assert db.execute("SELECT MIN(day) FROM sales").fetchone()[0] == 19997  # the oldest days go
     db.close()
+
+
+def test_an_older_day_thats_cut_off_doesnt_hold_up_the_prices(data_dir, monkeypatch):
+    whole = lambda d: {**_daily_day(d), "More": [{**_stat_day(d, 1, 1, 1, order_type="closed"), "item_id": f"id-{i}"} for i in range(9)]}
+    files = {d: whole(d) for d in range(19995, 20000)}
+    files[19997] = {"Soma Prime Barrel": _daily_day(19997)["Soma Prime Barrel"]}      # 1 item instead of 12
+    asked = _daily_web(monkeypatch, files)
+    assert core.daily_ready("pc") and 19995 in asked
+    db = core._daily_db()
+    assert [d for d, in db.execute("SELECT day FROM days ORDER BY day")] == [19995, 19996, 19998, 19999]
+    db.close()
+
+
+def test_a_date_without_a_time_zone_is_utc():
+    assert core._iso_ts("2026-11-20") == core._iso_ts("2026-11-20T00:00:00Z") == core._iso_ts("2026-11-20T02:00:00+02:00") == core._day_of("2026-11-20") * core.DAY
+    assert core._iso_ts("soon") == 0.0
 
 
 def test_without_the_file_prices_are_checked_one_by_one(data_dir, web, monkeypatch):
@@ -6200,6 +6247,7 @@ def test_a_riven_is_good_to_sell_when_its_weapon_really_sells_for_more():
     assert s["good"] and s["over"] == 22 and "highest in" in s["why"]
     assert not core.riven_sell({"sold": dear}, 20, today=20220)["good"]                     # the trash price didn't follow
     assert core.riven_sell({"sold": dear}, 45, today=20300) is None                         # old figures
+    assert core.riven_sell({"sold": dear}, 45, today=20220.7)["why"] == s["why"]             # (it said 'highest in 7.0 months')
     assert core.riven_sell({"sold": dear[-9:]}, 45, today=20220) is None and core.riven_sell({"sold": dear}, None, today=20220) is None
 
 
@@ -8267,3 +8315,47 @@ def test_made_up_rewards_come_out_of_the_relics():
     names = {"Akstiletto Prime Barrel": "akstiletto_prime_barrel"}
     contents = {"Axi A1": {"Radiant": {"Akstiletto Prime Barrel": 20, "Forma Blueprint": 80}}}
     assert rewards.made_up(["Axi A1"], contents, names) == ["akstiletto_prime_barrel"] * 4
+
+
+def test_saved_prices_are_kept_until_they_change(data_dir, monkeypatch):
+    assert core.saved_prices("pc") == {}                            # nothing saved yet
+    core.save_cache("pc", {"soma_prime_barrel": {"steady": 5}})
+    first = core.saved_prices("pc")
+    assert first == core.load_cache("pc") and core.saved_prices("pc") is first
+    core.save_cache("pc", {"soma_prime_barrel": {"steady": 6}, "ash_prime_set": {"steady": 90}})
+    assert core.saved_prices("pc")["soma_prime_barrel"]["steady"] == 6
+    assert core.saved_prices("xbox") == {} and core.saved_prices("pc")
+    monkeypatch.setattr(core, "load_cache", lambda platform: {})     # the file was in use: that isn't kept
+    core._prices_read.update(key=None)
+    assert core.saved_prices("pc") == {}
+    monkeypatch.undo()
+
+
+def test_past_prices_read_at_once_are_the_same(data_dir):
+    items = [i for i in CATALOGUE if core.is_prime_part(i, False)][:2]
+    day = int(NOW // core.DAY)
+    core.record_price_history("pc", {i["slug"]: {day - k: (10 + n, 10 + n, 9) for k in range(1, 9)} for n, i in enumerate(items)})
+    one, many = core.PastPrices("pc"), core.PastPrices("pc")
+    many.load([(i, 0) for i in items])
+    assert set(many._days) == {i["slug"] for i in items}
+    assert [many.at(i, NOW) for i in items] == [one.at(i, NOW) for i in items] == [(10, False), (11, False)]
+
+
+def test_past_prices_know_whats_checked_before_the_days_are_there(data_dir, monkeypatch):
+    item = next(i for i in CATALOGUE if core.is_prime_part(i, False))
+    day = int(NOW // core.DAY)
+    core.record_price_history("pc", {item["slug"]: {day - 1: (10, 10, 9)}})
+    db = core.sqlite3.connect(core.PRICE_HISTORY_DB)
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS checked (platform TEXT, slug TEXT, ts REAL, PRIMARY KEY (platform, slug))")
+        db.execute("INSERT INTO checked VALUES ('pc', ?, ?)", (item["slug"], NOW))
+    db.close()
+    past, had = core.PastPrices("pc"), []
+
+    class Days(dict):                                                    # (the window asks missing() while a thread reads them)
+        def __setitem__(self, key, value):
+            had.append(item["slug"] in past._checked)
+            super().__setitem__(key, value)
+    past._days = Days()
+    past.load([(item, 0)])
+    assert had and all(had)

@@ -251,7 +251,18 @@ class Treeview(_W):
         self.cols, self.rows, self.order, self.sel, self.tags = [c for c in k["columns"] if c[0] != "~"], {}, [], (), {}
         self.row_tags, self.parents, self.opened = {}, {}, {}
         self.headings, self.columns, self.images, self.boxes = {}, {}, {}, {}      # (boxes: {row: its box}, the ones with "~tick")
-        self.own_tags = ()
+        self.own_tags, self._w, self.tk = (), "tree", self
+        self.wide = len(k["columns"])                    # (with the ~ columns)
+
+    def call(self, _w, what, how, tag, rows=None):
+        """Tk's own "tag add" and "tag remove", which tkinter has no methods for."""
+        assert what == "tag" and how in ("add", "remove")
+        for i in self.rows if rows is None else rows:
+            self.row_tags[i] = tuple(t for t in self.row_tags[i] if t != tag) + ((tag,) if how == "add" else ())
+
+    def set_children(self, parent, *ids):
+        assert sorted(ids) == sorted(self.get_children(parent))
+        self.order = [i for i in self.order if i not in set(ids)] + list(ids)
 
     def bindtags(self, tags=None):
         """The app gives a table with boxes a tag of its own, whose bindings go first (bind_class)."""
@@ -274,6 +285,8 @@ class Treeview(_W):
     def insert(self, parent, index, iid=None, tags=(), values=(), open=False, image=None, text=""):
         iid = iid or f"I{len(self.order)}"
         assert iid not in self.rows, f"duplicate row id {iid}"
+        if len(values) == self.wide and self.wide > len(self.cols):          # with its box
+            self.boxes[iid], values = values[-1], values[:len(self.cols)]
         assert len(values) == len(self.cols), f"{len(values)} values for {len(self.cols)} columns"
         assert parent == "" or parent in self.rows, f"no parent row {parent}"
         self.rows[iid] = dict(zip(self.cols, values))

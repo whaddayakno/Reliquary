@@ -59,13 +59,14 @@ import sys
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from functools import lru_cache
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 import zlib
 
-__version__ = "2.51.0"
+__version__ = "2.52.0"
 
 # Where the app looks for new releases (shows "Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -317,6 +318,24 @@ def load_cache(platform):
     return _read_json(CACHE_FILE, {}).get(platform, {})
 
 
+_prices_read = {"key": None, "got": {}}
+
+
+def saved_prices(platform):
+    """load_cache for what a page shows: only to look at, never to change. Kept until the file is saved again, a page asks for it several times."""
+    try:
+        st = os.stat(CACHE_FILE)
+    except OSError:                                      # none yet
+        return {}
+    key = CACHE_FILE, st.st_mtime_ns, st.st_size, platform
+    if _prices_read["key"] != key:
+        got = load_cache(platform)
+        if not got:                                      # (maybe just in use: asked again next time)
+            return got
+        _prices_read.update(key=key, got=got)
+    return _prices_read["got"]
+
+
 def clear_price_cache(platform=None):
     """Forget saved prices (one platform, or all) so the next search checks everything live."""
     if platform is None:
@@ -495,22 +514,26 @@ def fetch_image(rel):
         return None
     if not (data[:4] == b"RIFF" and data[8:12] == b"WEBP" if webp else data.startswith(b"\x89PNG")):
         return None
-    os.makedirs(IMAGE_DIR, exist_ok=True)
     tmp = path + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    if webp:
-        try:
-            data = webp_to_png(tmp)
-        except Exception as e:  # noqa: BLE001 - no picture, but the other ones still download
-            if isinstance(e, NoWebP):                    # none of them will work: don't download the rest
-                _art["no_webp"] = True
-            logger.info("can't read the picture %s: %s", rel, e)
-            os.remove(tmp)
-            return None
+    try:
+        os.makedirs(IMAGE_DIR, exist_ok=True)
         with open(tmp, "wb") as f:
             f.write(data)
-    os.replace(tmp, path)
+        if webp:
+            try:
+                data = webp_to_png(tmp)
+            except Exception as e:  # noqa: BLE001 - no picture, but the other ones still download
+                if isinstance(e, NoWebP):                # none of them will work: don't download the rest
+                    _art["no_webp"] = True
+                logger.info("can't read the picture %s: %s", rel, e)
+                os.remove(tmp)
+                return None
+            with open(tmp, "wb") as f:
+                f.write(data)
+        os.replace(tmp, path)
+    except OSError as e:                                 # disk full, or a virus scanner has the file: the other ones still download
+        logger.info("can't save the picture %s: %s", rel, e)
+        return None
     return path
 
 
@@ -693,6 +716,7 @@ def name_of(item):
 
 # ---------- relics ----------
 
+@lru_cache(maxsize=1 << 15)
 def norm(name):
     """Normalise item names so drop-table and market names line up."""
     n = re.sub(r"\s+", " ", name.lower().strip())
@@ -799,17 +823,22 @@ def build_relic_index(relics, catalogue):
     return index
 
 
+def all_vaulted(states):
+    """One answer for what's made of these (a part's relics, a set's parts): False when you can still farm one of them, RESURGENCE
+    when Varzia sells one right now, None when nothing is known."""
+    known = [v for v in states if v is not None]
+    return None if not known else False if False in known else RESURGENCE if RESURGENCE in known else True
+
+
 def part_vaulted(relics, item=None):
     """
     Is a prime part vaulted? True when none of the relics containing it still drop, False when at least
     one does, None when no relic was found. warframe.market only reliably flags relics as vaulted (not
     parts), so this is worked out from the relics; its own flag is used only if no relic matched.
     """
-    known = [r["vaulted"] for r in relics if r["vaulted"] is not None]
-    if known:
-        if False in known:
-            return False
-        return RESURGENCE if RESURGENCE in known else True
+    found = all_vaulted(r["vaulted"] for r in relics)
+    if found is not None:
+        return found
     flag = (item or {}).get("vaulted")
     return None if flag is None else bool(flag)
 
@@ -1120,10 +1149,13 @@ def outlook(entry, vaulted=None, soon=None):
     return "Steady", f"Within {round(OUTLOOK_DIP * 100)}% of its 30 day avg ({month:g}p).", "steady"
 
 
+@lru_cache(maxsize=1 << 12)                              # (the days in an item's prices are the same ones for every item)
 def _iso_ts(text):
-    from datetime import datetime
+    """A date as warframe.market writes it, or only a day (_day_name): without a time zone it's UTC."""
+    from datetime import datetime, timezone
     try:
-        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+        when = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+        return (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).timestamp()
     except ValueError:
         return 0.0
 
@@ -1411,18 +1443,22 @@ class PastPrices:
         try:
             db = sqlite3.connect(PRICE_HISTORY_DB, timeout=10)
             try:
+                try:                                     # (first: App._warm reads on a thread, and missing() needs both)
+                    self._checked = dict(db.execute("SELECT slug, ts FROM checked WHERE platform = ?", (self.platform,)))
+                except sqlite3.Error:                    # a history from before 'checked' was added
+                    pass
                 for key in new:
                     self._days[key] = db.execute(
                         "SELECT day, avg, median, volume FROM daily WHERE platform = ? AND slug = ? ORDER BY day",
                         (self.platform, key)).fetchall()
-                try:
-                    self._checked = dict(db.execute("SELECT slug, ts FROM checked WHERE platform = ?", (self.platform,)))
-                except sqlite3.Error:                    # a history from before 'checked' was added
-                    pass
             finally:
                 db.close()
         except sqlite3.Error as e:                       # locked by a long write: no prices this time
             logger.info("price history for trades: %s", e)
+
+    def load(self, items):
+        """Read the days of all these [(item, rank)] at once, a lot quicker than one by one."""
+        self._read([history_key(item, rank) for item, rank in items])
 
     def at(self, item, ts, rank=0):
         """(Steady price then, thin?) - what the app would have shown when the trade was made: the 7-day average up
@@ -1626,6 +1662,7 @@ def daily_wanted(now=None):
     return int(steady_rollover(now) // DAY) - 1
 
 
+@lru_cache(maxsize=1 << 12)
 def _day_name(day):
     return time.strftime("%Y-%m-%d", time.gmtime(day * DAY))
 
@@ -1830,7 +1867,14 @@ def _daily_from_relics_run(now, stop=None):
                         raise Stopped
                     if k and day in load:
                         time.sleep(1)                                # be gentle: a community-run host
-                    if not _daily_add(db, day):
+                    try:
+                        there = _daily_add(db, day)
+                    except ValueError as e:
+                        if day == last:
+                            raise
+                        logger.warning("daily prices: %s", e)        # an older day that's cut off can't hold up the newest one
+                        continue
+                    if not there:
                         if day == last:
                             raise ValueError(f"relics.run has no file for {_day_name(day)} yet")
                         with db:                                     # a day it never had: don't ask again
@@ -3256,7 +3300,7 @@ def riven_sell(row, low, today=None):
     """sell_signal for a weapon's unrolled rivens: what they were really sold for the last two weeks (Warframe's own figures) against the
     weeks before. row: riven_history's. low: the trash price now, which has to be up too."""
     sold = (row or {}).get("sold") or []
-    today = today or time.time() / DAY
+    today = int(today or time.time() // DAY)
     if len(sold) < 20 or today - sold[-1][0] > 21 or not low:
         return None
     last, price = sold[-1][0], statistics.mean(p for _d, p in sold[-2:])
@@ -4415,11 +4459,11 @@ def _is_set(item, prime_only=True):
 
 def set_parts(catalogue):
     """{set slug: [its part items]}, matched by name: 'Ash Prime Set' -> every 'Ash Prime ...' part."""
-    parts = [i for i in catalogue if is_prime_part(i, False)]
+    parts = [(name_of(i), i) for i in catalogue if is_prime_part(i, False)]
     out = {}
     for st in (i for i in catalogue if _is_set(i)):
-        base = name_of(st)[:-len(" Set")] if name_of(st).endswith(" Set") else name_of(st)
-        out[st["slug"]] = [p for p in parts if name_of(p).startswith(base + " ")]
+        base = name_of(st).removesuffix(" Set") + " "
+        out[st["slug"]] = [p for name, p in parts if name.startswith(base)]
     return out
 
 
@@ -4459,10 +4503,12 @@ def chat_candidates(kind, catalogue, relic_index, contents, ptype="Any type", va
     """
     Everything the list could contain before prices are applied, as (item, parts to price):
     for relics, the relic name and the matching prime part items inside it; for sets and parts, the item itself.
-    Vaulted: relics by their own flag, parts by their relics, sets when all their parts are vaulted.
+    Vaulted: relics by their own flag, parts by their relics, sets when all their parts are vaulted. What Varzia sells right now counts as
+    vaulted ("vaulted" is RESURGENCE then).
     Relics also get "soon": which of those parts Varzia sells next (varzia_soon).
     """
     want_v = {"Vaulted": True, "Not vaulted": False}.get(vaulted)
+    vaulted_ok = lambda v: want_v is None or v is not None and bool(v) is want_v
     by_norm = {norm(name_of(i)): i for i in catalogue if is_prime_part(i, False)}
     pv = lambda it: part_vaulted(relic_index.get(norm(name_of(it)), []), it)
     soon = varzia_next() if kind == CHAT_KINDS[0] else None
@@ -4471,16 +4517,14 @@ def chat_candidates(kind, catalogue, relic_index, contents, ptype="Any type", va
     out = []
     if kind == "Prime parts":
         for it in by_norm.values():
-            if type_ok(it) and (want_v is None or pv(it) is want_v):
+            if type_ok(it) and vaulted_ok(pv(it)):
                 out.append({"name": name_of(it), "link": chat_link(it, kind), "item": it, "slug": it["slug"],
                             "parts": [it], "vaulted": pv(it), "type": item_type(it)})
     elif kind == "Prime sets":
         sp = set_parts(catalogue)
         for st in (i for i in catalogue if _is_set(i)):
-            states = [pv(p) for p in sp.get(st["slug"], [])]
-            known = [v for v in states if v is not None]
-            v = all(known) if known else None
-            if type_ok(st) and (want_v is None or v is want_v):
+            v = all_vaulted(pv(p) for p in sp.get(st["slug"], []))
+            if type_ok(st) and vaulted_ok(v):
                 out.append({"name": name_of(st), "link": chat_link(st, kind), "item": st, "slug": st["slug"],
                             "parts": [st], "vaulted": v, "type": item_type(st)})
     else:
@@ -4490,7 +4534,7 @@ def chat_candidates(kind, catalogue, relic_index, contents, ptype="Any type", va
             if relic.startswith("Requiem"):
                 continue
             v = vmap.get(relic.lower())
-            if want_v is not None and v is not want_v:
+            if not vaulted_ok(v):
                 continue
             intact = states.get("Intact") or next(iter(states.values()), {})
             parts = [by_norm[norm(n)] for n in intact if norm(n) in by_norm and type_ok(by_norm[norm(n)])]
@@ -8105,6 +8149,7 @@ NAME_WORDS = 8        # longest item name, in words
 CHAT_BLIND = 60       # looks without any chat after which Windows' reader gets a try (the game's resolution changed?)
 
 
+@lru_cache(maxsize=1 << 14)
 def _fold(word):
     return re.sub(r"[^a-z0-9]", "", word.lower().translate(_FOLD))
 
@@ -9137,7 +9182,9 @@ def _wants_relics(text, book, missing=False):
     text = re.sub(r"(?<![\[(A-Za-z])((?:lith|meso|neo|axi)\s?)(?-i:l)(?=\d{1,2}(?!\w))", r"\1L", text, flags=re.I)    # 'meso l2', typed: no link has a small l
     for relic, _ref in trade_relics_from_text([_NO_RELICS.sub(" , ", text)], book.known, None, strict=True):
         if book.relics.get(relic) or missing:
-            at = re.search(re.escape(relic.split()[1]) + r"(?:\s*relics?)?\]?", text, re.I)
+            era, code = relic.split()                    # (its whole name first: 'Lith B1 5p, Axi B1 20p'. 'Lith B1 B2' has the era only once)
+            at = next(filter(None, (re.search(rf"(?<![A-Za-z0-9]){lead}{re.escape(code)}(?![A-Za-z0-9])(?:\s*relics?)?\]?", text, re.I)
+                                    for lead in (rf"{era}[\s_-]*", ""))), None) or re.search(re.escape(code) + r"(?:\s*relics?)?\]?", text, re.I)
             if at:
                 after = text[at.end():]
                 offer, several = _price_after(after) or _price_each_later(after), _several(after)
@@ -10755,9 +10802,9 @@ def inv_vaulted(catalogue, relic_data):
         if is_prime_part(it, False):
             out[it["slug"]] = part_vaulted(index.get(norm(name_of(it)), []), it)
     for slug, parts in set_parts(catalogue).items():
-        known = [out.get(p["slug"]) for p in parts if out.get(p["slug"]) is not None]
-        if known:
-            out[slug] = False if False in known else (RESURGENCE if RESURGENCE in known else True)
+        found = all_vaulted(out.get(p["slug"]) for p in parts)
+        if found is not None:
+            out[slug] = found
     return out
 
 
@@ -13679,6 +13726,7 @@ def riven_day(platform, now=None):
     return (day, weapons) if day is not None and day >= last - RIVEN_LATE else (None, {})
 
 
+@lru_cache(maxsize=1 << 12)
 def riven_slug(weapon):
     """A weapon's name as warframe.market's addresses have it, as good as always."""
     return re.sub(r"[^a-z0-9]+", "_", weapon.lower().replace("&", "and")).strip("_")
@@ -13767,13 +13815,12 @@ def riven_paid(weapon, kind, most=4, tops=6):
     (Counting them, 93% were stats a list of good rolls has; the middle price of each stat's sales, 77%: most are unrolled ones.)
     """
     _day, by = riven_sales_saved()
-    names = riven_slug(weapon), riven_slug(re.sub(r"\s*\(.*\)$", "", weapon))
-    slug = next((s for name in names for s in by if riven_slug(s) == name), None)
-    if not by.get(slug):
+    sales = _sales_of(weapon)
+    if not sales:
         return None
     named = lambda stats: tuple("Attack Speed" if kind in ("Melee", "Zaw") and s == "Fire Rate" else s for s in stats)
     rows = [{"day": d, "price": plat, "rerolls": n, "pos": named(pos), "neg": named(neg)}
-            for d, plat, n, pos, neg in sorted(by[slug], key=lambda r: (-r[1], -r[0]))]
+            for d, plat, n, pos, neg in sorted(sales, key=lambda r: (-r[1], -r[0]))]
     usual = int(statistics.median(r["price"] for r in rows))
     dear = [r for r in rows[:RIVEN_PAID_OF] if r["price"] >= RIVEN_PAID_OVER * usual]
     dear = dear if len(dear) >= RIVEN_PAID_LEAST else []
@@ -13790,8 +13837,14 @@ RIVEN_CLOSE = 6                                # so many of the closest ones
 def _sales_of(weapon):
     """A weapon's likely sales as riven_sales_saved has them, [] without any."""
     _day, by = riven_sales_saved()
-    names = riven_slug(weapon), riven_slug(re.sub(r"\s*\(.*\)$", "", weapon))
-    return by.get(next((s for name in names for s in by if riven_slug(s) == name), None)) or []
+    if _riven_sales_read.get("of") is not by:                        # {its name as riven_slug has it: its name in the file}, the first one counts
+        slugs = {}
+        for s in by:
+            slugs.setdefault(riven_slug(s), s)
+        _riven_sales_read.update(slugs=slugs, of=by)
+    slugs = _riven_sales_read["slugs"]
+    slug = slugs.get(riven_slug(weapon)) or slugs.get(riven_slug(re.sub(r"\s*\(.*\)$", "", weapon)))
+    return by.get(slug) or []
 
 
 def riven_close(weapon, kind, pos, neg, most=RIVEN_CLOSE):
@@ -14426,8 +14479,8 @@ def with_log_trades(trades, logged):
         return trades
     trades = sorted(trades, key=lambda t: t["ts"])
     both = _same_trades(trades, logged)
-    mine = {logged[j].get("account") for j in both.values()}
-    out = [t for j, t in enumerate(logged) if j not in set(both.values()) and (not mine or t.get("account") in mine)]
+    mine, theirs = {logged[j].get("account") for j in both.values()}, set(both.values())
+    out = [t for j, t in enumerate(logged) if j not in theirs and (not mine or t.get("account") in mine)]
     for i, t in enumerate(trades):
         if i in both:
             new = logged[both[i]]
@@ -15737,13 +15790,14 @@ def plan_run(run, have):
     ones can be refined to the run's (cheapest first: the highest of them); higher ones don't count.
     """
     ref, need = run["refinement"], run["cycles_n"] or 1
+    count = lambda n: f"{n} relic{'s' * (n != 1)}"
     ok = run.get("refinements") or ([ref] if ref else [])   # 2b2f/r: Flawless or Radiant both count
     if ref is None:                                   # no refinement in the message: anything you have
         at = sum(have.values())
         out = {"at": at, "refine": 0, "traces": 0}
         return {**out, "status": "ready" if at >= need else "short" if at else "none",
-                "text": (f"Ready: {at} relics" if at >= need else
-                         f"Not enough: {at} relics for {run['cycles']} cycles" if at else "Don't own")}
+                "text": (f"Ready: {count(at)}" if at >= need else
+                         f"Not enough: {count(at)} for {run['cycles']} cycles" if at else "Don't own")}
     i = RUN_REFINEMENTS.index(ref)                    # the lowest it takes: lower ones refine to it
     at = sum(have.get(r, 0) for r in ok)
     lower = [(r, have.get(r, 0)) for r in reversed(RUN_REFINEMENTS[:i]) if have.get(r, 0)]
@@ -15759,7 +15813,7 @@ def plan_run(run, have):
     if at >= need:
         return {**out, "status": "ready", "text": f"Ready: {at} {label}"}
     if at + refine < need and (at or refine):         # can't do every cycle: you wouldn't run it
-        return {**out, "status": "short", "text": f"Not enough: {at + refine} relics for {cyc} cycles"
+        return {**out, "status": "short", "text": f"Not enough: {count(at + refine)} for {cyc} cycles"
                 + (f" ({at} {label} + {refine} to refine)" if refine and at else "")}
     if refine:
         lead = f"{at} {label} + " if at else ""

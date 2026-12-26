@@ -2,6 +2,13 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.52 (2026-12-26)
+- **Pages open faster,** the first time too, and also while prices are being checked. Rivens, Prime Parts and Trades most of all.
+- **Trade Chat: what Varzia sells right now counts as vaulted,** and its card says Varzia too. Before, her relics and parts were missing from both Vaulted
+  and Not vaulted.
+- **Fixed:** Trade Watch mixed up the prices when someone wants two relics with the same number, like Lith B1 for 5p and Axi B1 for 20p. "Send to Trade Chat"
+  came up empty for sets, mods and arcanes from Today, Deals, Finish sets and Baro. Pictures stopped loading until a restart when one couldn't be saved.
+
 ## 2.51 (2026-12-25)
 - **More room for the lists:** the world state strip is one line on every page except Today (the arrow still makes it big), and the line that says what a page
   is for goes away once you've opened it 3 times. It's in the page's ⓘ after that.

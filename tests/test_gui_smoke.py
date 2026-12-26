@@ -30,6 +30,7 @@ def gui(monkeypatch, data_dir, web, tmp_path):
     import ctypes
     monkeypatch.delattr(ctypes, "windll", raising=False)
     monkeypatch.setattr(g, "game_at", lambda *a: True)                  # (whatever is on this PC's screen)
+    monkeypatch.setattr(g, "PAGE_FIRST", 0)
     g.real_art = g.GameArt.get                                          # (the strip's pictures: a thread and messages of their own)
     monkeypatch.setattr(g.GameArt, "get", lambda self, key, size, kind=None: None)
     # most tests were written for the live "Typical sell price"; the steady price has its own tests
@@ -1731,8 +1732,9 @@ def test_autopost_keys_in_settings(gui, web, data_dir):
     text = open(gui.core.AUTOPOST_FILE, encoding="utf-8-sig").read()
     assert "^F9:: SendNext()" in text and "!a:: ToggleAuto()" in text and "F7:: ShowLast()" in text
     dlg = gui.SettingsDialog(app)
+    dlg.v_trade_only.set(False)
     dlg.reset()                                                    # Reset to defaults puts the F-keys back
-    assert [dlg.v_keys[a].get() for a in ("next", "auto")] == ["F9", "F10"]
+    assert [dlg.v_keys[a].get() for a in ("next", "auto")] == ["F9", "F10"] and dlg.v_trade_only.get()
 
 
 def test_send_relics_to_the_relics_list(gui):
@@ -5991,6 +5993,34 @@ def test_trade_chat_opens_on_your_last_list_with_few_filters(gui, data_dir):
     assert app.v_chat_kind.get() == "Prime sets" and app.v_chat_sets.get() == "Whole sets"
 
 
+def test_trade_chat_says_whats_in_varzia(gui, web):
+    web.varzia = ["/Lotus/Types/Game/Projections/T4VoidProjectionE"]          # Varzia sells Axi A1
+    app = gui.App()
+    open_page(app, "Trade Chat")
+    app.v_chat_min.set(40)
+    app.start()
+    run(app)
+    said = lambda: {c["title"]: (c["note"].split("  ·  ")[-1], c["varzia"]) for c in app.chat_cards.cards.values()}
+    assert said()["Axi A1"] == ("Vaulted", "Varzia") and said()["Lith G1"][1] == ""
+    app.v_chat_vaulted.set("Vaulted")
+    assert list(said()) == ["Axi A1"] and app._chat_messages == ["WTB [Axi A1 Relic]"]
+    app.v_chat_min.set(0)
+    for kind in ("Prime parts", "Prime sets"):
+        app.v_chat_kind.set(kind)
+        app.v_chat_vaulted.set("Vaulted")
+        assert said() == {"Ash Prime": ("Vaulted", "Varzia")}
+    # both are on the card, hers in orange; a card you left out is all gray
+    drawn = lambda: {k["text"]: k["fill"] for kind, _c, k in app.chat_cards.cv.items.values() if kind == "text"}
+    app.chat_cards.wide = 300
+    card = {**next(iter(app.chat_cards.cards.values())), "id": "x"}
+    p = gui.PALETTES[gui.current_mode()]
+    for out, orange in ((False, p["orange"]), (True, p["grey"])):
+        app.chat_cards.cv.items.clear()
+        app.chat_cards.cards["x"] = {**card, "out": out}
+        app.chat_cards._card(p, app.chat_cards.cards["x"], 0, 0)
+        assert drawn()["Varzia"] == orange and any(t.endswith("Vaulted") for t in drawn())
+
+
 def test_a_chat_message_in_lines(gui):
     wrap = lambda text, room: [["".join(t for _x, t, _l in line), [t for _x, t, link in line if link]]
                                for line in gui.wrap_chat(text, room, len)]
@@ -7281,6 +7311,11 @@ def test_set_flips_and_what_varzia_sells_next(gui, monkeypatch, data_dir):
     page.open(types.SimpleNamespace(y=5))
     page = app.insights
     assert app._page() == "Sets" and not app._is_mine("Sets") and app.inv_trees["Sets"].selection() == ("kronen_prime_set",)
+    # a set can't be in the Prime parts list of Trade Chat, so it goes to Custom messages
+    app._data["platform"] = "pc"
+    app._row_menu(app.deals.set_flips.tree, types.SimpleNamespace(x_root=0, y_root=0, y=0))
+    app.row_menu.pick("Send all 1 shown to Trade Chat…")
+    assert app.v_chat_kind.get() == core.CUSTOM_KIND and app._chat_messages == ["[Kronen Prime]"]
     # Varzia: your spares of what she sells next
     for r in app._inv_items.values():
         if r["slug"].startswith("kronen"):
@@ -8978,6 +9013,14 @@ def test_listing_several_spares(gui, web, monkeypatch, market, data_dir):
     # a price of your own
     monkeypatch.setattr(d.tree, "bbox", lambda *a: (0, 0, 50, 20))
     d.edit("kronen_prime_set", "ask")
+    d.end_edit(False, True)                                                          # Esc: it isn't ticked for that
+    assert cell("kronen_prime_set", "tick", "ask") == ["", "302p"]
+    monkeypatch.setattr(d.tree, "identify_row", lambda y: "kronen_prime_set")
+    d.click(types.SimpleNamespace(x=5, y=5))                                         # (a double-click is a click first)
+    d.edit("kronen_prime_set", "ask")
+    d.end_edit(False, True)
+    assert cell("kronen_prime_set", "tick", "ask") == ["", "302p"]
+    d.edit("kronen_prime_set", "ask")
     d.editor[2].set("110")
     d.end_edit(True, True)
     assert cell("kronen_prime_set", "tick", "ask", "n") == ["✓", "110p", "1"] and d.b_go.cget("text") == "List 2 things"
@@ -9452,6 +9495,14 @@ def test_listing_whats_good_to_sell_from_today(gui, web, monkeypatch, market, da
     cards.mark()
     page._button()
     assert not cards.ticked and page.b_all.cget("text") == "List all 2…"
+    # right-click in the list: a mod with its rank behind its name is still that mod
+    assert app._item_link("Serration R10") == "[Serration] r10" and app._item_link("Axi R1") == "[Axi R1 Relic]"
+    assert [i["slug"] for i in app.items_named(["Serration R10"])] == ["serration"]
+    t.set(mod, "name", "Serration R10")
+    t.selection_set((mod,))
+    assert [r["slug"] for r in app._yours_picked(t)[0]] == ["serration"]
+    t.selection_set(())
+    page.show_sells()
     # a double-click opens it and leaves its tick as it was, and the button on a card doesn't tick it
     gone = []
     monkeypatch.setattr(page, "open_item", gone.append)
@@ -10054,3 +10105,76 @@ def test_the_example_shows_rewards_out_of_your_relics(gui):
     assert core.FORMA in {r["name"] for _ in range(30) for r in (ex.another(), ex.rows)[1]}
     ex.close()
     assert ex.cards.cards == []
+
+
+def test_a_table_filled_again_starts_its_stripes_over(gui):
+    app = gui.App()
+    t = app.inv_trees["Prime Parts"]
+    row = lambda n: [f"Part {n}"] + [""] * (len(t.cols) - 1)
+    striped = lambda: ["stripe" in t.row_tags[i] for i in t.order]
+    for ids in ("abc", "de", "fghi"):                               # (3 rows, then the next lot starts unshaded again)
+        t.delete(*t.get_children())
+        for n, i in enumerate(ids):
+            t.insert("", "end", iid=i, values=row(n))
+        assert striped() == [n % 2 == 1 for n in range(len(ids))]
+        assert set(t.boxes.values()) == {gui.TICKED[False]}         # every row has its box
+    t.delete("f")
+    t.insert("", "end", iid="j", values=row(9))
+    assert "stripe" in t.row_tags["j"]                              # the 4th again
+
+
+def test_pages_are_made_ready_before_theyre_opened(gui, monkeypatch, data_dir):
+    app = gui.App()
+    app._warm()                                                     # no item list yet: nothing to do
+    assert not app._warming
+    app._preload()
+    run_queue(app)
+    later, asked = [], []
+    monkeypatch.setattr(app, "after", lambda ms, fn=None: later.append(fn), raising=False)
+    monkeypatch.setattr(gui.core, "fetch_image", lambda rel: asked.append(rel))
+    monkeypatch.setattr(gui.core, "riven_sales_saved", lambda: asked.append("sales") or (None, {}))
+    app._warm()
+    for t in [t for t in gui.threading.enumerate() if t.name == "warm"]:
+        t.join(10)
+    while later:
+        later.pop(0)()
+    assert asked == ["sales"] and not app._warming                  # (pictures that aren't here aren't downloaded for this)
+    assert app._index_for is app._data and app._parts_for is app._data and app._items_for is app._data
+
+
+def test_polarity_symbols_are_smooth_and_right(gui, monkeypatch):
+    made = []
+    monkeypatch.setattr(gui.core, "png", lambda w, h, rgba: made.append((w, h, rgba)) or b"")
+    gui._polarity_pictures.clear()
+
+    def inside(x, y, shape):
+        odd = False
+        for (ax, ay), (bx, by) in zip(shape, shape[1:] + shape[:1]):
+            if (ay > y) != (by > y) and x < ax + (y - ay) * (bx - ax) / (by - ay):
+                odd = not odd
+        return odd
+    for name, shapes in gui.POLARITY_SHAPES.items():
+        gui.polarity_picture(None, name, "#102030")
+        w, h, rgba = made.pop()
+        assert (w, h, len(rgba)) == (18, 18, 18 * 18 * 4) and rgba[:3] == bytes((16, 32, 48))
+        at = lambda k, i: (k + (i + 0.5) / 5) * 100 / 18
+        for x, y in ((9, 9), (3, 4), (14, 6), (5, 12), (0, 0), (8, 5)):
+            hits = sum(sum(inside(at(x, i), at(y, j), s) for s in shapes) % 2 for i in range(5) for j in range(5))
+            assert rgba[(y * 18 + x) * 4 + 3] == round(hits * 255 / 25)
+    gui._polarity_pictures.clear()
+
+
+def test_new_game_pictures_are_one_redraw_together(gui, monkeypatch):
+    app = gui.App()
+    art, some = gui.GameArt(app), ["one", "two", "three"]
+    monkeypatch.setattr(gui.reliquary_world, "art", lambda key: key + ".png")
+    monkeypatch.setattr(gui.core, "card_art", lambda rel, size: bytes(size * size * 4))
+    monkeypatch.setattr(gui.core, "png", lambda w, h, rgba: b"png")
+    while not app.q.empty():
+        app.q.get()
+    art.busy = True                                                 # (all asked for before the first one is made)
+    for key in some:
+        assert gui.real_art(art, key, 20) is None
+    art._make()
+    assert [app.q.get() for _ in range(app.q.qsize())] == [("game_art",)] and not art.want and not art.busy
+    assert all(gui.real_art(art, key, 20) for key in some)
