@@ -122,9 +122,14 @@ GETTING AROUND
     under it.
   - Click a column title to sort. Drag its edge to make it wider. In a narrow window the least needed
     columns are left out; make the window wider and they come back.
-  - Ctrl+F searches everything: any relic, part, set, mod or arcane, your rivens and the pages. It shows what it
-    sells for and how many you have. For a prime, the relics that have its parts are under it, yours first.
-    Enter opens it.
+  - Ctrl+F searches everything: any relic, part, set, mod or arcane, your rivens, and every page, tab and
+    setting. It shows what it sells for and how many you have. For a prime, the relics that have its parts are
+    under it, yours first. Enter opens it. These work too, with more words next to them if you like:
+      varzia              what she sells now and next (varzia next, varzia relics, varzia sevagoth)
+      baro                when he's here, and what he has
+      vaulted, unvaulted  sets and relics, yours first (vaulted sets, my vaulted relics)
+      ducats, vosfor      what you have extra of, the best to turn in first
+      fissures, cetus...  what's going on in Warframe right now
   - Ctrl+Tab goes to the next page. Reliquary opens on the page you left it on, at the size you left it.
   - Right-click any list of parts or relics to copy one, copy everything shown (as names or as chat
     links like [Ash Prime Systems]), or send everything shown (or the ones you ticked; Ctrl or Shift + click

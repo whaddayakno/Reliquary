@@ -16,7 +16,7 @@ from fake_tkinter import build_modules
 import os
 
 import reliquary_core as core
-from conftest import CATALOGUE, world_fissure
+from conftest import CATALOGUE, mk_item, world_fissure
 
 
 @pytest.fixture
@@ -9238,7 +9238,7 @@ def test_search_everything(gui, web, monkeypatch, market, data_dir):
     app._data.update(contents={"Axi A1": {}, "Lith G1": {}}, relic_data=[])
     app.open_search()
     d, t = app.find_dlg, app.find_dlg.tree
-    assert t.get_children("") == [] and "Relics, parts, sets, mods" in t._empty.cget("text")
+    assert t.get_children("") == [] and "Any item, page or tab" in t._empty.cget("text")
     app.open_search()
     assert app.find_dlg is d                                                         # one at a time
     d.v_find.set("kron")
@@ -9287,6 +9287,181 @@ def test_search_everything_lists_the_relics_too(gui, web, monkeypatch, market, d
     d.v_find.set("lith kronen")
     d.open()
     assert app._page() == "Relics" and app.v_lookup.get() == "Lith G1" and app.find_dlg is None
+
+
+def found_places(d):
+    return [(d.found[i][1].name, d.found[i][1].where) for i in d.tree.get_children("") if d.found[i][0] == "place"]
+
+
+def test_search_everything_finds_pages_and_tabs(gui, web, monkeypatch, market, data_dir):
+    # d, Dec 26: "I should be able to search for the tabs and sub tabs also"
+    app = listings_page(gui, monkeypatch, market, web)
+    monkeypatch.setattr(app.planner, "ask_baro", lambda: None)
+    monkeypatch.setattr(app.world, "ask", lambda *a, **k: None)
+
+    def find(text):
+        app.open_search()
+        app.find_dlg.v_find.set(text)
+        return found_places(app.find_dlg)
+
+    def go(text):
+        assert find(text), text
+        app.find_dlg.open()
+        assert app.find_dlg is None
+        return app._page()
+
+    # every page and every tab has words here: a new one shows up in this test until it does
+    places = [(p.name, p.where) for p in gui.all_places(app)]
+    assert set(gui.PAGE_WORDS) == set(gui.PAGES) and len(places) == len(set(places))
+    tabs = [(v, page) for page, (_key, views, _tips, _help) in gui.VIEW_PAGES.items() for v in views] + [(v, "Stats") for v in gui.STAT_PAGES] + \
+        [(name, "Trade Chat") for name, _kinds, _tip in gui.CHAT_LISTS] + [(name, "Trade Watch") for name, _tip in gui.WATCH_VIEWS.values()] + \
+        [(name, "Relic Runs") for name, _tip in gui.RUN_VIEWS.values()] + [(gui.TRADE_BEST, "Trades")]
+    assert set(tabs) <= set(places) and {name for name, where in places if where == "World state"} >= {app.world_bar.BOXES[w] for w in gui.BOX_WORDS}
+    for p in gui.all_places(app):
+        assert (p.name, p.where) in find(p.name), p.name
+        assert isinstance(p.says() if callable(p.says) else p.says, str), p.name
+    # by name, by another word for it, with its page's name, and by the group it's in
+    assert find("rank up")[0] == ("Rank up", "Planner") and find("set flips") == [("Set flips", "Deals")] and find("stats week") == [("Week", "Stats")]
+    assert find("market")[:3] == [("Listings", "Market"), ("Deals", "Market"), ("Insights", "Market")] and ("Theme", "Settings") in find("dark mode")
+    assert find("arbi")[0] == ("Arbitration schedule", "World state") and find("f9") == [("Auto-post keys", "Settings")] and find("pl") == [] == find("zzz")
+    assert [n for n, w in find("fissures")][:2] == ["Fissures", "Lith fissures"] and ("Lith fissures", "World state") not in find("lith")
+    assert find("lith fissure") == [("Lith fissures", "World state")]
+    # it opens the tab, not just the page
+    assert go("vosfor") == "Planner" and app.cfg[gui.VIEW_PAGES["Planner"][0]] == "Vosfor"
+    assert go("projections") == "Insights" and app.cfg[gui.VIEW_PAGES["Insights"][0]] == "Projections"
+    assert go("worth stats") == "Stats" and app.cfg["stat_page"] == "Worth"
+    assert go("kuva") == "Stats" and (app.cfg["stat_page"], app.cfg["stat"]) == ("Graphs", "Kuva")
+    assert go("lately") == "Relic Runs" and app.cfg["runs_view"] == "lately"
+    assert go("best sellers") == "Trades" and app.cfg["trade_view"] == gui.TRADE_BEST
+    assert go("price check") == "Trade Watch" and app.cfg["watch_view"] == "prices"
+    app.go("Mods")
+    app.set_scope(False)
+    assert not app._is_mine("Mods") and go("my mods") == "Mods" and app._is_mine("Mods")
+    assert go("vaulted relics") == "Relics" and app._is_mine("Relics") and app.v_mine_vaulted.get() == gui.VAULTED_ANY[1]
+    # while the item list is loading: the pages already work
+    data, app._data = app._data, None
+    assert find("planner")[0] == ("Planner", "Page") and "Still loading" in app.find_dlg.lbl_say.cget("text")
+    assert find("serration") == [] and app.find_dlg.tree._empty.cget("text") == "Loading the item list…"
+    app.find_dlg.close()
+    app._data = data
+    # an item goes before a page that you only call that, a page that's called that goes first
+    d = (app.open_search(), app.find_dlg)[1]
+    d.things = [*core.everything(app._data["catalogue"], {}), ("Steel Fiber", "Mods", "steel_fiber")]
+    d.data = app._data
+    d.read_at = time.time()
+    monkeypatch.setattr(d, "_known", lambda: True)
+    d.items, d.relics, d.rivens, d.have, d.up = {}, {}, [], set(), {}
+    d.v_find.set("steel")
+    assert [d.found[i][0] for i in d.tree.get_children("")][:2] == ["Mods", "place"]
+
+
+def test_search_everything_finds_what_varzia_and_baro_have(gui, web, monkeypatch, market, data_dir):
+    app = listings_page(gui, monkeypatch, market, web)
+    asked, now = [], time.time()
+    monkeypatch.setattr(app.planner, "ask_baro", lambda: asked.append(1))
+    monkeypatch.setattr(core, "_resurgence", {"refs": ["/x"], "until": now + 14 * core.DAY, "later": []})
+    app._data.update(contents={"Axi K1": {"Intact": {"Kronen Prime Blade": 2}}, "Lith G1": {"Intact": {"Forma Blueprint": 11}}}, relic_data=[])
+    app._inv_all_rows()
+    app._inv_vaulted = {"kronen_prime_set": core.RESURGENCE, "kronen_prime_blade": core.RESURGENCE}
+    monkeypatch.setattr(app, "_inv_all_rows", lambda *a, **k: None)
+    monkeypatch.setattr(core, "relic_vaulted_map", lambda catalogue: {"axi k1": core.RESURGENCE, "lith g1": False})
+    app.open_search()
+    d, t = app.find_dlg, app.find_dlg.tree
+    rows = lambda: [[t.set(i, c) for c in ("name", "page", "have", "price", "more")] for i in t.get_children("")]
+    until = core.resurgence_until_text()
+    d.v_find.set("varzia")
+    assert found_places(d) == [("Varzia", "Insights")] and [r[:2] for r in rows()] == [["Varzia", "Insights"], ["Axi K1", "Relics"], ["Kronen Prime Set", "Sets"]]
+    assert rows()[1][4] == f"Varzia has it until {until}, best part: Kronen Prime Blade" and rows()[2] == ["Kronen Prime Set", "Sets", "2", "100p", f"Varzia has it until {until}, you list 1 for 130p"]
+    d.v_find.set("varzia blade")
+    assert [r[0] for r in rows()] == ["Axi K1", "Kronen Prime Blade", "Varzia"]                                # her stuff, then the page about her
+    d.v_find.set("vaulted sets")
+    assert [r[0] for r in rows()] == ["Kronen Prime Set"]
+    monkeypatch.setattr(d, "MOST", 1)
+    d.v_find.set("varzia")
+    assert len(rows()) == 2 and "1 more, add a word" in d.lbl_say.cget("text")
+    monkeypatch.setattr(d, "MOST", 60)
+    # Baro: only when he's coming, then what he has once that's known
+    d.v_find.set("baro")
+    assert rows() == [["Baro", "Planner", "", "", gui.PLAN_VIEWS["Baro"]]] and asked
+    got = [{"slug": "serration", "ducats": 300, "per": 5.0}]
+    monkeypatch.setattr(core, "baro_rows", lambda *a: got)
+    visit = {"from": now - 60, "until": now + core.DAY, "where": "Kronia Relay (Saturn)", "stock": []}
+    app.planner.got_baro(visit)
+    assert rows()[0][4].startswith("Here until ") and rows()[0][4].endswith("Kronia Relay (Saturn)")
+    assert rows()[1][:2] == ["Serration", "Mods"] and rows()[1][4].startswith("Baro has it, 300 ducats, 5p per 100 ducats")
+    app.planner.baro = {**visit, "from": now + 60}
+    d.groups.clear()
+    d.fill()
+    assert len(rows()) == 1 and rows()[0][4].startswith("Comes ")
+    # picking one for the wanted list: items only
+    d.close()
+    d = gui.SearchDialog(app, lambda item: asked.append(item["slug"]))
+    d.v_find.set("planner")
+    assert not d.found
+    d.v_find.set("varzia sets")
+    d.open()
+    assert asked[-1] == "kronen_prime_set"
+
+
+def test_every_search_result_opens_its_own_page_with_it_picked(gui, web, monkeypatch, market, data_dir):
+    # d, Dec 26: "Ensure that every search result can be clicked on to bring you to its main page"
+    app = listings_page(gui, monkeypatch, market, web)
+    prime = {"blueprint": "Ash Prime Blueprint", "relics": [], "vaulted": True, "ducats": 45, "age_min": None, "steady": 9, "n_steady": 9, "outlook": ("", "")}
+    more = [mk_item(s, n, ["prime", "weapon", "component"]) for s, n in (("ash_prime_blueprint", "Ash Prime Blueprint"), ("ash_prime_blade", "Ash Prime Blade"))]
+    app._data["catalogue"] = [*app._data["catalogue"], *more]
+    app._data.update(contents={"Axi A1": {"Intact": {"Ash Prime Blueprint": 2}}, "Lith G1": {"Intact": {"Forma Blueprint": 11}}, "Requiem I": {"Intact": {"Forma Blueprint": 11}},
+                               "Requiem II": {"Intact": {"Forma Blueprint": 11}}}, relic_data=[])
+    monkeypatch.setattr(core, "current_inventory", lambda: ({"Lith G1": 3}, {}))
+    monkeypatch.setattr(app, "_show_saved_parts", lambda: None)
+    app.rows, app.rows_below = [{**prime, "slug": "ash_prime_blueprint", "name": "Ash Prime Blueprint"}, {**prime, "slug": "kronen_prime_blade", "name": "Kronen Prime Blade"}], []
+    app.mine_rows = [{"relic": "Lith G1", "qty": 3, "price": 2, "best": "", "qualifies": False, "vaulted": False, "known": False}]
+    monkeypatch.setattr(app, "_fill_mine", lambda: (app.mine.delete(*app.mine.get_children()), [app.mine.insert("", "end", iid=r["relic"]) for r in app._mine_visible()]))
+
+    def click(text):
+        app.open_search()
+        d = app.find_dlg
+        d.v_find.set(text)
+        d.open(d.tree.get_children("")[0])
+        assert app.find_dlg is None
+
+    # a prime part you don't have: All, with that in Search and picked, whatever the filters were
+    app.go("Prime Parts")
+    app.set_scope(False)
+    app.v_filter.set("kronen")
+    app.v_parts_vaulted.set(gui.VAULTED_ANY[2])
+    app.v_parts_under.set("2")
+    app.go("Trades")
+    click("ash prime blueprint")
+    assert app._page() == "Prime Parts" and not app._is_mine("Prime Parts") and app.v_filter.get() == "Ash Prime Blueprint" and app.v_parts_under.get() == ""
+    assert app.parts.selection() == ("ash_prime_blueprint",)
+    click("ash prime blade")                                                         # no price, so it isn't in the list: its card shows
+    assert app.parts.selection() == () and app.all_pane.aside() == "ash_prime_blade"
+    # relics: yours and any other, with a filter on, and the ones without a code
+    app.v_lookup_vaulted.set(gui.VAULTED_ANY[2])
+    app.v_mine_more.set("50")
+    click("lith g1")
+    assert app._is_mine("Relics") and app.mine.selection() == ("Lith G1",) and app._ticked(app.mine) == set()       # on show, not ticked
+    for relic in ("Axi A1", "Requiem I", "Requiem II", "Axi A1"):
+        click(relic.lower())
+        assert app._page() == "Relics" and not app._is_mine("Relics") and app.lookup.selection() == (relic,) and app.v_lookup.get() == relic, relic
+    # a filter that hides it, while something else with that in its name is on show
+    app._inv_items["flow"] = {**app._inv_items["serration"], "slug": "flow", "name": "Serration Flow", "have": 9000}
+    app.go("Mods")
+    app.v_inv_more.set("5000")
+    assert [r["name"] for r, _v in app._inv_rows.values()] == ["Serration Flow"]
+    click("serration")
+    assert app.inv_trees["Mods"].selection() == ("serration",) and app.v_inv_more.get() == ""
+    click("kronen prime set")
+    assert app._page() == "Sets" and app.inv_trees["Sets"].selection() == ("kronen_prime_set",)
+    app.open_set("Kronen Prime", "kronen_prime_set")                                 # (Planner's names have no Set)
+    assert app.inv_trees["Sets"].selection() == ("kronen_prime_set",)
+    # a double-click beside the rows opens nothing
+    app.open_search()
+    d = app.find_dlg
+    d.v_find.set("serration")
+    monkeypatch.setattr(d.tree, "identify_row", lambda y: "")
+    d.tree._binds["<Double-1>"](types.SimpleNamespace(y=5))
+    assert app.find_dlg is d
 
 
 def test_today_shows_whats_worth_doing(gui, web, monkeypatch, market, data_dir):

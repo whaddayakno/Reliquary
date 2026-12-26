@@ -2,6 +2,11 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.53 (2026-12-26)
+- **Ctrl+F finds pages and tabs too,** like rank up, set flips or fissures, and opens them. Words like varzia, baro, ducats, vosfor or vaulted sets show
+  what that is right now.
+- **Fixed:** some things you found with Ctrl+F opened a different part or an empty list.
+
 ## 2.52 (2026-12-26)
 - **Pages open faster,** the first time too, and also while prices are being checked. Rivens, Prime Parts and Trades most of all.
 - **Trade Chat: what Varzia sells right now counts as vaulted,** and its card says Varzia too. Before, her relics and parts were missing from both Vaulted

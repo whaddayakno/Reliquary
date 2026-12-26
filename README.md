@@ -34,7 +34,7 @@ your token and data stay on your PC.
 
 Pick one on the left. **Items**, **Market** and **History** have their pages as tabs on top. They all work the same way: *Mine* is what you have and *All* is everything there is, lists show
 the prices saved so far, and **Check prices** gets today's for every page (PC); it's blue when there are new ones. *More filters* has the rest of a page's filters. It asks first when that would take over 2 minutes. **Ctrl+F** finds
-any item from any page. The strip at the bottom shows what's going on in Warframe: arbitrations, the fastest open fissures, the Circuit, Baro and more.
+any item, page or tab, and things like *varzia*, *baro* or *vaulted sets*. The strip at the bottom shows what's going on in Warframe: arbitrations, the fastest open fissures, the Circuit, Baro and more.
 Click a box for more, the arrow makes it bigger or smaller, × hides it.
 
 | Page | What it's for |

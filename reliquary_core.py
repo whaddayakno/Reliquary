@@ -66,7 +66,7 @@ import urllib.request
 import zipfile
 import zlib
 
-__version__ = "2.52.0"
+__version__ = "2.53.0"
 
 # Where the app looks for new releases (shows "Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -15895,21 +15895,103 @@ def everything(catalogue, contents):
     return out
 
 
+@lru_cache(maxsize=1 << 14)
+def _find_words(text):
+    """"Ki'Teer's set" -> ("kiteers", "set"), the words a search goes by."""
+    return tuple(re.findall(r"[a-z0-9]+", text.lower().replace("'", "")))
+
+
 def find_everything(query, things, have=(), limit=60):
     """The ones (everything's) with every word of a search in their name, best first: "wisp neuro", "axi c6", "gauss set". have: the slugs and relics you
     own, those go before the same kind of match you don't have."""
-    words = re.findall(r"[a-z0-9]+", query.lower().replace("'", ""))
+    words = _find_words(query)
     if not words:
         return []
     whole, kinds, out = " ".join(words), {"Sets": 0, "Prime Parts": 1, "Relics": 1}, []
     for thing in things:
         name, page, slug = thing
-        parts = re.findall(r"[a-z0-9]+", name.lower().replace("'", ""))
+        parts = _find_words(name)
         text = " ".join(parts)
         if all(w in text for w in words):
             starts = all(any(p.startswith(w) for p in parts) for w in words)
             out.append(((text != whole, not starts, not text.startswith(whole), (slug or name) not in have, kinds.get(page, 2), len(name), natural_key(name)), thing))
     return [thing for _rank, thing in sorted(out, key=lambda x: x[0])[:limit]]
+
+
+# Words that aren't a name but mean a whole group of things: what Varzia sells, what Baro has, what's vaulted. {group: what people call it}
+FIND_GROUPS = {"varzia": ("varzia", "resurgence", "prime resurgence", "aya", "regal aya"), "baro": ("baro", "baro kiteer", "kiteer", "void trader"),
+               "ducats": ("ducats", "ducat"), "vosfor": ("vosfor", "loid"), "unvaulted": ("unvaulted", "not vaulted", "farmable"), "vaulted": ("vaulted",)}
+# What you can put next to one: the kind of thing ("vaulted sets"), when Varzia sells it, only yours. And words that don't change anything ("what does varzia sell")
+_FIND_KINDS = {"relic": "Relics", "set": "Sets", "part": "Prime Parts", "mod": "Mods", "arcane": "Arcanes"}
+_FIND_WHEN = {"now": "now", "current": "now", "currently": "now", "next": "next", "soon": "next", "upcoming": "next"}
+_FIND_SKIP = {"what", "whats", "does", "is", "has", "have", "the", "sell", "sells", "selling", "stuff", "item", "items", "things"}
+
+
+def find_group(query):
+    """
+    What a search asks for besides a name: {"group", "said" (the words for that), "kinds" (pages), "when" ("now", "next" or ""), "mine", "words" (the rest, they have
+    to be in a name)}, None when there's no such word in it. "varzia axi" -> Varzia's, with "axi" in it. A word counts from its 4th letter on.
+    """
+    words = _find_words(query)
+    for group, names in FIND_GROUPS.items():
+        for name in sorted(map(_find_words, names), key=len, reverse=True):              # (the longest first: "regal aya" isn't something regal)
+            for i in range(len(words) - len(name) + 1):
+                said = words[i:i + len(name)]
+                if said[:-1] != name[:-1] or said[-1] != name[-1] and not (len(said[-1]) >= 4 and name[-1].startswith(said[-1])):
+                    continue
+                out = {"group": group, "said": said, "kinds": set(), "when": "", "mine": False, "words": []}
+                for w in words[:i] + words[i + len(name):]:
+                    kind = _FIND_KINDS.get(w.removesuffix("s"))
+                    if kind:
+                        out["kinds"].add(kind)
+                    elif w in _FIND_WHEN and group == "varzia":
+                        out["when"] = _FIND_WHEN[w]
+                    elif w in ("my", "mine"):
+                        out["mine"] = True
+                    elif w not in _FIND_SKIP:
+                        out["words"].append(w)
+                return out
+    return None
+
+
+def varzia_things(things, vaulted, stock=()):
+    """What Varzia sells, for Search everything: [{"thing" (everything's), "why", "when"}]. Now: her relics (in stock's order), what's in them after that,
+    then what she sells next. vaulted: relic_vaulted_map's and inv_vaulted's together."""
+    until, soon, at = resurgence_until_text(), varzia_next(), {relic: n for n, relic in enumerate(stock)}
+    kinds, out = {"Relics": 0, "Sets": 1}, []
+    for thing in things:
+        name, page, slug = thing
+        state = vaulted.get(slug or name.lower())
+        if state == RESURGENCE:
+            out.append({"thing": thing, "why": f"Varzia has it until {until}", "when": "now"})
+        elif soon and state is True and slug and prime_key(slug) in soon["primes"]:      # (varzia_soon, without working out what's next each time)
+            out.append({"thing": thing, "why": f"Varzia sells it from {short_day(soon['from'])}", "when": "next"})
+    return sorted(out, key=lambda t: (t["when"] == "next", kinds.get(t["thing"][1], 2), at.get(t["thing"][0], len(at)), natural_key(t["thing"][0])))
+
+
+def vaulted_things(things, vaulted, want, have=()):
+    """The same for what's vaulted (want True, what Varzia sells is too) or still drops (False), yours first."""
+    kinds, varzia = {"Sets": 0, "Relics": 1}, {t["thing"]: t["why"] for t in varzia_things(things, vaulted)} if want else {}
+    out = [t for t in things if (state := vaulted.get(t[2] or t[0].lower())) is not None and bool(state) == want]
+    out.sort(key=lambda t: ((t[2] or t[0]) not in have, kinds.get(t[1], 2), relic_sort_key(t[0]) if t[1] == "Relics" else (0, t[0], 0)))
+    return [{"thing": t, "why": varzia.get(t, ""), "when": ""} for t in out]
+
+
+def in_group(asked, rows, contents, have=()):
+    """The ones of a group (varzia_things and the like) a search (find_group's) wants: [(row, the parts in that relic it asked for)]. Parts only show when you ask
+    for more than the group: "varzia" is her relics and sets, "varzia sevagoth" the parts too."""
+    words, out = asked["words"], []
+    parts = relic_item_matches(" ".join(words), contents) if words else {}
+    few = not words and not asked["kinds"] and any(r["thing"][1] != "Prime Parts" for r in rows)
+    for r in rows:
+        name, page, slug = r["thing"]
+        text = " ".join(_find_words(name))
+        inside = parts.get(name, []) if page == "Relics" else []
+        if (asked["kinds"] and page not in asked["kinds"] or few and page == "Prime Parts" or asked["when"] and r["when"] != asked["when"]
+                or asked["mine"] and (slug or name) not in have or not inside and not all(w in text for w in words)):
+            continue
+        out.append((r, inside))
+    return out
 
 
 def relics_with(query, contents, have=()):
@@ -15938,6 +16020,9 @@ def find_relics(query, contents):
                 found.append(n)
 
     q = query.strip()
+    whole = [n for n in known if n.lower() == q.lower()]
+    if whole:                       # ("Requiem II" has no code like C6)
+        return whole
     for m in RELIC_RE.finditer(q):  # full names like "Axi C6"
         add([n for n in known if n.lower() == f"{m.group(1)} {m.group(2)}".lower()])
     q = RELIC_RE.sub(" ", q)

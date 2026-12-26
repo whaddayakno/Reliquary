@@ -220,7 +220,7 @@ EVERY PAGE WORKS THE SAME
 •  You see the saved prices. Check prices (top right) gets today's, for every page at once. It's blue when there are new ones.
 •  More filters shows the ones you don't need that often.
 •  Right-click a list to copy it or send it to Trade Chat. Click a column title to sort.
-•  Ctrl+F finds any relic, part, set, mod, arcane or riven of yours, from any page.
+•  Ctrl+F finds any item, page or tab. Things like varzia, baro, vaulted sets or fissures work too.
 •  ⓘ explains the page. Hover over it, or click it to keep the text open.
 •  The strip at the bottom is what's going on in Warframe right now: arbitrations, fissures, the Circuit, the Archon Hunt, your week, Baro, Varzia, alerts. Click something for more, right-click to pick what's in it. It's small on every page except Today, the arrow makes it big. × hides it.
 
@@ -3527,13 +3527,19 @@ class TradeCards:
             rows = [(abs(cy - y), abs(cx - x), i) for i, (cx, cy) in self.places.items() if (cy - y) * dy > 0]
             to = min(rows)[2] if rows else self.picked
         self.on_pick(to)
-        y, tall = self.places[to][1], self.cv.winfo_height() or 0
+        self.see(to)
+        return "break"
+
+    def see(self, iid):
+        """Scroll to this card when it isn't on show."""
+        if iid not in self.places:
+            return
+        y, tall = self.places[iid][1], self.cv.winfo_height() or 0
         top = self.cv.canvasy(0) or 0
         if y - self.HEAD < top:
             self.cv.yview_scroll(int(y - self.HEAD - top), "units")
         elif y + self.TALL + self.GAP > top + tall:
             self.cv.yview_scroll(int(y + self.TALL + self.GAP - top - tall), "units")
-        return "break"
 
 
 class ListCards(TradeCards):
@@ -5387,6 +5393,30 @@ class WorldBar(Boxes):
                 box(who, ["…"], "muted")                 # nothing downloaded yet
         return [out[who] for who in picked]
 
+    def says(self, who, now):
+        """One line about one of its boxes, for Search everything, "" while it isn't known. who: BOXES', "arby", "fissures" or "era:Lith"."""
+        left = lambda until: f"{minutes_text(until - now)} left"
+        if who == "arby":
+            a = self.next_good(now)
+            return "" if a is None else f"{'On now' if a['start'] <= now else 'Next good one'}: {a['tier']}, {a['mission']}, " + (
+                left(a["start"] + 3600) if a["start"] <= now else day_and_time(a["start"]))
+        if self.kind(who) == "fissures":
+            found = self.open_fissures(now, who.partition(":")[2] or None)
+            return "" if not found else f"{found[0]['mission']}, {core.fissure_where(found[0])}, {left(found[0]['until'])}" if who != "fissures" else f"{len(found)} open"
+        if who == "weekly":
+            todo, done = self.weekly(now)
+            return f"{len(todo) - len(done)} left to do" if len(todo) > len(done) else "All done" if todo else "Nothing on your list"
+        if who == "resets":
+            return f"In {minutes_text(reliquary_world.resets(now)[0] - now)}"
+        cycle = next((c for c in reliquary_world.cycles(now, self.world.get("bounty")) if c["id"] == who), None)
+        if cycle:
+            return f"{cycle['state']}, {cycle['next']} in {minutes_text(cycle['until'] - now)}"
+        if who in ("alerts", "invasions"):
+            n = sum(1 for a in self.world.get(who) or [] if a.get("until", now + 1) > now)
+            return f"{n} open" if n else "None right now" if self.world else ""
+        w = self._on_now(who, now)
+        return "" if not w else f"{core.frames_text(w['frames']) if who == 'circuit' else w['boss']}, {left(w['until'])}"
+
     def weekly(self, now):
         """(what's on your list for the week, which of those you ticked since Monday)"""
         cfg, week = self.app.cfg, reliquary_world.resets(now)[1]
@@ -5721,9 +5751,12 @@ class WorldBar(Boxes):
 
     def go_to(self, kind):
         """The page with more about it."""
-        page, view = self.OPENS[kind]
-        self.app.cfg[VIEW_PAGES[page][0]] = view
-        self.app.go(page)
+        self.app.open_view(*self.OPENS[kind])
+
+    def open_box(self, who):
+        """What a click on that box opens, also while it isn't on the strip."""
+        self.click(who) if who == "arby" or self.window is None or self.window.who != who else self.window.lift()
+        self.app.world.ask()
 
     @staticmethod
     def kind(who):
@@ -6862,6 +6895,8 @@ class Planner(ViewPage):
 
     def got_baro(self, got):
         self.baro, self.baro_busy = got, False
+        if self.app.find_dlg is not None:
+            self.app.find_dlg.changed("baro")
         if self.app._page() == "Planner" and self.view() == "Baro":
             self._show_baro(self.app._data)
         elif self.app._page() == "Today":
@@ -7040,10 +7075,7 @@ class Today(ViewPage):
 
     def open(self, what):
         """A box was clicked."""
-        page, view = {"Baro": ("Planner", "Baro"), "Varzia": ("Insights", "Varzia")}.get(what, (what, None))
-        if view:
-            self.app.cfg[VIEW_PAGES[page][0]] = view
-        self.app.go(page)
+        self.app.open_view(*{"Baro": ("Planner", "Baro"), "Varzia": ("Insights", "Varzia")}.get(what, (what,)))
 
     # ----- what's good to sell now
     def show_sells(self):
@@ -9130,17 +9162,123 @@ class TickedChangesDialog(ListingChangesDialog):
             self.fill()
 
 
+# ---- Search everything: the pages, tabs and windows it finds, and what else you'd call them. d, Dec 26: "I should be able to search for the tabs and sub tabs also"
+# {page: (what it's for, other words for it)}
+PAGE_WORDS = {
+    "Today": ("What's worth doing right now", "good to sell now home"),
+    "Relics": ("What relics are worth, yours or any other", ""),
+    "Prime Parts": ("What prime parts sell for", "blueprints"),
+    "Sets": ("What full sets sell for, and which parts you have", ""),
+    "Mods": ("What mods sell for", ""),
+    "Arcanes": ("What arcanes sell for", ""),
+    "Rivens": ("Your rivens, every stat graded", "rolls grades"),
+    "Misc": ("Everything else you can trade", "other"),
+    "Listings": (TAB_SAYS["Listings"], "orders undercut cheapest seller selling"),
+    "Deals": (TAB_SAYS["Deals"], "cheap underpriced"),
+    "Insights": (TAB_SAYS["Insights"], "economy"),
+    "Planner": ("What to finish, crack, rank up and turn in", ""),
+    "Trades": ("Your trades, rated Bad to Great", "sold bought log"),
+    "Stats": ("What you have, and what came in and went out", "graphs"),
+    "Trade Chat": ("Makes messages for trade chat", "wtb wts autopost"),
+    "Trade Watch": ("What a trade is worth, and who wants your stuff", "screen"),
+    "Relic Runs": ("Which runs you have relics for", "recruiting squad")}
+# {(page, one of its views): other words for it}
+VIEW_WORDS = {
+    ("Insights", "Prices"): "market economy up down", ("Insights", "Varzia"): "resurgence", ("Insights", "Rivens"): "riven weapons trash prices",
+    ("Insights", "Projections"): "projected 6 months future", ("Planner", "Finish sets"): "missing parts complete", ("Planner", "What to crack"): "best relics open",
+    ("Planner", "Rank up"): "max maxed mods arcanes endo", ("Planner", "Baro"): "ducats", ("Planner", "Vosfor"): "dissolve arcanes",
+    ("Deals", "Just listed"): "cheap", ("Deals", "Wanted"): "wishlist buy notifications", ("Deals", "Set flips"): "flipping profit",
+    ("Stats", "Graphs"): "", ("Stats", "Week"): "weekly", ("Stats", "Worth"): "networth total value goal", ("Trades", TRADE_BEST): "what sells most",
+    ("Trade Chat", "Relics"): "wtb", ("Trade Chat", "Prime parts"): "wtb wts sets", ("Trade Chat", "Custom messages"): "own", ("Trade Chat", "My warframe.market listings"): "wts rivens",
+    ("Trade Watch", "Buyers"): "wtb whispers", ("Trade Watch", "Price check"): "worth", ("Relic Runs", "In chat"): "recruiting", ("Relic Runs", "Lately"): "popular",
+    ("Relic Runs", "Paste"): "discord vrc primes"}
+# {what an option in Settings is called: (what it does, other words for it)}
+SETTING_WORDS = {
+    "Theme": ("Light or dark", "dark mode light look colors"), "AlecaFrame token": ("For your trades and stats", "public sync inventory"),
+    "Relic reward prices": ("Prices on the relic reward screen, after a fissure", "rewards overlay"),
+    "Trades from the game's log": ("Reads your trades without AlecaFrame", "ee.log"), "warframe.market name": ("Shows what you have listed", "username account sign in"),
+    "Platform": ("Which one you trade on", "pc playstation xbox switch mobile"), "Check lines": ("Chat lines Reliquary isn't sure about", "learn reading chat"),
+    "Auto-post keys": ("The keys in game, like F9 and F10", "hotkeys keybinds f9 f10 autohotkey autopost"), "Backup": ("A copy of your data once a week", "restore zip"),
+    "Forget saved prices": ("The next check gets every price again", "clear reset cache")}
+# {a box of the strip: other words for it}. Baro and Varzia have a page
+BOX_WORDS = {"circuit": "warframes incarnon steel path", "archon": "shard", "weekly": "weeklies to do list", "alerts": "", "resets": "", "sortie": "", "invasions": "",
+             "cetus": "day night plains eidolon", "vallis": "warm cold orb fortuna", "cambion": "fass vome deimos", "zariman": "corpus grineer", "duviri": "mood spiral"}
+
+
+class Place:
+    """Somewhere Search everything can go: a page, one of its tabs, or a window."""
+
+    def __init__(self, name, where, open, says="", words="", only=""):
+        """where: what it's on, words: what else finds it, says: a line about it (a function when it changes), only: found just when a word like this is typed too."""
+        self.name, self.where, self.open, self.says, self.only = name, where, open, says, only
+        simple = lambda text: {w.removesuffix("s") if len(w) > 3 else w for w in core._find_words(text)}
+        self.named, self.known, self.near, self.simple = simple(name), simple(words), simple(where), simple
+
+    def match(self, words):
+        """How well those words fit, lower is better: 0 its name, 1 another word for it, 2 the start of one, or what it's on. None: they don't."""
+        got = 0
+        if self.only and not any(self.only.startswith(w) and len(w) > 2 for w in words):
+            return None
+        for typed in words:
+            w = typed.removesuffix("s") if len(typed) > 3 else typed
+            starts = lambda among, least: len(typed) >= least and any(k.startswith(typed) for k in among)
+            fits = 0 if w in self.named or starts(self.named, 3) or self.where in TABBED and w in self.near else 1 if w in self.known else \
+                2 if w in self.near or starts(self.known, 4) or starts(self.near, 3) else None
+            if fits is None:
+                return None
+            got = max(got, fits)
+        return got
+
+
+def all_places(app):
+    """Every Place there is, the pages first."""
+    out, bar = [], app.world_bar
+    where = {**GROUP_OF, **dict.fromkeys(dict(NAV)["IN GAME"], "In game")}
+    for page, (says, words) in PAGE_WORDS.items():
+        out.append(Place(page, where.get(page, "Page"), lambda p=page: app.open_view(p), says, words + " my mine" * (page in SCOPED or page == "Rivens")))
+    live = {("Insights", "Varzia"): lambda: app.varzia_says(), ("Planner", "Baro"): lambda: app.baro_says()}
+    tips = {**{(page, view): tip for page, (_key, views, _tips, _help) in VIEW_PAGES.items() for view, tip in views.items()},
+            **{("Stats", view): tip for view, tip in STAT_PAGES.items()}, ("Trades", TRADE_BEST): "What gets you the most plat per trade",
+            **{("Trade Chat", name): tip for name, _kinds, tip in CHAT_LISTS}, ("Trade Chat", "My warframe.market listings"): "What you have up there, ready to post in chat",
+            ("Trade Watch", "Buyers"): "Who in trade chat wants something you have",
+            ("Trade Watch", "Price check"): "What everything in a trade is worth", ("Relic Runs", "In chat"): "Runs in Recruiting chat right now",
+            ("Relic Runs", "Lately"): "What people have been running", ("Relic Runs", "Paste"): "Hosts' messages, or a list of primes"}
+    for (page, view), words in VIEW_WORDS.items():
+        out.append(Place(view, page, lambda p=page, v=view: app.open_view(p, v), live.get((page, view), tips[page, view]), words))
+    for key, label, kind in core.STAT_FIELDS:
+        out.append(Place(label, "Stats", lambda n=label: app.open_stat(n), lambda k=key, balance=kind == "balance": app.stat_says(k) if balance else "How many per day",
+                         "platinum" if key == "plat" else ""))
+    out += [Place("Vaulted relics", "Relics", lambda: app.open_vaulted(True), "Yours, only the vaulted ones", "my"),
+            Place("Farmable relics", "Relics", lambda: app.open_vaulted(False), "Yours, only the ones that aren't vaulted", "my unvaulted"),
+            Place("Relic history", "Relics", app.open_history, "What changed in your relics", "cracked bought"),
+            Place("Check a riven", "Rivens", app.open_check_riven, "Is somebody's riven worth buying", "grade roll screenshot"),
+            Place("Host a run", "Relic Runs", lambda: VrcHostDialog(app, []), "Your host message for Vaulted Relic Community", "vrc message"),
+            Place("Fissures", "World state", lambda: bar.open_box("fissures"), lambda: bar.says("fissures", time.time()), "void steel path railjack")]
+    out += [Place(f"{era} fissures", "World state", lambda e=era: bar.show_fissures(e), lambda e=era: bar.says(f"era:{e}", time.time()) or "None open right now", only="fissures")
+            for era in bar.ERAS]
+    out += [Place("Fissure notifications", "World state", lambda: FissureNotifyDialog(app), "Tells you when one you want opens", "notify alerts"),
+            Place("Arbitration schedule", "World state", lambda: bar.open_box("arby"), lambda: bar.says("arby", time.time()), "arbi arby arbies tiers notifications")]
+    out += [Place(bar.BOXES[who], "World state", lambda w=who: bar.open_box(w), lambda w=who: bar.says(w, time.time()), words) for who, words in BOX_WORDS.items()]
+    out += [Place(name, "Settings", lambda: SettingsDialog(app), says, words) for name, (says, words) in SETTING_WORDS.items()]
+    return [*out, Place("Settings", "Window", lambda: SettingsDialog(app), "Theme, AlecaFrame, prices, keys, backup", "options"),
+            Place("Help", "Window", app.show_quick_start, "How it all works", "quick start guide")]
+
+
 class SearchDialog(tk.Toplevel):
-    """Search everything (Ctrl+F): any relic, part, set, mod, arcane, riven of yours or page, with what it sells for and how many you have. The relics that
-    have a part it finds come after it. Enter opens it."""
+    """Search everything (Ctrl+F): any relic, part, set, mod, arcane or riven of yours, with what it sells for and how many you have, and every page, tab and
+    window (all_places). Words like varzia or vaulted bring up what that's about (core.FIND_GROUPS). The relics that have a part it finds come last. Enter
+    opens it."""
     MOST_RELICS = 60
-    COLS = [("name", "Item", 270, "w", False), ("page", "Page", 90, "w", False), ("have", "You have", 72, "center", True), ("price", "Price", 70, "center", True),
-            ("more", "", 330, "w", False)]
+    MOST = 60                                            # of a group: how many it lists
+    AGAIN = 30                                           # seconds until what you have, your listings and your rivens are read again
+    COLS = [("name", "Name", 250, "w", False), ("page", "Page", 96, "w", False), ("have", "You have", 72, "center", True), ("price", "Price", 70, "center", True),
+            ("more", "", 410, "w", False)]
 
     def __init__(self, app, pick=None):
         """pick(warframe.market's item): what to do with the one you pick, instead of opening its page."""
         super().__init__(app)
         self.app, self.found, self.things, self.data, self.pick = app, {}, [], None, pick
+        self.places, self.groups, self.relic_rows, self.read_at = [] if pick else all_places(app), {}, {}, 0
         self.title("Add to your wanted list" if pick else "Search everything")
         self.transient(app)
         self.bind("<Escape>", lambda e: self.close())
@@ -9151,7 +9289,8 @@ class SearchDialog(tk.Toplevel):
         self.entry = ttk.Entry(body, textvariable=self.v_find, font=ui_font(13))
         self.entry.pack(fill="x", pady=(0, 10))
         self.tree = app._tree(body, self.COLS, rows=14, sortable=False)
-        self.tree.bind("<Double-1>", lambda e: self.open(self.tree.identify_row(e.y)))
+        self.tree.tag_configure("place", foreground=PALETTES[current_mode()]["link"])
+        self.tree.bind("<Double-1>", lambda e: self.open(self.tree.identify_row(e.y)) if self.tree.identify_row(e.y) else None)
         self.lbl_say = ttk.Label(body, style="Muted.TLabel", text="")
         self.lbl_say.pack(anchor="w", pady=(8, 0))
         for w in (self.entry, self.tree):
@@ -9161,77 +9300,158 @@ class SearchDialog(tk.Toplevel):
         self.v_find.trace_add("write", lambda *_: self.fill())
         self.fill()
         style_plain(self, PALETTES[current_mode()])
-        show_window(self, app.winfo_rootx() + max(0, (app.winfo_width() - 880) // 2), app.winfo_rooty() + 60)
+        show_window(self, app.winfo_rootx() + max(0, (app.winfo_width() - 950) // 2), app.winfo_rooty() + 60)
+        self.geometry(f"{(self.winfo_reqwidth() or 0) + 16}x{self.winfo_reqheight() or 0}")          # (so it doesn't get wider with the scrollbar)
         self.entry.focus_set()
 
     def _known(self):
-        """Everything there is to find, once the item list is loaded."""
+        """Everything there is to find, once the item list is loaded, and what you have. Read once, not for every letter you type."""
         app = self.app
-        if app._data is not None and self.data is not app._data:
-            self.data = app._data
+        if app._data is not None and (self.data is not app._data or time.time() > self.read_at + self.AGAIN):
             app._inv_all_rows()
-            self.things = core.everything(self.data["catalogue"], self.data["contents"])
+            if self.data is not app._data:
+                self.data = app._data
+                self.things = core.everything(self.data["catalogue"], self.data["contents"])
+            self.read_at, self.groups, self.relic_rows = time.time(), {}, {}
+            self.items, self.relics, self.rivens = app._inv_items or {}, core.current_inventory()[0], [r for r in core.rivens_you_have() if "pos" in r]      # (pos: the ones Rivens can show)
+            self.have = {slug for slug, r in self.items.items() if r["have"] or r.get("complete")} | {r for r, n in self.relics.items() if n}
+            self.up, kinds = {}, core.load_my_listings()
+            for r in [*(kinds.get("items") or []), *(kinds.get("hidden") or [])]:
+                self.up.setdefault(r["slug"], []).append(r)
         return self.data is not None
+
+    def _group(self, group):
+        """What a word like varzia stands for: core.varzia_things and the like."""
+        if group not in self.groups:
+            app, d, cache, by_slug = self.app, self.data, core.saved_prices(self.app.cfg["platform"]), {}
+            each = lambda rows, why: [{"thing": by_slug[r["slug"]], "why": why(r), "when": ""} for r in rows if r["slug"] in by_slug]
+            per = lambda r, what: f", {plat_text(r['per'])}p per 100 {what}" if r["per"] is not None else ""
+            if group in ("baro", "ducats", "vosfor"):
+                by_slug = {thing[2]: thing for thing in self.things if thing[2]}
+            if group == "baro":
+                b, now = app.baro_known(), time.time()
+                got = each(core.baro_rows(b, d["catalogue"], cache, self.items) if b and b["from"] <= now < b["until"] else [], lambda r: f"Baro has it, {r['ducats']:,} ducats{per(r, 'ducats')}")
+            elif group == "ducats":
+                got = each(core.ducat_rows(self.items, cache), lambda r: f"{r['spare']:,} extra, {r['ducats']} ducats each{per(r, 'ducats')}")
+            elif group == "vosfor":
+                got = each(core.vosfor_rows(d["catalogue"], cache, self.items), lambda r: f"{r['spare']:,} spare, {r['vosfor']} Vosfor each{per(r, 'Vosfor')}")
+            else:
+                vaulted = {**core.relic_vaulted_map(d["catalogue"]), **app._inv_vaulted}
+                got = core.varzia_things(self.things, vaulted, [r["relic"] for r in core.varzia_stock(d["contents"], d["catalogue"], app.cfg["platform"], cache, self.relics)]) \
+                    if group == "varzia" else core.vaulted_things(self.things, vaulted, group == "vaulted", self.have)
+            self.groups[group] = got
+        return self.groups[group]
+
+    def _places(self, words):
+        """The pages, tabs and windows for these words, the best first: [(how well they fit, the Place)]"""
+        if len(whole := " ".join(words)) < 3 and whole != "f9":
+            return []
+        got = sorted(((fits, " ".join(core._find_words(p.name)) != whole, n, p) for n, p in enumerate(self.places) if (fits := p.match(words)) is not None), key=lambda x: x[:3])
+        return [(fits, p) for fits, *_, p in got]
+
+    def _place_row(self, p):
+        return ("place", p, None), {"name": p.name, "page": p.where, "more": p.says() if callable(p.says) else p.says}
+
+    def _relic_info(self, names):
+        """{relic: its report}, each worked out once."""
+        d, new = self.data, [n for n in names if n not in self.relic_rows]
+        if new:
+            app = self.app
+            self.relic_rows.update({r["relic"]: r for r in core.relic_report({n: self.relics.get(n, 0) for n in new}, d["contents"], d["catalogue"], d["platform"], app.cfg["by"],
+                                                                             app.cfg["threshold"], core.saved_prices(d["platform"]))})
+        return self.relic_rows
+
+    def _find(self, find):
+        """[(what it is, its values)] for the table, the best first, and how many more there are."""
+        app, contents, words = self.app, self.data["contents"], core._find_words(find)
+        cache, asked = core.saved_prices(app.cfg["platform"]), core.find_group(find)
+        money = lambda n: "" if n is None else f"{plat_text(n)}p"
+        group = core.in_group(asked, self._group(asked["group"]), contents, self.have) if asked else []
+        hidden, group = max(0, len(group) - self.MOST), group[:self.MOST]
+        there = {r["thing"] for r, _parts in group}
+        hits = [t for t in core.find_everything(find, self.things, self.have) if t not in there]
+        named = {name for name, page, _slug in [*hits, *there] if page == "Relics"}
+        inside = [(relic, parts) for relic, parts in core.relics_with(find, contents, self.have) if relic not in named]
+        more_relics, inside = max(0, len(inside) - self.MOST_RELICS), inside[:self.MOST_RELICS]
+        best = self._relic_info([*named, *(relic for relic, _parts in inside)])
+
+        def relic_row(name, parts=(), why=""):
+            """parts: the ones in it that were searched for."""
+            b = best.get(name) or {}
+            top, short = b.get("best"), lambda p: core.short_name(p).replace(" Prime ", " ") if others else core.short_name(p)
+            others = [p for p in parts if p != top]
+            others = ", ".join(map(short, others[:2])) + (" …" if len(others) > 2 else "")
+            more = ([why] if why else []) + ([f"has {others}"] if others and top not in parts else [])
+            more += [f"best part: {short(top)}"] if top else []
+            more += [f"also {others}"] if others and top in parts else []
+            return ("Relics", name, None), {"name": name, "page": "Relics", "have": f"{self.relics[name]:,}" if self.relics.get(name) else "",
+                                            "price": money(b.get("price")), "more": ", ".join(more)}
+
+        def item_row(thing, why=""):
+            name, page, slug = thing
+            if page == "Relics":
+                return relic_row(name, why=why)
+            e, r = cache.get(slug) or {}, self.items.get(slug)
+            n = (r.get("complete", 0) if page == "Sets" else r["have"]) if r else 0
+            more = [why] if why else []
+            if core.item_price(e, "max") is not None:
+                more.append(f"{money(core.item_price(e, 'max'))} at max rank")
+            more += [f"you list {x['qty']:,} for {x['price']}p" for x in self.up.get(slug, [])[:2]]
+            return (page, name, slug), {"name": name, "page": page, "have": f"{n:,}" if n else "", "price": money(core.item_price(e)), "more": ", ".join(more)}
+
+        rows = [relic_row(r["thing"][0], parts, r["why"]) if r["thing"][1] == "Relics" else item_row(r["thing"], r["why"]) for r, parts in group]
+        # a page that's called that goes first. One you only call that goes under the items that start with what you typed ("steel": Steel Fiber, then the Circuit)
+        starts = bool(hits) and all(any(p.startswith(w) for p in core._find_words(hits[0][0])) for w in words)
+        fits = self._places(words)
+        here = [p for fit, p in fits if fit < (1 if starts else 2)]
+        if asked:                                        # the pages about it first, whatever you called it
+            about = [p for said in ((asked["group"],), asked["said"]) for fit, p in self._places(said) if fit < 2]
+            here = [*dict.fromkeys(about + here)]
+            if asked["kinds"] and "Relics" not in asked["kinds"]:                       # ("vaulted sets")
+                here = [p for p in here if p.where != "Relics"]
+        near = [p for _fit, p in fits if p not in here]
+        if asked and asked["words"]:                     # ("varzia sevagoth": her Sevagoth stuff before the page about her)
+            here, near = [], here + near
+        whole = lambda t: core._find_words(t[0]) == words
+        first = [item_row(t) for t in hits if whole(t)]
+        rows = first + [self._place_row(p) for p in here] + rows
+        mine = [r for r in self.rivens if len(find) > 2 and not self.pick and all(w in f"my {r['name'].lower()} rivens" for w in find.lower().split())]
+        hidden += max(0, len(mine) - self.MOST)
+        for r in mine[:self.MOST]:
+            rows.append((("riven", r["weapon"], r["name"]), {"name": r["name"], "page": "Rivens", "have": "1", "price": money(r.get("price")),
+                                                        "more": f"trash ones go for {money(r['low'].get('low'))}" if r.get("low") and r["low"].get("low") else ""}))
+        rest = [item_row(t) for t in hits if not whole(t)]
+        near = [self._place_row(p) for p in near]
+        rows += rest + near if starts else near + rest
+        return rows + [relic_row(relic, parts) for relic, parts in inside], hidden, more_relics
 
     def fill(self):
         """What the box finds."""
         app, tree, find = self.app, self.tree, self.v_find.get().strip()
         tree.delete(*tree.get_children(""))
-        self.found, hidden = {}, 0
-        if find and self._known():
-            items, relics = app._inv_items or {}, core.current_inventory()[0]
-            have = {slug for slug, r in items.items() if r["have"] or r.get("complete")} | {r for r, n in relics.items() if n}
-            cache, rows = core.saved_prices(app.cfg["platform"]), []
-            hits = core.find_everything(find, self.things, have)
-            named = {name for name, page, _slug in hits if page == "Relics"}
-            inside = [(relic, parts) for relic, parts in core.relics_with(find, self.data["contents"], have) if relic not in named]
-            hidden = max(0, len(inside) - self.MOST_RELICS)
-            inside = inside[:self.MOST_RELICS]
-            best = {r["relic"]: r for r in app._relic_rows([*named, *(relic for relic, _parts in inside)])}
-            up, kinds = {}, core.load_my_listings()
-            for r in [*(kinds.get("items") or []), *(kinds.get("hidden") or [])]:
-                up.setdefault(r["slug"], []).append(r)
-            money = lambda n: "" if n is None else f"{plat_text(n)}p"
-
-            def relic_row(name, parts=()):
-                """parts: the ones in it that were searched for."""
-                b = best.get(name) or {}
-                top, short = b.get("best"), lambda p: core.short_name(p).replace(" Prime ", " ") if others else core.short_name(p)
-                others = [p for p in parts if p != top]
-                others = ", ".join(map(short, others[:2])) + (" …" if len(others) > 2 else "")
-                more = [f"has {others}"] if others and top not in parts else []
-                more += [f"best part: {short(top)}"] if top else []
-                more += [f"also {others}"] if others and top in parts else []
-                return ("Relics", name, None), {"name": name, "page": "Relics", "have": f"{relics[name]:,}" if relics.get(name) else "",
-                                                "price": money(b.get("price")), "more": ", ".join(more)}
-
-            for page in PAGES if len(find) > 2 and not self.pick else ():
-                if page.lower().startswith(find.lower()):
-                    rows.append((("page", page, None), {"name": page, "page": "Page"}))
-            for r in core.rivens_you_have() if len(find) > 2 and not self.pick else ():
-                if all(w in r["name"].lower() for w in find.lower().split()):
-                    rows.append((("riven", r["weapon"], None), {"name": r["name"], "page": "Rivens", "have": "1", "price": money(r.get("price")),
-                                                                "more": f"trash ones go for {money(r['low'].get('low'))}" if r.get("low") and r["low"].get("low") else ""}))
-            for name, page, slug in hits:
-                e, r, more = cache.get(slug) or {}, items.get(slug), []
-                if page == "Relics":
-                    rows.append(relic_row(name))
-                    continue
-                n = (r.get("complete", 0) if page == "Sets" else r["have"]) if r else 0
-                if core.item_price(e, "max") is not None:
-                    more.append(f"{money(core.item_price(e, 'max'))} at max rank")
-                more += [f"you list {x['qty']:,} for {x['price']}p" for x in up.get(slug, [])[:2]]
-                rows.append(((page, name, slug), {"name": name, "page": page, "have": f"{n:,}" if n else "", "price": money(core.item_price(e)), "more": ", ".join(more)}))
-            rows += [relic_row(relic, parts) for relic, parts in inside]
+        self.found, hidden, relics = {}, 0, 0
+        if find:
+            rows, hidden, relics = self._find(find) if self._known() else ([self._place_row(p) for _fit, p in self._places(core._find_words(find))], 0, 0)
             for i, (what, values) in enumerate(rows):
                 self.found[f"f{i}"] = what
-                tree.insert("", "end", iid=f"f{i}", values=[values.get(c[0], "") for c in self.COLS])
+                tree.insert("", "end", iid=f"f{i}", values=[values.get(c[0], "") for c in self.COLS], tags=("place",) if what[0] == "place" else ())
             if rows:
                 tree.selection_set("f0")
-        app._set_empty(tree, "" if self.found else ("Relics, parts, sets, mods and arcanes" if self.pick else "Relics, parts, sets, mods, arcanes, your rivens, pages") +
-                       ".\nLike wisp neuro, axi c6 or primed flow" if not find else
+        app._set_empty(tree, "" if self.found else ("Relics, parts, sets, mods and arcanes.\nLike wisp neuro, axi c6 or primed flow" if self.pick else
+                                                   "Any item, page or tab.\nLike wisp neuro, axi c6, rank up, varzia, vaulted sets or fissures") if not find else
                        "Loading the item list…" if self.data is None else "Nothing like that")
-        self.lbl_say.config(text=("Enter or double-click picks it" if self.pick else "Enter or double-click opens it on its page") + (f". {hidden:,} more relics have it: search for it on Relics" if hidden else ""))
+        self.lbl_say.config(text=("Enter or double-click picks it" if self.pick else "Enter or double-click opens it") + (
+            f". {hidden:,} more, add a word to narrow it down" if hidden else f". {relics:,} more relics have it: search for it on Relics" if relics else ". Still loading the item list" if self.found and self.data is None else ""))
+
+    def changed(self, group):
+        """What a group stands for was looked up again."""
+        asked = core.find_group(self.v_find.get())
+        self.groups.pop(group, None)
+        if asked and asked["group"] == group and self.data is not None:
+            was = self.tree.selection()
+            self.fill()
+            if was and self.tree.exists(was[0]):
+                self.tree.selection_set(was[0])
 
     def step(self, n):
         """Up / Down in the box: the next one in the list."""
@@ -9248,21 +9468,23 @@ class SearchDialog(tk.Toplevel):
         iid = iid or (self.tree.selection() or ("",))[0]
         if iid not in self.found:
             return
-        (page, name, slug), app = self.found[iid], self.app
+        (page, name, slug), app, words = self.found[iid], self.app, set(core._find_words(self.v_find.get()))
         self.close()
         if self.pick:
             item = app._item_of(slug) if slug else next(iter(app.items_named([name])), None)
             if item:
                 self.pick(item)
-        elif page == "page":
-            app.go(name)
+        elif page == "place":
+            name.open()
+            if name.name in SCOPED and words & {"my", "mine"} and not app._is_mine(name.name):          # ("my mods")
+                app.set_scope(True)
         elif page == "Relics":
             app.open_relic(name)
         elif page == "Sets":
             app.open_set(name, slug)
         elif page == "riven":
             app.go("Rivens")
-            app._find_item(name)
+            app._find_item(name, slug)
         else:
             app.open_item(page, name)
 
@@ -11298,7 +11520,7 @@ class App(tk.Tk):
         low.pack(side="bottom", fill="x")            # packed first: these keep their place in a short window...
         b = self.b_find = ttk.Button(s, text="Search  Ctrl+F", command=self.open_search)
         b.pack(fill="x", padx=4, pady=self.FIND_PAD)
-        Tooltip(b, "Finds any relic, part, set, mod, arcane or riven of yours, with its price and how many you have. Ctrl+F does the same")
+        Tooltip(b, "Finds any item, with its price and how many you have, and every page and tab. Try varzia, baro or fissures too. Ctrl+F does the same")
         def row(text, command):
             b = ttk.Button(s, text=text, style="Nav.TButton", width=16, command=command)
             b.pack(fill="x")
@@ -11610,8 +11832,64 @@ class App(tk.Tk):
         self.save_cfg()
         self._tab_changed()
 
+    def open_view(self, page, view=""):
+        """A page on one of its views, as its button says it."""
+        if view and page in VIEW_PAGES:
+            self.cfg[VIEW_PAGES[page][0]] = view
+        elif view and page == "Trade Watch":             # (kept for when it's turned on)
+            self.cfg["watch_view"] = view = next(k for k, (name, _tip) in WATCH_VIEWS.items() if name == view)
+        self.go(page)
+        if page == "Trade Watch":
+            if view and self.trade_watch is not None:
+                self.trade_watch.show_view(view)
+            self._watch_front()
+        elif view and page == "Stats":
+            self._set_stat("stat_page", view)
+        elif view and page == "Trades":
+            self.set_trade_view(view)
+        elif view and page == "Relic Runs":
+            self.set_runs_view(next(k for k, (name, _tip) in RUN_VIEWS.items() if name == view))
+        elif view and page == "Trade Chat":
+            self._chat_list(next(kinds for name, kinds, _tip in CHAT_LISTS if name == view))
+
+    def varzia_says(self):
+        """'Hydroid and Sevagoth until Jan 7'"""
+        frames, until = core.varzia_frames(self._inv_vaulted) if self._data else [], core.resurgence_until_text()
+        return f"{core.frames_text(frames)} until {until}" if frames and until else INSIGHT_VIEWS["Varzia"]
+
+    def baro_known(self):
+        """Baro's visit (core.load_baro's): the saved one while it's being looked up."""
+        self.planner.ask_baro()
+        saved = self.planner.baro or core._read_json(core.BARO_FILE, {})
+        return saved if isinstance(saved, dict) and saved.get("until", 0) > time.time() else {}
+
+    def baro_says(self):
+        """'Here until tomorrow 09:00, Kronia Relay (Saturn)'"""
+        b = self.baro_known()
+        when = f"Here until {Today._soon(b['until'])}" if b and b["from"] <= time.time() else f"Comes {Today._soon(b['from'])}" if b else PLAN_VIEWS["Baro"]
+        return when + (f", {b['where']}" if b.get("where") else "")
+
+    def stat_says(self, key):
+        """'You have 1,234'"""
+        n = next((v for _t, v in reversed(core.stat_series(core.merged_points(self._stats), key))), None)
+        return "" if n is None else f"You have {n:,}"
+
+    def open_stat(self, label):
+        """Stats' graph of this (core.STAT_FIELDS' label)."""
+        self.open_view("Stats", "Graphs")
+        self._set_stat("stat", label)
+
+    def open_vaulted(self, vaulted):
+        """Your relics, only the vaulted ones or only the others."""
+        self.go("Relics")
+        if not self._is_mine("Relics"):
+            self.set_scope(True)
+        self.v_mine_filter.set("")
+        self.v_mine_vaulted.set(VAULTED_ANY[1 if vaulted else 2])
+        self._fill_mine()
+
     def open_relic(self, relic):
-        """A relic on Relics: Mine when you have it, else All."""
+        """A relic on Relics, picked: Mine when you have it, else All."""
         self.go("Relics")
         have = any(r["relic"] == relic for r in self.mine_rows)
         if self._is_mine("Relics") != have:
@@ -11623,6 +11901,20 @@ class App(tk.Tk):
                              (self.v_refine, REFINE_FILTERS[0]), (self.v_mine_vaulted, VAULTED_ANY[0])):       # a filter was hiding it
                 v.set(empty)
             self._good_ticked() if good else self._fill_mine()
+        elif not have and not any(r["relic"] == relic for r in self._lookup_shown()):
+            self.v_lookup_vaulted.set(VAULTED_ANY[0])
+            self._fill_lookup()
+        self._put_on(self.mine if have else self.lookup, relic)
+
+    @staticmethod
+    def _put_on(tree, iid):
+        """This row picked for you: on show, but not ticked."""
+        if tree.exists(iid):
+            tree._auto = iid
+            tree.selection_set(iid)
+            tree.see(iid)
+            if vars(tree).get("_cards"):
+                tree._cards.see(iid)
 
     def open_item(self, page, name):
         """A part, mod or arcane on its own page: Mine when you have it, else All."""
@@ -11632,17 +11924,33 @@ class App(tk.Tk):
             self.set_scope(have)
         self._find_item(name)
 
-    def _find_item(self, name):
-        """This in Search, without the filters that would hide it."""
+    def _find_item(self, name, picked=""):
+        """This in Search and picked, without the filters that would hide it. picked: its slug or whole name, when that isn't what goes in Search."""
+        picked = picked or name
+        if self._tab() == TAB_PARTS:                     # (Prime Parts, All has a box and filters of its own)
+            self.v_filter.set(name)
+            slug = next((it["slug"] for it in self.items_named([name])), None)
+            if not self.parts.exists(slug or ""):
+                self.v_parts_vaulted.set(VAULTED_ANY[0])
+                self.v_parts_under.set("")
+            if slug:
+                self.all_pane.open_part(slug)            # (without a price it isn't in the list, its card still shows)
+            return
+        there = lambda: next((i for i, (r, _v) in self._inv_rows.items() if picked in (i, r["name"])), None)
         self.v_inv_find.set(name)
         self._fill_inv()
-        if self._inv_items and not self._inv_rows:
+        if self._inv_items and there() is None:
             self._inv_hold, good = True, self.v_inv_good.get()       # one refill at the end, not one per filter
             for k, v in self._inv_vars.items():
                 if k != "find":
                     v.set(self.INV_ANY[k][0] if k in self.INV_ANY else type(v.get())())
             self._inv_hold = False
             self._good_ticked() if good else self._fill_inv()
+        iid, tree = there(), self.inv_trees[self._inv_sub()]
+        if iid is not None:
+            self._put_on(tree, iid)
+            if tree is self.inv_trees["Rivens"]:
+                self._riven_auto = iid
 
     def riven_kind(self, weapon):
         """The riven type of a weapon ('Rifle', 'Melee'...), as far as this PC knows; '' if it doesn't."""
@@ -11653,12 +11961,7 @@ class App(tk.Tk):
         self.go("Sets")
         if self._is_mine("Sets"):
             self.set_scope(False)
-        self._find_item(name.removesuffix(" Set"))
-        tree = self.inv_trees["Sets"]
-        if tree.exists(slug):
-            tree._auto = slug                            # (on show, not ticked)
-            tree.selection_set(slug)
-            tree.see(slug)
+        self._find_item(name.removesuffix(" Set"), slug)
 
     def open_search(self):
         """Search everything, or the window that's open already."""
@@ -12710,10 +13013,10 @@ class App(tk.Tk):
         if len(query) >= 2:
             if query != self._last_lookup_query:
                 self._lookup_job = self.after(LOOKUP_DELAY_MS, self._lookup_auto)
-                if d:
-                    names = core.find_relics(query, d["contents"])
-                    self._lookup_matches = core.relic_item_matches(query, {n: d["contents"][n] for n in names})
-                    self.lookup_rows = self._relic_rows(names)
+            if d:
+                names = core.find_relics(query, d["contents"])
+                self._lookup_matches = core.relic_item_matches(query, {n: d["contents"][n] for n in names})
+                self.lookup_rows = self._relic_rows(names)
         elif not query:
             self._last_lookup_query, self._lookup_matches = None, {}
             self.lookup_rows = sorted(self._relic_rows(d["contents"]), key=lambda r: -(r["price"] or 0)) if d else []

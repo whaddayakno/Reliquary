@@ -391,6 +391,7 @@ LOOKUP_NAMES = {n: {} for n in ["Lith C6", "Meso C6", "Axi C6", "Axi C1", "Axi C
     ("", []),
     ("c", []),                                # too vague
     ("Axi C6 x3", ["Axi C6"]),
+    ("requiem i", ["Requiem I"]),             # no code like C6 in it
 ])
 def test_find_relics(query, expected):
     assert core.find_relics(query, LOOKUP_NAMES) == expected
@@ -7487,6 +7488,45 @@ def test_search_everything_finds_the_relics_with_a_part():
     assert find("kullervo", {"Axi K14"}) == ["Axi K14", "Lith A14", "Neo A17"]       # yours first
     assert core.relics_with("neuro kullervo", contents) == [("Axi K14", ["Kullervo Prime Neuroptics Blueprint"])]
     assert find("axi kullervo") == ["Axi K14"] and find("axi c6") == find("set") == find("ku") == find("") == []
+
+
+def test_search_everything_knows_words_like_varzia():
+    # d, Dec 26: "Support searches like “varzia” and other things"
+    ask = lambda text: (g := core.find_group(text)) and (g["group"], g["kinds"], g["when"], g["mine"], g["words"])
+    assert ask("varzia") == ask("Varz") == ask("aya") == ask("regal aya") == ask("prime resurgence") == ask("what does varzia sell") == ("varzia", set(), "", False, [])
+    assert ask("varzia next") == ("varzia", set(), "next", False, []) and ask("varzia relics now") == ("varzia", {"Relics"}, "now", False, [])
+    assert ask("my vaulted sets") == ("vaulted", {"Sets"}, "", True, []) and ask("not vaulted parts") == ask("unvaulted part") == ("unvaulted", {"Prime Parts"}, "", False, [])
+    assert ask("axi varzia sevagoth") == ("varzia", set(), "", False, ["axi", "sevagoth"]) and ask("void trader")[0] == ask("baro")[0] == "baro"
+    assert ask("ducats")[0] == "ducats" and ask("loid")[0] == "vosfor" and ask("next baro") == ("baro", set(), "", False, ["next"])
+    for text in ("", "var", "wisp neuro", "axi c6", "regal", "void", "prime", "not"):              # an item's name, or too short to tell
+        assert core.find_group(text) is None, text
+
+
+def test_search_everything_finds_what_varzia_sells_and_whats_vaulted(monkeypatch):
+    now = time.time()
+    monkeypatch.setattr(core, "_resurgence", {"refs": ["/x"], "until": now + 14 * core.DAY, "later": [[now + 42 * core.DAY, ["ash"]]]})
+    thing = lambda name, page: (name, page, None if page == "Relics" else name.lower().replace(" ", "_"))
+    things = [thing(*t) for t in (("Axi H1", "Relics"), ("Lith H2", "Relics"), ("Lith W1", "Relics"), ("Hydroid Prime Set", "Sets"), ("Hydroid Prime Systems", "Prime Parts"),
+                                  ("Ash Prime Set", "Sets"), ("Ash Prime Systems", "Prime Parts"), ("Wisp Prime Set", "Sets"), ("Gauss Prime Set", "Sets"), ("Flow", "Mods"))]
+    vaulted = {"axi h1": core.RESURGENCE, "lith h2": core.RESURGENCE, "lith w1": False, "hydroid_prime_set": core.RESURGENCE, "hydroid_prime_systems": core.RESURGENCE,
+               "ash_prime_set": True, "ash_prime_systems": True, "wisp_prime_set": False, "gauss_prime_set": True}
+    contents = {"Axi H1": {"Intact": {"Hydroid Prime Systems": 2}}, "Lith H2": {"Intact": {"Forma Blueprint": 11}}, "Lith W1": {"Intact": {"Wisp Prime Blueprint": 2}}}
+    rows = core.varzia_things(things, vaulted, ["Lith H2", "Axi H1"])
+    until, start = core.resurgence_until_text(), core.short_day(core.varzia_next()["from"])
+    assert [(r["thing"][0], r["when"]) for r in rows] == [("Lith H2", "now"), ("Axi H1", "now"), ("Hydroid Prime Set", "now"), ("Hydroid Prime Systems", "now"),
+                                                          ("Ash Prime Set", "next"), ("Ash Prime Systems", "next")]
+    assert rows[0]["why"] == f"Varzia has it until {until}" and rows[-1]["why"] == f"Varzia sells it from {start}"
+    find = lambda text, rows, have=(): [r["thing"][0] for r, _parts in core.in_group(core.find_group(text), rows, contents, have)]
+    assert find("varzia", rows) == ["Lith H2", "Axi H1", "Hydroid Prime Set", "Ash Prime Set"]                    # parts only when you ask for them
+    assert find("varzia parts", rows) == ["Hydroid Prime Systems", "Ash Prime Systems"] and find("varzia next", rows) == ["Ash Prime Set"]
+    assert find("varzia hydroid", rows) == ["Axi H1", "Hydroid Prime Set", "Hydroid Prime Systems"] and find("varzia wisp", rows) == []
+    assert core.in_group(core.find_group("varzia hydroid"), rows, contents)[0][1] == ["Hydroid Prime Systems"]
+    assert find("my varzia sets", rows, {"ash_prime_set"}) == ["Ash Prime Set"]
+    # vaulted: what Varzia sells is too (d, Dec 26), yours first
+    rows = core.vaulted_things(things, vaulted, True, {"gauss_prime_set"})
+    assert find("vaulted", rows) == ["Gauss Prime Set", "Ash Prime Set", "Hydroid Prime Set", "Lith H2", "Axi H1"] and find("vaulted flow", rows) == []
+    assert {r["thing"][0]: r["why"] for r in rows}["Hydroid Prime Set"] == f"Varzia has it until {until}" and rows[0]["why"] == ""
+    assert find("unvaulted", core.vaulted_things(things, vaulted, False)) == ["Wisp Prime Set", "Lith W1"]
 
 
 # ---------- listing several, and sales that never came off ----------
