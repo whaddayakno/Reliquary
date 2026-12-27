@@ -11,6 +11,7 @@ Units: a mod is 256 wide, as in the game's files, and its frame's top edge is at
 import copy
 import math
 import random
+import struct
 from functools import lru_cache
 from itertools import accumulate, groupby
 
@@ -800,3 +801,64 @@ def _riven(b, tier, high):
     b.line([(58, 99), (67, 107.4), (128 + 18, 107.4)], 1.9, "#d9d6dc")
     b.line([(51, 102), (62, 112), (128 + 18, 111)], 1.2, "#8f8a94")
     _crystals(b, _CRYSTALS_LOW_FRONT, tones)
+
+
+# ---------- the ducat symbol, as a letter ----------
+# Tk has no pictures between words, nor in a table's cells. So the symbol is a font of one letter, drawn here (after the game's, much simpler: it's
+# often only 12 pixels high) and given to Windows while the app runs (reliquary_gui.load_sign).
+SIGN = "\u2fe0"                                           # no letter has this number, so every other font leaves it to this one
+_SIGN_FONT = "Reliquary Signs"
+
+
+def _sign_shapes():
+    """Its outlines on a square of 1000, y goes up: three bars, a ring behind them, a roof and three feet."""
+    def arc(cy, rx, ry, start, end, wide=95, n=10):
+        at = [math.radians(start + (end - start) * i / n) for i in range(n + 1)]
+        return [(500 + rx * math.cos(a), cy + ry * math.sin(a)) for a in at] + [(500 + (rx - wide) * math.cos(a), cy + (ry - wide) * math.sin(a)) for a in reversed(at)]
+    left = [[(40, 830), (300, 640), (300, 150), (180, 150), (180, 560)], [(200, 90), (300, 90), (330, -90)], arc(420, 430, 420, 152, 222)]
+    return left + [[(1000 - x, y) for x, y in shape] for shape in left] + [[(425, 800), (575, 800), (575, 60), (500, -30), (425, 60)], arc(560, 330, 400, 50, 130)]
+
+
+def sign_font():
+    """The font file (TrueType): SIGN, and nothing else."""
+    def pack(kind, *numbers):
+        return struct.pack(f">{len(numbers)}{kind}", *numbers)
+
+    def turned(points):                                  # (every outline the same way around, or where two of them meet would be empty)
+        area = sum((x1 - x0) * (y1 + y0) for (x0, y0), (x1, y1) in zip(points, points[1:] + points[:1]))
+        return points if area > 0 else points[::-1]
+    shapes = [turned([(round(x), round(y)) for x, y in shape]) for shape in _sign_shapes()]
+    dots = [dot for shape in shapes for dot in shape]
+    box = min(x for x, _y in dots), min(y for _x, y in dots), max(x for x, _y in dots), max(y for _x, y in dots)
+    moves = [(x - x0, y - y0) for (x0, y0), (x, y) in zip([(0, 0)] + dots, dots)]
+    drawn = pack("h", len(shapes), *box) + pack("H", *(n - 1 for n in accumulate(map(len, shapes))), 0) + bytes([1] * len(dots))
+    drawn += pack("h", *(x for x, _y in moves)) + pack("h", *(y for _x, y in moves))
+    drawn += bytes(-len(drawn) % 4)
+    said = [name.encode("utf-16-be") for name in (_SIGN_FONT, "Regular", _SIGN_FONT, _SIGN_FONT, _SIGN_FONT.replace(" ", ""))]
+    names = b"".join(pack("H", 3, 1, 0x409, kind, len(name), start) for kind, name, start in zip((1, 2, 3, 4, 6), said, accumulate(map(len, said), initial=0)))
+    code, wide, up, down = ord(SIGN), 1000, 1079, 251    # (up, down: Segoe UI's, or lines with it would be higher)
+    tables = {
+        b"OS/2": pack("h", 4, wide) + pack("H", 400, 5, 0) + bytes(20 + 2 + 10 + 16) + b"RELQ" + pack("H", 0x40, code, code) + pack("h", up, -down, 0) + pack("H", up, down)
+        + pack("I", 1, 0) + pack("h", 500, 700) + pack("H", 0, 32, 1),
+        b"cmap": pack("H", 0, 1, 3, 1) + pack("I", 12) + pack("H", 4, 32, 0, 4, 4, 1, 0, code, 0xFFFF, 0, code, 0xFFFF, (1 - code) & 0xFFFF, 1, 0, 0),
+        b"glyf": drawn,
+        b"head": pack("I", 0x10000, 0x10000, 0, 0x5F0F3CF5) + pack("H", 3, 1000) + bytes(16) + pack("h", *box) + pack("H", 0, 6) + pack("h", 2, 1, 0),
+        b"hhea": pack("I", 0x10000) + pack("h", up, -down, 0, wide, box[0], wide - box[2], box[2], 1, 0, 0, 0, 0, 0, 0, 0) + pack("H", 2),
+        b"hmtx": pack("H", wide, 0, wide) + pack("h", box[0]),
+        b"loca": pack("I", 0, 0, len(drawn)),
+        b"maxp": pack("I", 0x10000) + pack("H", 2, len(dots), len(shapes), 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0),
+        b"name": pack("H", 0, len(said), 6 + len(names)) + names + b"".join(said),
+        b"post": pack("I", 0x30000, 0) + pack("h", -100, 50) + pack("I", 0, 0, 0, 0, 0),
+    }
+
+    def total(data):
+        return sum(struct.unpack(f">{len(data) // 4}I", data)) & 0xFFFFFFFF
+    index, body, start = pack("I", 0x10000) + pack("H", len(tables), 128, 3, len(tables) * 16 - 128), b"", 12 + 16 * len(tables)
+    for tag, data in tables.items():
+        full = data + bytes(-len(data) % 4)
+        if tag == b"head":
+            check = start + len(body) + 8
+        index += tag + pack("I", total(full), start + len(body), len(data))
+        body += full
+    made = index + body
+    return made[:check] + pack("I", (0xB1B0AFBA - total(made)) & 0xFFFFFFFF) + made[check + 4:]

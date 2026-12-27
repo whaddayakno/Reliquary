@@ -8,6 +8,7 @@ import time
 import importlib
 import sys
 import re
+import struct
 import types
 
 import pytest
@@ -16,6 +17,7 @@ from fake_tkinter import build_modules
 import os
 
 import reliquary_core as core
+import reliquary_rolls as gui_rolls
 from conftest import CATALOGUE, mk_item, world_fissure
 
 
@@ -975,7 +977,7 @@ def test_relic_parts_show_ducats_and_sort_sticks_through_live_updates(gui, web):
     app._sort(app.lookup_parts, "price", True)                      # first click: highest price first
     assert names() == ["Ash Prime Systems Blueprint", "Akstiletto Prime Barrel", "Forma Blueprint"]
     assert app.lookup_parts.headings["price"]["text"] == "Price ▼"
-    assert app.lookup_parts.headings["ducats"]["text"] == "Ducats"   # arrow only on the sorted column
+    assert app.lookup_parts.headings["ducats"]["text"] == gui.with_sign("Ducats")   # arrow only on the sorted column
 
     app.start(force_live=True)                                      # live refresh redraws the list...
     run(app)
@@ -4380,8 +4382,8 @@ def test_whispers_in_your_own_words(gui, monkeypatch):
 
 def test_sidebar_opens_every_page(gui):
     app = gui.App()
-    assert set(app.nav) == set(gui.PAGES) and list(app.nav_groups) == ["Items", "Market", "History"]
-    assert [g or "Today" for g, _pages in gui.NAV] == ["Today", "Items", "Market", "Planner", "History", "IN GAME"]      # d's order
+    assert set(app.nav) == set(gui.PAGES) and list(app.nav_groups) == ["Items", "Rivens", "Market", "History"]
+    assert [g or "Today" for g, _pages in gui.NAV] == ["Today", "Items", "Rivens", "Market", "Planner", "History", "IN GAME"]      # d's order, "Make rivens its own tab"
     assert app._page() == "Relics" and app.nb.cur == gui.TAB_MINE           # first start: your relics
     for name in gui.PAGES:
         app.go(name)
@@ -4419,13 +4421,17 @@ def test_pages_that_go_together_are_tabs(gui):
     app.view_buttons["Planner"]["Baro"].cget("command")()
     assert app._page() == "Planner" and app.planner.view() == "Baro" and there() == ["Planner"]
     assert [v for v in gui.PLAN_VIEWS if app._tab_lines[v].cget("style") == "TabOpen.TFrame"] == ["Baro"]
+    app.nav_groups["Rivens"].cget("command")()                              # d: "Make rivens its own tab. I want to add the riven grading later and checking rolls"
+    assert app._page() == "Rivens" and there() == ["Rivens"] and app.nav["Rivens"].cget("text") == "My rivens"
+    app.nav["Roll odds"].cget("command")()
+    assert app._page() == "Roll odds" and there() == ["Rivens"] and app.nav_groups["Rivens"].cget("style") == "NavOpen.TButton"
     app.nav_groups["Items"].cget("command")()
     assert app._page() == "Mods"
     app.go("Trade Chat")
     assert there() == []
     app.save_cfg()
     assert gui.App()._last_of("Items") == "Mods"                            # also after a restart
-    for odd in ("Mods", {"Items": "My Relics"}, {"Items": ["Mods"]}):       # a page that's gone, or a broken setting: the first one
+    for odd in ("Mods", {"Items": "My Relics"}, {"Items": ["Mods"]}, {"Items": "Rivens"}):       # a page that's gone, or a broken setting: the first one
         app.cfg["tab_of"] = odd
         assert app._last_of("Items") == "Relics"
 
@@ -4435,9 +4441,9 @@ def test_the_eyes_in_the_sidebar_turn_the_tools_on_and_off(gui, monkeypatch):
     monkeypatch.setattr(gui.TradeWatch, "_loop", lambda self: None)
     monkeypatch.setattr(gui.sys, "platform", "win32")
     app = gui.App()
-    assert list(app.eyes) == ["Trade Watch", "Relic Runs"]
+    assert set(app.eyes) == {"Trade Watch", "Relic Runs", "Roll grades"}
     app.cfg["watch_area_chat"] = [10, 600, 500, 300]
-    for page in app.eyes:
+    for page in ("Trade Watch", "Relic Runs"):
         app.go("Relics")
         click, look = app.eyes[page].cget("command"), lambda: (app.nav[page].cget("style"), app.eyes[page].cget("style"))
         off = str(app.eyes[page].cget("image"))
@@ -4655,7 +4661,7 @@ def test_more_filters(gui, data_dir):
     app.go("Sets")                                                          # (it doesn't go away while you're at it)
     assert on() == ["find", "spares", "good", "sort", "min", "fold"]
     for page, keys in app.INV_MORE.items():                                 # each of them is a filter of that page, and knows if it's in use
-        app.go(page)
+        app.open_ducanator() if page == gui.DUCATS else app.go(page)
         app.v_inv_min.set("")
         app.v_inv_under.set("")
         assert set(keys) <= set(app.INV_FILTERS[page]) and not any(app._inv_used(k) for k in keys)
@@ -5045,7 +5051,7 @@ def test_riven_prices_from_the_file_and_looked_up_now(gui, monkeypatch, data_dir
     lows = lambda: {t.set(i, "name").split()[0]: t.set(i, "low") for i in t.get_children("")}
     assert lows()["Hek"] == "9" and lows()["Sobek"] == "20" and set(loaded) == {"Tenno"}      # your own: always from your profile
     row = {t.set(i, "name").split()[0]: i for i in t.get_children("")}
-    assert str(t.set(row["Hek"], "sold")) == "12" and t.set(row["Sobek"], "sold") == ""
+    assert t.set(row["Hek"], "sold") == "9" and t.set(row["Sobek"], "sold") == "20"        # no past sales of their rolls: the trash price
     graph = app.riven_graph                                                       # d, Dec 23: "yes build with history graph"
     texts = lambda: " | ".join(str(k.get("text")) for kind, _, k in graph.cv.items.values() if kind == "text")
     t.selection_set((row["Hek"],))
@@ -6074,11 +6080,15 @@ def test_rivens_rated_with_the_sheet_of_good_rolls(gui, monkeypatch, data_dir):
     pane.show(next(row for row, *_more in app._inv_rows.values() if row["weapon"] == "Sobek"), core.riven_rolls())
     text = pane.text.get("1.0", "end")
     assert "Community sheet" in text and "From Someone Else\tTheir sheet\n" in text.split("Community sheet")[1]
-    assert "Toxin\n+  two of  Corpus / Grineer / Orokin\n\u2212  Zoom / Recoil\n" in text
+    assert "\u2022  TOX   two of DTC/DTG/DTO   \u2212Z/REC\n" in text                                      # d, Dec 26: short, like MS>CD FR CC/SD
+    pane._stat_name(types.SimpleNamespace(x_root=5, y_root=5), "Toxin")
+    assert pane.tip is not None                                                                     # (pointing at one says its name)
+    pane.draw()
+    assert pane.tip is None
     assert rates()["Sobek"] in core.RIVEN_RANKS
     t.selection_set(next(i for i in t.get_children("") if t.set(i, "name").startswith("Sobek")))
     app._show_riven_graph()
-    assert "Best rolls" in pane.text.get("1.0", "end") and "Multishot" in pane.text.get("1.0", "end")
+    assert "Best rolls" in pane.text.get("1.0", "end") and "MS   CD>FR" in pane.text.get("1.0", "end")
     app._sort(t, "rate", False)
     order = [t.set(i, "rate") for i in t.get_children("")]
     assert order == sorted(order, key=lambda x: core.RIVEN_RANKS.index(x) if x else 9)
@@ -6208,7 +6218,7 @@ def test_riven_page_has_small_cards(gui, monkeypatch, data_dir):
     assert "What sells" in pane.text.get("1.0", "end") and "1,500p" not in pane.text.get("1.0", "end")
     pane._turn(True)
     text = pane.text.get("1.0", "end").replace("\u00a0", " ")
-    assert text.startswith("Best rolls      What sells\tusually 30p\nTop 8 by price:  Multishot 7  \u00b7  Viral 4\n"
+    assert text.startswith("Best rolls      What sells\tusually 30p\nNo past sales of this roll or a similar one.\nTop 8 by price:  Multishot 7  \u00b7  Viral 4\n"
                            "Most expensive since Nov 12. About 1 in 3 might not have sold.\n1,500p\tMultishot + Viral  \u2212 Zoom\n")
     assert "Add your own" not in text
     assert core.load_settings()["gui"]["riven_sells"] is True
@@ -7389,10 +7399,202 @@ def rivens_app(gui, monkeypatch):
     return app
 
 
+def test_past_sales_slots_and_what_to_reroll(gui, monkeypatch, data_dir):
+    # d, Dec 26: "Show past sales but only for similar rolls", "this can still show me which rivens to roll instead of keeping as is"
+    from test_core import RIVEN_DAT, RIVEN_INFO, _sales_file
+    rates = {"Sobek": "Decent", "Hek": "Unclear", "Gram": "Trash?"}
+    monkeypatch.setattr(core, "riven_rating", lambda r, sheet: {"rank": rates[r["weapon"]], "why": "", "rolls": [], "roll": None})
+    monkeypatch.setattr(core, "riven_rolls", lambda: {"weapons": {"Sobek": {}}})
+    monkeypatch.setattr(core, "riven_harmless", lambda *a: frozenset(["Zoom", "Impact"]))
+    with open(core.RIVEN_SALES_FILE, "wb") as f:
+        f.write(_sales_file(20809, {"sobek": [[20800, 900, 5, [0, 1, 2], [3]], [20802, 300, 5, [2, 1, 0], [4]]]}, ("Crit Damage", "Multishot", "Crit Chance", "Zoom", "Impact")))
+    drawn_at_once(gui, monkeypatch, art=False)
+    app = rivens_app(gui, monkeypatch)
+    app._inv_open_page("Rivens", True)
+    app._fill_inv()
+    assert app.lbl_inv_total.cget("text") == "3 rivens"                              # (how many slots isn't known)
+    core.save_my_items({}, time.time(), core.inventory_rivens(RIVEN_DAT, RIVEN_INFO), slots=4)
+    app._fill_inv()
+    assert app.lbl_inv_total.cget("text") == "3 rivens  \u00b7  1 slot left"
+    core.save_my_items({}, time.time(), core.inventory_rivens(RIVEN_DAT, RIVEN_INFO), slots=3)
+    app._fill_inv()
+    assert app.lbl_inv_total.cget("text") == "3 rivens  \u00b7  no slots left"
+    row = {r["weapon"]: r for r, _v in app._inv_rows.values()}
+    assert [bool(row[w]["reroll"]) for w in ("Sobek", "Hek", "Gram")] == [False, False, True]          # (Hek is in a build)
+    # on the cards
+    cards = app._item_cards["Rivens"]
+    cards.draw()
+    texts = [o["text"] for kind, _at, o in cards.cv.items.values() if kind == "text"]
+    assert texts.count(gui.RIVEN_AGAIN) == texts.count("$") == 1                    # d, from three looks: "C small label"
+    says = [t for kind, _at, o in cards.cv.items.values() if kind == "text" for t in o.get("tags") or () if t.startswith("say:")]
+    assert "say:Same roll likely sold for 900p, a similar one for 300p." in says and any(t.startswith("say:Reroll it. ") for t in says)
+    # d: "Make that use the highest price, either trash or more likely what the similar roll sold for", "How can I see which rivens have previous sales"
+    t = app.inv_trees["Rivens"]
+    sold = lambda: {app._inv_rows[i][0]["weapon"]: t.set(i, "sold") for i in t.get_children("")}
+    assert sold()["Sobek"] == "900 $" and "$" not in sold()["Hek"] + sold()["Gram"]
+    app._sort(t, "sold", True)
+    assert next(iter(sold())) == "Sobek"
+    app._riven_columns()                                                            # the one it's sorted by never makes room for the others
+    assert "sold" not in t._give_way and "low" in t._give_way
+    app._sort(t, "low", True)
+    app._riven_columns()
+    assert "sold" in t._give_way and "low" not in t._give_way
+    app._sort(t, "sold", True)
+    cards.draw()
+    assert "sold for 300p to 900p" in [o["text"] for kind, _at, o in cards.cv.items.values() if kind == "text"]
+    app.v_riven_past.set(True)
+    assert list(sold()) == ["Sobek"] and app._inv_boxes["clear"] in app.inv_bar.items
+    app._clear_riven_filters()
+    assert len(sold()) == 3
+    row = {r["weapon"]: r for r, _v in app._inv_rows.values()}
+    # beside them
+    pane = app.roll_pane
+    pane.show(row["Gram"])
+    assert "Reroll" in pane.top.texts() and "Past sales" not in pane.text.get("1.0", "end")
+    pane._over(types.SimpleNamespace(x_root=0, y_root=0), "reroll")
+    assert pane.tip is not None
+    pane.show(row["Sobek"])
+    assert "Reroll" not in pane.top.texts() and pane.text.get("1.0", "end").startswith("Past sales of rolls like this\n300p\tsimilar  \u00b7  ")
+    # only those
+    app.v_riven_reroll.set(True)
+    assert [r["weapon"] for r, _v in app._inv_rows.values()] == ["Gram"] and app._inv_boxes["clear"] in app.inv_bar.items
+    app._clear_riven_filters()
+    assert len(app._inv_rows) == 3 and not app.v_riven_reroll.get()
+
+
+def test_your_reroll_tool_opens_from_rivens(gui, monkeypatch, tmp_path):
+    # d, Dec 26: a button for the tool d has, "for now til we build one". Its name is only in a file on the PC
+    app, starter = gui.App(), "Launch RollTool - Windows.cmd"
+    shown = lambda: "_pack" in app.b_reroll_tool.__dict__
+    places = lambda: [p.name for p in gui.all_places(app)]
+    app.b_reroll_tool.pack_forget = lambda: app.b_reroll_tool.__dict__.pop("_pack", None)
+    app.go("Rivens")
+    assert app.reroll_tool is None and not shown() and "Reroll tool" not in places()          # who doesn't have it sees nothing of it
+    with open(core.REROLL_TOOL_FILE, "w", encoding="utf-8") as f:
+        f.write("RollTool\n")
+    for folder, when in (("RollTool", 1000), ("RollTool (1)/RollTool", 2000)):
+        path = tmp_path / "tools" / folder / starter
+        path.parent.mkdir(parents=True)
+        path.write_text("rem")
+        os.utime(path, (when, when))
+    app.go("Mods")
+    app.go("Rivens")
+    assert app.reroll_tool == str(path) and shown() and "Reroll tool" in places()             # the newest one
+    started, window = [], [None]
+    monkeypatch.setattr(gui.os, "startfile", started.append, raising=False)
+    monkeypatch.setattr(gui, "reroll_tool_window", lambda: window[0])
+    app.b_reroll_tool.cget("command")()
+    assert started == [str(path)] and "Start OCR" in app.v_status.get()
+    mine = tmp_path / "mine" / starter                                       # one of your tools goes first
+    mine.parent.mkdir()
+    mine.write_text("rem")
+    app.cfg["launchers"] = [{"name": "Mine", "path": str(mine)}, {"name": "Gone", "path": str(tmp_path / "gone" / starter)}]
+    path.unlink()
+    app.b_reroll_tool.cget("command")()
+    assert started[1:] == [str(mine)]
+    monkeypatch.setattr(gui.os, "startfile", lambda p: (_ for _ in ()).throw(OSError("no")), raising=False)
+    said = []
+    monkeypatch.setattr(gui.messagebox, "showerror", lambda *a, **k: said.append(a[1]))
+    app.b_reroll_tool.cget("command")()
+    assert "Couldn't start your reroll tool" in said[0]
+    mine.unlink()
+    app.cfg["launchers"], app.reroll_tool = [], None
+    monkeypatch.setattr(core, "REROLL_TOOL_PLACES", ())
+    app.b_reroll_tool.cget("command")()
+    assert "isn't there anymore" in app.v_status.get() and not shown()
+
+
+def test_calling_a_negative_harmless(gui, monkeypatch, data_dir):
+    # d, Dec 26: "Can you add a way to add a neg to the harmless list (for that weapon only)"
+    core.save_my_rolls("Sobek", [{"pos": ["Crit Damage", "Multishot", "Crit Chance"], "neg": [], "rank": "Top", "note": ""}])
+    app = rivens_app(gui, monkeypatch)
+    app._inv_open_page("Rivens", True)
+    app._fill_inv()
+    sobek = lambda: next(r for r, _v in app._inv_rows.values() if r["weapon"] == "Sobek")
+    app.roll_pane.show(sobek())
+    monkeypatch.setattr(core, "RIVEN_FINE_NEG", ("Impact",))
+    assert sobek()["rate"] == "Good" and "Harmless negatives\u2026\n" in app.roll_pane.text.get("1.0", "end")          # -Zoom isn't one it knows: a tier lower
+    dlg = app.open_harmless(sobek())
+    known, zoom = dlg.ticks["Impact"], dlg.ticks["Zoom"]
+    assert known[0].get() and str(known[1].cget("state")) == "disabled" and not zoom[0].get() and "Heat" not in dlg.ticks
+    zoom[0].set(True)
+    dlg.ticked("Zoom")
+    assert core.load_my_negs() == {"Sobek": ["Zoom"]} and "is harmless on Sobek" in dlg.lbl_say.cget("text")
+    assert sobek()["rate"] == "Top"                                                 # everywhere at once
+    app.roll_pane.show(sobek(), core.riven_rolls())
+    assert "Harmless negatives\u2026   yours: Zoom\n" in app.roll_pane.text.get("1.0", "end")
+    dlg = app.open_harmless(sobek())                                                # opened again: still ticked, and it can be taken back
+    assert dlg.ticks["Zoom"][0].get() and str(dlg.ticks["Zoom"][1].cget("state")) == "normal"
+    dlg.ticks["Zoom"][0].set(False)
+    dlg.ticked("Zoom")
+    assert core.load_my_negs() == {} and sobek()["rate"] == "Good"
+    monkeypatch.setattr(core, "save_my_neg", lambda *a: (_ for _ in ()).throw(OSError("no room")))
+    dlg.ticks["Zoom"][0].set(True)
+    dlg.ticked("Zoom")
+    assert "Not saved: no room" in dlg.lbl_say.cget("text") and not dlg.ticks["Zoom"][0].get()
+    dlg.close()
+    assert app.harmless_dlg is None
+
+
+def test_the_rivens_you_sold_on_the_trades_page(gui, monkeypatch, data_dir):
+    # d, Dec 26: "(maybe just show in history tab)"
+    from test_core import RIVEN_DAT, RIVEN_INFO
+    now, app = time.time(), rivens_app(gui, monkeypatch)
+    app._data = {**app._data, "platform": "pc", "relic_data": [], "contents": {}}
+    trade = lambda days, plat, *gave: {"ts": now - days * 86400, "user": "Someone", "plat_in": plat, "plat_out": 0, "gave": [(g, 1) for g in gave],
+                                       "got": [(core.PLAT_PATH, plat)], "gave_ranks": None, "got_ranks": None}
+    app._stats["trades"] = [trade(200, 900, core.AF_RIVEN + "Strun/Crita-satitis"), trade(9, 40, core.AF_RIVEN + "Lex/Satido"), trade(8, 60, "/R/Part"),
+                            trade(2, 300, core.AF_RIVEN + "Sobek/Crita-acrican")]
+    open_page(app, "Trades")
+    app.set_trade_view(gui.TRADE_RIVENS)
+    t = app.riven_sales
+    rows = lambda: [(t.set(i, "name"), str(t.set(i, "price"))) for i in t.get_children("")]
+    assert app.cfg["trade_view"] == gui.TRADE_RIVENS and app.lbl_tip.cget("text") == gui.TRADE_TIP_RIVENS
+    assert rows() == [("Sobek Crita-acrican", "300"), ("Lex Satido", "40")] and t.set(t.get_children("")[1], "pos") == "Multishot + Cold"
+    assert "neg" not in app._shown_cols(t) and "with" not in app._shown_cols(t)
+    assert app.trade_sum.numbers == [("Rivens sold", "2"), ("Earned", "340p"), ("Usually", "170p"), ("Most", "300p")]
+    app._best_days("All time")
+    assert [n for n, _p in rows()] == ["Sobek Crita-acrican", "Lex Satido", "Strun Crita-satitis"] and app.b_best_days["All time"].cget("style") == "ScopeOn.TButton"
+    app._sort(t, "when", False)
+    assert [n for n, _p in rows()] == ["Strun Crita-satitis", "Lex Satido", "Sobek Crita-acrican"]
+    # one that was still there at the last sync: its negative and rerolls too
+    mine = core.inventory_rivens(RIVEN_DAT, RIVEN_INFO)
+    core.save_my_items({}, now - 3 * 86400, mine)
+    core.save_my_items({}, now, [r for r in mine if r["weapon"] != "Sobek"])
+    app._stock_changed()
+    sobek = next(i for i in t.get_children("") if t.set(i, "name").startswith("Sobek"))
+    assert (t.set(sobek, "neg"), str(t.set(sobek, "rolls"))) == ("Zoom", "51") and "neg" in app._shown_cols(t)
+    saved = []
+    monkeypatch.setattr(app, "_export_rows", lambda *a: saved.append(a))
+    app.export()
+    assert saved[0][0][0] == "When" and len(saved[0][1]) == 3
+    # by weapon: d, "allow for grouping but default is by date"
+    app._stats["trades"].append(trade(1, 100, core.AF_RIVEN + "Lex/Satitis"))
+    assert not app.v_sales_grouped.get()
+    app.v_sales_grouped.set(True)
+    app._sales_grouped()
+    tops = [(t.set(i, "name"), str(t.set(i, "n")), str(t.set(i, "usual")), str(t.set(i, "total"))) for i in t.get_children("")]
+    assert tops == [("Strun", "1", "900", "900"), ("Sobek", "1", "300", "300"), ("Lex", "2", "70", "140")] and core.load_settings()["gui"]["riven_sales_grouped"]
+    assert [t.set(i, "name") for i in t.get_children(t.get_children("")[2])] == ["Lex Satitis", "Lex Satido"] and "when" not in app._shown_cols(t)
+    app._sort(t, "last", False)
+    assert [t.set(i, "name") for i in t.get_children("")] == ["Strun", "Sobek", "Lex"]
+    app.export()
+    assert saved[1][0][0] == "Riven" and len(saved[1][1]) == 4
+    app.v_sales_grouped.set(False)
+    app._sales_grouped()
+    assert [t.set(i, "name") for i in t.get_children("")][0] == "Lex Satitis" and app._shown_cols(t)[0] == "when"
+    app._stats["trades"] = []
+    app._fill_trades()
+    assert not t.get_children("") and app.trade_sum.numbers == []
+    app.set_trade_view("Cards")
+    assert app.lbl_tip.cget("text") == gui.PAGE_TIPS["Trades"]
+
+
 def test_checking_a_riven_someone_sells(gui, monkeypatch, data_dir):
     from test_core import _sales_file
     with open(core.RIVEN_SALES_FILE, "wb") as f:
-        f.write(_sales_file(20809, {"sobek": [[20800, 900, 5, [0, 1, 2], [3]], [20801, 300, 5, [0, 1], []]]}, ("Crit Damage", "Multishot", "Crit Chance", "Zoom")))
+        f.write(_sales_file(20809, {"sobek": [[20800, 900, 5, [0, 1, 2], [3]], [20802, 300, 5, [2, 1, 0], [4]], [20801, 50, 5, [0, 1], []]]},
+                            ("Crit Damage", "Multishot", "Crit Chance", "Zoom", "Impact")))
     core._write_json(core.RIVEN_LOWS_FILE, {"platform": "pc", "weapons": {"Sobek": {"low": 40, "ts": 1}}})
     app = rivens_app(gui, monkeypatch)
     mine = next(r for r in core.rivens_you_have() if r["weapon"] == "Sobek")
@@ -7410,11 +7612,13 @@ def test_checking_a_riven_someone_sells(gui, monkeypatch, data_dir):
     dlg.check()
     r = dlg.pane.riven
     assert (r["name"], [x["grade"] for x in r["pos"] + r["neg"]]) == (mine["name"], [x["grade"] for x in mine["pos"] + mine["neg"]])
-    assert "Unrolled Sobek rivens go for about 40p." in dlg.lbl_say.cget("text") and "300p to 900p" in dlg.lbl_say.cget("text")
+    assert "Unrolled Sobek rivens go for about 40p." in dlg.lbl_say.cget("text") and "Same roll likely sold for 900p, a similar one for 300p." in dlg.lbl_say.cget("text")
+    assert dlg.lbl_note.cget("text").startswith("Similar = the same positives, but another harmless negative")
     assert not app._can_list(r) and "Sell" not in " ".join(x or "" for x in dlg.pane.top.texts())                        # it isn't yours to sell
-    app.cfg["riven_sells"] = True
-    dlg.pane.draw()
-    assert "Closest to this one" in dlg.pane.text.get("1.0", "end")
+    for sells in (False, True):                                                    # they're above both
+        app.cfg["riven_sells"] = sells
+        dlg.pane.draw()
+        assert dlg.pane.text.get("1.0", "end").startswith("Past sales of rolls like this\n300p\t")
     # another weapon: only its own stats stay
     dlg.v_weapon.set("Gram")
     assert dlg.kind == "Melee" and "Attack Speed" in dlg.cbs[0].cget("values") and "Multishot" not in dlg.cbs[0].cget("values")
@@ -7492,8 +7696,15 @@ def test_which_weapons_rivens_go_for_the_most(gui, monkeypatch, data_dir):
     with open(core.RIVEN_DAY_FILE, "wb") as f:
         f.write(raw)
     app.set_view("Insights", "Rivens")
-    assert t.get_children("") == ["lex", "sobek"] and t.set("sobek", "have") == 1 and t.set("sobek", "change") == "\u221225%" and t.set("lex", "change") == ""
+    assert t.get_children("") == ["lex", "sobek"] and t.set("sobek", "have") == 1 and t.set("sobek", "change") == "\u221210p  (\u221225%)" and t.set("lex", "change") == ""
     assert page.weapon_say.cget("text") == "Lex: nothing likely sold lately."
+    row = lambda name, low, before: {"weapon": name, "slug": name.lower(), "low": low, "offline": False, "sold": None, "change": round((low / before - 1) * 100), "moved": low - before,
+                                     "week": None, "rolled": None, "top": None, "have": 0}
+    was, page.weapons = page.weapons, [row("Mios", 10, 5), row("Batoten", 1450, 600), row("Hek", 40, 90), row("Laetum", 240, 173)]
+    page._fill_weapons()
+    app._apply_sort(t, "change", True, True)                                                        # d: "a lot of these percents are because the rivens are worth so little"
+    assert [t.set(i, "change") for i in t.get_children("")] == ["+850p  (+142%)", "+67p  (+39%)", "+5p  (+100%)", "\u221250p  (\u221256%)"]
+    page.weapons = was
     page.v_weapon_mine.set(True)
     page._fill_weapons()
     assert t.get_children("") == ["sobek"]
@@ -7837,12 +8048,14 @@ def test_what_goes_to_baro(gui, web, monkeypatch, data_dir):
     boxed = []                                                                                                      # nothing to show of him yet
     page.baro_box.pack, page.baro_box.pack_forget = lambda **k: boxed.append(1), lambda: boxed.clear()
     t = page.ducat_tree
-    assert t.get_children("") == [] and "under" in t._empty.cget("text")                                              # a blade is 20p
-    page.v_under.set("25")
-    assert t.set("kronen_prime_blade", "spare") == "7" and t.set("kronen_prime_blade", "per") == "44p" and app.cfg["baro_under"] == 25
-    assert page.ducat_say.cget("text") == "7 parts = 315 ducats. They'd sell for about 140p."
+    assert t.get_children("") == [] and "under" in t._empty.cget("text")                                              # a blade is 20p for 45 ducats
+    page.v_under.set("44")
+    assert t.get_children("") == []
+    page.v_under.set("45")
+    assert t.set("kronen_prime_blade", "spare") == "7" and t.set("kronen_prime_blade", "per") == "44p" and app.cfg["ducat_under"] == 45
+    assert page.ducat_say.cget("text") == gui.with_sign("7 parts = 315 ducats. They'd sell for about 140p.")
     page.v_under.set("")
-    assert t.get_children("") == ["kronen_prime_blade"] and page._under() is None
+    assert t.get_children("") == ["kronen_prime_blade"] and app.ducats_under() is None
     # he's here
     web.baro = {**web.baro, "activation": iso(now - 60), "inventory": [{"uniqueName": "/StoreItems/Mods/Serration", "item": "Serration", "ducats": 300, "credits": 110_000},
                                                                        {"uniqueName": "/x", "item": "A Sigil", "ducats": 50, "credits": 5}]}
@@ -7857,6 +8070,124 @@ def test_what_goes_to_baro(gui, web, monkeypatch, data_dir):
     assert page._baro_says(now + 9 * 86400).startswith("Baro comes")                                                   # (an old one: no crash)
     page.baro = {}
     assert "Couldn't find out" in page._baro_says(now)
+
+
+def test_the_ducat_symbol(gui, monkeypatch):
+    # d, Dec 26: "for any time it says ducat, where it makes sense, can you replace that with the ducat symbol?"
+    monkeypatch.setattr(gui, "SIGN", "#")
+    assert [gui.with_sign(x) for x in ("Ducats", "45 ducats", "p/ducat", "p/100 ducats", "100+ ducat parts", "Ducanator")] == ["#", "45 #", "p/#", "p/100 #", "100+ # parts", "Ducanator"]
+    assert gui.ducat_text(1250) == "1,250 #"
+    # exported it's the word again
+    assert [gui.without_sign(x) for x in ("#", "45 #", "p/#", "All #", "Ash", 45, None)] == ["Ducats", "45 ducats", "p/ducat", "All ducats", "Ash", 45, None]
+    monkeypatch.setattr(gui, "SIGN", "")                 # Windows didn't take the font: words everywhere
+    assert gui.with_sign("45 ducats") == gui.without_sign("45 ducats") == gui.ducat_text(45) == "45 ducats"
+    # the font: one letter, the sums in it add up
+    made = gui.reliquary_cards.sign_font()
+    assert made[:4] == bytes((0, 1, 0, 0)) and len(made) % 4 == 0 and sum(struct.unpack(f">{len(made) // 4}I", made)) & 0xFFFFFFFF == 0xB1B0AFBA
+    tables = {made[i:i + 4]: struct.unpack(">3I", made[i + 4:i + 16]) for i in range(12, 12 + 16 * made[5], 16)}
+    assert list(tables) == sorted(tables) and len(tables) == 10 and all(start % 4 == 0 and start + size <= len(made) for _sum, start, size in tables.values())
+    letters = made[tables[b"cmap"][1]:][:tables[b"cmap"][2]]
+    assert struct.pack(">H", ord(gui.reliquary_cards.SIGN)) in letters
+
+
+def test_the_ducanator_on_prime_parts(gui, web, monkeypatch, data_dir):
+    # d, Dec 26: "add this to prime parts tab and have it come up in search as Ducanator", "it should sort by plat per ducat"
+    app = planner_app(gui, monkeypatch, blades=9)
+    monkeypatch.setattr(app.planner, "ask_baro", lambda: None)
+    parts = [mk_item(s, n, ["prime", "weapon", "component"], ducats=k) for s, n, k in (("ash_prime_blade", "Ash Prime Blade", 100), ("ash_prime_hilt", "Ash Prime Hilt", 15), ("ash_prime_grip", "Ash Prime Grip", 45))]
+    app._data["catalogue"] = [*app._data["catalogue"], *parts]
+    app._data["relic_data"] = []
+    app._inv_all_rows()
+    for it, have in zip(parts, (3, 2, 2)):
+        app._inv_items[it["slug"]] = {**core._item_row(it), "have": have, "owned": True, "vaulted": True}
+    prices = {**core.load_cache("pc"), "ash_prime_blade": {"steady": 4, "n_steady": 9, "ts_steady": time.time()}, "ash_prime_hilt": {"steady": 2, "n_steady": 9, "ts_steady": time.time()}}
+    monkeypatch.setattr(core, "saved_prices", lambda platform: prices)
+    app.go("Prime Parts")
+    app.set_scope(True)
+    t = app.inv_trees[gui.DUCATS]
+    app.v_ducats_under.set("")
+    app.b_ducats.cget("command")()
+    assert app._page() == "Prime Parts" and app._inv_sub() == gui.DUCATS and app._is_mine("Prime Parts")
+    assert [b.cget("style") for b in (app.b_mine, app.b_all, app.b_ducats)] == ["Scope.TButton", "Scope.TButton", "ScopeOn.TButton"]
+    # the least plat per ducat first, one without a price at the end, and the same parts as on Planner, Baro
+    order = lambda: list(t.get_children(""))
+    assert order() == ["ash_prime_blade", "ash_prime_hilt", "kronen_prime_blade", "ash_prime_grip"] and sorted(order()) == sorted(r["slug"] for r in core.ducat_rows(app._inv_items, prices))
+    assert [t.set("ash_prime_blade", c) for c in ("spare", "ducats", "price", "per", "all", "worth", "vaulted")] == ["2", 100, "4p", "4p", "200", "8p", "Yes"]
+    assert t.headings["per"]["text"].endswith(" ▲") and t.selection() == ("ash_prime_blade",) and app.own_panes[gui.DUCATS].card.row["slug"] == "ash_prime_blade"
+    app._sort(t, "per", True)
+    assert order() == ["kronen_prime_blade", "ash_prime_hilt", "ash_prime_blade", "ash_prime_grip"]
+    app._sort(t, "per", True)
+    # one number for both pages
+    app.v_ducats_under.set("11")
+    assert order() == ["ash_prime_blade"] and gui.with_sign("15 ducats under 1.5p, 45 ducats under 5p, 65 ducats under 7p, 100 ducats under 11p") in app._ducats_tip()       # (the hilt: 2p for 15)
+    app.v_ducats_under.set("14")
+    assert order() == ["ash_prime_blade", "ash_prime_hilt"] and app.cfg["ducat_under"] == 14 and app.planner.v_under.get() == "14"
+    says = lambda: [(t["name"], t["number"], t["note"]) for t in app.ducat_tiles.tiles]
+    assert says()[-3:] == [("Turn these in for", gui.with_sign("215 ducats"), "3 parts"), ("Or sell them for", "10p", "about 3.5p each"), ("Baro", "?", "Don't know when")]
+    app.v_inv["vaulted"].set(gui.VAULTED_ANY[2])
+    assert not order() and "Nothing matches" in t._empty.cget("text")
+    app.v_inv["vaulted"].set(gui.VAULTED_ANY[0])
+    # Baro and your ducats over it
+    now = time.time()
+    app._stats = {"points": [{"ts": now, "ducats": 1467}]}
+    at = lambda ts: time.strftime("%H:%M", time.localtime(ts))
+    app.planner.got_baro({"from": now + 9 * 86400, "until": now + 11 * 86400, "where": "", "stock": []})
+    assert says()[0] == ("You have", gui.with_sign("1,467 ducats"), "1,682 with these")
+    assert says()[3] == ("Baro", gui.Today._soon(now + 9 * 86400), f"comes at {at(now + 9 * 86400)}")
+    app.planner.got_baro({"from": now - 60, "until": now + 86400, "where": "Kronia Relay (Saturn)", "stock": []})
+    assert says()[3] == ("Baro", "Tomorrow", f"leaves at {at(now + 86400)}") and app.ducat_tiles.tiles[3]["color"] == "green"
+    # only Baro's box does something: his page
+    boxes = app.ducat_tiles
+    for wide, first in ((800, "You have"), (380, "Turn these in for"), (200, "Baro")):                                # (a narrow list has less of them, not two rows)
+        boxes.cv.winfo_width = lambda wide=wide: wide
+        boxes.draw()
+        assert boxes.places[0][4] == first and boxes.places[-1][4] == "Baro" and {p[1] for p in boxes.places} == {0}
+    boxes.places = [(0, 0, 100, 60, "You have"), (110, 0, 210, 60, "Baro")]
+    assert boxes._at(50, 30) is None and boxes._at(150, 30) == "Baro"
+    boxes._click(types.SimpleNamespace(x=150, y=30))
+    assert app._page() == "Planner" and app.planner.view() == "Baro"
+    app.open_ducanator()
+    # what you searched for comes along, it's where you left it, and Mine and All bring you back
+    app.v_inv_find.set("hilt")
+    app.go("Trades")
+    app.go("Prime Parts")
+    assert order() == ["ash_prime_hilt"] and app._page() == "Prime Parts"
+    app.b_ducats.cget("command")()
+    assert app.v_inv_find.get() == "hilt"
+    app.set_scope(True)
+    assert app._inv_sub() == "Prime Parts" and app.v_inv_find.get() == "hilt" and app.b_mine.cget("style") == "ScopeOn.TButton" and app.b_ducats.cget("style") == "Scope.TButton"
+    app.open_ducanator()
+    monkeypatch.setattr(app, "_show_saved_parts", lambda: None)
+    app.set_scope(False)
+    assert app._tab() == gui.TAB_PARTS and app.v_filter.get() == "hilt" and app.b_all.cget("style") == "ScopeOn.TButton"
+    # search finds it, with nothing in the way
+    app.open_search()
+    d = app.find_dlg
+    for text in ("Ducanator", "ducan", "duc"):
+        d.v_find.set(text)
+        assert found_places(d)[0] == ("Ducanator", "Prime Parts"), text
+    d.v_find.set("ducanator")
+    assert d.tree.selection() == (d.tree.get_children("")[0],) and "Ash Prime Blade" in [d.tree.set(i, "name") for i in d.tree.get_children("")]
+    d.open()
+    assert app._inv_sub() == gui.DUCATS and app.v_inv_find.get() == "" and order() == ["ash_prime_blade", "ash_prime_hilt"]
+    # a part you search for is on Mine, not every part is on here
+    app.open_item("Prime Parts", "Kronen Prime Blade")
+    assert app._tab() == gui.TAB_INV and app._inv_sub() == "Prime Parts" and not app._ducats_on() and app.inv_trees["Prime Parts"].selection() == ("kronen_prime_blade",)
+    app.open_ducanator()
+    app.open_search()
+    app.find_dlg.v_find.set("prime parts")
+    app.find_dlg.open()
+    assert not app._ducats_on() and app._inv_sub() == "Prime Parts"                                  # (the page, not the Ducanator you had open last)
+    # what you see is what's exported, and what Check prices looks up
+    app.open_ducanator(True)
+    saved = []
+    monkeypatch.setattr(app, "_export_rows", lambda titles, rows, name: saved.append((titles[:2], [r[0] for r in rows], name)))
+    app.export()
+    assert saved == [(["Part", "Extra"], ["Ash Prime Blade", "Ash Prime Hilt"], "my_ducanator.csv")]
+    assert [r["slug"] for r, _v in app._inv_shown(gui.DUCATS, {}, prices, set())] == ["ash_prime_blade", "ash_prime_hilt"]
+    app._inv_items = {"ash_prime_grip": {**app._inv_items["ash_prime_grip"], "have": 1}}
+    app._fill_inv()
+    assert "any extra prime parts" in t._empty.cget("text")
 
 
 def until(app, there):
@@ -9315,7 +9646,7 @@ def test_search_everything_finds_pages_and_tabs(gui, web, monkeypatch, market, d
     assert set(gui.PAGE_WORDS) == set(gui.PAGES) and len(places) == len(set(places))
     tabs = [(v, page) for page, (_key, views, _tips, _help) in gui.VIEW_PAGES.items() for v in views] + [(v, "Stats") for v in gui.STAT_PAGES] + \
         [(name, "Trade Chat") for name, _kinds, _tip in gui.CHAT_LISTS] + [(name, "Trade Watch") for name, _tip in gui.WATCH_VIEWS.values()] + \
-        [(name, "Relic Runs") for name, _tip in gui.RUN_VIEWS.values()] + [(gui.TRADE_BEST, "Trades")]
+        [(name, "Relic Runs") for name, _tip in gui.RUN_VIEWS.values()] + [(gui.TRADE_BEST, "Trades"), (gui.TRADE_RIVENS, "Trades")]
     assert set(tabs) <= set(places) and {name for name, where in places if where == "World state"} >= {app.world_bar.BOXES[w] for w in gui.BOX_WORDS}
     for p in gui.all_places(app):
         assert (p.name, p.where) in find(p.name), p.name
@@ -9388,7 +9719,7 @@ def test_search_everything_finds_what_varzia_and_baro_have(gui, web, monkeypatch
     visit = {"from": now - 60, "until": now + core.DAY, "where": "Kronia Relay (Saturn)", "stock": []}
     app.planner.got_baro(visit)
     assert rows()[0][4].startswith("Here until ") and rows()[0][4].endswith("Kronia Relay (Saturn)")
-    assert rows()[1][:2] == ["Serration", "Mods"] and rows()[1][4].startswith("Baro has it, 300 ducats, 5p per 100 ducats")
+    assert rows()[1][:2] == ["Serration", "Mods"] and rows()[1][4].startswith(gui.with_sign("Baro has it, 300 ducats, 5p per 100 ducats"))
     app.planner.baro = {**visit, "from": now + 60}
     d.groups.clear()
     d.fill()
@@ -10206,7 +10537,7 @@ def test_reward_cards_have_the_sets_price_and_one_to_take(gui):
     better = {**row, "slug": "b", "price": 20, "thin": True, "ducats": 0, "set": {**its, "done": True, "left": 0, "parts": [], "built": None, "mastered": None}}
     cards = gui.RewardCards(app)
     cards.show([row, None, better], [(10, 5), (20, 5), (30, 5)])
-    assert [c.text for c in cards.cards if c.shown] == ["5p  ·  15 ducats  ·  set 50p  ·  3/2  ·  0  ·  ✓ crafted  ·  not mastered",
+    assert [c.text for c in cards.cards if c.shown] == [f"5p  ·  {gui.ducat_text(15)}  ·  set 50p  ·  3/2  ·  0  ·  ✓ crafted  ·  not mastered",
                                                               "20p*  ·  TAKE IT  ·  set 50p  ·  finishes a set"]
     assert len({c.size for c in cards.cards if c.shown}) == 1       # all the same size
     forma = {**row, "slug": "forma", "name": "Forma Blueprint", "price": None, "ducats": 0, "set": None, "forma": {"built": 31, "blueprints": 1}}
@@ -10353,3 +10684,805 @@ def test_new_game_pictures_are_one_redraw_together(gui, monkeypatch):
     art._make()
     assert [app.q.get() for _ in range(app.q.qsize())] == [("game_art",)] and not art.want and not art.busy
     assert all(gui.real_art(art, key, 20) for key in some)
+
+
+# ---------- Rivens: Roll grades and Roll odds. d, Dec 26: "Let's build our own"
+
+def a_roll(name, rate, pos=("Multishot", "Heat"), neg=("Zoom",), past=(), low=20, rolls=3):
+    """A riven as RollWatch has it: core.check_riven's, with its rating and what the same roll sold for."""
+    stat = lambda s: {"stat": s, "text": f"+90.0% {s}", "value": 90.0, "grade": "A-", "roll": 0.7, "low": 80.0, "high": 100.0}
+    return {"weapon": "Sobek", "type": "Shotgun", "name": f"Sobek {name}", "pos": [stat(s) for s in pos], "neg": [stat(s) for s in neg], "rank": 8, "mr": 12, "rolls": rolls,
+            "low": {"low": low}, "rate": rate, "best": [], "second": [], "second_by": "", "past": [{"price": p, "neg": neg, "rerolls": 0, "day": 1, "yours": False, "same": True} for p in past], "polarity": "madurai", "disposition": 1.0}
+
+
+def said(watch):
+    """What's in the boxes over the game: {"old" / "new": its text}, only the ones that show."""
+    return {slot: over.text for slot, over in watch.overs.items() if over.shown}
+
+
+def rolls_seen(watch, screen, old=None, new=None, warn=(), there=True, fresh=(), at=(960, 480)):
+    """The message its thread sends."""
+    now = {"screen": screen, "old": old, "new": new, "better": gui_rolls.better(old, new) if old and new else ("", ""), "warn": warn, "there": there,
+           "places": ({"old": None, "new": None} if screen else {"old": at}) if there else {}, "area": (0, 0, 1920, 1080)}
+    return ("rolls", watch, {"now": now, "state": "", "error": "", "fresh": list(fresh)})
+
+
+def test_roll_grades_shows_both_rolls_and_which_is_better(gui, monkeypatch):
+    monkeypatch.setattr(gui.RollWatch, "_loop", lambda self, stop: None)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    beeps = []
+    monkeypatch.setattr(gui, "play_sound", lambda name, loud=None: beeps.append(name))
+    app = gui.App()
+    app.go("Roll grades")
+    page, say = app.roll_grades, lambda: app.roll_grades.say.cget("text")
+    assert say().startswith("Off. Press Start") and app.b_roll_watch.cget("text") == "Start"
+    app.b_roll_watch.cget("command")()
+    w = app.roll_watch
+    assert app._watches("Roll grades") and app.b_roll_watch.cget("text") == "Stop" and say().startswith("Watching.")
+
+    def see(*a, **k):
+        app.q.put(rolls_seen(w, *a, **k))
+        run_queue(app)
+    old, new, bad = a_roll("Igni-hexalis", "Unclear"), a_roll("Sati-toxitis", "God", past=(300,)), a_roll("Acri-visitox", "Trash?")
+    see("one", old)
+    assert say().startswith("Got it.") and list(said(w)) == ["old"]
+    app.cfg["roll_sounds"] = {"good": {"on": True, "sound": "Bell"}, "lost": {"on": True}}
+    see("two", old, new, fresh=[new])
+    assert say() == "The new one is better: God instead of Unclear." and beeps == ["Bell"]
+    assert "TAKE IT" in said(w)["new"] and "Same roll likely sold for 300p" in said(w)["new"] and "KEEP IT" not in said(w)["old"]
+    see("two", old)
+    assert "Reading it" in said(w)["new"] and "Unclear" in said(w)["old"]
+    see("two", new, bad, fresh=[bad])
+    assert say() == "The old one is better: God instead of Trash?." and beeps == ["Bell"] and "KEEP IT" in said(w)["old"]
+    assert [r["name"] for r in w.log] == ["Sobek Acri-visitox", "Sobek Sati-toxitis"] and len(page.tree.get_children()) == 2          # the newest first
+    see("two", None, new, warn=("old",))
+    assert say() == "Can't read the old roll. Check it yourself before you pick." and "Can't read" in said(w)["old"] and "Good" not in said(w)["old"]
+    see("two", new, None, warn=("new",))
+    see("two", new, None, warn=("new",))
+    assert beeps == ["Bell", "Low"]                                                                                                          # (once, not at every look)
+    assert say().startswith("Can't read the new roll") and "Can't read" in say() and "Can't read" in said(w)["new"]                                                             # never the last roll's grades
+    page.v_over.set(False)
+    page.keep()
+    assert not said(w)
+    page.v_over.set(True)
+    page.keep()
+    assert list(said(w)) == ["old", "new"]
+    see("", new, bad, there=False)
+    assert not said(w) and say().startswith("Watching.")
+    app.b_roll_watch.cget("command")()
+    assert app.roll_watch is None and w.stop_evt.is_set() and app.b_roll_watch.cget("text") == "Start"
+    app.q.put(rolls_seen(w, "two", old, new))                                                                                        # a look that was still going on
+    run_queue(app)
+    assert say().startswith("Off.")
+
+
+def test_the_rivens_eye_starts_roll_grades_and_it_rests_without_a_riven(gui, monkeypatch):
+    monkeypatch.setattr(gui.RollWatch, "_loop", lambda self, stop: None)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    app = gui.App()
+    app.go("Relics")
+    row, eye = app.nav_groups["Rivens"], app.eyes["Roll grades"]
+    app.click_eye("Roll grades")
+    assert app._watches("Roll grades") and app._page() == "Relics" and row.cget("style") == "NavLive.TButton" and eye.cget("style") == "Eye.NavLive.TButton"
+    w = app.roll_watch
+    w.log.append({**a_roll("Igni-hexalis", "Good"), "at": time.time()})
+    now = [time.monotonic()]
+    monkeypatch.setattr(gui.time, "monotonic", lambda: now[0])
+    now[0] += 14 * 60
+    app._rest_quiet()
+    assert app._watches("Roll grades")
+    now[0] += 2 * 60
+    app._rest_quiet()
+    assert w.asleep and not app._watches("Roll grades") and "no riven for 15 min" in app.lbl_quiet.cget("text")
+    app.go("Roll grades")
+    assert app.roll_grades.say.cget("text").startswith("Off. It turned itself off") and len(app.roll_grades.tree.get_children()) == 1    # its rolls stay
+    app.click_eye("Roll grades")
+    assert app.roll_watch is w and app._watches("Roll grades") and w.log
+
+
+def test_roll_grades_reads_the_game_on_its_own_thread(gui, monkeypatch):
+    app, seen = gui.App(), []
+    monkeypatch.setattr(gui.threading.Thread, "start", lambda self: None)
+    card = lambda side, pos: {"weapon": "Sobek", "kind": "Shotgun", "pos": [(s, 50.0) for s in pos], "neg": [], "rank": 8, "mr": 12, "rolls": 2, "fits": True, "side": side,
+                              "mid": 600 + 360 * (side + 1), "top": 700, "low": 900, "h": 20, "last": 844, "step": 23}
+    two = ("two", [card(-1, ["Heat", "Zoom"]), card(0, ["Multishot", "Toxin"])], (1, 2, 3, 4))
+    looks, asked = iter([two, two, two, gui.core.OcrError("no English"), two]), []
+
+    def look_at(_reader, area, _kinds, near=None, whole=True, known=()):
+        asked.append(near)
+        got = next(looks, None)
+        if got is None:
+            w.stop_evt.set()
+            return "", [], None
+        if isinstance(got, Exception):
+            raise got
+        return got
+    monkeypatch.setattr(gui.reliquary_rolls, "look_at", look_at)
+    monkeypatch.setattr(gui.core, "load_riven_kinds", lambda *a, **k: {"Sobek": "Shotgun"})
+    monkeypatch.setattr(gui.core, "ScreenReader", lambda: types.SimpleNamespace(close=lambda: seen.append("closed")))
+    monkeypatch.setattr(gui.core, "check_riven", lambda weapon, kind, pos, neg, *a: {**a_roll("X", "", [s for s, _n in pos], [s for s, _n in neg]), "graded": seen.append("graded")})
+    monkeypatch.setattr(gui, "game_picture", lambda: (0, 0, 1920, 1080))
+    monkeypatch.setattr(gui, "game_at", lambda *a, **k: True)
+    w = gui.RollWatch(app)
+    stop = w.stop_evt
+    stop.wait = lambda s=None: stop.is_set()
+    w._loop(stop)
+    said = []
+    while not app.q.empty():
+        m = app.q.get()
+        if m[0] == "rolls":
+            said.append(m[2])
+    assert seen == ["graded", "graded", "closed"] and asked[:3] == [None, (1, 2, 3, 4), (1, 2, 3, 4)]                               # each riven is graded once
+    assert [len(m["fresh"]) for m in said].count(1) == 1 and any(m["error"] == "no English" for m in said)
+    both = next(m["now"] for m in said if m["now"]["new"])
+    assert both["places"] == {"old": None, "new": None} and both["screen"] == "two" and both["there"]
+    # you marked another negative as harmless: graded again
+    done, one = {}, {**card(0, ["Heat", "Zoom"])}
+    seen.clear()
+    w._graded(one, done), w._graded(one, done)
+    monkeypatch.setattr(app.odds, "_stamp", lambda: "another negative is harmless")
+    w._graded(one, done)
+    assert seen == ["graded", "graded"]
+
+
+def test_no_roll_is_better_while_one_cant_be_read(gui, monkeypatch):
+    app = gui.App()
+    monkeypatch.setattr(gui.threading.Thread, "start", lambda self: None)
+    old, new = ({"weapon": "Sobek", "kind": "Shotgun", "pos": [(s, 50.0) for s in pos], "neg": [], "rank": 8, "mr": 12, "rolls": 2, "fits": True} for pos in (["Heat"], ["Multishot"]))
+    follow = types.SimpleNamespace(old=old, new=new, screen="two", warn=(), rolls=[], seen_at=0, see=lambda *a: None)
+    monkeypatch.setattr(gui.reliquary_rolls, "Follow", lambda: follow)
+    looks = iter([(), ("new",)])
+
+    def look_at(*_a, **_k):
+        follow.warn = next(looks, None)
+        if follow.warn is None:
+            w.stop_evt.set()
+        return "two", [], None
+    monkeypatch.setattr(gui.reliquary_rolls, "look_at", look_at)
+    monkeypatch.setattr(gui.core, "load_riven_kinds", lambda *a, **k: {"Sobek": "Shotgun"})
+    monkeypatch.setattr(gui.core, "ScreenReader", lambda: types.SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(gui, "game_picture", lambda: (0, 0, 1920, 1080))
+    monkeypatch.setattr(gui, "game_at", lambda *a, **k: True)
+    w = gui.RollWatch(app)
+    monkeypatch.setattr(w, "_graded", lambda r, done: r and a_roll("X", "Good" if r is new else "Trash?"))
+    stop = w.stop_evt
+    stop.wait = lambda s=None: stop.is_set()
+    w._loop(stop)
+    said = []
+    while not app.q.empty():
+        m = app.q.get()
+        if m[0] == "rolls":
+            said.append((m[2]["now"]["warn"], m[2]["now"]["better"][0]))
+    assert said == [((), "new"), (("new",), "")]
+
+
+def test_roll_odds_says_what_to_lock(gui, monkeypatch):
+    app = gui.App()
+    app._riven_kinds = {"Sobek": "Shotgun", "Boar": "Shotgun", "Furis": "Pistol"}
+    monkeypatch.setattr(app, "_get_riven_kinds", lambda *a, **k: None)
+    mine = a_roll("Sati-toxitis", "God")
+    monkeypatch.setattr(gui.core, "rivens_you_have", lambda *a, **k: [mine])
+    monkeypatch.setattr(gui.core, "can_rate_rivens", lambda sheet: True)
+    row = lambda lock, shape, chance, each=7000, **more: {"lock": lock, "shape": shape, "chance": chance, "rolls": 1 / chance if chance else None, "kuva": each / chance if chance else None,
+                                                          "worth": bool(lock) and chance > 0.2, **more}
+    rows = [row(("Toxin", True), (3, 0), 0.32), row(("Multishot", True), (2, 1), 0.25), row(None, None, 0.039, 3500, way=45000), row(("Zoom", False), (2, 1), 0.05), row(("Magazine", True), (3, 0), 0)]
+    goal = lambda rows, all_of_it: types.SimpleNamespace(rows=rows, plan=None, all=all_of_it, splice=None, lock=0, done=lambda r: False, on=lambda r: {"do": "lock"})
+    monkeypatch.setattr(app.odds, "get", lambda weapon, kind, want, splice=None, least=0, lock=0: {"Sobek": goal(rows, 45000), "Boar": None, "Furis": goal([row(None, None, 0, way=None)], None)}[weapon])
+    app.go("Roll odds")
+    page, says = app.roll_odds, lambda: (app.roll_odds.say.cget("text"), app.roll_odds.note.cget("text"))
+    assert page.v_weapon.get() == "Sobek"                                                       # yours, without picking anything
+    page.v_riven.set("Any")
+    page.show()
+    assert says()[0] == "About 1 in 26 Sobek rolls is Good or better, that's 90,000 Kuva on average. Cheaper, about 45,000: roll until it has Toxin or Multishot on a " \
+                        "2p1n or 3p, lock that and keep rolling." and "A guess" in says()[1] and "Green ones" in says()[1]
+    assert [gui.lock_name(x) for x in page.shown] == ["Nothing", "Toxin", "Multishot", "\u2212Zoom", "Magazine"] and len(page.tree.get_children()) == 4
+    page.v_riven.set("Sobek Sati-toxitis")
+    page.show()
+    assert says()[0] == "Lock Multishot: about 25% of rolls are Good or better, that's 28,000 Kuva on average. Without it, 45,000."
+    assert [gui.lock_name(x) for x in page.shown] == ["Nothing", "Multishot", "\u2212Zoom"]          # only what's on it, for a riven like it
+    mine = a_roll("Igni-hexalis", "Good")                                                       # you rerolled it and synced
+    page.show()
+    assert page.v_riven.get() == "Any" and list(page.mine) == ["Sobek Igni-hexalis"]
+    page.v_weapon.set("boar")
+    assert says()[0] == "Working it out…" and page.v_riven.get() == "Any"
+    page.v_weapon.set("Furis")
+    assert says()[0].startswith("There's nothing to say what a good roll is on Furis.") and not page.tree.get_children()
+    page.v_weapon.set("Bo")
+    page.show()
+    assert says()[0] == "Pick a weapon."
+    page.v_least.set("Top or better")
+    page.keep()
+    assert app.cfg["odds_least"] == "Top or better"
+
+
+def test_what_to_lock_over_the_game(gui, monkeypatch):
+    """d, Dec 26: the boxes say what to lock next, "but there will need to be logic behind it": "what negatives are acceptable, what grades are needed"."""
+    R = gui.reliquary_rolls
+    monkeypatch.setattr(gui.RollWatch, "_loop", lambda self, stop: None)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    monkeypatch.setattr(gui.core, "_sales_of", lambda weapon: [])
+    monkeypatch.setattr(gui.core, "riven_rolls", lambda: {})
+    app = gui.App()
+    app._riven_kinds = {"Sobek": "Shotgun"}
+    app.go("Roll grades")
+    app.b_roll_watch.cget("command")()
+    w, page, odds, wish = app.roll_watch, app.roll_grades, app.roll_odds, {"pos": [["Multishot"], ["Crit Damage"], []], "neg": ["Zoom", "Impact", "Puncture", "Ammo Max", "Recoil"]}
+    see = lambda *a, **k: (app.q.put(rolls_seen(w, *a, **k)), run_queue(app))
+    good, bad = a_roll("Sati-toxitis", "Good", ("Multishot", "Heat", "Cold"), ("Impact",)), a_roll("Igni-hexalis", "Good", ("Multishot", "Heat", "Cold"), ("Impact",))
+    bad["pos"][0]["grade"] = "C+"
+    see("two", good, bad)
+    assert not any("ock" in text.partition("For sale")[0] for text in said(w).values()) and page.lock_line(good) == ("", "")      # no sheet and nothing picked: nothing to go by
+    app.cfg["odds_wishes"] = {"Sobek": wish}
+    odds.v_least.set(gui.ODDS_PICK)
+    made = {}
+    monkeypatch.setattr(app.odds, "get", lambda weapon, kind, want, splice=None, least=0, lock=0: made.get(lock) or made.setdefault(lock, R.Goal(R.Odds(weapon, kind, {}), want, splice, least, lock)))
+    see("two", {**good}, {**bad, "mr": 13})
+    assert app.v_lock.get() == "B or better" and set(made) == {0.425}
+    assert "Lock Multishot  \u00b7  about " in said(w)["old"] and "Don't lock Multishot, it's only C+" in said(w)["new"]
+    app.v_lock.set("Any")
+    app._lock_picked()
+    assert "Lock Multishot  \u00b7  about " in said(w)["new"] and app.cfg["lock_least"] == "Any" and set(made) == {0.425, 0}
+    app.v_lock.set("B or better")
+    app._lock_picked()
+    line = lambda *a, grade="A-": gui.lock_short(app.odds.get("Sobek", "Shotgun", odds.want("Sobek", "Shotgun")[0], None, 0, app.lock_least()), {**(r := a_roll("X", "Good", *a)),
+                                                 "pos": [{**x, "grade": grade} for x in r["pos"]]})
+    assert line(("Heat", "Cold", "Magazine"), ("Impact",)) == ("Nothing to lock, reroll it", "")
+    assert line(("Multishot", "Crit Damage", "Heat"), ("Zoom",)) == ("Matches your target roll", "hit")
+    assert line(("Multishot", "Crit Damage", "Heat"), ("Zoom",), grade="C") == ("Matches your target, but Multishot is only C", "low")
+    see("two", good, None, warn=("new",))                                                            # nothing about one it can't read
+    assert "ock Multishot" not in said(w)["new"] and "Lock Multishot" in said(w)["old"]
+    say = gui.goal_say(app.odds.get("Sobek", "Shotgun", odds.want("Sobek", "Shotgun")[0], None, 0, app.lock_least()), bad, gui.ODDS_PICKED)
+    assert say.startswith("Multishot is worth locking, but not when it's only C+. Reroll it until it has ") and "(B or better)" in say
+
+
+def test_your_target_roll_goes_before_the_rating(gui, monkeypatch):
+    """d, Dec 26: "Target stats should override everything", "Add the sound and the green border"."""
+    R = gui.reliquary_rolls
+    monkeypatch.setattr(gui.RollWatch, "_loop", lambda self, stop: None)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    monkeypatch.setattr(gui.core, "_sales_of", lambda weapon: [])
+    monkeypatch.setattr(gui.core, "riven_rolls", lambda: {})
+    played = []
+    monkeypatch.setattr(gui, "play_sound", lambda name, loud=None: played.append(name))
+    app = gui.App()
+    app._riven_kinds = {"Sobek": "Shotgun"}
+    app.go("Roll grades")
+    app.b_roll_watch.cget("command")()
+    w, page, odds, made = app.roll_watch, app.roll_grades, app.roll_odds, {}
+    app.cfg["odds_wishes"] = {"Sobek": {"pos": [["Multishot"], ["Crit Damage"], []], "neg": ["Zoom", "Impact", "Puncture", "Ammo Max", "Recoil"]}}
+    ready = [True]
+    monkeypatch.setattr(app.odds, "get", lambda weapon, kind, want, splice=None, least=0, lock=0: ready[0] and (
+        made.get((want, lock)) or made.setdefault((want, lock), R.Goal(R.Odds(weapon, kind, {}), want, splice, least, lock))) or None)
+
+    def see(old, new):
+        app.q.put(rolls_seen(w, "two", old, new, fresh=[new]))
+        run_queue(app)
+        return page.better()[0], {slot: next((t for t in ("TAKE IT", "KEEP IT") if t in text), "") for slot, text in said(w).items()}, [w.overs[slot].hit for slot in ("old", "new")]
+    graded = lambda r, how, grade: {**r, "pos": [{**x, "how": how, "grade": grade} for x in r["pos"]]}
+    hit = a_roll("Sati-toxitis", "Trash?", ("Multishot", "Crit Damage", "Heat"), ("Zoom",))
+    god, half = a_roll("Igni-hexalis", "God", ("Damage", "Heat", "Cold"), ("Impact",), past=(900,)), a_roll("Acri-visitox", "Trash?", ("Multishot", "Heat", "Cold"), ("Impact",))
+    assert see(god, hit) == ("old", {"old": "KEEP IT", "new": ""}, [0, 0]) and played == []           # no roll picked: the rating
+    odds.v_least.set(gui.ODDS_PICK)
+    assert see(god, hit) == ("new", {"old": "", "new": "TAKE IT"}, [0, 2]) and played == ["Double ding"]
+    assert "Matches your target roll" in said(w)["new"] and page.says()[0] == "The new one is better: it matches your target roll."
+    assert see(hit, god) == ("old", {"old": "KEEP IT", "new": ""}, [2, 0]) and played == ["Double ding"]          # only a new one makes a sound
+    low = graded(hit, 0.1, "C")
+    either = R.Wish([["Multishot"], ["Heat", "Cold"]], [])                                          # one of these: the better one counts
+    some = lambda ms, heat, cold: {"pos": [{"stat": s, "how": how, "grade": ""} for s, how in (("Multishot", ms), ("Heat", heat), ("Cold", cold))], "neg": []}
+    assert [R.on_target(either, some(*hows), 0.425) for hows in ((0.8, 0.1, 0.6), (0.8, 0.1, 0.2), (0.1, 0.8, 0.8))] == [2, 1, 1] and R.on_target("Good", some(1, 1, 1), 0) == 0
+    assert [x["stat"] for x in either.wanted(some(0.8, 0.1, 0.6))] == ["Multishot", "Cold"]
+    assert see(god, low)[::2] == ("new", [0, 1]) and "Matches your target, but Multishot is only C" in said(w)["new"] and len(played) == 2          # still the target
+    assert see(hit, low)[::2] == ("old", [2, 1]) and page.better()[1] == "better grades on your target stats"
+    assert see(hit, graded(hit, 0.95, "S"))[0] == "new"                                             # both are: the better grades
+    other = a_roll("Hexa-critacan", "Unclear", ("Damage", "Heat", "Cold"), ("Impact",), past=(50,))
+    assert see(other, half)[::2] == ("new", [0, 0]) and page.better()[1].startswith("less Kuva")     # neither is: closer to it
+    assert see(half, other)[0] == "old" and see(god, half)[0] == "old" and see(half, god)[0] == "new"          # but a good roll isn't thrown away for that
+    assert see({**other, "past": []}, other)[0] == "new"                                            # nothing to lock on either: what it sold for
+    ready[0] = False
+    assert see(other, half)[0] == "" and see(god, hit)[0] == "new"                                     # it doesn't say one and then the other
+    app.cfg["roll_sounds"] = {"target": {"on": False}}
+    many = len(played)
+    see(god, hit)
+    assert len(played) == many
+
+
+def test_a_high_offer_for_a_riven_never_means_a_maxed_one(gui):
+    """d, Dec 26, about a high offer that names no rank meaning a maxed one: "Yes for regular mods. No for rivens"."""
+    tw = types.SimpleNamespace(buy_prices={"x": (10, 100)}, book=types.SimpleNamespace(unranked=lambda slug: 2), clock=0)
+    want = lambda group, offer: {"slug": "x", "kind": "item", "group": group, "offer": offer, "rank": None, "first": 0}
+    meant = lambda *a: gui.TradeWatch._rank_meant(tw, want(*a))
+    assert meant("mods", 90) == "max" and meant("mods", 12) == 0 and meant("rivens", 90) == 0
+    tw.buy_prices, tw.book = {}, types.SimpleNamespace(unranked=lambda slug: 0)
+    assert gui.TradeWatch._price_tells(tw, want("mods", 90)) and not gui.TradeWatch._price_tells(tw, want("rivens", 90))
+
+
+def test_odds_of_a_roll_you_pick(gui, monkeypatch):
+    app, asked = gui.App(), []
+    W = gui.reliquary_rolls.Wish
+    app._riven_kinds = {"Sobek": "Shotgun", "Boar": "Shotgun", "Nikana": "Melee"}
+    monkeypatch.setattr(app, "_get_riven_kinds", lambda *a, **k: None)
+    mine = a_roll("Sati-toxitis", "God", ("Multishot", "Gas"), ("Zoom",))
+    monkeypatch.setattr(gui.core, "rivens_you_have", lambda *a, **k: [mine])
+    monkeypatch.setattr(gui.core, "riven_rolls", lambda: {})
+    monkeypatch.setattr(gui.core, "can_rate_rivens", lambda sheet: False)                           # that's only needed for the ratings
+    free = {"lock": None, "shape": None, "chance": 0.0001, "rolls": 10000, "kuva": 35e6, "worth": False, "way": 2.1e6}
+    rows = [{"lock": ("Multishot", True), "shape": (3, 1), "chance": 0.0035, "rolls": 285.7, "kuva": 2e6, "worth": True}, free]
+    monkeypatch.setattr(app.odds, "get", lambda weapon, kind, want, splice=None, least=0, lock=0: asked.append((weapon, want, splice)) or types.SimpleNamespace(
+        rows=rows, plan=None, all=rows[-1]["way"], splice=splice, lock=0, done=lambda r: False, on=lambda r: {"do": "lock"}))
+    app.go("Roll odds")
+    page, says = app.roll_odds, lambda: app.roll_odds.say.cget("text")
+    assert not page.wishing and says().startswith("First it has to know")
+    page.v_weapon.set("Sobek")
+    page.v_riven.set("Any")
+    page.v_least.set(gui.ODDS_PICK)
+    page.keep()
+    rows_now = lambda: {key: stats for key, _name, stats, _more, _note in page.wish_rows.rows}
+    can_add = lambda: [key for key, _name, _stats, more, _note in page.wish_rows.rows if more]
+    assert page.wishing and says() == "Say which roll you want." and rows_now() == {"must": [], "some0": [], "neg": []} and not asked and "harmless" in page.wish_rows.rows[-1][4]
+    for row, names in (("must", ["Multishot", "Fire Rate"]), ("some0", ["Status Chance", "Status Duration", "Crit Damage"]), ("neg", [W.HARMLESS])):          # with + Add
+        page.wish_rows.pick(row)
+        dlg = page.wish_dlg
+        assert ("Gas" in dlg.ticks) == (row == "must") and (W.HARMLESS in dlg.ticks) == (row == "neg") and ("Toxin" in dlg.ticks) == (row != "neg")
+        for name in names:
+            dlg.ticks[name].set(True)
+            dlg.keep()
+            assert page.wish("Sobek")["neg"] == [W.HARMLESS]                                        # from the first one on, without saying it
+        dlg.close()
+    assert rows_now() == {"must": ["Multishot", "Fire Rate"], "some0": ["Status Chance", "Status Duration", "Crit Damage"], "neg": [W.HARMLESS]} and can_add() == ["some0", "neg"]
+    assert page.v_line.get() == "ms, fr, sc/sd/cd, -harmless"                                       # the line says the same
+    want = W([["Multishot"], ["Fire Rate"], ["Status Chance", "Status Duration", "Crit Damage"]], [W.HARMLESS], gui.core.riven_harmless("Sobek", "Shotgun", {}))
+    assert asked[-1] == ("Sobek", want, None) and "Zoom" in want.harmless and app.cfg["odds_wishes"]["Sobek"]["pos"][0] == ["Multishot"]
+    assert says() == ("About 1 in 10,000 Sobek rolls is what you picked, that's 35,000,000 Kuva on average. Cheaper, about 2,100,000: roll until it has Multishot on a 3p1n, "
+                      "lock that and keep rolling.")
+    page.v_riven.set("Sobek Sati-toxitis")                                                          # a riven with a splice: that one stays by itself
+    page.show()
+    assert asked[-1][2] == ("Gas", (2, 1)) and says().startswith("Gas stays by itself, so you can lock one more. ")
+    page.pick_stats("must")
+    page.wish_dlg.ticks["Fire Rate"].set(False)
+    page.wish_dlg.ticks["Gas"].set(True)
+    page.wish_dlg.keep()
+    assert page.v_line.get() == "ms, gas, sc/sd/cd, -harmless" and page.wish_dlg.boxes["Viral"].cget("state") == "disabled"               # one splice a riven
+    page.wish_dlg.close()
+    page.v_line.set("ms, fr, sc/sd/cd, -harmless")
+    page.read_line()
+    page.v_weapon.set("Boar")                                                                       # another weapon starts with the same roll...
+    assert page.wish("Boar") == app.cfg["odds_wishes"]["Sobek"] and "Boar" not in app.cfg["odds_wishes"] and asked[-1][0] == "Boar"
+    page.v_weapon.set("Nikana")                                                                     # ...unless it can't have that
+    assert says() == "Say which roll you want." and page.v_line.get() == ""
+    assert page.want("Nikana", "Melee") == ("Good", "Good or better") and page.want("Sobek", "Shotgun") == (want, gui.ODDS_PICKED)          # what Roll grades goes by
+    page.v_weapon.set("Sobek")
+    page.pick_stats("neg")
+    page.wish_dlg.clear()
+    page.wish_dlg.close()
+    assert page.wish("Sobek")["neg"] == [] and rows_now()["neg"] == [] and page.v_line.get() == "ms, fr, sc/sd/cd, -any"
+    page.wish_rows.drop("some0", "Crit Damage")                                                     # the cross on a stat
+    page.wish_rows.drop("some0", "Status Chance")
+    assert rows_now() == {"must": ["Multishot", "Fire Rate", "Status Duration"], "some0": [], "neg": []} and can_add() == ["neg"]
+    page.v_line.set("MS>CD  fr -z")                                                                 # typed, like on the sheet
+    page.read_line()
+    assert page.wish("Sobek") == {"pos": [["Multishot", "Crit Damage"], ["Fire Rate"], []], "neg": ["Zoom"]} and page.v_line.get() == "MS>CD  fr -z"          # (as you typed it)
+    assert rows_now() == {"must": ["Fire Rate"], "some0": ["Multishot", "Crit Damage"], "some1": [], "neg": ["Zoom"]}
+    page.v_line.set("ms, frr")
+    page.read_line()
+    assert "frr" in page.lbl_line.cget("text") and page.wish("Sobek")["neg"] == ["Zoom"]             # nothing changes until it makes sense
+    page.show()
+    assert page.v_line.get() == "ms, frr" and "frr" in page.lbl_line.cget("text")
+    page.wish_rows.drop("neg", "Zoom")
+    assert page.v_line.get() == "fr, ms/cd, -any" and not page.lbl_line.cget("text")
+    rows[:] = [{**free, "chance": 0, "rolls": None, "kuva": None, "way": None}]
+    page.show()
+    assert says() == "A Sobek riven can't roll that." and not page.tree.get_children()
+    page.v_least.set("Good or better")
+    page.keep()
+    assert not page.wishing
+
+
+def wait_for_odds(app):
+    while app.odds.thread is not None:
+        t = app.odds.thread
+        if t is not None:
+            t.join(10)
+    run_queue(app)
+
+
+def test_roll_odds_plans_a_splice(gui, monkeypatch):
+    """d, Dec 26: "add 1, 2, 3": how to get to a roll with a splice in it, step by step."""
+    app = gui.App()
+    app._riven_kinds = {"Sobek": "Shotgun"}
+    for name, does in (("riven_rolls", lambda: {}), ("_sales_of", lambda weapon: []), ("rivens_you_have", lambda *a, **k: [half])):
+        monkeypatch.setattr(gui.core, name, does)
+    monkeypatch.setattr(app, "_get_riven_kinds", lambda *a, **k: None)
+    half = a_roll("Igni-visitox", "Unclear", ("Heat", "Damage", "Cold"), ("Zoom",))
+    app.go("Roll odds")
+    page, says = app.roll_odds, lambda: app.roll_odds.say.cget("text")
+    page.v_weapon.set("Sobek")
+    page.v_riven.set("Any")
+    page.v_least.set(gui.ODDS_PICK)
+    page.keep()
+    page.v_line.set("gas, ms, -z")
+    page.read_line()
+    wait_for_odds(app)
+    assert says().startswith("About ") and says().endswith("and one Riven Splicer. Gas is made of Heat + Toxin.")
+    assert [s["do"] for s in page.steps.steps][-2:] == ["Splice them into Gas", "Roll until it has Multishot + Zoom as the negative"] and page.half in page.bar.items
+    page.v_riven.set("Sobek Igni-visitox")
+    page.show()
+    assert says().startswith("Lock Heat, roll until it has Toxin too, then splice them into Gas: about ") and len(page.steps.steps) == 3
+    page.v_half.set("A or better")                                                               # its Heat is an A-
+    page.keep()
+    wait_for_odds(app)
+    assert app.cfg["odds_half"] == "A or better" and page.least(page.want("Sobek", "Shotgun")[0]) > 0.5
+    page.v_line.set("ms, cd")
+    page.read_line()
+    wait_for_odds(app)
+    assert not page.steps.steps and page.half not in page.bar.items and page.tree.get_children()
+
+
+def test_find_a_riven_to_start_from(gui, monkeypatch):
+    app = gui.App()
+    app._riven_kinds = {"Sobek": "Shotgun"}
+    for name, does in (("riven_rolls", lambda: {}), ("_sales_of", lambda weapon: []), ("rivens_you_have", lambda *a, **k: []), ("load_riven_lows", lambda: {"Sobek": {"low": 40}})):
+        monkeypatch.setattr(gui.core, name, does)
+    monkeypatch.setattr(app, "_get_riven_kinds", lambda *a, **k: None)
+    now, copied, opened, asked = time.time(), [], [], []
+    ad = lambda n, price, pos, neg=("Impact",), status="offline", days=1, **more: {**a_roll(n, "", pos, neg), "id": n, "price": price, "seller": "Tenno", "status": status,
+                                                                                   "ts": now - days * 86400, **more}
+    ads = [ad("cheap", 30, ("Cold", "Heat", "Magazine"), ("Zoom",)), ad("ms", 50, ("Multishot", "Cold", "Heat"), status="ingame"), ad("later", 60, ("Multishot", "Cold", "Heat")),
+           ad("old", 70, ("Multishot", "Cold", "Heat"), days=200), ad("done", 90, ("Multishot", "Crit Damage"), ("Zoom",))]
+
+    def fetch(weapon, kind, searches, platform, me, progress):
+        asked.append(searches)
+        progress(0, len(searches))
+        if len(asked) == 3:
+            raise RuntimeError("warframe.market didn't answer. Try again in a minute.")
+        return ads
+    monkeypatch.setattr(gui.core, "fetch_riven_finds", fetch)
+    monkeypatch.setattr(gui.webbrowser, "open", opened.append)
+    monkeypatch.setattr(app, "_copy", lambda text, what: copied.append(text))
+    app.go("Find a riven")
+    page, says = app.find_riven, lambda: app.find_riven.say.cget("text")
+    odds = app.roll_odds
+    odds.v_weapon.set("Sobek")
+    odds.v_least.set(gui.ODDS_PICK)
+    odds.keep()
+    assert says() == "Say which roll you want." and app.b_find.cget("state") == "disabled"
+    odds.v_line.set("ms, cd, -any")                                                              # the same line as on Roll odds
+    odds.read_line()
+    wait_for_odds(app)
+    assert says() == "Press Search for Sobek rivens with Multishot or Crit Damage." and app.b_find.cget("state") == "normal"
+
+    def search():
+        page.search()
+        for t in threading.enumerate():
+            if t.name == "Find a riven":
+                t.join(10)
+        run_queue(app)
+    search()
+    kids = page.tree.get_children()
+    assert asked == [[(("Multishot",), ()), (("Crit Damage",), ())]] and says() == "3 rivens for sale that get you closer, from 50p."
+    assert set(page.rows) == {"ms", "later", "done"} and len(kids) == 3 and "40p" in page.note.cget("text") and "1 more" in page.note.cget("text")          # (the old one's hidden)
+    assert page.tree.set("ms", "do") == "Lock Multishot (A-)" and page.tree.set("done", "do") == "Nothing, that's the roll" and page.tree.set("done", "kuva") == "0"
+    assert "good" in page.tree.item("ms", "tags") and "good" not in page.tree.item("later", "tags") and "good" in page.tree.item("done", "tags")             # nothing cheaper gets closer
+    page.tree.selection_set("ms")
+    page.picked()
+    page.copy()
+    page.show_there()
+    assert copied == ['/w Tenno Hi! I want to buy: "Sobek ms riven" for 50 platinum. (warframe.market)'] and opened == ["https://warframe.market/auction/ms"]
+    page.v_now.set(True)
+    page.keep()
+    assert set(page.rows) == {"ms"} and app.cfg["find_now"]
+    page.v_now.set(False)
+    page.v_grade.set("A or better")
+    page.keep()
+    assert set(page.rows) == {"done"}
+    page.v_grade.set("Any")
+    page.keep()
+    odds.v_line.set("gas, ms, -z")                                                               # another roll: other rivens
+    odds.read_line()
+    wait_for_odds(app)
+    assert says() == "Press Search for Sobek rivens with Gas, Heat + Toxin, Heat or Toxin." and not page.rows
+    search()
+    assert {i: page.tree.set(i, "do") for i in page.rows}["ms"] == "Lock Heat (A-)"
+    app.go("Roll odds")
+    app.find_riven.open()                                                                        # from its button: it looks right away
+    for t in threading.enumerate():
+        if t.name == "Find a riven":
+            t.join(10)
+    run_queue(app)
+    assert app._page() == "Find a riven" and len(asked) == 3 and says().startswith("warframe.market didn't answer") and not page.busy
+    assert gui.halves([(("Gas",), ()), ((), ("Zoom",))]) == "Gas or \u2212Zoom"
+    # Search, and another weapon before the odds are there: it doesn't look for that one by itself
+    app._riven_kinds = {"Sobek": "Shotgun", "Hek": "Shotgun"}
+    odds.set_kinds()
+    get = app.odds.get
+    monkeypatch.setattr(app.odds, "get", lambda *a, **k: None)
+    page.search()
+    assert page.waiting == "Sobek"
+    monkeypatch.setattr(app.odds, "get", get)
+    odds.v_weapon.set("Hek")
+    wait_for_odds(app)
+    assert not page.waiting and not page.busy and len(asked) == 3
+
+
+def test_sounds_while_you_reroll(gui, monkeypatch):
+    """d, Dec 26: "add 1, 2, 3": a sound for a stat you're after, from a grade you pick, and one when it can't read the new roll."""
+    stat = lambda name, grade, text: {"stat": name, "grade": grade, "text": text}
+    r = lambda rate, *pos: {"rate": rate, "pos": list(pos)}
+    hears = lambda cfg, r, old=None, lost=False: gui.heard(cfg, [r] if r else [], old, lost)
+    ms = r("Unclear", stat("Multishot", "A-", "+105% Multishot"))
+    assert hears({}, ms) == "" and hears({"roll_beep": True}, r("Good")) == "good" and hears({"roll_beep": True}, ms) == ""             # nothing's on at first
+    cfg = {"roll_sounds": {"good": {"on": True}, "stat": {"on": True, "stat": "Multishot", "least": "A-"}, "lost": {"on": True}}}
+    assert hears(cfg, ms) == "stat" and hears(cfg, ms, old=ms) == "" and hears(cfg, r("Good", *ms["pos"]), old=ms) == "good"             # (it's locked: that's no news)
+    assert hears(cfg, r("", stat("Multishot", "B+", "+101% Multishot"))) == "" and hears(cfg, None, lost=True) == "lost" and hears(cfg, r("God")) == "good"
+    assert gui.sound_wave("Chime", 0.5)[:4] == b"RIFF" and set(gui.SOUNDS) >= {sound for _t, _m, sound in gui.ROLL_SOUNDS.values()} - {gui.SOUND_WINDOWS}
+    app, played = gui.App(), []
+    monkeypatch.setattr(gui, "play_sound", lambda name, loud=None: played.append((name, loud)))
+    page = app.roll_grades
+    dlg = gui.SoundsDialog(page)
+    assert page.b_sounds.cget("text") == "Sounds (1 on)…"                                          # your target
+    dlg.vars["stat"]["stat"].set("Toxin")
+    dlg.stat_picked()
+    dlg.vars["stat"]["least"].set("A or better")
+    dlg.vars["stat"]["sound"].set("Bell")
+    dlg.v_loud.set("Loud")
+    dlg.keep("stat")
+    assert played == [("Bell", "Loud")] and page.b_sounds.cget("text") == "Sounds (2 on)…"
+    assert gui.roll_sound(app.cfg, "stat") == {"on": True, "sound": "Bell", "stat": "Toxin", "least": "A"} and not gui.roll_sound(app.cfg, "good")["on"]
+    dlg.close()
+    assert page.sounds_dlg is None
+
+
+def test_best_rolls_while_you_reroll(gui, monkeypatch):
+    """d, Dec 26: "it should show the top rolls on the riven rolling screen"."""
+    step = lambda *stats: [[(s, "") for s in stats]]
+    roll = lambda pos, neg=(), **more: {"pos": pos, "neg": step(*neg) if neg else [], "note": "", "any": False, **more}
+    a, b = roll([step("Multishot"), step("Crit Damage"), [[("Toxin", "")], [("Heat", "inc")]]], ("Zoom",)), roll([step("Damage"), step("Nothing")], mine="Good")
+    assert gui.best_rolls({"rolls": [b, a], "roll": 1, "builds": [{"name": "fire", "rolls": [{"pos": ["Heat"], "gain": 3}]}]})[1:] == [a, b]          # the closest first, after the builds
+    must = lambda r: [[name for name, _stat, _best in stats] for stats in (gui.roll_columns(r)[0], gui.roll_columns(r)[2])]
+    assert must(a) == [["Multishot", "Crit Damage"], ["Zoom"]]                                       # d: "Just say 'required', nothing, and 'harmless'"
+    assert gui.roll_columns(a)[1] == [(1, [("Toxin", "Toxin", True), ("Heat (inc)", "Heat", False)])]          # one of these, the first is a bit better
+    assert gui.roll_columns({**a, "any": True})[:2] == ([], [(3, [("Multishot", "Multishot", True)])]) and gui.roll_columns({**a, "two": 2})[1][0][0] == 2
+    monkeypatch.setattr(gui.RollWatch, "_loop", lambda self, stop: None)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    app = gui.App()
+    app.go("Roll grades")
+    app.b_roll_watch.cget("command")()
+    w, page = app.roll_watch, app.roll_grades
+    old, new = {**a_roll("Igni-hexalis", "Unclear"), "best": [a, b]}, {**a_roll("Sati-toxitis", "Good"), "best": [a, b], "second": [a], "second_by": "someone"}
+    app.q.put(rolls_seen(w, "two", old, new))
+    run_queue(app)
+    assert list(said(w)) == ["old", "new"] and all("Best rolls" in text for text in said(w).values())
+    marked = []
+    monkeypatch.setattr(gui, "draw_best_rolls", lambda cv, look, x, y, right, rolls, old=None, new=None, bottom=None: marked.append((old and old["name"], new and new["name"])) or y)
+    app.q.put(rolls_seen(w, "two", old, None, warn=("new",)))                                        # nothing's marked for one it can't read
+    run_queue(app)
+    assert (None, None) in marked and "Best rolls" in said(w)["new"]              # (the page draws them too, sooner or later)
+    page.v_best.set(False)
+    page.keep()
+    assert not any("Best rolls" in text for text in said(w).values()) and app.cfg["roll_best"] is False
+    page.v_best.set(True)
+    page.keep()
+    assert ("Sobek Igni-hexalis", None) in marked                                                    # each box marks its own
+    page.v_over.set(False)
+    page.keep()
+    assert not said(w)
+    page.v_over.set(True)
+    app.q.put(rolls_seen(w, "", old))                                                                # a riven from a chat link: one box
+    run_queue(app)
+    assert list(said(w)) == ["old"] and "Best rolls" in said(w)["old"]
+    app.q.put(rolls_seen(w, "two", old, a_roll("Acri-visitox", "Trash?")))                           # nothing to look for on that weapon
+    run_queue(app)
+    assert "Best rolls" not in said(w)["new"]
+
+
+def test_rivens_like_the_ones_you_reroll_that_are_for_sale(gui, monkeypatch):
+    """d, Dec 26: "allow for the listed rivens to be shown too (can show similar (different harmless neg) and identical)"."""
+    monkeypatch.setattr(gui.RollWatch, "_loop", lambda self, stop: None)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    monkeypatch.setattr(gui.core, "RIVEN_FIND_GAP", 0)
+    monkeypatch.setattr(gui.core, "riven_harmless", lambda *a: {"Zoom", "Impact"})
+    asked, stat = [], lambda s: {"stat": s, "text": f"+90% {s}", "grade": "A-"}
+    ad = lambda id_, price, neg: {"id": id_, "price": price, "ts": time.time() - 3 * 86400, "pos": [stat("Heat"), stat("Multishot")], "neg": [stat(neg)]}
+
+    def fetch(weapon, kind, searches, platform, me=(), progress=None):
+        asked.append((weapon, searches))
+        if "Heat" not in searches[0][0]:
+            raise OSError("offline")
+        return [ad("a", 400, "Impact"), ad("b", 900, "Zoom"), ad("c", 5, "Damage")]
+    monkeypatch.setattr(gui.core, "fetch_riven_finds", fetch)
+    app = gui.App()
+    app.go("Roll grades")
+    app.b_roll_watch.cget("command")()
+    w, page, sale = app.roll_watch, app.roll_grades, app.for_sale
+
+    def see(*a, **k):
+        app.q.put(rolls_seen(w, *a, **k))
+        run_queue(app)
+        if sale.thread is not None:
+            sale.thread.join(10)
+        run_queue(app)
+    old, new = a_roll("Igni-hexalis", "Unclear"), a_roll("Sati-toxitis", "Good", pos=("Multishot", "Toxin"))
+    see("two", old, new)
+    assert sorted(asked) == [("Sobek", [(("Heat", "Multishot"), ())]), ("Sobek", [(("Multishot", "Toxin"), ())])]
+    assert [(x["id"], x["same"]) for x in sale.like(old)] == [("b", True), ("a", False)] and sale.like(new) is False          # the identical one first, and never the harmful one
+    assert all("For sale" in text for text in said(w).values())
+    see("two", old, new)
+    assert len(asked) == 2                                                                           # it doesn't ask again at every look
+    # no answer for one of them: it asks again after a while, by itself, but not once you pressed Stop
+    later = []
+    monkeypatch.setattr(app, "after", lambda ms, does: later.append((ms, does)))
+    page.on_sale()
+    assert len(later) == 1 and later[0][0] > 1000 * sale.AGAIN
+    sale.known = {key: (at - sale.AGAIN - 1, found) for key, (at, found) in sale.known.items()}
+    later[0][1]()
+    if sale.thread is not None:
+        sale.thread.join(10)
+    assert asked[2:] == [("Sobek", [(("Multishot", "Toxin"), ())])]
+    monkeypatch.setattr(app, "roll_watch", None)
+    later[0][1]()
+    monkeypatch.setattr(app, "roll_watch", w)
+    assert asked.pop() and len(asked) == 2
+    rows, opened = page.cv.items.values(), []
+    texts = [o.get("text") for kind, _at, o in rows if kind == "text"] if hasattr(page.cv, "items") else []
+    if texts:
+        assert "900p" in texts and "1 identical  \u00b7  1 similar" in texts and "warframe.market didn't answer" in texts
+    monkeypatch.setattr(gui.webbrowser, "open", opened.append)
+    monkeypatch.setattr(page.cv, "gettags", lambda _what: ("sale", "sale:b", "current"), raising=False)
+    page.open_sale(None)
+    assert opened == [gui.core.riven_listing_url("b")]
+    page.v_sale.set(False)
+    page.keep()
+    assert not any("For sale" in text for text in said(w).values()) and app.cfg["roll_sale"] is False
+    see("two", old, a_roll("Acri-visitox", "Trash?", pos=("Cold", "Toxin")))
+    assert len(asked) == 2                                                                           # off: it doesn't look
+
+
+def test_the_box_over_the_reroll_screen_can_be_dragged(gui, monkeypatch):
+    """d, Dec 26: "I'm thinking we should just have 2 boxes, similar to what alecaframe does". Each one is dragged on its own."""
+    monkeypatch.setattr(gui.RollWatch, "_loop", lambda self, stop: None)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    monkeypatch.setattr(gui, "to_tk_point", lambda x, y, _widget: (x, y))
+    monkeypatch.setattr(gui, "virtual_screen", lambda _widget=None: (0, 0, 3840, 1080))
+    app = gui.App()
+    app.go("Roll grades")
+    app.b_roll_watch.cget("command")()
+    w, page, saved = app.roll_watch, app.roll_grades, []
+    monkeypatch.setattr(app, "save_cfg", lambda: saved.append(dict(app.cfg.get("roll_at") or {})))
+    page.v_sale.set(False)
+    a = {"pos": [[[("Multishot", "")]]], "neg": [], "note": "", "any": False}
+    old, new = {**a_roll("Igni-hexalis", "Unclear"), "best": [a]}, {**a_roll("Sati-toxitis", "Good"), "best": [a]}
+
+    def see(*args, **k):
+        app.q.put(rolls_seen(w, *args, **k))
+        run_queue(app)
+    mouse = lambda x, y: types.SimpleNamespace(x_root=x, y_root=y)
+    see("two", old, new)
+    left, right = w.overs["old"], w.overs["new"]
+    wide, high = left.size
+    assert wide == 392 and right.size == (wide, high) and [left.spot, right.spot] == [(960 - 466 - 392, 662 - high / 2), (960 + 466, 662 - high / 2)]          # on both sides, lined up
+    was, stays = left.spot, right.spot
+    # d, Dec 26: "the overlay keeps shifting". On the reroll screen nothing moves them, whatever is read
+    for args, more in ((("one", old), {}), (("two", old), {}), (("two", old, new), {}), (("two", None, new), {"warn": ("old",)}), (("two", new, old), {}), (("two", old, new), {})):
+        see(*args, **more)
+        assert left.spot == was and left.size == (wide, high) and (not right.shown or right.spot == stays and right.size == left.size)
+    see("", old, at=(960, 300))                                                                      # a chat link's: beside it, and it only follows when that riven really moves
+    linked = left.spot
+    assert linked == (960 - 162 - 392, 300) and not right.shown
+    see("", old, at=(975, 320))
+    assert left.spot == linked
+    see("", old, at=(500, 320))
+    assert left.spot == (662, 320)                                                                   # no room left of it
+    see("two", old, new)
+    assert (left.spot, right.spot) == (was, stays)
+    left._take(mouse(500, 400))
+    left._drag(mouse(501, 401))
+    left._let_go(w.moved_it)
+    assert left.spot == was and w.moved("old") is None and not saved                                 # a click isn't a drag
+    left._take(mouse(500, 400))
+    left._drag(mouse(560, 450))
+    assert left.spot == (was[0] + 60, was[1] + 50) and not saved
+    see("two", old, new)                                                                             # it goes on looking while you drag
+    left._drag(mouse(600, 300))
+    left._let_go(w.moved_it)
+    at = was[0] + 100, was[1] - 100
+    assert left.spot == at and right.spot == stays and len(saved) == 1 and list(saved[0]) == ["old"] and page.back in page.bar.items
+    see("two", old, {**new, "best": []})                                                             # both are as high as the higher one
+    assert left.spot == at and right.size == left.size
+    left._take(mouse(0, 0))
+    left._drag(mouse(-900, 5000))
+    assert left.spot == (0, 1080 - high)                                                     # never off the screen
+    left._drag(mouse(2400, 0))
+    assert left.spot[0] > 1920                                                                       # another monitor is fine
+    left._let_go(w.moved_it)
+    right._take(mouse(0, 0))
+    right._drag(mouse(50, 0))
+    right._let_go(w.moved_it)
+    w.put_back("old")                                                                                # a double-click on that one
+    see("two", old, new)
+    assert left.spot == was and right.spot == (stays[0] + 50, stays[1]) and page.back in page.bar.items
+    page.put_back()
+    see("two", old, new)
+    assert (left.spot, right.spot) == (was, stays) and app.cfg["roll_at"] == {} and page.back not in page.bar.items
+    see("two", {**old, "best": [a] * 9}, new)
+    assert left.size == right.size and left.size[1] > 400 and left.spot[1] + left.size[1] <= 985 and right.spot[1] == left.spot[1]
+    big = left.size
+    see("two", old, new)                                                                             # the same weapon: they don't get smaller again
+    assert left.size == big
+    for odd in ("nonsense", [0.1, 0.2], {"old": "x"}, {"old": [None, 1]}, None):                     # (0.1, 0.2: where the one box was)
+        app.cfg["roll_at"] = odd
+        assert w.moved("old") is None
+        page.show_back()
+    w.move("old", 192, 108)
+    assert w.moved("old") == (0.1, 0.1)
+
+
+class DrawnOn:
+    """A canvas that only writes down what's drawn on it."""
+    def __init__(self):
+        self.drawn = []
+
+    def __getattr__(self, name):
+        return lambda *a, **k: self.drawn.append((name, a, k))
+
+
+def test_every_stat_has_a_scale_from_f_to_s(gui):
+    """d, Dec 26: "For each stat, have a scale. So I know if the A+ is closer to S or A". Dec 27: filled in its own color, because "I see the red on the scale and assume it's bad"."""
+    p, back = gui.PALETTES["dark"], "#15181f"
+
+    def filled(grade, how):
+        cv, tone = DrawnOn(), gui.grade_tone(grade, p, back)
+        gui.grade_scale(cv, 100, 10, 200, {"stat": "Gas", "text": "+90% Gas", "grade": grade, "how": how}, p, back)
+        rest = [at for _n, at, k in cv.drawn if k["fill"] != tone]
+        assert len(rest) == 11 and rest[0][0] == 100 and rest[-1][2] == 300 and len({k["fill"] for _n, _at, k in cv.drawn}) == 2          # only its own color on it
+        return max(at[2] for _n, at, k in cv.drawn if k["fill"] == tone)
+    assert filled("F", 0) == 102 and filled("B", 0.5) == 200 and filled("S", 1) == 300 and 275 < filled("A+", 0.9) < filled("A+", 0.97) < 295
+    assert len({gui.grade_tone(g, p, back) for g in ("S", "A+", "B", "C-", "F")}) == 5 and gui.grade_tone("A-", p, back) == gui.grade_tone("A+", p, back)
+    cv = DrawnOn()
+    gui.grade_scale(cv, 100, 10, 200, {"stat": "Gas", "text": "Gas", "grade": "A"}, p, back)
+    assert not cv.drawn                                                                              # nothing known, nothing drawn
+
+
+def test_best_rolls_highlight_what_is_on_the_old_and_the_new_roll(gui, monkeypatch):
+    """d, Dec 26: "Can it also show in the best rolls section which stats match the roll I have now, or in the new roll. Just highlight it"."""
+    step = lambda *stats: [[(s, "") for s in stats]]
+    best = {"pos": [step("Multishot"), step("Crit Damage"), step("Toxin", "Heat")], "neg": step("Zoom", "Recoil"), "note": "", "any": False}
+    riven = lambda pos, neg: {"pos": [{"stat": s} for s in pos], "neg": [{"stat": s} for s in neg]}
+    old, new = riven(["Crit Damage", "Toxin", "Damage"], ["Zoom"]), riven(["Crit Damage", "Multishot"], ["Recoil"])
+    monkeypatch.setattr(gui, "text_width", lambda _cv, text, _font: 6 * len(text))
+    look = gui.roll_look(gui.PALETTES["dark"], "#15181f", "#ffffff", "#aaaaaa", "#888888")
+
+    def on(*two, wide=400):
+        """{what's marked: its colors}, by where the marks are."""
+        cv = DrawnOn()
+        gui.draw_best_rolls(cv, look, 10, 20, 10 + wide, [best], *two)
+        texts, got = [(a[:2], k["text"]) for name, a, k in cv.drawn if name == "create_text"], {}
+        for name, a, k in cv.drawn:
+            if name == "create_rectangle" and k.get("fill"):
+                x1, y1, x2, y2 = a
+                text = next(t for (x, y), t in sorted(texts, key=lambda t: -t[0][0]) if y1 < y < y2 and x <= x2)
+                got.setdefault(text, []).append({look.old: "old", look.new: "new"}[k["fill"]])
+        return got
+    assert look.old != look.new
+    assert on(old, new) == {"Multishot": ["new"], "Crit Damage": ["old", "new"], "Toxin": ["old"], "Zoom": ["old"], "Recoil": ["new"]}          # half and half on both
+    assert on(old) == {"Crit Damage": ["old"], "Toxin": ["old"], "Zoom": ["old"]} and on(None, new)["Crit Damage"] == ["new"] and on(None) == {}
+    assert on(riven(["Zoom"], ["Multishot"])) == {}                                                  # a positive isn't a negative
+    assert on(old, wide=250).keys() == {"Crit Damage", "Toxin"}                                      # too narrow for three columns: the negatives are a line
+
+
+def test_odds_are_worked_out_once_on_their_own_thread(gui, monkeypatch):
+    app, made = gui.App(), []
+    monkeypatch.setattr(gui.core, "riven_rolls", lambda: {})
+    monkeypatch.setattr(gui.reliquary_rolls, "Odds", lambda weapon, kind, sheet: weapon)
+    monkeypatch.setattr(gui.reliquary_rolls, "Goal", lambda odds, want, splice, least, lock: made.append((odds, want)) or [odds])
+    assert app.odds.get("Sobek", "Shotgun", "Good") is None
+    t = app.odds.thread
+    if t is not None:
+        t.join(10)
+    run_queue(app)
+    assert app.odds.get("Sobek", "Shotgun", "Good") == ["Sobek"] and made == [("Sobek", "Good")] and app.odds.thread is None
+    monkeypatch.setattr(app.odds, "_stamp", lambda: "you marked another negative as harmless")
+    assert app.odds.get("Sobek", "Shotgun", "Good") is None                                     # worked out again
+    t = app.odds.thread
+    if t is not None:
+        t.join(10)
+    app.odds.done()
+    assert len(made) == 2 and len(app.odds.known) == 1

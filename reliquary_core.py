@@ -42,6 +42,7 @@ Owned relics (which of YOUR relics contain a part worth >= threshold):
 import argparse
 import csv
 import ctypes
+import glob
 import gzip
 import http.client
 import io
@@ -66,7 +67,7 @@ import urllib.request
 import zipfile
 import zlib
 
-__version__ = "2.53.0"
+__version__ = "2.54.0"
 
 # Where the app looks for new releases (shows "Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -2954,6 +2955,11 @@ def ducat_rows(items, cache):
     return sorted(out, key=lambda r: (r["per"] is None, r["per"] or 0, -r["ducats"], r["name"]))
 
 
+def better_as_ducats(row, under):
+    """Does that row of ducat_rows cost you less than `under` plat for 100 ducats? under None: any of them does."""
+    return under is None or row["per"] is not None and row["per"] < under
+
+
 def _at_least(wanted, chances):
     """The chance that `wanted` or more of these happen, each with its own chance (0 to 1): [(chance, how many times)]."""
     left = [1.0] + [0.0] * (wanted - 1)                  # left[k]: k so far, and not enough yet
@@ -3874,6 +3880,32 @@ def site_name(url):
     """'https://www.warframe.market/x' -> 'warframe.market' (a default name for My tools)."""
     host = urllib.parse.urlsplit(url).hostname or url
     return host[4:] if host.startswith("www.") else host
+
+
+REROLL_TOOL_FILE = os.path.join(HERE, "reliquary_reroll_tool.txt")        # the name of a program of yours that grades rivens while you reroll, one line. No file, no button
+REROLL_TOOL_PLACES = tuple(os.path.join(os.path.expanduser("~"), *f) for f in (("Downloads",), ("Desktop",), ("Documents",), ("OneDrive", "Desktop"), ("OneDrive", "Documents")))
+
+
+def reroll_tool_name():
+    """What's in REROLL_TOOL_FILE, "" without one."""
+    try:
+        with open(REROLL_TOOL_FILE, encoding="utf-8-sig") as f:
+            return f.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def reroll_tool(tools=()):
+    """The file that starts it if you have it, else None: one of your tools (their paths), or in a folder with its name where you'd unzip it. The newest one."""
+    name = reroll_tool_name()
+    if not name:
+        return None
+    starter, folder = f"Launch {name} - Windows.cmd", glob.escape(name) + "*"
+    found = [p for p in tools if os.path.basename(p) == starter and os.path.isfile(p)]
+    if not found:
+        found = [p for place in REROLL_TOOL_PLACES for inside in ((folder,), (folder, folder))
+                 for p in glob.glob(os.path.join(glob.escape(place), *inside, glob.escape(starter)))]
+    return max(found, key=os.path.getmtime, default=None)
 
 
 def tool_icon(path, size):
@@ -10085,6 +10117,26 @@ KUVA_PATH = "/Lotus/Types/Items/MiscItems/Kuva"
 KUVA_POINTS_MAX = 10000
 
 
+RIVEN_SLOTS_FIRST, RIVEN_SLOTS_MR = 15, (30, 30)        # everybody starts with 15; 30 more from mastery rank 30 on
+
+
+def aleca_dat_riven_slots(inv):
+    """How many unveiled rivens a lastData.dat inventory has room for, None if that can't be told. Veiled ones don't take a slot."""
+    try:
+        room = inv.get("RandomModBin") or {}
+        slots, extra, mr = int(room["Slots"]), int(room.get("Extra") or 0), int(inv.get("PlayerLevel") or 0)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    if slots < RIVEN_SLOTS_FIRST + extra:                # (not how many there are in all)
+        return None
+    return slots + (RIVEN_SLOTS_MR[1] if mr >= RIVEN_SLOTS_MR[0] else 0)
+
+
+def riven_slots():
+    """How many unveiled rivens you have room for, as of the last lastData.dat read, None when that isn't known."""
+    return _read_json(MY_ITEMS_FILE, {}).get("riven_slots")
+
+
 def aleca_dat_kuva(inv):
     """How much Kuva is in a lastData.dat inventory, None if it isn't in there."""
     return next((int(m.get("ItemCount") or 0) for m in inv.get("MiscItems") or [] if m.get("ItemType") == KUVA_PATH), None)
@@ -10143,7 +10195,7 @@ def import_aleca_dat(catalogue, path=None, last_mtime=None):
         logger.exception("Kuva not saved")
     try:                                          # Sets, Mods, Arcanes, Rivens, Misc
         info = de_item_info()
-        save_my_items(inventory_items(inv, catalogue, info), synced, inventory_rivens(inv, info), aleca_dat_forma(inv))
+        save_my_items(inventory_items(inv, catalogue, info), synced, inventory_rivens(inv, info), aleca_dat_forma(inv), aleca_dat_riven_slots(inv))
     except Exception:  # noqa: BLE001 - the relic list still counts
         logger.exception("inventory items not saved")
     return {"mtime": mtime, "synced": synced, "totals": totals, "detail": detail, "parts": parts, "plat": plat, "unknown": unknown}
@@ -10808,9 +10860,11 @@ def inv_vaulted(catalogue, relic_data):
     return out
 
 
-def save_my_items(items, ts, rivens=(), forma=None):
+def save_my_items(items, ts, rivens=(), forma=None, slots=None):
+    """slots: how many rivens you have room for (aleca_dat_riven_slots)."""
     keep = ("have", "ranks", "equipped", "in_use", "built", "mastered", "complete", "parts", "owned", "kinds")
-    _write_json(MY_ITEMS_FILE, {"ts": ts, "rivens": list(rivens), "forma": forma,
+    note_gone_rivens(rivens, ts)
+    _write_json(MY_ITEMS_FILE, {"ts": ts, "rivens": list(rivens), "forma": forma, "riven_slots": slots,
                                 "items": {slug: {k: r[k] for k in keep if k in r} for slug, r in items.items()}})
 
 
@@ -12779,16 +12833,26 @@ _RIVEN_STATS = {
     "WeaponMeleeComboInitialBonusMod": ("para", "um", " Initial Combo", 0.27224),
     "WeaponMeleeComboPointsOnHitMod": ("", "", "% Chance to Gain Combo", 0.01165),
     "WeaponMeleeComboBonusOnHitMod": ("laci", "nus", "% Extra Combo Chance", 0.00653),
-    "WeaponMeleeHeavyAttackDamageMod": ("laci", "nus", "% Heavy Attack Damage", 0.0133),
-    "WeaponMeleeHeavyAttackChargeMod": ("laci", "nus", "% Heavy Wind Up Speed", 0.0133),
-    "WeaponMeleeParryAngleMod": ("laci", "nus", " Parry Angle", 0.009),
-    "WeaponMeleeSlamDamageMod": ("laci", "nus", "% Slam Damage", 0.0133),
+    "WeaponMeleeHeavyAttackDamageMod": ("tori", "bo", "% Heavy Attack Damage", 0.0133),
+    "WeaponMeleeHeavyAttackChargeMod": ("uti", "tia", "% Heavy Wind Up Speed", 0.0133),
+    "WeaponMeleeParryAngleMod": ("defi", "so", "# Parry Angle", 0.009),              # (#: a percentage the game shows without its %)
+    "WeaponMeleeSlamDamageMod": ("proci", "lam", "% Slam Damage", 0.0133),
 }
 
 
-def _riven_suffix(buffs):
+# these have names of their own on a melee riven; on a Zaw's they're all called like the extra combo chance (DE's export, December 2026)
+_RIVEN_ZAW = {tag: ("laci", "nus") for tag in ("WeaponMeleeHeavyAttackDamageMod", "WeaponMeleeHeavyAttackChargeMod", "WeaponMeleeParryAngleMod", "WeaponMeleeSlamDamageMod")}
+
+
+def _riven_parts():
+    """[(tag, front, end, stat)]: every name a stat can have in a riven's name."""
+    return [(tag, *names, _RIVEN_STATS[tag][2].partition(" ")[2]) for table in (_RIVEN_STATS, _RIVEN_ZAW) for tag, names in ((t, v[:2]) for t, v in table.items())]
+
+
+def _riven_suffix(buffs, kind=""):
     """The stat part of a riven's name: 'crita-acrican' (3 positives) / 'satitis' (2), highest roll first."""
-    parts = [_RIVEN_STATS[b["Tag"]][:2] for b in sorted(buffs, key=lambda b: -b["Value"]) if b.get("Tag") in _RIVEN_STATS]
+    zaw = _RIVEN_ZAW if kind == "Zaw" else {}
+    parts = [zaw.get(b["Tag"]) or _RIVEN_STATS[b["Tag"]][:2] for b in sorted(buffs, key=lambda b: -b["Value"]) if b.get("Tag") in _RIVEN_STATS]
     if len(parts) != len(buffs) or not 2 <= len(parts) <= 3:
         return ""
     if len(parts) == 2:
@@ -12801,6 +12865,12 @@ def riven_grade(roll, negative=False):
     off = 20 * (roll or 0) / _RIVEN_ROLL - 10
     off = -off if negative else off
     return next((g for least, g in _RIVEN_GRADES if off >= least), "F")
+
+
+def riven_zones():
+    """[(grade, where it starts, where it ends)], the worst first: 0 is the worst a stat can roll, 1 the best."""
+    steps = [(-10, "F"), *reversed(_RIVEN_GRADES), (10, "")]
+    return [(grade, (low + 10) / 20, (high + 10) / 20) for (low, grade), (high, _g) in zip(steps, steps[1:])]
 
 
 def _riven_stat(stat, factor, kind, disposition, bases=None):
@@ -12821,7 +12891,7 @@ def _riven_stat(stat, factor, kind, disposition, bases=None):
         return {"stat": name, "text": name, "grade": grade}
     roll = 0.9 + 0.2 * (stat.get("Value") or 0) / _RIVEN_ROLL
     x = base * 10 * (RIVEN_MAX_RANK + 1) * disposition * factor * roll
-    number = f"x{1 + x:.2f}" if unit == "x" else f"{x * 100 if unit == '%' else x:+.1f}{unit}"
+    number = f"x{1 + x:.2f}" if unit == "x" else f"{x * 100 if unit in ('%', '#') else x:+.1f}{unit.strip('#')}"
     return {"stat": name, "text": f"{number} {name}", "grade": grade}
 
 
@@ -12847,7 +12917,7 @@ def inventory_rivens(inv, info=None):
         buffs, curses = fp.get("buffs") or [], fp.get("curses") or []
         good, bad = _RIVEN_FACTOR.get((len(buffs), len(curses)), (0, 0))
         disposition = disposition if good else None       # (a mix the game doesn't make: no numbers)
-        name = riven_name(weapon, _riven_suffix(buffs))
+        name = riven_name(weapon, _riven_suffix(buffs, kind))
         oid = (u.get("ItemId") or {}).get("$oid")
         out.append({"id": oid, "weapon": weapon, "path": fp["compat"], "name": name, "link": f"[{name}]", "type": kind,
                     "rank": fp.get("lvl") or 0, "rolls": fp.get("rerolls") or 0, "mr": fp.get("lvlReq"),
@@ -12876,6 +12946,88 @@ def rivens_you_have():
             r = next((r for r in same if x.get("mr") is not None and r["mr"] == x["mr"]), same[0])
             r["listed"], r["price"] = True, x["price"]
     return sort_rivens(mine)
+
+
+# Rivens you don't have anymore, with their stats: AlecaFrame's trades only have a riven's name, which says its positives
+
+RIVENS_GONE_FILE = os.path.join(HERE, "reliquary_my_gone_rivens.json")      # it can't be made again
+RIVENS_GONE_MOST = 2000
+RIVENS_GONE_NEAR = 7 * DAY   # a sale and the sync that missed the riven are at most this far apart
+
+
+def note_gone_rivens(rivens, ts):
+    """Keep the rivens you had at the last sync that aren't in `rivens`, the ones you have at ts: sold, given away or dissolved."""
+    have = {r.get("id") for r in rivens}
+    gone = [r for r in _read_json(MY_ITEMS_FILE, {}).get("rivens") or [] if r.get("id") and r["id"] not in have and "pos" in r]         # (an old version saved them without stats)
+    if not have or not gone:                             # (no rivens at all: more likely it couldn't read them)
+        return
+    keep = ("id", "weapon", "name", "type", "rank", "rolls", "mr", "pos", "neg")
+    try:
+        with _file_lock:
+            saved = _read_json(RIVENS_GONE_FILE, {}, sure=True).get("rivens") or []
+            known = {r["id"] for r in saved}
+            saved += [{"ts": ts, **{k: r.get(k) for k in keep}} for r in gone if r["id"] not in known]
+            _write_json(RIVENS_GONE_FILE, {"rivens": saved[-RIVENS_GONE_MOST:]})
+    except OSError as e:
+        logger.warning("rivens that are gone not saved: %s", e)
+
+
+@lru_cache(maxsize=1 << 12)
+def riven_name_stats(name, melee=False):
+    """The positives in a riven's name, highest roll first: 'Crita-acrican' -> ('Crit Chance', 'Crit Damage', 'Multishot'). Two stats share a name here and there:
+    then it's both ('Ammo Efficiency / Holstered Reload/s'). () when it isn't one."""
+    first, last = {}, {}
+    for _tag, pre, suf, stat in _riven_parts():
+        stat = "Attack Speed" if melee and stat == "Fire Rate" else stat
+        for said, names in ((pre, first), (suf, last)):
+            if said and stat not in names.setdefault(said, []):
+                names[said].append(stat)
+    any_of = lambda names: "|".join(sorted(names, key=len, reverse=True))
+    m = re.fullmatch(rf"(?:({any_of(first)})-)?({any_of(first)})({any_of(last)})", name.strip().lower())
+    if not m:
+        return ()
+    say = lambda stats: " / ".join(stats) if len(stats) < 3 else "Heavy attack or combo stat"
+    return tuple(say(names[said]) for said, names in zip(m.groups(), (first, first, last)) if said)
+
+
+def my_riven_sales(trades, since=None):
+    """
+    The rivens you sold for plat, the newest first: [{"ts", "weapon", "name", "type" ("": not known), "pos": its positives, "neg": its negatives, "rolls" (both None: not
+    known), "price": its share of the plat, "with": what else was in the trade, as many things, 0 = only this one, "trash": the weapon's trash price then or None}].
+    trades: load_stats'. A riven's name has its positives; the rest is known for the ones that were in your inventory since 2.54 (note_gone_rivens).
+    """
+    gone = {}
+    for r in _read_json(RIVENS_GONE_FILE, {}).get("rivens") or []:
+        gone.setdefault((r["name"] or "").lower(), []).append(r)
+    items = _read_json(MY_ITEMS_FILE, {})
+    saved, synced = items.get("rivens") or [], items.get("ts") or 0
+    for r in (r for r in saved if "pos" in r):           # sold after the last sync: still in there
+        gone.setdefault((r["name"] or "").lower(), []).append({**r, "ts": None})
+    kinds = {_fold(w): k for w, k in ((_read_json(RIVEN_KINDS_FILE, {}).get("weapons") or {}).items())}
+    kinds.update({_fold(r["weapon"]): r["type"] for r in saved})
+    out, used = [], set()
+    for t in trades:
+        if not t["plat_in"] or since is not None and t["ts"] < since:
+            continue
+        ayatan = lambda path: "/FusionTreasures/" in path        # (a present: it doesn't count)
+        gave = [(path, n) for path, n in t["gave"] if path != PLAT_PATH and not ayatan(path)]
+        things = sum(n for _p, n in gave)
+        others = things - 1 + sum(n for path, n in t["got"] if path != PLAT_PATH)
+        for path, n in gave:
+            if not path.startswith(AF_RIVEN):
+                continue
+            weapon, _, word = path[len(AF_RIVEN):].partition("/")
+            for _ in range(n):
+                was = next(  # (its stats, when it was still there at a sync)
+                    (r for r in gone.get(f"{weapon} {word}".lower(), []) if id(r) not in used and (t["ts"] > synced if r["ts"] is None else -DAY < r["ts"] - t["ts"] < RIVENS_GONE_NEAR)), None)
+                used.add(id(was))
+                kind = was["type"] if was else kinds.get(_fold(weapon), "")
+                past = [plat for d, plat in riven_history(riven_slug(weapon))["trash"] if 0 <= t["ts"] // DAY - d <= 7]
+                out.append({"ts": t["ts"], "weapon": weapon, "name": f"{weapon} {word}", "type": kind,
+                            "pos": tuple(x["stat"] for x in was["pos"]) if was else riven_name_stats(word, kind in ("Melee", "Zaw")),
+                            "neg": tuple(x["stat"] for x in was["neg"]) if was else None, "rolls": was["rolls"] if was else None,
+                            "price": round(t["plat_in"] / things), "with": others, "trash": past[-1] if past else None})
+    return sorted(out, key=lambda r: -r["ts"])
 
 
 def riven_weapons():
@@ -12911,6 +13063,7 @@ RIVEN_SHEET2_TABS = ("primary", "secondary", "melee", "archgun", "robotic")
 RIVEN_SHEET_LEAST = 200        # weapons it must have to be believed (it had 429 on 2026-12-23)
 RIVEN_RANKS = ["God", "Top", "Good", "Decent", "Unclear", "Trash?"]      # best first; "" = nothing to go by for the weapon
 RIVEN_MY_ROLLS_FILE = os.path.join(HERE, "reliquary_my_riven_rolls.json")       # rolls you added (an update of the sheet doesn't touch it)
+RIVEN_MY_NEGS_FILE = os.path.join(HERE, "reliquary_my_riven_negs.json")         # negatives you called harmless on a weapon: {weapon: [stats]}
 RIVEN_BUILDS_FILE = os.path.join(HERE, "reliquary_riven_builds.json")           # rolls per build with their damage, put there by hand
 RIVEN_BUILD_RANKS = ((0.97, "God"), (0.90, "Top"), (0.80, "Good"), (0, "Decent"))       # at least this much of a build's best damage
 RIVEN_FINE_NEG = ("Impact", "Puncture", "Slash", "Zoom")     # less impact, puncture or slash even helps: more of the other statuses
@@ -12932,7 +13085,13 @@ _RIVEN_FILLER = {"Zoom", "Recoil", "Ammo Max", "Projectile Speed", "Status Durat
 _SHEET2_STATS = {**_SHEET_STATS, "CORRO": "Corrosive", "WEAKDMG": "Weak Point Damage", "ZOOM": "Zoom", "SLASH": "Slash", "RECOIL": "Recoil",
                  "RANGE": "Range", "MAG": "Magazine", "AEFF": "Ammo Efficiency", "EFF": "Heavy Attack Efficiency", "SLAMDAM": "Slam Damage",
                  "DTO": "Orokin", "DTS": "Scaldra", "DTT": "Techrot", "ELEMENT": "Any element"}
+_SHORT_STATS = {**{stat: word for word, stat in reversed(_SHEET_STATS.items())}, "Heavy Attack Efficiency": "EFF", "Any element": "ELEMENT", "Orokin": "DTO", "Scaldra": "DTS", "Techrot": "DTT"}
 _SHEET_TOKEN = re.compile(r"(>+)|([A-Za-z]+)\**\s*(?:\(([^)]*)\))?")
+
+
+def riven_short(stat):
+    """A stat the way the sheet writes it: 'MS' for Multishot. d, Dec 26: "For example MS>CD FR CC/SD"."""
+    return _SHORT_STATS.get(stat, stat)
 
 
 def sheet_cell(text, melee=False):
@@ -13138,6 +13297,38 @@ def save_my_rolls(weapon, rolls):
         _write_json(RIVEN_MY_ROLLS_FILE, {**saved, **({weapon: rolls} if rolls else {})})
 
 
+RIVEN_NO_NEG = ("Heat", "Cold", "Electricity", "Toxin", "Blast", "Corrosive", "Gas", "Magnetic", "Radiation", "Viral")       # never a negative
+
+
+def riven_neg_names(kind):
+    """The negatives a riven for this kind of weapon can have, sorted."""
+    return [s for s in riven_stat_names(kind) if s not in RIVEN_NO_NEG]
+
+
+def load_my_negs():
+    """The negatives you called harmless, each for one weapon only: {weapon: [stats]}."""
+    saved = _read_json(RIVEN_MY_NEGS_FILE, {})
+    out = {w: [s for s in stats if isinstance(s, str)] for w, stats in (saved.items() if isinstance(saved, dict) else ()) if isinstance(stats, list)}
+    return {w: stats for w, stats in out.items() if stats}
+
+
+def save_my_neg(weapon, neg, harmless):
+    """That negative is harmless on the weapon, or not after all. Raises OSError rather than writing over a file it can't read."""
+    with _file_lock:
+        saved = _read_json(RIVEN_MY_NEGS_FILE, None if os.path.exists(RIVEN_MY_NEGS_FILE) else {}, sure=True)
+        if not isinstance(saved, dict):
+            raise OSError(f"can't read {os.path.basename(RIVEN_MY_NEGS_FILE)}, so it wasn't changed")
+        was = next((stats for w, stats in saved.items() if _fold(w) == _fold(weapon)), None) or []
+        stats = sorted({*was, neg} if harmless else {*was} - {neg})
+        saved = {w: s for w, s in saved.items() if _fold(w) != _fold(weapon)}
+        _write_json(RIVEN_MY_NEGS_FILE, {**saved, **({weapon: stats} if stats else {})})
+
+
+def my_negs(weapon, sheet):
+    """The negatives you called harmless on a weapon. sheet: riven_rolls'."""
+    return frozenset(next((stats for w, stats in ((sheet or {}).get("fine") or {}).items() if _fold(w) == _fold(weapon)), ()))
+
+
 def load_riven_builds():
     """{weapon: [{"name": 'fire, 12m', "rolls": [{"pos": stats, "gain": how many % it adds to the build's damage}]}]}, best roll first."""
     saved = _read_json(RIVEN_BUILDS_FILE, {})
@@ -13154,9 +13345,15 @@ def load_riven_builds():
 
 
 def riven_rolls():
-    """What rivens are rated by: load_riven_sheet's, your own rolls under "mine" and load_riven_builds' under "builds". {} without any."""
-    sheet, mine, builds = load_riven_sheet(), load_my_rolls(), load_riven_builds()
-    return {**sheet, "mine": mine, "builds": builds} if sheet or mine or builds else {}
+    """What rivens are rated by: load_riven_sheet's, your own rolls under "mine", load_riven_builds' under "builds" and the negatives you called harmless
+    under "fine". {} without any."""
+    sheet, mine, builds, fine = load_riven_sheet(), load_my_rolls(), load_riven_builds(), load_my_negs()
+    return {**sheet, "mine": mine, "builds": builds, "fine": fine} if sheet or mine or builds or fine else {}
+
+
+def can_rate_rivens(sheet):
+    """Is there anything to rate them by? A harmless negative alone isn't. sheet: riven_rolls'."""
+    return any((sheet or {}).get(key) for key in ("weapons", "mine", "builds"))
 
 
 def riven_builds(weapon, pos, sheet):
@@ -13172,18 +13369,18 @@ def riven_builds(weapon, pos, sheet):
     return sorted(out, key=lambda b: -(b["share"] or 0))
 
 
-def _rate_by_builds(builds, pos, neg, fine=()):
+def _rate_by_builds(builds, pos, neg, fine=(), yours=()):
     """
     (rank, why) in the build a riven fits best, or None when none lists its positives. builds: riven_builds'. fine: negatives that do no harm
-    on this weapon, beside RIVEN_FINE_NEG. Any other one, or one on a stat the build uses, costs a tier.
+    on this weapon, beside RIVEN_FINE_NEG. Any other one, or one on a stat the build uses, costs a tier, but never one in yours (my_negs).
     """
-    fine = {*fine, *RIVEN_FINE_NEG}
+    fine = {*fine, *RIVEN_FINE_NEG, *yours}
     found = []
     for i, b in enumerate(builds):
         if b["share"] is None:
             continue
         rank, whole = next(r for least, r in RIVEN_BUILD_RANKS if b["share"] >= least), len(pos) == 3 and neg
-        cuts = [n for n in neg if any(n in x["pos"] for x in b["rolls"])]
+        cuts = [n for n in neg if n not in yours and any(n in x["pos"] for x in b["rolls"])]
         at = max(RIVEN_RANKS.index(rank), 0 if whole else 1)             # (God takes a negative too, as in the sheet)
         why = f"Does {b['share']:.0%} of the damage of the best roll for the build {b['name']}."
         if cuts:
@@ -13208,12 +13405,12 @@ def my_rolls(weapon, sheet):
     return next((rolls for w, rolls in ((sheet or {}).get("mine") or {}).items() if _fold(w) == _fold(weapon)), [])
 
 
-def _rate_by_mine(mine, pos, neg):
-    """(rank, why, which of your rolls, is it all there) for the one a riven comes closest to, or None."""
+def _rate_by_mine(mine, pos, neg, yours=()):
+    """(rank, why, which of your rolls, is it all there) for the one a riven comes closest to, or None. yours: my_negs'."""
     found = []
     for i, r in enumerate(mine):
         want, loose = [s for s in r["pos"] if s != "Anything"], "Anything" in r["pos"]
-        fine = "Anything" in r["neg"] or all(n in r["neg"] for n in neg)
+        fine = "Anything" in r["neg"] or all(n in r["neg"] or n in yours for n in neg)
         n, rank = sum(s in pos for s in want), RIVEN_RANKS.index(r["rank"])
         if n == len(want) and (loose or len(pos) == n):
             why = f"You added this roll as {r['rank']}" + (", and you said the negative is fine." if neg and fine else ".")
@@ -13255,17 +13452,18 @@ def rate_riven(weapon, kind, pos, neg, sheet):
     of "rolls" it's closest to, None = none), "rolls" (yours first, those have "mine": what it counts as; then sheet_rolls), "builds" (riven_builds)}. pos, neg: names of stats, as
     _riven_stat gives them ('Crit Chance'), so any riven can be rated, not only yours.
 
-    A roll you added decides, whatever the rest says. Then the weapon's builds, if one lists these positives: RIVEN_BUILD_RANKS. Else, from
+    A negative you called harmless on this weapon (my_negs) is, whatever the rest says. A roll you added decides. Then the weapon's builds, if one lists these positives: RIVEN_BUILD_RANKS. Else, from
     the sheet:
     God: three positives, each the best the sheet has for its place on one roll, and a negative that does no harm.
     Top: every positive is on one roll's list with its first two filled, and the negative does no harm. Good: those two, and
     something else beside it. Decent: two positives that go together. Trash? needs a reason of its own: at most one positive that
     isn't filler, or a negative on what every roll here is about. All else is Unclear.
     """
-    mine, rolls = my_rolls(weapon, sheet), sheet_rolls(weapon, kind, sheet)
-    got = _rate_by_mine(mine, pos, neg)
+    mine, yours, rolls = my_rolls(weapon, sheet), my_negs(weapon, sheet), sheet_rolls(weapon, kind, sheet)
+    got = _rate_by_mine(mine, pos, neg, yours)
     builds = riven_builds(weapon, pos, sheet)
-    said, listed = _rate_by_sheet(rolls, pos, neg, mine), _rate_by_builds(builds, pos, neg, {s for r in rolls for step in r["neg"] for s, _ in step})
+    said = _rate_by_sheet(rolls, pos, neg, mine, yours)
+    listed = _rate_by_builds(builds, pos, neg, {s for r in rolls for step in r["neg"] for s, _ in step}, yours)
     if listed:
         said = {"rank": listed[0], "why": listed[1], "roll": said["roll"]}
     elif builds:
@@ -13281,8 +13479,8 @@ def rate_riven(weapon, kind, pos, neg, sheet):
     return {**said, "roll": None if said["roll"] is None else said["roll"] + len(mine), "rolls": shown, "builds": builds}
 
 
-def _rate_by_sheet(rolls, pos, neg, mine=()):
-    """rate_riven by the sheet's rolls alone. mine: your rolls, whose stats are never filler and whose negatives never harm."""
+def _rate_by_sheet(rolls, pos, neg, mine=(), yours=()):
+    """rate_riven by the sheet's rolls alone. mine: your rolls, whose stats are never filler and whose negatives never harm. yours: my_negs'."""
     if not rolls:
         return {"rank": "", "why": "This weapon isn't on the sheet.", "roll": None}
     named = lambda steps: {s for step in steps for s, _ in step}
@@ -13291,13 +13489,13 @@ def _rate_by_sheet(rolls, pos, neg, mine=()):
     musts = lambda r: set() if r["any"] else {slot[0][0][0] for slot in r["pos"][:2] if len(slot[0]) == 1}
     rated = [(i, r) for i, r in enumerate(rolls) if named(r["pos"][0]) != {"Anything"}]      # (Penta's 'anything with magazine')
     wanted = set().union(*(named(slot) for _, r in rated for slot in r["pos"]))
-    liked, fine = {s for r in mine for s in r["pos"]}, {s for r in mine for s in r["neg"]}
-    known_fine = set() if any(named(r["neg"]) for r in rolls) else set(RIVEN_FINE_NEG) - wanted          # (the sheet's own list goes first)
+    liked, fine = {s for r in mine for s in r["pos"]}, {s for r in mine for s in r["neg"]} | set(yours)
+    known_fine = (set() if any(named(r["neg"]) for r in rolls) else set(RIVEN_FINE_NEG) - wanted) | set(yours)       # (the sheet's own list goes first)
     best = (len(RIVEN_RANKS), 0, None, "")
     for i, r in rated:
         fit, loose, filled = _fit_roll(pos, r["pos"])
         harmless = all(n in named(r["neg"]) | known_fine or "Anything" in named(r["neg"]) for n in neg)
-        clash = [n for n in neg if n in musts(r)]
+        clash = [n for n in neg if n in musts(r) and n not in yours]
         spare = lambda n: len(r["pos"]) <= n or "Nothing" in named(r["pos"][n])          # that slot may stay empty
         full = all(n in filled or spare(n) for n in (0, 1))
         whole = len(pos) > 2 or neg or spare(2)
@@ -13439,8 +13637,9 @@ def _riven_roll(stat, number, kind, factor, disposition, bases, rank):
     base = abs((bases or {}).get(tag) or base)
     middle = base * 10 * (rank + 1) * disposition * abs(factor)
     unit = label.partition(" ")[0]
-    shown = abs(abs(number) - 1) if unit == "x" else abs(number) / (100 if unit == "%" else 1)
-    return tag, shown / middle, (0.006 if unit == "x" else 0.06 / (100 if unit == "%" else 1)) / middle
+    part = 100 if unit in ("%", "#") else 1
+    shown = abs(abs(number) - 1) if unit == "x" else abs(number) / part
+    return tag, shown / middle, (0.006 if unit == "x" else 0.06 / part) / middle
 
 
 def _riven_base(weapon, kind):
@@ -13449,6 +13648,11 @@ def _riven_base(weapon, kind):
     disposition = next((d for name, d in (info.get("weapons") or {}).values() if d and _fold(name) == _fold(weapon)), None) or 1.2     # (all are, since U44)
     path = next((p for p, (name, _d) in (info.get("weapons") or {}).items() if _fold(name) == _fold(weapon)), None)
     return path, disposition, (info.get("rivens") or {}).get(kind)
+
+
+def warm_riven_rows():
+    """Reads the files check_riven, riven_rating and riven_past go by, so the first riven isn't slower than the ones after it."""
+    riven_saved_day(), riven_rolls(), _sales_of(""), load_riven_lows()
 
 
 def check_riven(weapon, kind, pos, neg, rank=RIVEN_MAX_RANK, rolls=0, mr=None, polarity=""):
@@ -13482,8 +13686,10 @@ def check_riven(weapon, kind, pos, neg, rank=RIVEN_MAX_RANK, rolls=0, mr=None, p
         raise ValueError(f"{odd} can't be {n:g} here. With {len(pos)} positives and {'a' if neg else 'no'} negative it's {texts[0]} to {texts[1]} at rank {rank}. "
                          "Check the number, and that every stat is in.")
     raw = lambda tag, roll: {"Tag": tag, "Value": round(min(1, max(0, (roll - 0.9) / 0.2)) * _RIVEN_ROLL)}
-    stats = [(_riven_stat(raw(tag, roll), factor, kind, disposition, bases), raw(tag, roll)) for _s, factor, tag, roll, _off in got]
-    name = riven_name(weapon, _riven_suffix([r for _x, r in stats[:len(pos)]]))
+    how = lambda value, factor: value / _RIVEN_ROLL if factor > 0 else 1 - value / _RIVEN_ROLL                 # (1 is the best, for a negative too: riven_zones')
+    stats = [({**_riven_stat(r, factor, kind, disposition, bases), "how": round(how(r["Value"], factor), 4)}, r)
+             for r, factor in ((raw(tag, roll), factor) for _s, factor, tag, roll, _off in got)]
+    name = riven_name(weapon, _riven_suffix([r for _x, r in stats[:len(pos)]], kind))
     day, file = riven_saved_day()
     slug = riven_slug(weapon)
     row = file.get(slug) or {}
@@ -13496,8 +13702,27 @@ def check_riven(weapon, kind, pos, neg, rank=RIVEN_MAX_RANK, rolls=0, mr=None, p
 # ----- a riven in a picture: what Windows' text reader makes of its card, back into a weapon and its stats
 RIVEN_PASSES = "3m,3p,4x3x,2m"           # (ScreenReader's: the words are purple on dark, which reads best from the brightest channel)
 _READ_NUMBER = re.compile(r"(?<![A-Za-z\d])([+~\-\u2212\u2013\u2014]|[xX×]{1,2})?\s?(\d{1,4}|[\dlIOS]{1,4}(?=[.,]\d)|[\dlIOS]{2,4}(?=\s?%))"
-                          r"(?:(\s?[.,·:]\s?|\s(?=\d\s?%|\d\s+D))(\d{1,2})?)?\d*\s?%?")       # (the reader makes "13 1.1%" of 131.1%, "108 8%" of 108.8%, "xO.71")
+                          r"(?:(\s?[.,·:]\s?|\s(?=\d\s?%|\d\s+D))(\d{1,3})?)?\d*\s?%?")       # (the reader makes "13 1.1%" of 131.1%, "108 8%" of 108.8%, "xO.71")
 _AS_NUMBER = str.maketrans("lIOS", "1105")
+
+
+def _one_i(word):
+    """An i for every l: the reader mixes those two up ('Call-decicta', 'SIash')."""
+    return word.replace("l", "i")
+
+
+def _riven_name_says(texts, kind):
+    """What the second half of a riven's name says about its positives, 'cali-decicta': [{the stats that part can stand for}] for each of them. None when it can't be read."""
+    said = _one_i("".join(re.findall(r"[a-z-]+", " ".join(texts).lower())))
+    halves = ({}, {})
+    for tag, pre, suf, name in _riven_parts():
+        if tag in _RIVEN_ZAW and (kind == "Zaw") != (pre == "laci"):
+            continue
+        for table, word in zip(halves, (pre, suf)):
+            table.setdefault(_one_i(word), set()).add("Attack Speed" if kind in ("Melee", "Zaw") and name == "Fire Rate" else name)
+    pre, suf = ("(" + "|".join(sorted(filter(None, table), key=len, reverse=True)) + ")" for table in halves)
+    got = re.search(f"{pre}-{pre}{suf}$", said) or re.search(f"{pre}{suf}$", said)
+    return [halves[n == len(got.groups()) - 1][word] for n, word in enumerate(got.groups())] if got else None
 
 
 def _riven_suffixes():
@@ -13539,74 +13764,179 @@ def _riven_weapon_read(text, names):
     return best
 
 
+def _riven_weapon_known(text, names, known={}):
+    """_riven_weapon_read, remembered: it takes a while, and while you reroll it's the same riven all the time."""
+    key = text, len(names)
+    if key not in known:
+        if len(known) > 500:
+            known.clear()
+        known[key] = _riven_weapon_read(text, names)
+    return known[key]
+
+
+@lru_cache(4096)
+def _riven_stat_read(words, kind, times):
+    """(the stat those words are, how close they are). times: there's an x in front of its number, only factions have that."""
+    names = {_one_i(re.sub(r"[^a-z]", "", k)): v for k, v in _riven_said_names(kind).items() if len(k) > 3 or k == v.lower()}
+    words = [_one_i(w) for w in words]
+    icon = next((s for s in map(_one_i, map(str.lower, _RIVEN_ICONS)) if words and re.fullmatch(f".{{1,2}}{s}", words[0])), None)
+    words[:1] = [icon] if icon else words[:1]            # (the picture in front of it was read as a letter: 'OGas')
+    stat, close, _at = _reads_as(words, {k: v for k, v in names.items() if v in RIVEN_FACTIONS}, 0.7) if times else (None, 0, 0)
+    stat, close = (stat, close) if stat else _reads_as(words, names)[:2]
+    return (None, 0) if times and stat == "Damage" else (stat, close)          # ("x1.43 Damage to", and the rest is gone)
+
+
 def _riven_lines(texts, kind):
     """The stats in one look at a riven's card: ([(stat, sign, digits before the point, after it: None without a point)], how well the words fit
-    this kind's stats, mastery rank, rerolls). A stat's number comes first, and its words can go on in the next line."""
+    this kind's stats, mastery rank, rerolls). A stat's number comes first, and its words can go on in the next line. stat None: there's a number, but
+    no telling what it's for (the reader often drops a short name behind its picture)."""
     sure = 0
-    names = {re.sub(r"[^a-z]", "", k): v for k, v in _riven_said_names(kind).items() if len(k) > 3 or k == v.lower()}
     text = re.sub(r"\(?\s*x\s?2\s*for\s*bows?\s*\)?", " ", "\n".join(texts), flags=re.I)
     text = re.sub(r"([+\-xX]\d{1,2}) (?=\d{1,2}[.,]\d)", r"\1", text)
+    text = re.sub(r"([xX×]\s?[01O])[.,]?L(?=\d)", r"\1.4", text)                  # ("x1L6 Damage to Grineer": a point and a 4)
     end = re.search(r"(?<![A-Za-z])M\s?[RA]\s*(\d{1,2})(?!\d)(?:[^\d\n]{1,6}(\d{1,3})(?!\d))?", text)
     found, out = list(_READ_NUMBER.finditer(text[:end.start()] if end else text)), []
     for m, after in zip(found, found[1:] + [None]):
         words = re.findall(r"[a-z]+", text[m.end():after.start() if after else end.start() if end else None].lower())
-        many = {k: v for k, v in names.items() if v in RIVEN_FACTIONS} if (m[1] or "").lower() in ("x", "xx", "×") else None        # (only those have an x)
-        stat, close, _at = _reads_as(words, many, 0.7) if many else (None, 0, 0)
-        if not stat:
-            stat, close, _at = _reads_as(words, names)
+        stat, close = _riven_stat_read(tuple(words[:9]), kind, (m[1] or "").lower() in ("x", "xx", "×"))
         if stat and stat not in [s for s, *_ in out]:
             out.append((stat, "-" if m[1] and m[1] in "~-\u2212\u2013\u2014" else m[1] or "", m[2].translate(_AS_NUMBER), (m[4] or "") if m[3] else None))
             sure += close
+        elif not stat and m[1] and (m[3] or "%" in m[0]):
+            out.append((None, "-" if m[1] in "~-\u2212\u2013\u2014" else m[1], m[2].translate(_AS_NUMBER), (m[4] or "") if m[3] else None))
     return out, sure, int(end[1]) if end else None, int(end[2]) if end and end[2] else None
 
 
 def _riven_numbers(stat, sign, whole, part):
-    """[(how much had to be made up, the number)] a stat's digits can stand for: a lost point ('698' for 69.8), a + read as a digit."""
+    """[(how much had to be made up, the number)] a stat's digits can stand for: a lost point ('698' for 69.8), a + read as a digit, a 4 read as 14 (its left
+    side comes loose when it's small: '104.14%' for 104.4%, 'x1.514' for x1.54)."""
     many, out = stat in RIVEN_FACTIONS, []
     if part:
-        out.append((0, float(f"{whole}.{part if many else part[0]}")))
+        shows = 2 if many else 1                         # (digits after the point)
+        long = len(part) > shows
+        out.append((0.5 if long else 0.3 if len(part) < shows else 0, float(f"{whole}.{part[:shows]}")))
+        if long and "14" in part:
+            out.append((0.2, float(f"{whole}.{part.replace('14', '4', 1)[:shows]}")))
+        if "14" in whole:
+            out.append((1, float(f"{whole.replace('14', '4', 1)}.{part[:shows]}")))
         if many and len(whole) == 2:
             out.append((1, float(f"{whole[0]}.{whole[1]}{part[0]}")))
         if not sign and len(whole) > 2 and not many:
             out.append((2, float(f"{whole[1:]}.{part[0]}")))
         return out
     out.append((3 if many and len(whole) > 1 else 0 if part is None else 0.5, float(whole)))              # ("79.%": the digit after the point is gone)
-    if part is None and len(whole) > (1 if many or stat in ("Range", "Punch Through", "Combo Duration", "Initial Combo", "Parry Angle") else 2):
+    if part is None and len(whole) > (1 if many or stat in ("Range", "Punch Through", "Combo Duration", "Initial Combo") else 2):
         out.append((1, float(f"{whole[0]}.{whole[1:]}" if many else f"{whole[:-1]}.{whole[-1]}")))
     return out
 
 
-def riven_in_picture(lines, kinds):
+_READ_PERCENT = re.compile(r"(?<=[\d.,])\s?[0OoQ]\s?/\s?(?:[0OoQ]{1,2}|50?)(?=[^\w%]|$|[A-Z])")            # ("+141.70/0 Toxin", "+107.20/00Gas")
+_READ_LOCK = re.compile(r"^\W*[Oo0QD]\W{0,2}(?=[+\-~\u2212\u2013\u2014xX×]\s?\d)")      # (the padlock of a locked stat reads as an O)
+_RIVEN_ICONS = ("Heat", "Cold", "Electricity", "Toxin", "Blast", "Corrosive", "Gas", "Magnetic", "Radiation", "Viral", "Impact", "Puncture", "Slash")        # with a picture in front
+
+
+def riven_in_picture(lines, kinds, weapon=None):
     """
-    The riven in a picture. lines: ScreenReader's, a few looks at it. kinds: load_riven_kinds'. -> {"weapon" ("" when it can't tell), "kind",
-    "pos" / "neg": [(stat, number)] as check_riven takes them, "rank", "mr", "rolls" (None: can't tell), "fits": do these numbers make a riven?},
-    or None without two stats in it. What the reader lost (a point, a minus) is put back where only that gives numbers a riven can have.
+    The riven in a picture. lines: ScreenReader's, a few looks at it. kinds: load_riven_kinds', weapon: the one it's for if the picture doesn't say. -> {"weapon" ("" when it can't tell), "kind",
+    "pos" / "neg": [(stat, number)] as check_riven takes them, "rank", "mr", "rolls" (None: can't tell), "fits": do these numbers make a riven?,
+    "named": is that also what its name says (None: that can't be read)?, "looks": how many looks read each number like that}, or None without two stats in it. What the reader lost (a point, a minus, one
+    of the positives' names) is put back where only that gives numbers a riven can have, or the riven's name says it.
     """
     looks = {}
     for line in lines:
-        looks.setdefault(line.get("pass", 0), []).append(line["text"])
+        looks.setdefault(line.get("pass", 0), []).append(_READ_LOCK.sub("", _READ_PERCENT.sub("%", line["text"])))
     names = {_fold(n): n for n in kinds}
-    above = lambda texts: " ".join(itertools.takewhile(lambda t: not re.match(r"\W*[xX]?\s?\d+[.,]\d", t), texts))
-    weapon, sure = max((_riven_weapon_read(above(t) or " ".join(t), names) for t in looks.values()), key=lambda w: w[1], default=(None, 0))
+    above = lambda texts: list(itertools.takewhile(lambda t: not re.match(r"\W*[xX]?\s?\d+[.,]\d", t), texts))
+    read_as, sure = max((_riven_weapon_known(" ".join(above(t)) or " ".join(t), names) for t in looks.values()), key=lambda w: w[1], default=(None, 0))
+    weapon = read_as or (weapon if weapon in kinds else None)
     guesses = [kinds[weapon]] if weapon else ["Rifle", "Melee"]
     read = {kind: [_riven_lines(t, kind) for t in looks.values()] for kind in guesses}
-    kind = max(guesses, key=lambda k: max(((len(s), sure) for s, sure, *_ in read[k]), default=(0, 0)))
-    orders = [tuple(s for s, *_ in got[:4]) for got, *_ in read[kind]]
+    known = lambda got: tuple(s for s, *_ in got if s)
+    kind = max(guesses, key=lambda k: max(((len(known(got)), sure) for got, sure, *_ in read[k]), default=(0, 0)))
+    orders = [known(got)[:4] for got, *_ in read[kind]]
     stats = max(orders, key=lambda o: (len(o), orders.count(o)), default=())             # the most stats, and what most looks agree on
+    says = next((x for x in (_riven_name_says(above(t), kind) for t in looks.values()) if x), None)
+    gots = [got for got, *_ in read[kind]]
+    first = lambda table: next((x for x in table if x is not None), None)
+    out = {"weapon": weapon or "", "kind": kind if weapon else "", "mr": first(mr or None for *_, mr, _r in read[kind]), "rolls": first(r for *_, r in read[kind])}
+    base = _riven_base(weapon or "", kind)[1:]
+
+    def agrees(best, order):
+        good = [s for n, s in enumerate(order) if n != best[1]]
+        return len(good) == len(says) and any(all(s in part for s, part in zip(p, says)) for p in itertools.permutations(good))
+    best = _riven_fit(stats, gots, kind, *base) if len(stats) > 1 else None
+    if not (best and (not says or agrees(best, stats))):
+        for order in _riven_orders(gots, says or []):    # a number without a name, or a name that was read wrong
+            got = _riven_fit(order, gots, kind, *base)
+            if got and says and agrees(got, order):      # (two names are gone: the one that rolled higher comes first in the riven's name)
+                rolled = {s: _riven_roll(s, n, kind, 1, *base, got[2])[1] for s, n in zip(order, got[3])}
+                good = sorted((s for n, s in enumerate(order) if n != got[1]), key=lambda s: -rolled[s])
+                got = got[0] + 0.5 * (not all(s in part for s, part in zip(good, says))), *got[1:]
+            if got and (agrees(got, order) if says else True) and (best is None or says and not agrees(best, stats) or got[0] < best[0]):
+                best, stats = got, order
     if len(stats) < 2:
         return None
-    said = {s: {} for s in stats}                        # {stat: {(number, was there a minus): (the least that was made up, minus how many looks)}}
-    for got, *_ in read[kind]:
-        for stat, sign, whole, part in got:
+    if best:
+        _cost, lost, rank, numbers = best
+        pairs, named = list(zip(stats, numbers)), agrees(best, stats) if says else None
+        good, said = [p for n, p in enumerate(pairs) if n != lost], _riven_said_numbers(stats, gots)
+        many = min(-sum(x[1] for (value, _minus), x in said[s].items() if value == number) for s, number in pairs)
+        return {**out, "looks": many, "pos": good, "neg": [p for n, p in enumerate(pairs) if n == lost], "rank": rank, "named": named or (None if says and len(says) < len(good) else named),
+                "fits": bool(weapon) and not (says and len(says) > len(good))}                   # (its name has a part for each positive; half of it can be missing)
+    said = _riven_said_numbers(stats, gots)
+    plain = [(s, *min(said[s].items(), key=lambda x: x[1])[0]) for s in stats]          # nothing fits: as it was read, for you to look at
+    lost = next((n for n, x in reversed(list(enumerate(plain))) if _riven_down(*x)), None)
+    lost = 3 if lost is None and len(plain) == 4 else lost
+    return {**out, "pos": [x[:2] for n, x in enumerate(plain) if n != lost][:3], "neg": [x[:2] for n, x in enumerate(plain) if n == lost],
+            "rank": RIVEN_MAX_RANK, "fits": False, "named": None, "looks": 0}
+
+
+def _riven_down(stat, number, minus):
+    """Is that a negative, as it was read?"""
+    return number < 1 if stat in RIVEN_FACTIONS else minus != (stat == "Recoil")
+
+
+def _riven_said_numbers(stats, gots):
+    """{stat: {(number, was there a minus): (the least that was made up, minus how many looks)}} out of a few looks (_riven_lines). A number without a name,
+    or the one name that's different, counts for the stat in its place."""
+    said = {s: {} for s in stats}
+    for got in gots:
+        in_place = len(got) == len(stats) and sum(s not in (None, x) for (s, *_), x in zip(got, stats)) < 2
+        for n, (stat, sign, whole, part) in enumerate(got):
+            stat = stats[n] if in_place else stat
             for cost, number in _riven_numbers(stat, sign, whole, part) if stat in said else ():
                 key = number, sign == "-"
                 least, looks_like = said[stat].get(key, (9, 0))
                 said[stat][key] = min(cost + 0.1 * (len(got) < len(stats)), least), looks_like - 1
-    first = lambda table: next((x for x in table if x is not None), None)
-    out = {"weapon": weapon or "", "kind": kind if weapon else "", "mr": first(mr for *_, mr, _r in read[kind]), "rolls": first(r for *_, r in read[kind])}
-    _path, disposition, bases = _riven_base(weapon or "", kind)
-    down = lambda stat, number, minus: number < 1 if stat in RIVEN_FACTIONS else minus != (stat == "Recoil")
-    best = None
+    return said
+
+
+def _riven_orders(gots, says):
+    """The stats those looks (_riven_lines) can stand for together, when none of them has them all: each look can have missed another name, and what's in the riven's name
+    but not among the stats goes where one is missing or doesn't belong. says: _riven_name_says', [] without one."""
+    out = []
+    for many in sorted({len(got) for got in gots if 2 <= len(got) <= 4}, reverse=True):
+        slots = []
+        for column in zip(*([s for s, *_ in got] for got in gots if len(got) == many)):
+            names = [s for s in column if s and s not in slots]
+            slots.append(max(names, key=names.count) if names else None)
+        empty = [n for n, s in enumerate(slots) if s is None]
+        if not empty:
+            out.append(tuple(slots))
+        odd = [n for n, s in enumerate(slots) if s and not any(s in part for part in says)]
+        for gaps in ([empty] if empty else [[n] for n in odd]) if len(empty) < 3 else ():
+            for wanted in itertools.product(*map(sorted, says)):
+                left = [s for s in wanted if s not in slots]
+                for put in itertools.permutations(left, len(gaps)) if len(left) >= len(gaps) else ():
+                    order = tuple(put[gaps.index(n)] if n in gaps else s for n, s in enumerate(slots))
+                    if len(set(order)) == many and order not in out:
+                        out.append(order)
+    return out
+
+
+def _riven_fit(stats, gots, kind, disposition, bases):
+    """Which numbers those stats have to have to be a riven: (how much had to be made up, which one is the negative: its place, its rank, the numbers). None: it can't be one."""
+    said, best = _riven_said_numbers(stats, gots), None
     for lost in (None, *(range(len(stats) - 1, -1, -1) if len(stats) > 2 else ())):              # which one is the negative: it's the last one
         shape = _RIVEN_FACTOR.get((len(stats) - (lost is not None), int(lost is not None)))
         for rank in (RIVEN_MAX_RANK, 0, *range(1, RIVEN_MAX_RANK)) if shape else ():
@@ -13616,23 +13946,14 @@ def riven_in_picture(lines, kinds):
                 for (number, minus), (made_up, looks_like) in said[stat].items():
                     _tag, roll, off = _riven_roll(stat, number, kind, shape[n == lost], disposition, bases, rank)
                     if roll is not None and 0.898 - off <= roll <= 1.102 + off:
-                        fits.append((made_up + 2 * (down(stat, number, minus) != (n == lost)), looks_like, number))
+                        fits.append((made_up + 2 * (_riven_down(stat, number, minus) != (n == lost)), looks_like, number))
                 if not fits:
                     break
                 cost, picked = cost + min(fits)[0], picked + [min(fits)[2]]
             else:
                 if best is None or cost < best[0]:
                     best = cost, lost, rank, picked
-    if best:
-        _cost, lost, rank, numbers = best
-        pairs = list(zip(stats, numbers))
-        return {**out, "pos": [p for n, p in enumerate(pairs) if n != lost], "neg": [p for n, p in enumerate(pairs) if n == lost], "rank": rank,
-                "fits": bool(weapon)}
-    plain = [(s, *min(said[s].items(), key=lambda x: x[1])[0]) for s in stats]          # nothing fits: as it was read, for you to look at
-    lost = next((n for n, x in reversed(list(enumerate(plain))) if down(*x)), None)
-    lost = 3 if lost is None and len(plain) == 4 else lost
-    return {**out, "pos": [x[:2] for n, x in enumerate(plain) if n != lost][:3], "neg": [x[:2] for n, x in enumerate(plain) if n == lost],
-            "rank": RIVEN_MAX_RANK, "fits": False}
+    return best
 
 
 RIVEN_URL = f"https://github.com/{GITHUB_REPO}/releases/download/prices/riven-history.json.gz"
@@ -13831,9 +14152,6 @@ def riven_paid(weapon, kind, most=4, tops=6):
             "stats": sorted(((s, n) for s, n in has.items() if n >= max(2, 0.3 * len(dear))), key=lambda x: (-x[1], x[0]))[:most]}
 
 
-RIVEN_CLOSE = 6                                # so many of the closest ones
-
-
 def _sales_of(weapon):
     """A weapon's likely sales as riven_sales_saved has them, [] without any."""
     _day, by = riven_sales_saved()
@@ -13847,58 +14165,135 @@ def _sales_of(weapon):
     return by.get(slug) or []
 
 
-def riven_close(weapon, kind, pos, neg, most=RIVEN_CLOSE):
+def _sales_by_roll(weapon):
+    """{frozenset of positives: a weapon's likely sales with just those}, as the file names them."""
+    sales = _sales_of(weapon)                            # (this also notices a new file)
+    if _riven_sales_read.get("rolls_of") is not _riven_sales_read["got"][1]:
+        _riven_sales_read.update(rolls={}, rolls_of=_riven_sales_read["got"][1])
+    done = _riven_sales_read["rolls"]
+    if weapon not in done:
+        rolls = {}
+        for row in sales:
+            rolls.setdefault(frozenset(row[3]), []).append(row)
+        done[weapon] = rolls                             # (only now: another thread can ask for them too)
+    return done[weapon]
+
+
+def riven_harmless(weapon, kind, sheet, yours=True):
+    """The negatives that do no harm on a weapon, as rate_riven sees it: the sheet's for it, else RIVEN_FINE_NEG without the stats its rolls want, what's
+    harmless in a roll of your own, and what you called harmless on it (my_negs; not with yours=False). "Anything" in it = any does. sheet: riven_rolls'."""
+    named = lambda steps: {s for step in steps for s, _ in step}
+    rolls = sheet_rolls(weapon, kind, sheet or {})
+    fine = set().union(*(named(r["neg"]) for r in rolls)) or set(RIVEN_FINE_NEG) - set().union(*(named(slot) for r in rolls for slot in r["pos"]))
+    return frozenset(fine.union(my_negs(weapon, sheet) if yours else (), *(r["neg"] for r in my_rolls(weapon, sheet)))) - {"Nothing"}
+
+
+def riven_past(weapon, kind, pos, neg, sheet, mine=()):
     """
-    What rivens like this one likely sold for: [{"price", "pos", "neg", "rerolls", "day", "same": how many of its positives they share}], the closest
-    first. Only with 2 or more of its positives. pos / neg: names of stats. (Not one price made of them: tried on 41,568 sales, a guess from
-    the 8 closest was within half to double the real price for 42% of the rolled ones, so the app shows them instead.)
+    What rivens with this very roll likely sold for, the newest first: [{"price", "neg", "rerolls", "day", "yours", "same": the same negative too}]. d, Dec 26: "Show past sales but only for
+    similar rolls. A harmless neg can equate to any other harmless but the positives should match. If the neg isn't harmless it shouldn't match". So: all the
+    same positives, and a harmless negative on both or none on both. pos / neg: names of stats. mine: my_riven_sales', the ones whose negative is known count too.
     """
+    fine = riven_harmless(weapon, kind, sheet)
+    harmless = lambda stats: "Anything" in fine or fine.issuperset(stats)
     named = lambda stats: tuple("Attack Speed" if kind in ("Melee", "Zaw") and s == "Fire Rate" else s for s in stats)
-    rows, pos, neg = [], set(pos), set(neg)
-    for day, plat, n, good, bad in _sales_of(weapon):
-        good, bad = named(good), named(bad)
-        same = len(pos & set(good))
-        if same >= 2:
-            rows.append({"price": plat, "pos": good, "neg": bad, "rerolls": n, "day": day, "same": same})
-    # as many of the same positives, then no other ones, then a negative like it, then the newest
-    return sorted(rows, key=lambda r: (-r["same"], len(set(r["pos"]) - pos), bool(r["neg"]) != bool(neg), set(r["neg"]) != neg, -r["day"]))[:most]
+    if not harmless(neg):
+        return []
+    want, filed = frozenset(pos), frozenset("Fire Rate" if s == "Attack Speed" else s for s in pos)         # (as the file calls it)
+    rows = [{"price": plat, "neg": named(bad), "rerolls": n, "day": day, "yours": False} for day, plat, n, _good, bad in _sales_by_roll(weapon).get(filed, ())]
+    own = [{"price": r["price"], "neg": tuple(r["neg"]), "rerolls": r["rolls"], "day": int(r["ts"] // DAY), "yours": True} for r in mine
+           if r["neg"] is not None and not r["with"] and _fold(r["weapon"]) == _fold(weapon) and frozenset(r["pos"]) == want]
+    twice = lambda r: any(r["rerolls"] == o["rerolls"] and set(r["neg"]) == set(o["neg"]) and abs(r["day"] - o["day"]) <= 3 for o in own)
+    rows = own + [r for r in rows if not twice(r)]       # (yours was on warframe.market too)
+    return sorted(({**r, "same": set(r["neg"]) == set(neg)} for r in rows if bool(r["neg"]) == bool(neg) and harmless(r["neg"])), key=lambda r: -r["day"])
 
 
-def riven_close_text(close):
-    """'5 close ones likely sold for 300p to 2,500p' (or one of them), '' without any."""
-    if not close:
+RIVEN_LISTED_DAYS = 90       # a listing nobody touched for longer has often sold already
+
+
+def rivens_listed_like(found, pos, neg, fine, now):
+    """
+    Of the rivens for sale (riven_finds' rows), the ones like yours, + "same": the identical ones first, then the cheapest. d, Dec 26: "can show similar (different harmless neg) and
+    identical". Identical = the same positives and the same negative, similar = the same positives and another harmless negative (riven_past's rule). pos / neg: names of
+    stats, fine: riven_harmless'.
+    """
+    harmless, out = lambda stats: "Anything" in fine or fine.issuperset(stats), []
+    for r in found:
+        bad = [x["stat"] for x in r["neg"]]
+        same = set(bad) == set(neg)
+        if {x["stat"] for x in r["pos"]} == set(pos) and now - r["ts"] <= RIVEN_LISTED_DAYS * DAY and (same or bad and neg and harmless(bad) and harmless(neg)):
+            out.append({**r, "same": same})
+    return sorted(out, key=lambda r: (not r["same"], r["price"]))
+
+
+def riven_past_says(past, short=False):
+    """'Same roll likely sold for 900p, similar ones for 500p to 1,200p', '' without any. short: for where that doesn't fit. d, Dec 26: "don't say "same roll" unless identical"."""
+    span = lambda rows: riven_past_text(rows).removeprefix("likely sold for ")
+    same, close = [r for r in past if r["same"]], [r for r in past if not r["same"]]
+    if short and same and close:
+        return f"Likely sold for {span(same)}, similar {span(close)}"
+    if same:
+        return f"Same roll likely sold for {span(same)}" + (f", {'similar ones' if len(close) > 1 else 'a similar one'} for {span(close)}" if close else "")
+    return f"{'Similar ones' if len(close) > 1 else 'A similar one'} likely sold for {span(close)}" if close else ""
+
+
+def riven_past_text(past):
+    """'likely sold for 500p' (or '300p to 900p'), '' without any."""
+    if not past:
         return ""
-    lo, hi = min(r["price"] for r in close), max(r["price"] for r in close)
-    return f"{len(close)} close {'ones' if len(close) > 1 else 'one'} likely sold for {lo:,}p" + (f" to {hi:,}p" if hi > lo else "")
+    lo, hi = min(r["price"] for r in past), max(r["price"] for r in past)
+    return f"likely sold for {lo:,}p" + (f" to {hi:,}p" if hi > lo else "")
 
 
-def riven_says(r, close, asked=None):
-    """What there is to say about the price of a riven someone shows you, a sentence each. r: check_riven's, close: riven_close's, asked: what they
+def riven_sold_price(low, past):
+    """(plat, is it from a sale?) for Rivens' Sold price. d, Dec 26: "Make that use the highest price, either trash or more likely what the similar roll sold for".
+    low: a riven's own (its trash price), past: riven_past's."""
+    trash, sold = (low or {}).get("low"), max((r["price"] for r in past), default=0)
+    return (sold, True) if sold and sold >= (trash or 0) else (trash, False)
+
+
+RIVEN_KEEP_OVER = 1.5        # a roll that sold for this many times the trash price isn't one to reroll
+
+
+def riven_reroll(r):
+    """Should you reroll this one instead of keeping it as it is? Why, "" = no. Not one you list or have in a build, only one that's rated Trash? or Unclear, and not
+    when the same roll sold for clearly more than a trash one. r: a rivens_you_have row with "rate" and "past" (riven_past's)."""
+    low = (r.get("low") or {}).get("low")
+    if r.get("rate") not in ("Trash?", "Unclear") or r["equipped"] or r.get("price") or r.get("listed") or \
+            any(x["price"] >= RIVEN_KEEP_OVER * (low or 0) for x in r.get("past") or ()):
+        return ""
+    return "It's not a good roll as far as the sheet knows, you don't have it listed, and it's not in a build." + (
+        f" It's unrolled though, so you could also sell it as is for about {low:,}p." if low and not r["rolls"] else "")
+
+
+def riven_says(r, past, asked=None):
+    """What there is to say about the price of a riven someone shows you, a sentence each. r: check_riven's, past: riven_past's, asked: what they
     want for it, if you typed that."""
     low, out = (r.get("low") or {}).get("low"), []
     if low:
         out.append(f"Unrolled {r['weapon']} rivens go for about {low:,}p.")
-    if close:
-        out.append(riven_close_text(close) + ".")
+    if past:
+        out.append(riven_past_says(past) + ".")
     elif riven_sales_saved()[0] is not None:
-        out.append("Nothing like it likely sold lately.")
+        out.append("No past sales of this roll or a similar one.")
     if asked:
-        under = sum(asked < x["price"] for x in close)
+        under = sum(asked < x["price"] for x in past)
         if low and asked <= low:
             out.append(f"{asked:,}p is no more than an unrolled one goes for.")
-        elif len(close) >= 3:
-            than = f"less than {under} of those {len(close)}" if 0 < under < len(close) else f"less than all {len(close)} of those" if under else \
-                f"more than all {len(close)} of those" if asked > max(x["price"] for x in close) else "as much as the most expensive of those"
+        elif past:
+            than = f"less than {under} of those {len(past)}" if 0 < under < len(past) else ("less than all of those" if len(past) > 1 else "less than that") if under else \
+                ("more than all of those" if len(past) > 1 else "more than that") if asked > max(x["price"] for x in past) else \
+                "as much as the most expensive of those" if len(past) > 1 else "the same"
             out.append(f"{asked:,}p is {than}.")
         elif low:
-            out.append(f"{asked:,}p is {asked / low:.1f}× an unrolled one.".replace(".0×", "×"))
+            out.append(f"{asked:,}p is {asked / low:.1f}\u00d7 an unrolled one.".replace(".0\u00d7", "\u00d7"))
     return out
 
 
 def riven_weapon_rows(names, rivens=()):
     """
-    Which weapons' rivens go for the most: [{"weapon", "slug", "low" (trash price), "change" (its % in 30 days, None if not known), "sold" (what
-    unrolled ones went for last week), "week" (likely sales a week), "rolled" (what rolled ones usually went for, from 5 on), "top" (the most
+    Which weapons' rivens go for the most: [{"weapon", "slug", "low" (trash price), "change" (its % in 30 days, None if not known), "moved" (the
+    same in plat), "sold" (what unrolled ones went for last week), "week" (likely sales a week), "rolled" (what rolled ones usually went for, from 5 on), "top" (the most
     expensive one), "have" (your unveiled ones)}], the highest trash price first. names: weapon names. PC only, from the saved files.
     """
     day, file = riven_saved_day()
@@ -13914,7 +14309,7 @@ def riven_weapon_rows(names, rivens=()):
         sales = _sales_of(slug)
         rolled = [plat for _d, plat, n, _p, _n in sales if n]
         out.append({"weapon": weapon, "slug": slug, "low": low, "offline": row["offline"], "sold": riven_sold(row, day),
-                    "change": round((low / before - 1) * 100) if low and before else None,
+                    "change": round((low / before - 1) * 100) if low and before else None, "moved": round(low - before) if low and before else None,
                     "week": round(sum(d > last - 28 for d, *_ in sales) / 4, 1) if last else None,
                     "rolled": int(statistics.median(rolled)) if len(rolled) >= 5 else None,
                     "top": max((plat for _d, plat, *_ in sales), default=None), "have": mine.get(slug, 0)})
@@ -14058,6 +14453,71 @@ def riven_market_url(weapon):
     """warframe.market's rivens for a weapon, cheapest first."""
     slug = riven_slug(weapon)
     return f"https://warframe.market/auctions/search?type=riven&weapon_url_name={slug}&sort_by=price_asc"
+
+
+RIVEN_FIND_GAP = 0.4                                     # seconds between two searches: warframe.market takes 3 a second
+
+
+def riven_finds(reply, weapon, kind, me=()):
+    """
+    The rivens for sale in a search on warframe.market, as rows like check_riven's with "id" (the listing's), "price", "seller", "status" ("ingame", "online", "offline") and "ts":
+    when the listing was last changed. Only the ones with a price to buy them for, not yours (me: your names). "old": its numbers can't be, most are from before rivens lost their
+    dispositions (U44): it still has those stats, but nobody knows how good they are.
+    """
+    me = {name.lower() for name in me}
+    names, out = {url: stat for stat, url in _WFM_STATS.items() if stat != "Attack Speed"}, []
+    if kind in ("Melee", "Zaw"):
+        names[_WFM_STATS["Attack Speed"]] = "Attack Speed"
+    for a in ((reply or {}).get("payload") or {}).get("auctions") or []:
+        item, owner, price = a.get("item") or {}, a.get("owner") or {}, a.get("buyout_price")
+        if not price or a.get("closed") or not a.get("visible", True) or a.get("private") or (owner.get("ingame_name") or "").lower() in me:
+            continue
+        stats = [(names.get(s.get("url_name")), abs(s.get("value") or 0), bool(s.get("positive"))) for s in item.get("attributes") or []]
+        good = sum(x[2] for x in stats)
+        if good not in (2, 3) or len(stats) - good > 1 or not all(x[0] for x in stats):
+            continue
+        listed, r = item.get("mod_rank") if isinstance(item.get("mod_rank"), int) else RIVEN_MAX_RANK, None
+        for rank in dict.fromkeys((min(max(listed, 0), RIVEN_MAX_RANK), RIVEN_MAX_RANK, 0)):                  # (some type the numbers of another rank than they say)
+            try:
+                r = check_riven(weapon, kind, [(s, n) for s, n, good in stats if good], [(s, n) for s, n, good in stats if not good], rank, item.get("re_rolls") or 0,
+                                item.get("mastery_level"), (item.get("polarity") or "").title())
+                break
+            except ValueError:
+                continue
+        if not r:
+            only = lambda side: [{"stat": s, "text": s, "grade": "", "how": 0 if good else 1} for s, _n, good in stats if good == side]
+            name = f"{weapon} {(item.get('name') or '').capitalize()}".strip()
+            r = {"weapon": weapon, "type": kind, "name": name, "link": f"[{name}]", "rank": listed, "rolls": item.get("re_rolls") or 0, "mr": item.get("mastery_level"),
+                 "pos": only(True), "neg": only(False), "old": True}
+        out.append({**r, "id": a.get("id"), "price": price, "seller": owner.get("ingame_name") or "", "status": owner.get("status") or "offline",
+                    "ts": _iso_ts(a.get("updated") or a.get("created")) or 0})
+    return out
+
+
+def fetch_riven_finds(weapon, kind, searches, platform, me=(), progress=None):
+    """
+    Rivens for sale: riven_finds' for a few searches, each listing once, the cheapest first. searches: reliquary_rolls.Goal.searches', one request each (the
+    100 cheapest that have all of that). progress(done, of how many). Raises RuntimeError when warframe.market doesn't answer.
+    """
+    slug, found = (load_riven_lows().get(weapon) or {}).get("slug") or riven_slug(weapon), {}
+    for n, (pos, neg) in enumerate(searches):
+        if progress:
+            progress(n, len(searches))
+        ask = {"type": "riven", "weapon_url_name": slug, "sort_by": "price_asc"}
+        ask.update({key: ",".join(_WFM_STATS[s] for s in stats) for key, stats in (("positive_stats", pos), ("negative_stats", neg)) if stats})
+        reply = get_v1("/auctions/search?" + urllib.parse.urlencode(ask), platform)
+        if reply is None:
+            raise RuntimeError("warframe.market didn't answer. Try again in a minute.")
+        found.update({r["id"]: r for r in riven_finds(reply, weapon, kind, me)})
+        if n + 1 < len(searches):
+            time.sleep(RIVEN_FIND_GAP)
+    logger.info("rivens for sale: %d for %s, %d searches", len(found), weapon, len(searches))
+    return sorted(found.values(), key=lambda r: (r["price"], r["id"]))
+
+
+def riven_listing_url(listing):
+    """One riven listing on warframe.market."""
+    return f"https://warframe.market/auction/{listing}"
 
 
 def riven_text(r):
@@ -15920,7 +16380,7 @@ def find_everything(query, things, have=(), limit=60):
 
 # Words that aren't a name but mean a whole group of things: what Varzia sells, what Baro has, what's vaulted. {group: what people call it}
 FIND_GROUPS = {"varzia": ("varzia", "resurgence", "prime resurgence", "aya", "regal aya"), "baro": ("baro", "baro kiteer", "kiteer", "void trader"),
-               "ducats": ("ducats", "ducat"), "vosfor": ("vosfor", "loid"), "unvaulted": ("unvaulted", "not vaulted", "farmable"), "vaulted": ("vaulted",)}
+               "ducats": ("ducats", "ducat", "ducanator"), "vosfor": ("vosfor", "loid"), "unvaulted": ("unvaulted", "not vaulted", "farmable"), "vaulted": ("vaulted",)}
 # What you can put next to one: the kind of thing ("vaulted sets"), when Varzia sells it, only yours. And words that don't change anything ("what does varzia sell")
 _FIND_KINDS = {"relic": "Relics", "set": "Sets", "part": "Prime Parts", "mod": "Mods", "arcane": "Arcanes"}
 _FIND_WHEN = {"now": "now", "current": "now", "currently": "now", "next": "next", "soon": "next", "upcoming": "next"}
@@ -16121,8 +16581,8 @@ _BACKUP_GUI = "gui.json"
 
 def backup_files():
     """The files that go in a backup."""
-    return [WORTH_FILE, PROJECTIONS_FILE, KUVA_FILE, STATS_FILE, LOG_TRADES_FILE, HISTORY_FILE, INVENTORY_FILE, RIVEN_MY_ROLLS_FILE, RIVEN_BUILDS_FILE, PRIME_DATES_FILE,
-            RUN_LOG_FILE, CHAT_FONT_FILE, WANTED_FILE]
+    return [WORTH_FILE, PROJECTIONS_FILE, KUVA_FILE, STATS_FILE, LOG_TRADES_FILE, HISTORY_FILE, INVENTORY_FILE, RIVEN_MY_ROLLS_FILE, RIVEN_MY_NEGS_FILE, RIVEN_BUILDS_FILE, PRIME_DATES_FILE,
+            RUN_LOG_FILE, CHAT_FONT_FILE, WANTED_FILE, RIVENS_GONE_FILE]
 
 
 def backups(folder=None):

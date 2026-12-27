@@ -2,6 +2,33 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.54 (2026-12-27)
+- **Rivens is its own page:** it's in the list on the left now, under Items, with three new tabs.
+- **Roll grades** (on Rivens) reads the old and the new roll off your screen while you reroll, grades both and says which one is better before you pick, also
+  over the game, in a box beside each riven that you can drag anywhere. A bar under every stat shows if an A+ is closer to S or to A. It also has the best
+  rolls for that weapon, with what's on yours highlighted, and rivens with the same positives that are for sale on warframe.market right now. Every roll you
+  got stays in a list. It also says which stat to lock next, if any, and "Lock from" is how good that stat has to be. Press Start there, or click the eye next to Rivens.
+  The roll you pick on Roll odds is your target: a roll that matches it gets a thick green border and is always the better one, whatever its rating.
+  Sounds… plays one when a roll matches your target, when it's good, when it has a stat you're after, or when it can't read the new one.
+- **Roll odds** (on Rivens) says how likely a good roll is on a weapon, how much Kuva that takes, and which stat to lock. For the exact
+  roll you want, type it like "ms, fr, sc/sd/cd" or add the stats one by one. It takes any harmless negative if you don't say one.
+  With a splice in it, like "gas, cd", it shows how to get there step by step: what to lock, when to splice, and the rolls and Kuva for each step.
+- **Find a riven** (on Rivens) searches warframe.market for rivens that already have a stat you need, the cheapest first, and says how much Kuva each one saves you.
+- **Past sales of the same roll and similar ones:** rivens show what ones with the same positives sold for, and a harmless negative if yours has one. Similar =
+  another harmless negative than yours. It's next to the riven and in Check a riven, and its card has a $. Past sales above the list only shows those. It replaces "Closest to this one" (PC).
+- **Sold price** on Rivens is now what the same roll or a similar one sold for, or the trash price if that's higher. What unrolled ones sold for last week is still next to the graph.
+- **Which rivens to reroll:** ones that aren't worth keeping as they are have a ↻ on their card, and To reroll above the list only shows those. Not ones you
+  have listed or in a build.
+- **Your own harmless negatives:** click "Harmless negatives" next to a riven and tick the ones that don't hurt, for that weapon only. The rating, past sales and
+  what to reroll go by it.
+- **Riven slots:** the Rivens page says how many you have left.
+- **Riven sales:** on Trades, every riven you sold and what you got for it, by date or by weapon.
+- **Ducanator** (on Prime Parts, next to Mine and All): which of your extra parts to turn into ducats, the least plat per ducat first, and what you get for them. Ctrl+F finds it too.
+- **Planner, Baro** goes by plat per 100 ducats now instead of plat each, same as Ducanator: parts for 15 ducats drop out sooner, parts for 65 and 100 later.
+- **Best rolls** next to a riven are written short, like MS>CD FR CC/SD. Point at a stat for its name.
+- **The ducat symbol** instead of the word, over columns and next to numbers.
+- **Insights, Rivens:** 30 days says the change in plat too and sorts by it, so a riven that went from 5p to 10p isn't on top anymore.
+
 ## 2.53 (2026-12-26)
 - **Ctrl+F finds pages and tabs too,** like rank up, set flips or fissures, and opens them. Words like varzia, baro, ducats, vosfor or vaulted sets show
   what that is right now.

@@ -27,11 +27,14 @@ reliquary_riven_daily.json
 reliquary_riven_sheet.json
 reliquary_riven_history.json.gz
 reliquary_my_riven_rolls.json
+reliquary_my_gone_rivens.json
+reliquary_my_riven_negs.json
 reliquary_riven_builds.json
 reliquary_riven_sales.json.gz
 reliquary_my_listings.json
 reliquary_listing_on.txt
 reliquary_sends_as.txt
+reliquary_reroll_tool.txt
 reliquary_chat_messages.txt
 reliquary_autopost.ahk
 reliquary_autopost_owner.txt

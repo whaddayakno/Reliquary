@@ -55,7 +55,8 @@ the one you had last)
                 All: any relic, by code or by a part / frame name, before you buy it.
   Prime Parts   All: every prime part worth at least your minimum, and which relics drop it.
                 Mine: the parts you have, and what your spares are worth.
-                Click a part on either for its price graph. warframe.market keeps 90 days; Reliquary
+                Ducanator: which of your extra parts to turn into ducats, the best ones first.
+                Click a part on any of them for its price graph. warframe.market keeps 90 days; Reliquary
                 saves every day it checks, so the graph goes back further the longer you use it.
                 Click a relic that drops it to see everything in that relic, and a part in there to open it.
   Sets, Mods, Arcanes, Misc
@@ -64,6 +65,8 @@ the one you had last)
   Rivens        Your unveiled rivens: every stat graded F to S, rerolls, and what the weapon's
                 unrolled rivens go for. Click one for past prices. Check a riven does the same for one
                 someone else is selling, from a screenshot or the stats you type in.
+                Roll grades: both rolls graded off your screen while you reroll. Roll odds: how likely
+                a good roll is, and what to lock. Find a riven: ones for sale that already have a stat you need.
   MARKET
   Listings      Your warframe.market listings next to the cheapest seller who's online, and how many you
                 own and can still rank up. As a list or as cards (top right). Sells says if something
@@ -170,6 +173,10 @@ PRIME PARTS
   that still remembers the old price.
   Mine = the parts you have. Spare = copies past the one you keep; p/ducat = plat per ducat. Click a part
   to see its price history and which relics drop it, like on All.
+  Ducanator = your extra parts that cost you less than 10 plat per 100 ducats (or what you type), the best ones
+  first. That's under 1.5p for a 15 ducat part, 4.5p for 45, 6.5p for 65 and 10p for 100. Extra = what's left after
+  enough for all your full sets, and one set's worth of everything else. Plat per 100 ducats = the plat you give
+  up for 100 ducats: low = turn it in, high = sell it. In the app most ducats are the game's symbol.
 
 OUTLOOK and PRIME RESURGENCE (Prime Parts, Relics)
   Outlook = where the price is probably going. For a relic it's the most valuable part's.
@@ -273,21 +280,65 @@ RIVENS
   Trash price = what an unrolled riven for that weapon goes for on warframe.market: the middle one of the 3
   cheapest that sellers who are online offer. Check prices gets yesterday's for all weapons at once. For
   the price at this moment, right-click a riven > "Look up trash price now".
-  Sold price = the middle price unrolled ones were really traded for last week, from Warframe itself. New
-  every Monday.
-  Click a riven for its stats and its weapon's past prices, beside the list.
+  Sold price = the most the same roll or a similar one sold for (with a $), or the trash price if that's higher or there are no past
+  sales. Sort by it to get your most expensive ones on top.
+  Click a riven for its stats and its weapon's past prices, beside the list. The orange line is what unrolled ones sold
+  for each week, from Warframe itself.
   What sells, there too = the most expensive rivens of that weapon that likely sold on warframe.market lately,
-  and the stats most of them had. About 1 in 3 may have been taken down instead of sold. Closest to this one =
-  the ones that share at least 2 positives with yours.
+  and the stats most of them had. About 1 in 3 may have been taken down instead of sold.
+  Past sales of rolls like this, there too = rivens of that weapon with the same positives, and a harmless negative if yours
+  has one. Same roll = the same negative too, similar = another harmless one. If yours has none, the other one can't have one either,
+  and if its negative isn't harmless, nothing matches. Your own sales count too. On a card there's a $,
+  and "Past sales" above the list only shows those.
+  Harmless negatives = the ones that don't hurt on that weapon, from the sheet. Click it next to a riven to add your own,
+  for that weapon only. They count for the rating, past sales and what to reroll.
+  Reroll (a round arrow on a card) = not worth keeping as it is: rated Trash? or Unclear, not listed, not in a build, and rolls like it didn't sell
+  for a lot more than a trash one. "To reroll" above the list only shows those.
+  Roll grades (a tab on top) = press Start there, or click the eye next to Rivens, and reroll in Warframe. Reliquary reads
+  both rolls off your screen and shows their grades, their rating and what rolls like it sold for, also in a box beside each
+  riven in the game: the better one is green. Better = the higher rating, and if that's the same, the roll that sold for more. But if you
+  picked a roll under Get on Roll odds, that's your target and goes first: the roll that matches it is better, whatever its rating, and gets a
+  thick green border (orange if a stat is under Lock from). If neither matches, a Good or better one is better,
+  and else the one with less Kuva to go to your target. If it can't read the new roll it says so. Best rolls = what to look for on that weapon: what's required, next to that what goes with it (gray =
+  a bit worse), and harmless negatives. What's blue is on your old roll, what's green is on the new one. For sale now = rivens
+  on warframe.market with the same positives, and what people ask for them: identical ones have the same negative too, similar
+  ones another harmless one. The bar under a stat fills up from F to S, so you see if an A+ is closer to S or to A.
+  Gold = S, green = A, gray = B, orange = C, red = F.
+  Both boxes also say which stat to lock next, going by what you picked under Get on Roll odds, the harmless negatives and how
+  much Kuva a lock saves. "Lock from" = how good a stat has to be before it says to lock it, because a lock keeps it as it is.
+  Drag both boxes over the game anywhere you want, they stay there. A double-click on one, or "Put the boxes back" on the
+  page, brings it back beside its riven. Every roll you got stays in the list below. It also grades any other riven the game shows
+  with its stats, like one from a chat link. It only looks, it never clicks anything. After 15 minutes without a riven it
+  turns itself off.
+  Sounds... there = hear it when the new roll matches your target, when it's Good or better, when it has a stat you're after (with a grade you pick), or
+  when it can't read the new roll. Every one has its own sound.
+  The game has to be in English, in Borderless Fullscreen or Windowed.
+  Roll odds (a tab on top) = pick a weapon, and one of your rivens if you like: how likely a good roll is, how many rolls and how
+  much Kuva that takes on average, and what a lock on each stat does. DE doesn't publish the odds, so it's a guess: every stat
+  and every shape (2p, 2p1n, 3p, 3p1n) counts as equally likely, like in the unrolled rivens that sold.
+  Under Get, "A roll I pick" lets you say which roll you want. Type it like "ms, fr, sc/sd/cd": Multishot, Fire Rate, one of
+  Status Chance, Status Duration and Crit Damage, and any harmless negative. Add "-zoom" if you want that one, "-any" if the
+  negative doesn't matter, or "-none" for a roll without one. x is anything. Or click + Add in the rows under it,
+  those always say the same as what you typed. What's green in the list is worth locking when it comes up: that's
+  cheaper than rolling on without a lock.
+  Splices: put one in the roll, like "gas, cd", and it shows the cheapest way there step by step: which two stats make it,
+  what to lock, when to splice, and the rolls and Kuva for each step. Pick one of your rivens and it starts from that one.
+  "One half at least" = how good one of the two has to be before you splice, because the splice is as good as the better one.
+  Find a riven (a tab on top) = say which roll you want, the same way, and press Search. It looks on warframe.market for
+  rivens that already have a stat that's worth locking, or a half of the splice, the cheapest first. Kuva left = what it still
+  takes from there on average, Saves you = how much less that is than with an unrolled one. Green = nothing cheaper gets you
+  closer. Copy whisper copies a message for the seller. It only looks when you press Search.
+  Slots left = how many more unveiled rivens you have room for. Veiled ones don't take a slot.
   Best rolls, there too = the best rolls for that weapon, and a rating for yours (God, Top, Good, Decent, Unclear or
   Trash?). Click "Get the sheet of best rolls" first. They come from two sheets made by players:
   https://docs.google.com/spreadsheets/d/1OQGKpWXeoPaN0Cy7mTvVZMRcwvZXgIC3EO1AIRAkwDg
   https://docs.google.com/spreadsheets/d/1zbaeJBuBn44cbVKzJins_E3hTDpnmvOk8heYN-G8yy8
+  They're written short, like MS>CD FR CC/SD: > means better, / as good. Point at a stat for its name.
   "Add your own" adds rolls you like, and they count for the rating too.
   "Check a riven..." (top right) = for a riven someone else is selling. Paste a screenshot of it (Win+Shift+S, then
   Ctrl+V there), drag a box around it on your screen, or open a picture. Or pick the weapon and type its stats, one by one
-  or all at once, like "cd 100.1 ms 140 fr 87.7 -zoom 68". You get its grades, what an unrolled one goes for, and what the
-  closest ones likely sold for. Type what they want for it to compare. Check the numbers it read, it can misread one. They
+  or all at once, like "cd 100.1 ms 140 fr 87.7 -zoom 68". You get its grades, what an unrolled one goes for, and what
+  rolls like it likely sold for. Type what they want for it to compare. Check the numbers it read, it can misread one. They
   have to be the ones at the rank it's at; if they fit another rank, it says so.
   Listed price = what you ask for yours there (put your warframe.market name in Settings), read from your profile
   each time you press Check prices.
@@ -489,6 +540,9 @@ TRADES
   Best sellers (top right): what you sold for plat, the most plat per trade first. Usually for = the middle
   one of what a trade with it brought. You have = the ones you could sell now, not in a build, at that rank.
   + puts it in a WTS message on Trade Chat, under Custom messages. What you gave away isn't a sale.
+  Riven sales (top right): every riven you sold for plat, its positives, and what a trash one went for then. The negative
+  and rerolls are only there if you still had it the last time AlecaFrame's inventory was read. "Group by weapon" makes
+  it one row per weapon, with the sales under the arrow.
   Click a trade to see what it was compared with, or what's inside its relics. More than one relic in it:
   click the one you want to look into.
   '?' = no price for it yet: press "Check prices", it prices the trades listed. warframe.market goes back 90 days.

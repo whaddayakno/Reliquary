@@ -110,6 +110,13 @@ def aleca_body(records, header_count=None):
 
 
 @pytest.fixture(autouse=True)
+def no_reroll_tool(monkeypatch, tmp_path):
+    """Not the real one, if it's on this PC."""
+    monkeypatch.setattr(core, "REROLL_TOOL_FILE", str(tmp_path / "reliquary_reroll_tool.txt"))
+    monkeypatch.setattr(core, "REROLL_TOOL_PLACES", (str(tmp_path / "tools"),))
+
+
+@pytest.fixture(autouse=True)
 def nothing_starts_for_real(monkeypatch):
     """No test may open files, programs or web pages on the real PC: os.startfile (auto-post's AutoHotkey
     script, My tools) and webbrowser.open only record what they were asked to open. Tests that check what
@@ -178,7 +185,8 @@ def data_dir(tmp_path, monkeypatch):
                         ("LISTING_SELLERS_FILE", "reliquary_listing_sellers.json"), ("BARO_FILE", "reliquary_baro.json"), ("RIVEN_LOWS_FILE", "reliquary_riven_prices.json"),
                         ("RIVEN_DAY_FILE", "reliquary_riven_history.json.gz"),
                         ("RIVEN_SALES_FILE", "reliquary_riven_sales.json.gz"),
-                        ("RIVEN_SHEET_FILE", "reliquary_riven_sheet.json"), ("RIVEN_MY_ROLLS_FILE", "reliquary_my_riven_rolls.json"), ("RIVEN_BUILDS_FILE", "reliquary_riven_builds.json"),
+                        ("RIVEN_SHEET_FILE", "reliquary_riven_sheet.json"), ("RIVEN_MY_ROLLS_FILE", "reliquary_my_riven_rolls.json"), ("RIVEN_BUILDS_FILE", "reliquary_riven_builds.json"), ("RIVENS_GONE_FILE", "reliquary_my_gone_rivens.json"),
+                        ("RIVEN_MY_NEGS_FILE", "reliquary_my_riven_negs.json"),
                         ("DE_ITEMS_FILE", "reliquary_de_items.json"), ("EFFECTS_FILE", "reliquary_item_effects.json"), ("LISTING_ON_FILE", "reliquary_listing_on.txt"), ("SENDS_AS_FILE", "reliquary_sends_as.txt"),
                         ("PRICE_HISTORY_DB", "reliquary_price_history.db"), ("DAILY_DB", "reliquary_daily_prices.db"),
                         ("PRICE_WEEKS_DB", "reliquary_price_weeks.db"),

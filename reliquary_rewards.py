@@ -91,7 +91,7 @@ def card_places(area, found):
 
 # ---------- which one to take ----------
 
-DUCAT_PLAT = 0.07            # what a ducat counts for: 100 of them like 7 plat. Decides between cheap parts, never against a good one
+DUCAT_PLAT = 0.10            # what a ducat counts for: 100 of them like 10 plat (d, Dec 26: "Make it 10p"). Decides between cheap parts, never against a good one
 LATER = 1 / 3                # how much of a projected rise counts: it's months away, and not sure
 THIN = 0.8                   # a price from a sale or two
 NEEDED = 1.15                # it's the first one you get for a set you haven't mastered
@@ -192,10 +192,11 @@ def choose(rows):
     top = all((r["price"] or 0) >= (o["price"] or 0) for o in others)
     if done(r):
         return n, "finishes a set"
-    if plat_worth(r) < r["ducats"] * DUCAT_PLAT:
-        return n, "most ducats" if all(r["ducats"] > o["ducats"] for o in others) else "good for ducats"
     if not others:
         return n, ""
+    # d, Dec 26: it "shouldn't say anything about being better for ducats than plat. The ducats are only useful for choosing between rewards there"
+    if plat_worth(r) < r["ducats"] * DUCAT_PLAT and all(r["ducats"] > o["ducats"] for o in others):
+        return n, "most ducats"
     if not top:
         if r["later"]:
             return n, "going up"

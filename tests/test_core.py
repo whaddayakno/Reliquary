@@ -5,6 +5,7 @@ import io
 import itertools
 import json
 import os
+import random
 import re
 import socket
 import string
@@ -25,6 +26,7 @@ from conftest import CATALOGUE, DROP_TABLES, aleca_body, aleca_record, mk_item, 
 import reliquary_cards as cards
 import reliquary_core as core
 import reliquary_rewards as rewards
+import reliquary_rolls as rolls
 import reliquary_world as world
 
 
@@ -6783,6 +6785,7 @@ def test_a_riven_someone_shows_you(data_dir):
         got = core.check_riven("Sobek", "Shotgun", shows(mine["pos"]), shows(mine["neg"]), rank, 51)
         assert (got["weapon"], got["rolls"], got["rank"], got["theirs"], got["price"], got["low"]["low"]) == ("Sobek", 51, rank, True, None, 40)
         if rank:
+            assert all(low <= x["how"] <= high for x in got["pos"] + got["neg"] for g, low, high in core.riven_zones() if g == x["grade"])      # where it is on its scale
             assert got["name"] == mine["name"] and [x["grade"] for x in got["pos"] + got["neg"]] == [x["grade"] for x in mine["pos"] + mine["neg"]]
     top = [(x["stat"], core.riven_number(x, 8)) for x in mine["pos"]]
     bad = lambda *a: pytest.raises(ValueError, core.check_riven, "Sobek", "Shotgun", *a).value.args[0]
@@ -6793,23 +6796,152 @@ def test_a_riven_someone_shows_you(data_dir):
     assert wrong.startswith(f"{top[0][0]} can't be 900 here. With 3 positives and a negative it's ") and "at rank 8" in wrong
 
 
-def test_what_close_rivens_sold_for(data_dir):
-    close = lambda pos, neg=(): core.riven_close("Hek", "Shotgun", pos, neg)
+def test_past_sales_of_the_same_roll(data_dir):
+    # d, Dec 26: "Show past sales but only for similar rolls. A harmless neg can equate to any other harmless but the positives should match. If the neg
+    # isn't harmless it shouldn't match"
+    past = lambda pos, neg=(), mine=(), kind="Shotgun": core.riven_past("Hek", kind, pos, neg, {}, mine)
     row = {"weapon": "Hek", "low": {"low": 40}}
-    assert close(["Multishot", "Viral"]) == [] and core.riven_says({"weapon": "Hek", "low": None}, []) == []            # no file yet: nothing to say
-    sale = lambda day, plat, pos, neg=(): [day, plat, 5, list(pos), list(neg)]                                        # 0 CD, 1 MS, 2 FR, 3 Zoom, 4 Viral
+    assert past(["Multishot", "Viral"]) == [] and core.riven_says({"weapon": "Hek", "low": None}, []) == []            # no file yet: nothing to say
+    sale = lambda day, plat, pos, neg=(): [day, plat, 5, list(pos), list(neg)]                                        # 0 CD, 1 MS, 2 FR, 3 Zoom, 4 Viral, 5 Impact, 6 Recoil
     with open(core.RIVEN_SALES_FILE, "wb") as f:
-        f.write(_sales_file(20809, {"hek": [sale(20800, 900, (0, 1, 4), (3,)), sale(20805, 400, (0, 1, 2)), sale(20801, 700, (0, 1, 4)),
-                                            sale(20807, 50, (2, 3)), sale(20808, 300, (1, 4))]}))
-    got = close(["Crit Damage", "Multishot", "Viral"], ["Zoom"])
-    assert [(x["price"], x["same"]) for x in got] == [(900, 3), (700, 3), (300, 2), (400, 2)]                           # Fire Rate + Zoom isn't like it
-    assert core.riven_close_text(got) == "4 close ones likely sold for 300p to 900p" and core.riven_close_text(got[:1]) == "1 close one likely sold for 900p"
-    last = lambda asked, close=got: core.riven_says(row, close, asked)[-1]
-    assert core.riven_says(row, got)[0] == "Unrolled Hek rivens go for about 40p."
-    assert last(35) == "35p is no more than an unrolled one goes for." and last(350) == "350p is less than 3 of those 4."
-    assert last(200) == "200p is less than all 4 of those." and last(1000) == "1,000p is more than all 4 of those."
+        f.write(_sales_file(20809, {"hek": [sale(20800, 900, (0, 1, 4), (3,)), sale(20805, 400, (0, 1, 2)), sale(20801, 700, (4, 0, 1)), sale(20802, 650, (1, 0, 4), (5,)),
+                                            sale(20803, 90, (0, 1, 4), (6,)), sale(20807, 50, (2, 3)), sale(20808, 300, (1, 4))]},
+                            ("Crit Damage", "Multishot", "Fire Rate", "Zoom", "Viral", "Impact", "Recoil")))
+    prices, cdmsviral = lambda got: [x["price"] for x in got], ["Crit Damage", "Multishot", "Viral"]
+    assert prices(past(cdmsviral, ["Zoom"])) == prices(past(cdmsviral, ["Slash"])) == [650, 900]                        # any harmless one is as good, the newest first
+    assert prices(past(cdmsviral)) == [700]                                                                            # none only goes with none
+    assert past(cdmsviral, ["Recoil"]) == past(cdmsviral, ["Fire Rate"]) == []                                         # not harmless: nothing is the same
+    assert past(["Crit Damage", "Viral"]) == past(["Crit Damage", "Multishot", "Slash"]) == [] and prices(past(["Viral", "Multishot"])) == [300]
+    assert prices(past(["Crit Damage", "Multishot", "Attack Speed"], kind="Melee")) == [400]                            # the file says Fire Rate for both
+    # what you call harmless in a roll of your own is harmless too
+    core.save_my_rolls("Hek", [{"pos": ["Multishot", "Viral"], "neg": ["Recoil"], "rank": "Good", "note": ""}])
+    sheet = core.riven_rolls()
+    assert "Recoil" in core.riven_harmless("Hek", "Shotgun", sheet) and prices(core.riven_past("Hek", "Shotgun", cdmsviral, ["Recoil"], sheet)) == [90, 650, 900]
+    # your own sales, when their negative is known. One that was on warframe.market too counts once
+    own = {"ts": 20804.5 * core.DAY, "weapon": "Hek", "pos": tuple(cdmsviral), "neg": ("Zoom",), "rolls": 7, "price": 500, "with": 0}
+    assert [(x["price"], x["yours"]) for x in past(cdmsviral, ["Zoom"], [own])] == [(500, True), (650, False), (900, False)]
+    assert prices(past(cdmsviral, ["Zoom"], [{**own, "neg": None}, {**own, "with": 1}, {**own, "weapon": "Lex"}])) == [650, 900]
+    assert prices(past(cdmsviral, ["Zoom"], [{**own, "ts": 20801 * core.DAY, "rolls": 5, "price": 880}])) == [650, 880]
+    # in words
+    got = past(cdmsviral, ["Zoom"], [own])
+    assert core.riven_past_text(got) == "likely sold for 500p to 900p" and core.riven_past_text(got[:1]) == "likely sold for 500p" and core.riven_past_text([]) == ""
+    last = lambda asked, past=got: core.riven_says(row, past, asked)[-1]
+    # d, Dec 26: "don't say "same roll" unless identical", so the ones with another harmless negative are "similar"
+    assert [x["same"] for x in got] == [True, False, True]
+    assert core.riven_says(row, got)[:2] == ["Unrolled Hek rivens go for about 40p.", "Same roll likely sold for 500p to 900p, a similar one for 650p."]
+    assert core.riven_past_says(got, short=True) == "Likely sold for 500p to 900p, similar 650p" and core.riven_past_says([]) == ""
+    assert core.riven_says(row, got[:1])[-1] == "Same roll likely sold for 500p." and core.riven_says(row, got[1:2])[-1] == "A similar one likely sold for 650p."
+    assert core.riven_past_says([got[1]] * 2) == core.riven_past_says([got[1]] * 2, short=True) == "Similar ones likely sold for 650p"
+    assert core.riven_says(row, [])[-1] == "No past sales of this roll or a similar one."
+    assert last(35) == "35p is no more than an unrolled one goes for." and last(600) == "600p is less than 2 of those 3."
+    assert last(200) == "200p is less than all of those." and last(1000) == "1,000p is more than all of those."
     assert last(900) == "900p is as much as the most expensive of those." and last(100, []) == "100p is 2.5\u00d7 an unrolled one."
-    assert core.riven_says(row, [])[-1] == "Nothing like it likely sold lately."
+    assert (last(200, got[:1]), last(500, got[:1]), last(501, got[:1])) == ("200p is less than that.", "500p is the same.", "501p is more than that.")
+
+
+def test_negatives_you_call_harmless(data_dir):
+    # d, Dec 26: "Can you add a way to add a neg to the harmless list (for that weapon only)"
+    assert core.riven_rolls() == {} and core.load_my_negs() == {}
+    core.save_my_neg("Hek", "Recoil", True)
+    core.save_my_neg("hek", "Crit Damage", True)
+    core.save_my_neg("Boar", "Recoil", True)
+    assert core.load_my_negs() == {"hek": ["Crit Damage", "Recoil"], "Boar": ["Recoil"]} and core.RIVEN_MY_NEGS_FILE in core.backup_files()
+    only = core.riven_rolls()
+    assert core.my_negs("Hek", only) == {"Recoil", "Crit Damage"} and core.my_negs("Sobek", only) == frozenset() and not core.can_rate_rivens(only)
+    assert "Recoil" in core.riven_harmless("Hek", "Shotgun", only) and "Recoil" not in core.riven_harmless("Sobek", "Shotgun", only)
+    assert "Recoil" not in core.riven_harmless("Hek", "Shotgun", only, yours=False)
+    # the rating: by the sheet, by your rolls and by builds, on that weapon only
+    with_ = lambda sheet: {**sheet, "fine": core.load_my_negs()}
+    rate = lambda weapon, sheet, pos, neg: core.rate_riven(weapon, "Shotgun", pos, neg, sheet)["rank"]
+    mine = {"mine": {w: [{"pos": ["Multishot", "Viral"], "neg": ["Zoom"], "rank": "Good", "note": ""}] for w in ("Hek", "Sobek")}}
+    assert [rate(w, with_(mine), ["Multishot", "Viral"], ["Recoil"]) for w in ("Hek", "Sobek")] == ["Good", "Decent"]
+    builds = {"builds": {w: [{"name": "one", "rolls": [{"pos": ["Multishot", "Viral"], "gain": 50.0}, {"pos": ["Crit Damage", "Viral"], "gain": 10.0}]}] for w in ("Hek", "Sobek")}}
+    assert [rate(w, with_(builds), ["Multishot", "Viral"], ["Recoil"]) for w in ("Hek", "Sobek")] == ["Top", "Good"]
+    assert [rate(w, with_(builds), ["Multishot", "Viral"], ["Crit Damage"]) for w in ("Hek", "Sobek")] == ["Top", "Good"]      # (even one the build uses)
+    sheet = {"weapons": {w: [{"pos": ["MS", "CD", "VIR"], "neg": "Z", "note": ""}] for w in ("Hek", "Sobek")}}
+    assert [rate(w, with_(sheet), ["Multishot", "Crit Damage", "Viral"], ["Recoil"]) for w in ("Hek", "Sobek")] == ["God", "Good"]
+    assert [rate(w, with_(sheet), ["Multishot", "Viral", "Toxin"], ["Crit Damage"]) for w in ("Hek", "Sobek")] == ["Decent", "Trash?"]
+    # and taken back
+    core.save_my_neg("Hek", "Recoil", False)
+    core.save_my_neg("Boar", "Recoil", False)
+    assert core.load_my_negs() == {"Hek": ["Crit Damage"]}
+    with open(core.RIVEN_MY_NEGS_FILE, "w") as f:
+        f.write("{broken")
+    pytest.raises(OSError, core.save_my_neg, "Hek", "Recoil", True)                                                  # never over a file it can't read
+    assert not {"Heat", "Viral"} & set(core.riven_neg_names("Shotgun")) and "Zoom" in core.riven_neg_names("Shotgun") and "Range" in core.riven_neg_names("Melee")
+
+
+def test_the_price_a_riven_is_sorted_by():
+    # d, Dec 26: "Make that use the highest price, either trash or more likely what the similar roll sold for"
+    past = [{"price": 300}, {"price": 900}]
+    assert core.riven_sold_price({"low": 50}, past) == (900, True) and core.riven_sold_price({"low": 1000}, past) == (1000, False)
+    assert core.riven_sold_price({"low": 50}, []) == (50, False) and core.riven_sold_price(None, past) == (900, True)
+    assert core.riven_sold_price(None, []) == core.riven_sold_price({"low": None}, []) == (None, False)
+
+
+def test_which_rivens_to_reroll():
+    # d, Dec 26: "I plan to keep 10-15 rivens for several weapons. But this can still show me which rivens to roll instead of keeping as is"
+    r = {"rate": "Trash?", "equipped": False, "price": None, "low": {"low": 40}, "rolls": 12, "past": []}
+    assert core.riven_reroll(r) and core.riven_reroll({**r, "rate": "Unclear", "low": None}) and "as is" not in core.riven_reroll(r)
+    assert not any(core.riven_reroll({**r, **x}) for x in ({"rate": "Decent"}, {"rate": ""}, {"equipped": True}, {"price": 100}, {"listed": True}))
+    assert core.riven_reroll({**r, "past": [{"price": 59}]}) and not core.riven_reroll({**r, "past": [{"price": 30}, {"price": 60}]})
+    assert "sell it as is for about 40p" in core.riven_reroll({**r, "rolls": 0})
+
+
+def test_how_many_rivens_fit():
+    slots = lambda n, extra, mr: core.aleca_dat_riven_slots({"RandomModBin": {"Slots": n, "Extra": extra}, "PlayerLevel": mr})
+    assert slots(180, 165, 32) == 210 and slots(180, 165, 29) == 180 and slots(15, 0, 8) == 15
+    assert slots(3, 165, 32) is None                                                                                  # (not the number it looks like)
+    assert core.aleca_dat_riven_slots({}) is None and core.aleca_dat_riven_slots({"RandomModBin": None}) is None and core.aleca_dat_riven_slots({"RandomModBin": {}}) is None
+
+
+def test_the_rivens_you_sold(data_dir):
+    core._write_json(core.DE_ITEMS_FILE, RIVEN_INFO)
+    sobek, hek, gram = core.inventory_rivens(RIVEN_DAT, RIVEN_INFO)
+    now = time.time()
+    core.save_my_items({}, now - 5 * core.DAY, [sobek, hek, gram], slots=61)
+    assert core.riven_slots() == 61 and not os.path.exists(core.RIVENS_GONE_FILE)
+    core.save_my_items({}, now - 4 * core.DAY, [])                                                                     # it couldn't read them: they aren't gone
+    assert not os.path.exists(core.RIVENS_GONE_FILE)
+    core.save_my_items({}, now - 4 * core.DAY, [sobek, hek, gram])
+    core.save_my_items({}, now - 2 * core.DAY, [hek, gram])
+    core.save_my_items({}, now - 1 * core.DAY, [hek, gram])
+    assert [r["name"] for r in core._read_json(core.RIVENS_GONE_FILE, {})["rivens"]] == [sobek["name"]] and core.RIVENS_GONE_FILE in core.backup_files()
+    trade = lambda days, plat, *gave, got=(): {"ts": now - days * core.DAY, "plat_in": plat, "plat_out": 0, "gave": [(p, 1) for p in gave], "got": [(core.PLAT_PATH, plat), *got]}
+    riven = lambda word: core.AF_RIVEN + word
+    got = core.my_riven_sales([trade(40, 50, riven("Strun/Crita-satitis")), trade(3, 300, riven("Sobek/Crita-acrican")),
+                               trade(1.5, 100, riven("Lex/Satido"), "/R/Part"), trade(1.2, 0, riven("Lex/Satido")), trade(1.1, 90, "/R/Part"),
+                               trade(1, 70, riven("Lex/Satido"), "/Lotus/Types/Items/FusionTreasures/OroFusexC")])
+    assert [(r["name"], r["price"], r["with"]) for r in got] == [("Lex Satido", 70, 0), ("Lex Satido", 50, 1), ("Sobek Crita-acrican", 300, 0), ("Strun Crita-satitis", 50, 0)]
+    assert (got[0]["pos"], got[0]["neg"], got[0]["rolls"]) == (("Multishot", "Cold"), None, None)                     # (only what its name says)
+    assert (got[2]["pos"], got[2]["neg"], got[2]["rolls"], got[2]["type"]) == (tuple(x["stat"] for x in sobek["pos"]), ("Zoom",), 51, "Shotgun")
+    assert got[3]["pos"] == ("Crit Chance", "Multishot", "Crit Damage") and len(core.my_riven_sales([trade(40, 50, riven("Strun/Crita-satitis"))], now - 9 * core.DAY)) == 0
+    # rivens saved by an old version, without their stats
+    bare = {k: v for k, v in hek.items() if k not in ("pos", "neg")}
+    core._update_json(core.MY_ITEMS_FILE, lambda saved: saved.update(rivens=[bare, gram]))
+    assert core.my_riven_sales([trade(0, 70, riven(hek["name"].replace(" ", "/", 1)))])[0]["neg"] is None
+    core.save_my_items({}, now, [gram])
+    assert [r["name"] for r in core._read_json(core.RIVENS_GONE_FILE, {})["rivens"]] == [sobek["name"]]
+
+
+def test_sales_by_roll_are_there_all_at_once(monkeypatch):
+    """Roll grades' thread and the window both ask for them: neither gets half of them."""
+    seen, sales = [], [(1, 50, 0, ("Heat", "Cold"), ()), (2, 60, 0, ("Zoom",), ())]
+
+    class Slow(list):
+        def __iter__(self):
+            for row in list.__iter__(self):
+                seen.append("Sobek" in core._riven_sales_read["rolls"])
+                yield row
+    monkeypatch.setattr(core, "_riven_sales_read", {"got": (0, object())})
+    monkeypatch.setattr(core, "_sales_of", lambda weapon: Slow(sales))
+    assert len(core._sales_by_roll("Sobek")) == 2 and seen == [False, False]
+
+
+def test_a_rivens_name_says_its_positives():
+    assert core.riven_name_stats("Crita-acrican") == ("Crit Chance", "Crit Damage", "Multishot") and core.riven_name_stats("Satitis") == ("Multishot", "Crit Damage")
+    assert core.riven_name_stats("hello") == core.riven_name_stats("") == ()
+    assert core.riven_name_stats("Cronican", True) == ("Attack Speed", "Multishot") and core.riven_name_stats("Cronican") == ("Fire Rate", "Multishot")
 
 
 def test_which_weapons_rivens_pay(data_dir):
@@ -6822,7 +6954,7 @@ def test_which_weapons_rivens_pay(data_dir):
         f.write(_sales_file(20000, {"hek": [[19990 + n % 9, 100 + n, 3, [0, 1], []] for n in range(7)] + [[19991, 30, 0, [0, 1], []]]}))
     lex, hek = core.riven_weapon_rows(["Hek", "Lex"], [{"weapon": "Hek"}] * 2)
     assert (lex["weapon"], lex["change"], lex["sold"], lex["week"], lex["rolled"], lex["top"], lex["have"]) == ("Lex", None, None, 0, None, None, 0)
-    assert (hek["weapon"], hek["change"], hek["sold"], hek["week"], hek["rolled"], hek["top"], hek["have"]) == ("Hek", 50, 25, 2, 103, 106, 2)
+    assert (hek["moved"], lex["moved"]) == (10, None) and (hek["weapon"], hek["change"], hek["sold"], hek["week"], hek["rolled"], hek["top"], hek["have"]) == ("Hek", 50, 25, 2, 103, 106, 2)
 
 
 def test_every_riven_weapons_type_is_saved(data_dir, monkeypatch):
@@ -6930,7 +7062,7 @@ def test_what_windows_reader_gets_wrong(data_dir, lines, weapon, pos, neg):
 
 @pytest.mark.parametrize("stat, sign, whole, part, want", [
     ("Heat", "+", "75", "5", [75.5]), ("Heat", "+", "755", None, [755, 75.5]), ("Heat", "+", "79", "", [79]), ("Range", "+", "21", None, [21, 2.1]),
-    ("Parry Angle", "+", "09", None, [9, 0.9]), ("Grineer", "x", "142", None, [142, 1.42]), ("Grineer", "x", "13", "6", [13.6, 1.36]),
+    ("Parry Angle", "+", "911", None, [911, 91.1]), ("Grineer", "x", "142", None, [142, 1.42]), ("Grineer", "x", "13", "6", [13.6, 1.36]),
     ("Heat", "", "475", "5", [475.5, 75.5])])                                                                          # a + that became a 4
 def test_what_a_rivens_digits_can_stand_for(stat, sign, whole, part, want):
     assert [n for _cost, n in core._riven_numbers(stat, sign, whole, part)] == want
@@ -7145,6 +7277,10 @@ def test_which_parts_go_to_baro(data_dir):
     rows = core.ducat_rows(items, cache)
     assert [(r["slug"], r["spare"], r["per"], r["worth"]) for r in rows] == [("kronen_prime_blade", 6, 20, 54), ("kronen_prime_handle", 1, None, None)]
     assert core.ducat_rows(None, cache) == core.ducat_rows({}, {}) == []
+    # d, Dec 26: "cutoff should be earlier for 15 ducat items and later for 100/65 ducat items. go based on plat per ducat"
+    at = lambda price, ducats: core.better_as_ducats({"per": round(price / ducats * 100, 1)}, 11)
+    assert [at(1.5, 15), at(2, 15), at(4.5, 45), at(5, 45), at(7, 65), at(7.5, 65), at(10.5, 100), at(11, 100)] == [True, False] * 4
+    assert core.better_as_ducats({"per": None}, None) and not core.better_as_ducats({"per": None}, 11)
 
 
 def test_chances_of_getting_enough():
@@ -7497,7 +7633,7 @@ def test_search_everything_knows_words_like_varzia():
     assert ask("varzia next") == ("varzia", set(), "next", False, []) and ask("varzia relics now") == ("varzia", {"Relics"}, "now", False, [])
     assert ask("my vaulted sets") == ("vaulted", {"Sets"}, "", True, []) and ask("not vaulted parts") == ask("unvaulted part") == ("unvaulted", {"Prime Parts"}, "", False, [])
     assert ask("axi varzia sevagoth") == ("varzia", set(), "", False, ["axi", "sevagoth"]) and ask("void trader")[0] == ask("baro")[0] == "baro"
-    assert ask("ducats")[0] == "ducats" and ask("loid")[0] == "vosfor" and ask("next baro") == ("baro", set(), "", False, ["next"])
+    assert ask("ducats")[0] == ask("ducanator")[0] == "ducats" and ask("loid")[0] == "vosfor" and ask("next baro") == ("baro", set(), "", False, ["next"])
     for text in ("", "var", "wisp neuro", "axi c6", "regal", "void", "prime", "not"):              # an item's name, or too short to tell
         assert core.find_group(text) is None, text
 
@@ -8287,6 +8423,9 @@ def test_which_reward_to_take():
     assert pick(_reward("a", 15), _reward("b", 9, set=_its_set(done=True, left=0, extra=20))) == (1, "finishes a set")
     assert pick(_reward("a", 60), _reward("b", 9, set=_its_set(done=True, left=0, extra=20)))[0] == 0              # not when that's worth less
     assert pick(_reward("a", 3), _reward("b", 2, ducats=100)) == (1, "most ducats")
+    # d, Dec 26: "Make it 10p", and it shouldn't say anything's better for ducats
+    assert pick(_reward("a", 8), _reward("b", 2, ducats=100)) == (1, "most ducats") and pick(_reward("a", 12), _reward("b", 2, ducats=100))[0] == 0
+    assert pick(_reward("a", 3, ducats=100), _reward("b", 2, ducats=100)) == (0, "a bit more")
     assert pick(_reward("a", 20), _reward("b", 2, ducats=100))[0] == 0
     assert pick(_reward("a", 20), _reward("b", 18, later={"price": 40, "when": "June"})) == (1, "going up")
     assert pick(_reward("a", 20, thin=True), _reward("b", 19)) == (1, "safer price")
@@ -8399,3 +8538,527 @@ def test_past_prices_know_whats_checked_before_the_days_are_there(data_dir, monk
     past._days = Days()
     past.load([(item, 0)])
     assert had and all(had)
+
+
+# ---------- Roll grades and Roll odds (reliquary_rolls). d, Dec 26: "Let's build our own"
+
+SOBEK_INFO = {"weapons": {"/W/Sobek": ["Sobek", 1.0], "/W/Furis": ["Furis", 1.2]}, "rivens": {}}
+SOBEK_KINDS = {"Sobek": "Shotgun", "Furis": "Pistol"}
+
+
+def shown_at(stat, roll, kind="Shotgun", weapon="Sobek", shape=(3, 1), neg=False):
+    """What a riven's card says for a stat that rolled that well (0 to 1)."""
+    _path, disposition, bases = core._riven_base(weapon, kind)
+    return core._riven_stat({"Tag": core._riven_tag(stat, kind), "Value": roll * core._RIVEN_ROLL}, core._RIVEN_FACTOR[shape][neg], kind, disposition, bases)["text"].split(" ")[0]
+
+
+def riven_card(mid, name, pos, neg=(), foot=("MR 12", "0215"), big=True, roll=0.5, weapon="Sobek", kind="Shotgun"):
+    """The lines of one riven on the reroll screen, 1920x1080, where the game has them: [(text, middle, top, how high)]."""
+    size, step, last, shape = (21, 22.75, 844) if big else (17, 18, 820), None, None, (len(pos), len(neg))
+    size, step, last = size
+    words = {"Magazine": "Magazine Capacity", "Crit Damage": "Critical Damage", "Crit Chance": "Critical Chance"}
+    stats = [f"{shown_at(s, roll, kind, weapon, shape)} {words.get(s, s)}" for s in pos] + [f"{shown_at(s, roll, kind, weapon, shape, True)} {words.get(s, s)}" for s in neg]
+    rows = [(t, mid, last - step * (len(stats) - 1 - k), size) for k, t in enumerate(stats)]
+    rows += [(t, mid, rows[0][2] - step * (1.2 * (len(name) - k)), size + 3) for k, t in enumerate(name)]
+    return rows + [(t, mid + side * size * 5, last + step * 1.6, size) for t, side in zip(foot, (-1, 1)) if t]
+
+
+class ScreenOf:
+    """core.ScreenReader, for lines made by riven_card. asked: the areas and passes it was asked for."""
+
+    def __init__(self, *rows):
+        self.rows, self.asked = [r for more in rows for r in more], []
+
+    def read(self, x, y, w, h, passes):
+        self.asked.append(((x, y, w, h), passes))
+        out = []
+        for look, _pass in enumerate(passes.split(",")):
+            for text, mid, top, high in self.rows:
+                wide = len(text) * high * 0.5
+                if x <= mid - wide / 2 and mid + wide / 2 <= x + w and y <= top and top + high <= y + h:
+                    out.append({"text": text, "pass": look, "words": [(text, mid - wide / 2, top, wide, high)]})
+        return out
+
+
+CONFIRM, CYCLE, FULL_HD = [("CONFIRM", 960, 990, 24)], [("CYCLE FOR 3,500", 960, 990, 24)], (0, 0, 1920, 1080)
+OLD_ROLL = dict(name=["Sobek Igni-", "hexalis"], pos=["Status Chance", "Heat", "Zoom"], neg=["Reload Speed"], foot=("MR 12", "041"))
+NEW_ROLL = dict(name=["Sobek Sati-toxitis"], pos=["Multishot", "Crit Damage", "Toxin"], neg=["Zoom"], foot=("MR 12", "C 42"))
+named = lambda stats: [s for s, _n in stats]
+
+
+def test_both_rolls_on_the_reroll_screen(data_dir):
+    core._write_json(core.DE_ITEMS_FILE, SOBEK_INFO)
+    screen = ScreenOf(riven_card(617, big=False, **OLD_ROLL), riven_card(960, **NEW_ROLL), CONFIRM, [("Sobek 3,500 Kuva", 200, 60, 20)])
+    what, cards, near = rolls.look_at(screen, FULL_HD, SOBEK_KINDS)
+    assert what == "two" and [(c["weapon"], c["side"], c["mr"], c["rolls"], c["fits"]) for c in cards] == [("Sobek", -1, 12, 41, True), ("Sobek", 0, 12, 42, True)]
+    assert named(cards[0]["pos"]) == OLD_ROLL["pos"] and named(cards[0]["neg"]) == ["Reload Speed"]
+    assert named(cards[1]["pos"]) == NEW_ROLL["pos"] and named(cards[1]["neg"]) == ["Zoom"]
+    assert [round(rolls.top_of(c)) for c in cards] == [559, 514]                                   # (over the pictures of the cards, not over their names)
+    assert [area[2] * area[3] < limit * 1920 * 1080 for (area, _passes), limit in zip(screen.asked, (0.12, 0.35, 0.05, 0.05))] == [True] * 4        # the button, the cards, each card closer
+    assert len(screen.asked) == 4                                                                   # (all of it was clear: no more looks)
+    screen.asked.clear()
+    assert len(rolls.look_at(screen, FULL_HD, SOBEK_KINDS, near, known=cards)[1]) == 2
+    assert screen.asked == [(near, "1m")]                                                           # then only that part of the screen, once: it knows both already
+    # you clicked the old one: it's in the middle now, and still on the left
+    screen = ScreenOf(riven_card(960, **OLD_ROLL), riven_card(1302, big=False, **NEW_ROLL), CONFIRM)
+    assert [(c["side"], c["rolls"]) for c in rolls.look_at(screen, FULL_HD, SOBEK_KINDS)[1]] == [(0, 41), (1, 42)]
+    one = ScreenOf(riven_card(960, **OLD_ROLL), CYCLE)
+    assert [(rolls.look_at(one, FULL_HD, SOBEK_KINDS)[0], c["side"]) for c in rolls.look_at(one, FULL_HD, SOBEK_KINDS)[1]] == [("one", 0)]
+    # d, Dec 26: "it doesn't show the new roll": the riven was there before its button, and then it only looked at that riven
+    what, cards, near = rolls.look_at(ScreenOf(riven_card(960, **OLD_ROLL)), FULL_HD, SOBEK_KINDS)
+    near = *near[:3], 980 - near[1]                                                                # (so far down in the game)
+    assert what == "" and len(cards) == 1 and rolls.which_screen(rolls.boxed(screen.read(*near, "1m"))) == ("", None)
+    what, cards, around = rolls.look_at(screen, FULL_HD, SOBEK_KINDS, near, known=cards)
+    assert what == "two" and [c["rolls"] for c in cards] == [41, 42] and around == rolls.look_at(screen, FULL_HD, SOBEK_KINDS)[2]
+    sure = ScreenOf([("CYCLE THIS RIVEN?", 960, 400, 24), ("YES", 800, 600, 24), ("NO", 1100, 600, 24)], CYCLE)
+    assert rolls.which_screen(rolls.boxed(sure.read(*FULL_HD, "1m"))) == ("wait", None)
+
+
+@pytest.mark.parametrize("stat, read, number", [
+    ("Heat", ("+", "104", "14"), 104.4), ("Heat", ("+", "77", "14"), 77.4), ("Heat", ("+", "714", "4"), 74.4), ("Heat", ("+", "1014", "4"), 104.4),
+    ("Grineer", ("x", "1", "514"), 1.54), ("Grineer", ("x", "1", "143"), 1.43)])
+def test_a_4_read_as_14(stat, read, number):
+    said = dict((n, cost) for cost, n in reversed(sorted(core._riven_numbers(stat, *read))))
+    plain = float(f"{read[1]}.{read[2]}"[:len(read[1]) + (3 if stat == "Grineer" else 2)])
+    assert number in said and (len(read[2]) < 2 or said[number] < said[plain])
+
+
+def test_a_point_and_a_4_read_as_an_l(data_dir):
+    core._write_json(core.DE_ITEMS_FILE, SOBEK_INFO)
+    assert core._riven_lines(["O x1L6 Damage to Grineer", "x1.L3 Damage to Corpus"], "Shotgun")[0] == [("Grineer", "x", "1", "46"), ("Corpus", "x", "1", "43")]
+
+
+def test_what_the_reader_makes_of_a_riven_card(data_dir):
+    core._write_json(core.DE_ITEMS_FILE, SOBEK_INFO)
+    odd = [(t.replace("-", "O -", 1) if "Zoom" in t else t.replace("%", "0/0") if "Toxin" in t else t, *where) for t, *where in riven_card(960, **NEW_ROLL)]
+    assert any("0/0" in t for t, *_ in odd) and any("O -" in t for t, *_ in odd)                    # a locked stat's padlock, and a % gone wrong
+    _what, cards, _near = rolls.look_at(ScreenOf(odd, CONFIRM), FULL_HD, SOBEK_KINDS)
+    assert cards[0]["fits"] and named(cards[0]["pos"]) == NEW_ROLL["pos"] and named(cards[0]["neg"]) == ["Zoom"]
+    # one from a chat link: no button, and only when the numbers are a riven's
+    linked = ScreenOf(riven_card(500, **NEW_ROLL))
+    assert [(what, cards[0]["side"]) for what, cards, _near in [rolls.look_at(linked, FULL_HD, SOBEK_KINDS)]] == [("", None)]
+    wrong = ScreenOf([(re.sub(r"[\d.]+(?=%)", "999.9", t), *where) for t, *where in riven_card(500, **NEW_ROLL)])
+    assert rolls.look_at(wrong, FULL_HD, SOBEK_KINDS) == ("", [], None) and len(wrong.asked) == 5                  # (with every closer look too)
+    chat = ScreenOf([("[12:30] Ann: WTB [Sobek] riven 100p", 300, 700, 16), ("+15% off", 1500, 300, 20)])
+    assert rolls.look_at(chat, FULL_HD, SOBEK_KINDS) == ("", [], None) and len(chat.asked) == 2
+    assert rolls.look_at(chat, FULL_HD, SOBEK_KINDS, whole=False) == ("", [], None) and len(chat.asked) == 3 and chat.asked[2] == chat.asked[0]        # only for the button
+
+
+ZAW_INFO = {"weapons": {"/W/Balla": ["Balla", 1.2]}, "rivens": {}}
+
+
+def zaw_card(mid, big, *swap):
+    """A made-up riven like d's on Dec 26: Gas and Slash have a small picture in front, Gas is locked. swap: {a line: what the reader made of it}."""
+    lines = [("Balla Cali-", "+133.6% Finisher Damage"), ("decicta", "+107.2% Gas"), ("", "+113.8% Status Duration"), ("", "-159.1% Slash")]
+    swap = dict(pair for more in swap for pair in more.items())
+    rows = riven_card(mid, [a for a, _b in lines if a], ["Gas", "Heat", "Cold"], ["Slash"], ("MR 11", "0152"), big, weapon="Balla", kind="Zaw")
+    texts = [b for _a, b in lines]
+    rows[:4] = [(swap.get(t, t), *where) for t, (_t, *where) in zip(texts, rows)]
+    return [(swap.get(t, t), *where) for t, *where in rows if swap.get(t, t)]
+
+
+def test_a_stat_whose_name_the_reader_lost(data_dir):
+    core._write_json(core.DE_ITEMS_FILE, ZAW_INFO)
+    want = [("Finisher Damage", 133.6), ("Gas", 107.2), ("Status Duration", 113.8)], [("Slash", 159.1)]
+    both = lambda *swap: rolls.look_at(ScreenOf(zaw_card(638, False, *swap), zaw_card(960, True, *swap), CONFIRM), FULL_HD, {"Balla": "Zaw", "Sobek": "Shotgun"})[1]
+    for lost in ({}, {"+107.2% Gas": "0+107.2%"}, {"+107.2% Gas": "O +107.20/0 OGas"}, {"+107.2% Gas": "0+107.20/00Gas"}, {"+107.2% Gas": "0+107.270"},              # the picture, or no name at all
+                 {"-159.1% Slash": "-159.10/A SIash"}, {"+113.8% Status Duration": "+113.8%"}, {"Balla Cali-": "Balla Call-", "+107.2% Gas": "+107.2%"}):               # l and I look the same
+        cards = both(lost)
+        assert [(c["weapon"], c["pos"], c["neg"], c["fits"], c["named"], c["mr"], c["rolls"]) for c in cards] == [("Balla", *want, True, True, 11, 152)] * 2, lost
+    clear, blurry = zaw_card(960, True), zaw_card(638, False, {"Balla Cali-": "8aIIa Cali-"})      # (the weapon is on the other card)
+    assert [(c["weapon"], c["pos"], c["fits"]) for c in rolls.look_at(ScreenOf(blurry, clear, CONFIRM), FULL_HD, {"Balla": "Zaw"})[1]] == [("Balla", want[0], True)] * 2
+    # the name of the negative can't be told from the riven's name: it says so, and never a riven without it
+    assert [(c["fits"], c["pos"]) for c in both({"-159.1% Slash": "-159.1%"})] == [(False, want[0])] * 2
+    assert [c["fits"] for c in both({"-159.1% Slash": ""})] == [False] * 2
+
+
+def test_looks_that_each_missed_another_name(data_dir):
+    core._write_json(core.DE_ITEMS_FILE, ZAW_INFO)
+    card = lambda gas, slash: ["Balla Cali-", "decicta", "+133.6% Finisher Damage", gas, "+113.8% Status Duration", slash, "MR 11   152"]
+    read = lambda *looks: core.riven_in_picture(_looks(*looks), {"Balla": "Zaw"})
+    got = read(card("0+107.2% Gas", "-159.1%"), card("0+107.2%", "-159.1% v Slash"))
+    assert got["fits"] and got["named"] and got["looks"] == 2 and got["neg"] == [("Slash", 159.1)] and ("Gas", 107.2) in got["pos"]
+    # one stat read as another, with the right one in the riven's name
+    got = read(card("+107.2% Gas", "-159.1% Slash")[:4] + ["+113.8% Status Chance", "-159.1% Slash", "MR 11   152"])
+    assert got["named"] and ("Status Duration", 113.8) in got["pos"]
+    # two names gone: the higher roll is first in the riven's name
+    got = read(["Balla Toxi-", "calinus", "+80.4% Gas", "+98.0% Heavy Attack Damage", "+84.3% Toxin"])
+    lost = read(["Balla Toxi-", "calinus", "+80.4%", "+98.0% Heavy Attack Damage", "+84.3%"])
+    assert got["pos"] == lost["pos"] and lost["fits"] and lost["named"]
+    # a name for three positives and only two were seen: not a riven with two, whatever their numbers
+    assert not read(["Balla Cali-", "decicta", "+107.2% Gas", "+113.8% Status Duration"])["fits"]
+    assert read(["decicta", "+133.6% Finisher Damage", "+107.2% Gas", "+113.8% Status Duration", "-159.1% Slash", "Balla"])["named"] is not False      # (half a name says nothing)
+    assert core.riven_in_picture(_looks(card("+107.2% Gas", "-159.1% Slash")[1:]), {"Balla": "Zaw"}, "Balla")["weapon"] == "Balla"
+
+
+def _seen(pos, neg=(), side=0, fits=True, roll=50.0, rolls_=1, mr=12):
+    return {"weapon": "Sobek", "kind": "Shotgun", "pos": [(s, roll) for s in pos], "neg": [(s, roll) for s in neg], "side": side, "fits": fits, "rolls": rolls_, "mr": mr, "rank": 8}
+
+
+def test_following_a_riven_through_its_rerolls():
+    f, a, b, c = rolls.Follow(), _seen(["Heat", "Zoom"]), _seen(["Multishot", "Toxin"], rolls_=2), _seen(["Multishot", "Heat"], rolls_=3)
+    at = lambda card, side: {**card, "side": side}
+    f.see("one", [a], 0)
+    assert f.old is None                                                                           # once isn't enough, it could be misread
+    assert f.see("one", [a], 0.2) and rolls.same_riven(f.old, a) and f.new is None
+    f.see("wait", [], 1)                                                                           # "Are you sure?"
+    f.see("two", [at(a, -1), at(b, 0)], 2)
+    assert f.new is None and not f.warn
+    assert f.see("two", [at(a, -1), at(b, 0)], 2.2) and rolls.same_riven(f.new, b) and [r["rolls"] for r in f.rolls] == [2]
+    assert not f.see("two", [at(a, 0), at(b, 1)], 3)                                                # the other one clicked: nothing's new
+    f.see("two", [at(b, 0)], 4)                                                                    # the mouse is over the old one
+    f.see("two", [], 5)
+    assert rolls.same_riven(f.old, a) and rolls.same_riven(f.new, b) and not f.warn
+    # you took the new one and rolled again, before it looked: that's the old one now
+    for t in (6, 6.2):
+        f.see("two", [at(b, -1), at(c, 0)], t)
+    assert rolls.same_riven(f.old, b) and rolls.same_riven(f.new, c) and len(f.rolls) == 2
+    f.see("two", [at(b, -1), at(c, 0)], 7)
+    assert len(f.rolls) == 2                                                                       # every roll counts once
+    f.see("", [], 7.5)
+    assert f.screen == "two"                                                                       # one look that missed it
+    f.see("", [], 9)
+    assert f.screen == "" and f.old and f.new                                                      # gone, but still there to look at
+
+
+def test_a_riven_without_a_button_waits_a_moment():
+    f, a, b = rolls.Follow(), {**_seen(["Heat", "Zoom"], side=None), "named": True}, {**_seen(["Multishot", "Toxin"], side=None), "named": True}
+    assert not f.see("", [a], 0) and f.old is None and f.seen_at is None                           # the reroll screen's button could be on its way
+    assert f.see("one", [{**a, "side": 0}], 0.3) and rolls.same_riven(f.old, a)
+    f.see("", [b, a], 1)                                                                           # the rivens are moving
+    assert f.screen == "one" and rolls.same_riven(f.old, a) and f.new is None and f.seen_at == 1
+    f.see("two", [{**a, "side": -1}, {**b, "side": 0}], 1.5)
+    assert rolls.same_riven(f.new, b)
+    f.see("", [], 5)
+    f.see("", [b], 6)                                                                              # one from a chat link, a while after
+    assert f.screen == "" and rolls.same_riven(f.old, a) and f.seen_at == 1.5
+    f.see("", [b], 6.7)
+    assert f.screen == "" and rolls.same_riven(f.old, b) and f.seen_at == 6.7
+
+
+def test_a_new_roll_that_cant_be_read_is_said():
+    f, a, b, junk = rolls.Follow(), _seen(["Heat", "Zoom"], side=-1), _seen(["Multishot", "Toxin"]), _seen(["Multishot", "Heat"], fits=False)
+    for t in (0, 0.2):
+        f.see("two", [a, junk], t)
+    assert not f.warn                                                                              # it gets a moment
+    f.see("two", [a, junk], 1)
+    assert f.see("two", [a, junk], 1.8) and f.warn and f.new is None and rolls.same_riven(f.old, a)
+    f.see("two", [a, b], 2)
+    assert f.warn and f.see("two", [a, b], 2.2) and not f.warn and rolls.same_riven(f.new, b)
+    f.see("two", [a, _seen(["Cold", "Heat"])], 3)
+    assert f.new is None and not f.warn                                                            # never the grades of the roll before it
+    f = rolls.Follow()                                                                             # the old one can be the one it can't read
+    for t in (0, 1, 1.8):
+        f.see("two", [{**junk, "side": -1}, b], t)
+    assert f.warn == ("old",) and f.old is None and rolls.same_riven(f.new, b)
+    f.see("two", [a, b], 2)
+    f.see("two", [a, b], 2.1)
+    assert not f.warn and rolls.same_riven(f.old, a)
+    f.see("two", [{**junk, "side": -1}, b], 3)
+    assert f.old is None                                                                           # another riven, and not known which
+
+
+def test_the_last_new_roll_goes_when_only_one_riven_is_there():
+    f, a, b, c, junk = rolls.Follow(), _seen(["Heat", "Zoom"], side=-1), _seen(["Multishot", "Toxin"]), _seen(["Cold", "Heat"]), _seen(["Multishot", "Heat"], fits=False)
+    for t in (0, 0.2):
+        f.see("two", [a, b], t)
+    assert rolls.same_riven(f.new, b)
+    f.see("one", [junk], 1)                                                                        # you picked one, and it can't read it there
+    assert f.new is None and len(f.rolls) == 1
+    f.see("two", [a, junk], 2)
+    assert f.new is None                                                                           # not the grades of the roll before it
+    for t in (3, 3.2):
+        f.see("two", [a, c], t)
+    f.see("one", [], 4)
+    assert f.new is None and rolls.same_riven(f.old, a) and len(f.rolls) == 2
+
+
+def test_one_look_is_enough_when_the_name_says_the_same():
+    f, a, b = rolls.Follow(), {**_seen(["Heat", "Zoom"], side=-1), "named": True}, {**_seen(["Multishot", "Toxin"]), "named": True}
+    f.see("two", [a, b], 0)
+    assert rolls.same_riven(f.old, a) and rolls.same_riven(f.new, b) and not f.rolls
+    misread = {**b, "pos": [("Multishot", 50.0), ("Toxin", 50.4)]}
+    f.see("two", [a, misread], 0.1)
+    assert rolls.same_riven(f.new, b)                                                              # one digit: only when it's read that way twice
+    f.see("two", [a, misread], 0.2)
+    assert rolls.same_riven(f.new, misread) and len(f.rolls) == 1
+    c = {**_seen(["Cold", "Magazine"]), "named": True}
+    f.see("two", [a, c], 1)
+    assert rolls.same_riven(f.new, c) and len(f.rolls) == 1
+    f.see("one", [{**a, "side": 0}], 1.1)                                                          # picked right after one look: it still counts
+    assert f.new is None and rolls.same_riven(f.rolls[0], c) and len(f.rolls) == 2
+
+
+def test_rivens_for_sale_like_yours():
+    """d, Dec 26: "can show similar (different harmless neg) and identical", about listings "that aren't that similar"."""
+    now, stats = 1000 * core.DAY, lambda names: [{"stat": s} for s in names]
+    ad = lambda id_, price, pos, neg=(), days=1: {"id": id_, "price": price, "pos": stats(pos), "neg": stats(neg), "ts": now - days * core.DAY}
+    msv = ["Multishot", "Viral"]
+    found = [ad("near", 50, msv, ["Impact"]), ad("same", 90, ["Viral", "Multishot"], ["Zoom"]), ad("bad", 10, msv, ["Damage"]), ad("other", 5, ["Multishot", "Heat"], ["Zoom"]),
+             ad("three", 5, [*msv, "Heat"], ["Zoom"]), ad("none", 20, msv), ad("old", 1, msv, ["Zoom"], days=200), ad("cheap", 40, msv, ["Impact"])]
+    like = lambda neg, fine=("Zoom", "Impact"): [(x["id"], x["same"]) for x in core.rivens_listed_like(found, msv, neg, set(fine), now)]
+    assert like(["Zoom"]) == [("same", True), ("cheap", False), ("near", False)]                   # identical first, then the cheapest
+    assert like([]) == [("none", True)] and like(["Damage"]) == [("bad", True)]                    # none only goes with none, and a harmful one only with itself
+    assert like(["Zoom"], ("Anything",)) == [("same", True), ("bad", False), ("cheap", False), ("near", False)]
+
+
+def test_which_of_two_rolls_is_better():
+    r = lambda rate, *prices, same=True: {"rate": rate, "past": [{"price": p, "same": same} for p in prices]}
+    assert rolls.better(r("Unclear"), r("Good")) == ("new", "Good instead of Unclear")
+    assert rolls.better(r("Top"), r("Decent", 900)) == ("old", "Top instead of Decent")             # the rating goes first
+    assert rolls.better(r("Good", 100), r("Good", 80, 300)) == ("new", "the same roll sold for 300p")
+    assert rolls.better(r("Good", 100), r("Good", 80, 300, same=False)) == ("new", "a similar roll sold for 300p")         # d: "don't say "same roll" unless identical"
+    assert rolls.better(r("Good"), r("Good")) == rolls.better(r(""), r("Trash?")) == ("", "")
+
+
+def test_the_odds_of_a_good_roll(data_dir, monkeypatch):
+    sheet = {**roll_sheet(), "mine": {}, "builds": {}, "fine": {"Sobek": ["Magazine"]}}
+    monkeypatch.setattr(core, "_sales_of", lambda weapon: [])
+    odds = rolls.Odds("Sobek", "Shotgun", sheet)
+    assert len(odds.good) == 24 and len(odds.bad) == 19 and not {"Heat", "Punch Through"} & set(odds.bad)
+    # the same as rating every single roll there is
+    for shape in ((2, 0), (2, 1), (3, 0)):
+        n, hit = 0, 0
+        for pos in itertools.combinations(odds.good, shape[0]):
+            bads = [[b] for b in odds.bad if b not in pos] if shape[1] else [[]]
+            hit += sum(core.rate_riven("Sobek", "Shotgun", list(pos), bad, sheet)["rank"] in core.RIVEN_RANKS[:3] for bad in bads) / len(bads)
+            n += 1
+        assert odds.chance("Good", shape) == pytest.approx(hit / n) and hit, shape
+    assert all(sum(odds.table(shape).values()) == pytest.approx(1) for shape in rolls.SHAPES)
+    assert odds.chance("Good") == pytest.approx(sum(odds.chance("Good", s) for s in rolls.SHAPES) / 4)
+    rows = odds.locks("Good")
+    free, best = next(x for x in rows if not x["lock"]), rows[0]
+    assert best["lock"] in (("Multishot", True), ("Toxin", True)) and best["chance"] > 3 * free["chance"] and best["kuva"] < free["kuva"]
+    assert best["kuva"] == pytest.approx(7000 / best["chance"]) and free["kuva"] == pytest.approx(3500 / free["chance"])
+    mine = odds.locks("Good", (3, 1), [("Multishot", True), ("Heat", False), ("Zoom", False), ("Slam Damage", True)])
+    assert {x["lock"] for x in mine} == {None, ("Multishot", True), ("Zoom", False)}                 # (Heat can't be a negative)
+    assert odds.table((3, 0), ("Zoom", False)) == {}                                                # no negative to lock on that one
+    nothing = rolls.Odds("Furis", "Pistol", sheet).locks("Good")
+    # only a stat that rolled good enough gets locked on the way: as many rolls as rolling it takes
+    picky, rnd, spent, tries = odds.locks("Good", least=0.6), random.Random(4), 0, 1500
+    way, cost = next(x for x in picky if not x["lock"])["way"], {(x["lock"], x["shape"]): x["kuva"] for x in picky if x["worth"]}
+    for _ in range(tries):
+        while True:
+            spent, shape = spent + 3500, rnd.choice(rolls.SHAPES)
+            pos = rnd.sample(odds.good, shape[0])
+            neg = rnd.choice([s for s in odds.bad if s not in pos]) if shape[1] else None
+            if odds.rank(pos, neg) <= core.RIVEN_RANKS.index("Good"):
+                break
+            can = [cost[k, shape] for k in [(s, True) for s in pos if rnd.random() >= 0.6] + [(neg, False)] if (k, shape) in cost]
+            if can:
+                spent += min(can)
+                break
+    assert free["way"] < way < free["kuva"] and spent / tries == pytest.approx(way, rel=0.08)
+    assert all(x["chance"] == 0 and x["rolls"] is x["kuva"] is None and not x["worth"] for x in nothing) and nothing[0].get("way") is None
+    assert [rolls.kuva_of(n) for n in (0, 8, 9, 200)] == [900, 3150, 3500, 3500] and rolls.kuva_of(50, True) == 7000
+
+
+def test_the_odds_of_a_roll_you_pick(data_dir, monkeypatch):
+    """d, Dec 26: "someone might want ms,fr,x,-harmless / x would equal either sc, sd, cd / harmless can be any harmless neg"."""
+    monkeypatch.setattr(core, "_sales_of", lambda weapon: [])
+    W, odds = rolls.Wish, rolls.Odds("Sobek", "Shotgun", {})
+    wish = W([["Multishot"], ["Fire Rate"], ["Status Chance", "Status Duration", "Crit Damage"]], [W.HARMLESS], {"Zoom", "Impact", "Status Chance"})
+    assert wish.fit(("Crit Damage", "Fire Rate", "Multishot"), "Zoom") and wish.fit(("Status Chance", "Multishot", "Fire Rate"), "Impact")
+    assert not wish.fit(("Crit Damage", "Fire Rate", "Multishot"), "Damage") and not wish.fit(("Crit Damage", "Fire Rate", "Multishot"), None)
+    assert not wish.fit(("Crit Damage", "Status Chance", "Multishot"), "Zoom") and not wish.fit(("Fire Rate", "Multishot"), "Zoom")           # x is one of them, and it needs all three
+    two = W([["Toxin", "Heat"], ["Toxin", "Heat"], []])
+    assert two.fit(("Heat", "Toxin"), None) and two.fit(("Heat", "Cold", "Toxin"), "Zoom") and not two.fit(("Heat", "Cold"), None)            # one stat can't fill two places
+    assert W([["Heat"]], [W.NO_NEG, "Zoom"]).neg_fit(None) and not W([["Heat"]], [W.NO_NEG]).neg_fit("Zoom") and W([], [W.HARMLESS], {"Anything"}).neg_fit("Damage")
+    assert wish == W([["Fire Rate"], ["Crit Damage", "Status Chance", "Status Duration"], ["Multishot"]], [W.HARMLESS], ["Impact", "Zoom", "Status Chance"]) and len({wish, two, wish}) == 2
+    for w in (wish, two, W([["Multishot"]], [W.NO_NEG, W.HARMLESS], {"Zoom"})):                     # the same as looking at every single roll there is
+        for shape in rolls.SHAPES:
+            for lock in (None, ("Multishot", True), ("Heat", True), ("Zoom", False)):
+                hit = n = 0
+                for pos in itertools.combinations(odds.good, shape[0]):
+                    if lock and lock[1] and lock[0] not in pos or lock and not lock[1] and (lock[0] in pos or not shape[1]):
+                        continue
+                    bads = [None] if not shape[1] else [lock[0]] if lock and not lock[1] else [b for b in odds.bad if b not in pos]
+                    n, hit = n + 1, hit + sum(w.fit(pos, b) for b in bads) / len(bads)
+                assert odds.chance(w, shape, lock) == pytest.approx(hit / n if n else 0), (shape, lock)
+    rows = odds.locks(wish)
+    free = next(x for x in rows if not x["lock"])
+    assert [(x["lock"], x["shape"]) for x in rows if x["worth"]] == [(("Multishot", True), (3, 1)), (("Fire Rate", True), (3, 1))]
+    assert rows[0]["kuva"] < free["way"] < free["kuva"] / 5                                         # locking one on the way is a lot cheaper
+    gas = odds.locks(W([["Gas"], ["Heat"]]), splice=("Gas", (3, 1)))                                # a spliced stat never rolls, but it stays by itself: that's no lock
+    free = next(x for x in gas if not x["lock"])
+    assert ("Gas", True) not in {x["lock"] for x in gas} and {x["shape"] for x in gas} == {(3, 1)} and free["kuva"] == pytest.approx(3500 / free["chance"])
+    assert free["chance"] == pytest.approx(2 / len(odds.good)) and next(x for x in gas if x["lock"] == ("Heat", True))["chance"] == pytest.approx(1)
+    assert next(x for x in odds.locks(W([["Gas"], ["Heat"]])) if not x["lock"])["way"] is None      # without a splice it never gets there
+
+
+def test_a_plan_for_a_splice_takes_what_it_says(data_dir, monkeypatch):
+    """d, Dec 26: "add 1, 2, 3", 2 being which two stats to get, what to lock, and the rolls and Kuva for each step. Rolls like that a few thousand times."""
+    monkeypatch.setattr(core, "_sales_of", lambda weapon: [])
+    stat = lambda s, how: {"stat": s, "how": how, "text": s, "grade": core.riven_grade(how * core._RIVEN_ROLL)}
+    for weapon, kind, pos, neg, least in (("Sobek", "Shotgun", [["Corrosive"], ["Multishot", "Damage"]], (), 0), ("Sobek", "Shotgun", [["Weak Point Crit Chance"]], ("Zoom",), 0.5),
+                                          ("Nikana", "Melee", [["Slam Damage"], ["Crit Damage"]], (), 0)):
+        rng, odds, wish = random.Random(3), rolls.Odds(weapon, kind, {}), rolls.Wish(pos, neg)
+        plan, spent, tries = rolls.Plan(odds, wish, least), 0, 2500
+
+        def roll(shape, pos=(), neg=None):
+            pos = list(pos) + [stat(s, rng.random()) for s in rng.sample([s for s in odds.good if s not in {x["stat"] for x in (*pos, *([neg] if neg else ()))}], shape[0] - len(pos))]
+            on = {x["stat"] for x in pos}
+            return {"pos": pos, "neg": [neg or stat(rng.choice([s for s in odds.bad if s not in on]), rng.random())] if shape[1] else []}
+        for _ in range(tries):
+            r = roll(rng.choice(rolls.SHAPES))
+            spent += 3500
+            while not wish.fit([x["stat"] for x in r["pos"]], r["neg"][0]["stat"] if r["neg"] else None):
+                here, shape, every = plan.on(r), (len(r["pos"]), len(r["neg"])), r["pos"] + r["neg"]
+                if here["do"] == "splice":
+                    on = {x["stat"]: x for x in every}
+                    pair = next(p for p in plan.pairs if set(p) <= set(on))
+                    neg = next((x for x in r["neg"] if x["stat"] not in pair), None)
+                    r = roll(shape, [x for x in r["pos"] if x["stat"] not in pair] + [stat(plan.stat, 1)], neg)
+                    continue
+                keep = [x for x in r["pos"] if x["stat"] == plan.stat]
+                if here["do"] == "roll":
+                    r = roll(rng.choice(rolls.SHAPES))
+                else:
+                    held = [x for x in every if here["lock"] and x["stat"] == here["lock"][0]]
+                    r = roll(shape, keep + [x for x in held if here["lock"][1]], next((x for x in held if not here["lock"][1]), None))
+                spent += 7000 if here["lock"] else 3500
+        assert spent / tries == pytest.approx(plan.all, rel=0.06), plan.stat
+        steps = plan.steps()
+        assert sum(x["kuva"] or 0 for x in steps) == pytest.approx(plan.all) and [x["do"] for x in steps].index(f"Splice them into {plan.stat}") >= 1
+
+
+def test_what_to_do_with_a_riven_for_a_splice(data_dir, monkeypatch):
+    monkeypatch.setattr(core, "_sales_of", lambda weapon: [])
+    odds = rolls.Odds("Sobek", "Shotgun", {})
+    goal = rolls.Goal(odds, rolls.Wish([["Gas"], ["Multishot"]], ["Zoom"]))
+    plan, r = goal.plan, lambda pos, neg=("Impact",), grade="B": {"pos": [{"stat": s, "text": s, "grade": grade} for s in pos], "neg": [{"stat": s, "text": s, "grade": grade} for s in neg]}
+    do = lambda *a, **k: (goal.on(r(*a, **k))["do"], goal.on(r(*a, **k))["lock"])
+    assert do(("Heat", "Toxin", "Damage")) == ("splice", None) and do(("Heat", "Damage", "Cold")) == ("lock", ("Heat", True))
+    assert do(("Damage", "Cold", "Magazine")) == ("lock", ("Impact", False)) and do(("Damage", "Cold"), ()) == ("roll", None)            # (locked so it stays a 3p1n)
+    assert do(("Gas", "Multishot", "Damage")) == ("last", ("Multishot", True)) and goal.done(r(("Gas", "Multishot", "Damage"), ("Zoom",)))
+    assert do(("Viral", "Heat", "Toxin"))[0] == "lock"                                               # another splice is on it: that one has to go first
+    said = [x["do"] for x in plan.steps()]
+    assert said[1:] == ["Lock the negative, roll until it has Heat or Toxin", "Lock that one instead, roll until it has the other half too", "Splice them into Gas",
+                        "Roll until it has Multishot + Zoom as the negative"] and said[0] == "Roll until it's a 3p1n"
+    assert [x["do"] for x in plan.steps(r(("Heat", "Damage", "Cold")))][0] == "Lock Heat, roll until it has Toxin too"
+    kuva = [goal.on(r(pos))["kuva"] for pos in (("Gas", "Multishot", "Damage"), ("Heat", "Toxin", "Damage"), ("Heat", "Damage", "Cold"), ("Damage", "Cold", "Magazine"))]
+    assert kuva == sorted(kuva) and kuva[-1] < goal.all                                              # the further it is, the less Kuva is left
+    picky = rolls.Goal(odds, rolls.Wish([["Gas"], ["Multishot"]], ["Zoom"]), least=next(low for g, low, _high in core.riven_zones() if g == "A"))
+    assert picky.all > goal.all and picky.on(r(("Heat", "Toxin", "Damage")))["do"] == "lock" and picky.on(r(("Heat", "Toxin", "Damage"), grade="A"))["do"] == "splice"
+    assert "A or better" in picky.plan.steps()[1]["do"] and goal.searches() == [(("Gas",), ()), (("Heat", "Toxin"), ()), (("Heat",), ()), (("Toxin",), ())]
+    ms = rolls.Goal(odds, rolls.Wish([["Multishot"], ["Crit Damage"]]))
+    assert ms.plan is None and ms.searches() == [(("Multishot",), ()), (("Crit Damage",), ())] and ms.on(r(("Multishot", "Cold", "Heat")))["lock"] == ("Multishot", True)
+    names = lambda kind: set(rolls.splices(kind))
+    assert "Parry Angle" in names("Melee") & names("Zaw") and "Ammo Efficiency" in names("Rifle") and not names("Rifle") & {"Slam Damage"} and rolls.SPLICED >= names("Melee") | names("Rifle")
+    known = {s for kind in ("Rifle", "Melee") for s in core.riven_stat_names(kind)}
+    assert rolls.SPLICED <= known and {s for kind in ("Rifle", "Melee") for pairs in rolls.splices(kind).values() for pair in pairs for s in pair} <= known
+
+
+def test_rivens_for_sale_to_start_from(data_dir, monkeypatch):
+    """d, Dec 26: "add 1, 2, 3", 1 being "Find a riven to start from"."""
+    stat = lambda name, value, positive=True: {"url_name": core._WFM_STATS[name], "value": value, "positive": positive}
+    r8 = core.check_riven("Sobek", "Shotgun", [("Multishot", 130.0), ("Toxin", 100.0), ("Damage", 180.0)], [("Zoom", 40.0)])
+
+    def ad(n, price=100, seller="Tenno", attributes=None, **more):
+        attributes = attributes or [stat("Multishot", 130.0), stat("Toxin", 100.0), stat("Damage", 180.0), stat("Zoom", -40.0, False)]
+        return {"id": n, "buyout_price": price, "visible": True, "updated": "2026-12-20T10:00:00.000+00:00", "owner": {"ingame_name": seller, "status": "ingame"},
+                "item": {"name": "sati-toxitis", "mod_rank": 8, "re_rolls": 12, "mastery_level": 10, "polarity": "madurai", "attributes": attributes}, **more}
+    reply = lambda *ads: {"payload": {"auctions": list(ads)}}
+    got = core.riven_finds(reply(ad("a"), ad("b", None), ad("c", closed=True), ad("d", private=True), ad("e", seller="MeMyself"), ad("f", attributes=[stat("Multishot", 130.0)])),
+                           "Sobek", "Shotgun", ["memyself"])
+    assert [r["id"] for r in got] == ["a"] and got[0]["pos"] == r8["pos"] and (got[0]["price"], got[0]["seller"], got[0]["status"], got[0]["rolls"]) == (100, "Tenno", "ingame", 12)
+    assert core.riven_short(got[0]["neg"][0]["stat"]) == "Z" and got[0]["ts"] == core._iso_ts("2026-12-20T10:00:00Z")
+    old = core.riven_finds(reply(ad("a", attributes=[stat("Multishot", 250.0), stat("Toxin", 100.0)])), "Sobek", "Shotgun")[0]                # from before Update 44, say
+    assert old["old"] and [x["stat"] for x in old["pos"]] == ["Multishot", "Toxin"] and not old["pos"][0]["grade"] and old["name"] == "Sobek Sati-toxitis"
+    asked, went = [], []
+    monkeypatch.setattr(core.time, "sleep", lambda s: went.append(s))
+    monkeypatch.setattr(core, "get_v1", lambda path, platform: asked.append(path) or reply(ad("a", 90), ad(f"b{len(asked)}", 80 + len(asked))))
+    got = core.fetch_riven_finds("Sobek", "Shotgun", [(("Multishot", "Toxin"), ()), ((), ("Zoom",))], "pc", progress=lambda n, many: went.append((n, many)))
+    assert [r["id"] for r in got] == ["b1", "b2", "a"] and went == [(0, 2), core.RIVEN_FIND_GAP, (1, 2)]
+    assert "weapon_url_name=sobek" in asked[0] and f"positive_stats={core._WFM_STATS['Multishot']}%2C{core._WFM_STATS['Toxin']}" in asked[0] and "negative_stats=zoom" in asked[1]
+    monkeypatch.setattr(core, "get_v1", lambda path, platform: None)
+    with pytest.raises(RuntimeError, match="didn't answer"):
+        core.fetch_riven_finds("Sobek", "Shotgun", [(("Multishot",), ())], "pc")
+
+
+def test_a_roll_you_type(data_dir, monkeypatch):
+    """d, Dec 26: "I like both b and c for the odds": b is a line like "ms, fr, sc/sd/cd, -harmless"."""
+    monkeypatch.setattr(core, "_sales_of", lambda weapon: [])
+    W, read = rolls.Wish, lambda text, *more: rolls.read_wish(text, "Sobek", "Shotgun", *more)
+    want = {"pos": [["Multishot"], ["Fire Rate"], ["Status Chance", "Status Duration", "Crit Damage"]], "neg": [W.HARMLESS]}
+    for text in ("ms, fr, sc/sd/cd, -harmless", "MS FR SC>SD>CD \u2212harmless", "multishot + fire rate + status chance or status duration or crit damage without any harmless", "ms,fr,sc/sd/cd,harmless", "ms, fr, sc/sd/cd", "ms fr sc/sd/cd -"):
+        assert read(text) == (want, ""), text
+    assert rolls.wish_text(want) == "ms, fr, sc/sd/cd, -harmless" and rolls.wish_text({"pos": [[], [], []], "neg": []}) == ""
+    assert read("") == ({"pos": [[], [], []], "neg": []}, "")
+    assert read("ms, x, -z/imp")[0] == {"pos": [["Multishot"], [], []], "neg": ["Zoom", "Impact"]}               # x = anything
+    assert read("ms, cd, -any")[0]["neg"] == [] and read("ms, cd", ())[0]["neg"] == [] and rolls.wish_text({"pos": [["Multishot"], [], []], "neg": []}) == "ms, -any"
+    assert read("ms/x cd, -x")[0] == {"pos": [["Crit Damage"], [], []], "neg": []} and read("cd no neg")[0]["neg"] == [W.NO_NEG]
+    for text, wrong in (("ms, foo", "foo"), ("ms fr cc cd", "3 positives"), ("ms x x cd", "3 positives"), ("ms ms", "twice"), ("ms, slam", "slam"), ("ms -tox", "Toxin can't be the negative"),
+                        ("gas, viral", "one spliced stat"), ("ms, gas/tox", "its own spot")):
+        assert read(text)[0] is None and wrong in read(text)[1], text
+    assert read("ms, gas")[0]["pos"][1] == ["Gas"] and read("corro, ammo efficiency")[1] and read("corro ms")[0]["pos"][0] == ["Corrosive"]
+    for weapon, kind in (("Sobek", "Shotgun"), ("Dokrahm", "Zaw")):                                  # every stat, short and in full
+        good, bad = rolls.pool(weapon, kind)
+        for stats, minus, part in ((good, "", "pos"), (bad, "-", "neg"), (rolls.can_splice(weapon, kind), "", "pos")):
+            for stat in stats:
+                for word in (core.riven_short(stat), stat):
+                    got = rolls.read_wish(minus + word, weapon, kind)[0][part]
+                    assert (got[0] if part == "pos" else got) == [stat], (weapon, minus + word)
+
+
+def test_stats_the_way_the_sheet_writes_them():
+    assert [core.riven_short(s) for s in ("Multishot", "Crit Damage", "Fire Rate", "Attack Speed", "Heavy Attack Efficiency", "Viral", "Zoom")] == ["MS", "CD", "FR", "AS", "EFF", "VIR", "Z"]
+    assert core.riven_short("Something New") == "Something New"
+    for stat, short in core._SHORT_STATS.items():                                                    # and it reads its own words
+        if stat not in ("Any element", "Orokin", "Scaldra", "Techrot"):
+            assert core.sheet_cell(short, melee=stat == "Heavy Attack Efficiency")[0][0][0] == stat, (stat, short)
+
+
+def test_the_cheapest_way_is_what_it_takes_when_you_roll_like_that(monkeypatch):
+    monkeypatch.setattr(core, "_sales_of", lambda weapon: [])
+    odds, wish, rng = rolls.Odds("Sobek", "Shotgun", {}), rolls.Wish([["Multishot", "Crit Damage", "Damage"], ["Toxin", "Heat", "Cold"]]), random.Random(4)
+    rows = odds.locks(wish)
+    cost, free = {(x["lock"][0], x["shape"]): x["kuva"] for x in rows if x["worth"]}, next(x for x in rows if not x["lock"])
+    assert cost and all(x["lock"][1] for x in rows if x["worth"])
+    spent, tries = 0, 6000
+    for _ in range(tries):
+        lock = shape = None
+        while True:
+            shape = shape if lock else rng.choice(rolls.SHAPES)
+            pos = ([lock] if lock else []) + rng.sample([s for s in odds.good if s != lock], shape[0] - bool(lock))
+            spent += rolls.KUVA_MOST * (rolls.LOCKED if lock else 1)
+            if wish.pos_fit(pos):
+                break
+            lock = lock or min((s for s in pos if (s, shape) in cost), key=lambda s: cost[s, shape], default=None)
+    assert spent / tries == pytest.approx(free["way"], rel=0.05)
+
+
+def test_stats_a_weapon_never_has_are_left_out_of_the_odds(monkeypatch):
+    every = [s for s in rolls._ALWAYS["melee"] if s != "Slash"]
+    sales = [(1, 50, 0, tuple("Fire Rate" if s == "Attack Speed" else s for s in every[k:k + 3]), ()) for k in range(0, 21, 3)] * 20
+    monkeypatch.setattr(core, "_sales_of", lambda weapon: sales)
+    good, bad = rolls.pool("Magistar", "Melee")
+    assert "Slash" not in good and "Attack Speed" in good and "Slash" not in bad and "Chance to Gain Combo" in bad and "Damage" not in bad
+    monkeypatch.setattr(core, "_sales_of", lambda weapon: sales[:10])                                # too few to tell
+    assert "Slash" in rolls.pool("Magistar", "Melee")[0]
+
+
+def test_parry_angle_is_a_percentage_without_its_sign(data_dir):
+    """The game shows '+91.1 Parry Angle' for 91.1%. On a melee riven it's called defi or so, on a Zaw's like the extra combo chance."""
+    core._write_json(core.DE_ITEMS_FILE, {"weapons": {"/W/Hirudo": ["Hirudo", 1.2], "/W/Plague Kripath": ["Plague Kripath", 1.2]}, "rivens": {"Melee": {"WeaponMeleeParryAngleMod": 0.009}}})
+    pos = [("Parry Angle", 97.5), ("Crit Damage", 101.2), ("Heat", 95)]
+    got = core.check_riven("Hirudo", "Melee", pos, [("Slash", 150)])
+    assert got["pos"][0]["text"] == "+97.5 Parry Angle" and got["pos"][0]["grade"] == "A" and got["name"] == "Hirudo Defi-acripha"
+    assert core.riven_number(got["pos"][0], 8) == 97.5
+    assert core.check_riven("Plague Kripath", "Zaw", pos, [("Slash", 150)])["name"] == "Plague Kripath Laci-acripha"
+    says = core._riven_name_says(["Hirudo Acri-", "defipha"], "Melee")
+    assert says == [{"Crit Damage"}, {"Parry Angle"}, {"Heat"}] and "Parry Angle" in core._riven_name_says(["Acri-lacipha"], "Zaw")[1]
+    assert core._riven_name_says(["Acri-lacipha"], "Melee")[1] == {"Extra Combo Chance"} and core.riven_name_stats("Acri-defipha", True) == ("Crit Damage", "Parry Angle", "Heat")
+    lines = ["Hirudo Defi-", "acripha", "+97.5 Parry Angle", "+101.2% Critical Damage", "+95% Heat", "-150% Slash", "MR 12"]
+    read = core.riven_in_picture(_looks(lines), {"Hirudo": "Melee"})
+    assert sorted(read["pos"]) == sorted(pos) and read["rank"] == 8
+
+
+def test_the_scale_goes_through_every_grade():
+    """d, Dec 26: "have a scale. So I know if the A+ is closer to S or A"."""
+    zones = core.riven_zones()
+    assert [z[0] for z in zones] == ["F", "C-", "C", "C+", "B-", "B", "B+", "A-", "A", "A+", "S"] and zones[0][1] == 0 and zones[-1][2] == 1
+    assert all(a[2] == b[1] for a, b in zip(zones, zones[1:]))                                       # no gaps
+    for k in range(0, 1001):                                                                         # it always fits the grade itself
+        how = k / 1000 + (0.0001 if k < 1000 else 0)
+        assert core.riven_grade(how * core._RIVEN_ROLL) == next(g for g, low, high in zones if low <= how <= high)
