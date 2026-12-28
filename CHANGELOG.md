@@ -2,6 +2,22 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.55 (2026-12-28)
+- **Reads the screen by itself:** tick "Read the screen by itself while Warframe is open" in Settings, and Trade Watch, Relic Runs and Roll grades start and stop with
+  the game. Open chat, trade or roll a riven and it's already on. Click an eye in the sidebar to leave that one off.
+  The first time you start one yourself, a line at the bottom offers to turn this on.
+- **Much less CPU while you play:** they only really read when there's chat, a trade or a riven on screen, also when you start them yourself, and nothing while the game is
+  minimized or behind something, or while you're in a mission that isn't a fissure. All of them together use one program in the background instead of four.
+- **Works with display scaling:** with Windows scaling at 125% or more, Roll grades only showed the old roll, and prices on the relic reward screen could be missing.
+- **Relic reward prices are there sooner:** the game's log could say up to 8 seconds late that the rewards are up, so in a fissure it looks for them itself now.
+- **Riven builds from Best in Slots:** their Discord works out the best rolls for a weapon's build. Save their .csv files, click "Add builds…" next to a riven and pick
+  them all at once. The best rolls of each build show next to the riven, and while you reroll. They only hold for that exact build, so they don't count for the rating unless you say so.
+  You can add the roll they highlight, their notes and the build's mods yourself, and "Show build" opens it in a window, like in the game. Thanks to Best in Slots!
+- **Hide the best rolls while you reroll:** click "Best rolls" on a box over the game to fold them away, and again to bring them back. It stays the way you left it.
+- **Pick the stats you want on Roll grades,** right under the two rolls. It's the same roll as on Roll odds, and both start on that now instead of "Good or better". The list of rolls you got is folded away there, click it to open it.
+- **Pick the shape too,** like 3p1n. If your riven has it already, it says what to lock to keep it.
+- **Shorter help:** the ⓘ texts and tips only say how Reliquary works now, not how Warframe does.
+
 ## 2.54 (2026-12-27)
 - **Rivens is its own page:** it's in the list on the left now, under Items, with three new tabs.
 - **Roll grades** (on Rivens) reads the old and the new roll off your screen while you reroll, grades both and says which one is better before you pick, also

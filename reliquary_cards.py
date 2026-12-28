@@ -377,6 +377,20 @@ def layout(card, measure, scale=SCALE, least=LEAST):
             "size": (math.ceil((WIDE + 2 * over[0]) * scale), math.ceil((high + over[1] + over[2]) * scale))}
 
 
+def strip(pixels, w, h):
+    """The middle of a square artwork (w x w, 4 bytes a pixel) as a tile w x h, darker towards the bottom, where its name goes."""
+    first, out = round((w - h) * 0.4), bytearray()
+    for y in range(h):
+        light = 0.85 - 0.6 * max(0, y / h - 0.25) / 0.75
+        darker = bytes(round(v * light) for v in range(256))
+        row = bytearray(pixels[(first + y) * w * 4:(first + y + 1) * w * 4])
+        solid = row[3::4]
+        row = row.translate(darker)
+        row[3::4] = solid
+        out += row
+    return bytes(out)
+
+
 RIVEN_MARK = 33                                          # a riven's own mark reaches down to here
 
 

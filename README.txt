@@ -297,17 +297,20 @@ RIVENS
   Roll grades (a tab on top) = press Start there, or click the eye next to Rivens, and reroll in Warframe. Reliquary reads
   both rolls off your screen and shows their grades, their rating and what rolls like it sold for, also in a box beside each
   riven in the game: the better one is green. Better = the higher rating, and if that's the same, the roll that sold for more. But if you
-  picked a roll under Get on Roll odds, that's your target and goes first: the roll that matches it is better, whatever its rating, and gets a
+  picked the stats you want, that's your target and goes first: the roll that matches it is better, whatever its rating, and gets a
   thick green border (orange if a stat is under Lock from). If neither matches, a Good or better one is better,
   and else the one with less Kuva to go to your target. If it can't read the new roll it says so. Best rolls = what to look for on that weapon: what's required, next to that what goes with it (gray =
   a bit worse), and harmless negatives. What's blue is on your old roll, what's green is on the new one. For sale now = rivens
   on warframe.market with the same positives, and what people ask for them: identical ones have the same negative too, similar
   ones another harmless one. The bar under a stat fills up from F to S, so you see if an A+ is closer to S or to A.
   Gold = S, green = A, gray = B, orange = C, red = F.
-  Both boxes also say which stat to lock next, going by what you picked under Get on Roll odds, the harmless negatives and how
-  much Kuva a lock saves. "Lock from" = how good a stat has to be before it says to lock it, because a lock keeps it as it is.
+  Both boxes also say which stat to lock next, going by the stats you want, the harmless negatives and how
+  much Kuva a lock saves. "Lock from" = how good a stat has to be before it says to lock it.
+  Stats you want, under the two rolls = click + Add and tick them, or type them like "ms, cd, sc/sd". Tick several under "One of these"
+  if any of them is fine. Shape = how many positives and negatives it has to end up with, and with 3p1n it also says what to
+  lock to keep a 3p1n. It switches to the weapon you're rerolling, and it's the same roll as on Roll odds.
   Drag both boxes over the game anywhere you want, they stay there. A double-click on one, or "Put the boxes back" on the
-  page, brings it back beside its riven. Every roll you got stays in the list below. It also grades any other riven the game shows
+  page, brings it back beside its riven. Click "Best rolls" on a box to hide them in both, and again to show them. Click "Rolls since you started" for a list of every roll you got. It also grades any other riven the game shows
   with its stats, like one from a chat link. It only looks, it never clicks anything. After 15 minutes without a riven it
   turns itself off.
   Sounds... there = hear it when the new roll matches your target, when it's Good or better, when it has a stat you're after (with a grade you pick), or
@@ -335,6 +338,13 @@ RIVENS
   https://docs.google.com/spreadsheets/d/1zbaeJBuBn44cbVKzJins_E3hTDpnmvOk8heYN-G8yy8
   They're written short, like MS>CD FR CC/SD: > means better, / as good. Point at a stat for its name.
   "Add your own" adds rolls you like, and they count for the rating too.
+  "Add builds..." adds best rolls for a weapon's build from the Best in Slots Discord (https://discord.gg/bestinslots):
+  save the .csv files they post, then pick them all at once. The weapon and the build come from the file's name, and you can rename the build. A newer
+  file replaces the one you had. The rolls only hold for that exact build, so they don't count for the rating unless you pick
+  the build and press "Count it / don't". The roll they highlight and their notes aren't in the files: pick a build and type them,
+  and its mods in the order they're in, like "Vital Sense, riven, Crack Shot, exilus Primed Steady Hands, Cascadia Flare".
+  "Show build" next to a riven opens a window with those mods in their slots, "Hide build" closes it. Point at a mod for what it
+  does. Leave the window open and it shows the build of the riven you click.
   "Check a riven..." (top right) = for a riven someone else is selling. Paste a screenshot of it (Win+Shift+S, then
   Ctrl+V there), drag a box around it on your screen, or open a picture. Or pick the weapon and type its stats, one by one
   or all at once, like "cd 100.1 ms 140 fr 87.7 -zoom 68". You get its grades, what an unrolled one goes for, and what
@@ -352,7 +362,12 @@ RIVENS
 TRADE WATCH
   Watches two things on your screen at once: trade chat, for people buying something you have, and the trade window, where it
   prices the relics, prime parts, mods and arcanes the other player puts in before you accept. It only looks at the two areas you pick, about once a
-  second, and only while it's on. Reading never clicks or types anything in the game, and it never starts by itself.
+  second, and only while it's on. Reading never clicks or types anything in the game, and it only starts by itself if you tick that in
+  Settings: "Read the screen by itself while Warframe is open". Then Trade Watch, Relic Runs and Roll grades start and stop
+  with the game, and don't turn themselves off in between. Click an eye in the sidebar to leave that one off. It takes a quick
+  look at a few small spots twice a second and only really reads when there's chat, a trade or a riven. Nothing is read while
+  the game is minimized or behind something, or in a mission that isn't a fissure (Warframe's log says so). Open chat there
+  and it reads again within a few seconds.
   1. In Warframe, search trade chat for "wtb" and leave it open (Borderless Fullscreen or Windowed, so Reliquary can stay on top).
   2. Open Trade Watch and press Start. The first time, press "Pick chat..." and drag a box around the messages. Do the same
      with "Pick trade window..." when you're in a trade: a box around all six slots on the other player's side.
@@ -668,8 +683,8 @@ PRICES ON THE RELIC REWARD SCREEN
   pictures are the parts of its set with how many you have, a red number is one you're missing. It also says if you
   crafted and mastered it (from AlecaFrame's file). Forma shows how many you own, crafted and blueprints. The green one is the one to take, and it says why. "See an example..." beside the tick shows how it looks.
   Drag a card in the example to move them all, in the game too. "Put them back" undoes that.
-  Warframe's log says when the rewards are up, and only then Reliquary reads their names off your screen. It never clicks
-  or types. Works in Borderless and Windowed, with the game in English. * after a price: only a few sales.
+  In a fissure (Warframe's log says so) Reliquary looks at one small spot twice a second, and reads the names off your
+  screen once the rewards are up. It never clicks or types. Works in Borderless and Windowed, with the game in English. * after a price: only a few sales.
 
 Export CSV (bottom right) saves what the page you're on lists.
 Click the version number (bottom right) to see what changed in each version.

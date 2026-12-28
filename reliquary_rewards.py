@@ -1,5 +1,5 @@
 """
-The relic reward screen: when it opens (Warframe's log says so), where the names on it are, and which reward to take.
+The relic reward screen: when it opens (the line under the rewards, or Warframe's log), where the names on it are, and which reward to take.
 
 Warframe's log only says that the screen opened, not what's on it, so the names are read off the screen after that (ScreenReader.read_names).
 Prices are the ones Reliquary has already: there are 15 seconds to pick, too few to ask anyone. Nothing here goes online or touches the window.
@@ -78,6 +78,15 @@ def names_area(x, y, w, h):
     """The part of the game's picture with the rewards' names, as (x, y, w, h). The game draws its menus as big as fits in 16:9, in the middle."""
     u = min(w / 1920, h / 1080)
     return round(x + w / 2 - 560 * u), round(y + h / 2 - 240 * u), round(1120 * u), round(250 * u)
+
+
+LINE = 50                                                # from how much of it on (ScreenReader.glance) the line under the rewards is there
+
+
+def line_area(x, y, w, h):
+    """Where the line under the rewards is, in the middle of the screen: that's a reward's, or the ends of two. Seen there first, before any name is read."""
+    u = min(w / 1920, h / 1080)
+    return round(x + w / 2 - 170 * u), round(y + h / 2 - 70 * u), round(340 * u), round(40 * u)
 
 
 CARD_WIDE, CARD_GAP, CARD_DOWN = 212, 218.4, 90          # a reward's card at 1920x1080, from one to the next, and from its name down to under two players' names

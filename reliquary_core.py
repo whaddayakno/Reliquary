@@ -67,7 +67,7 @@ import urllib.request
 import zipfile
 import zlib
 
-__version__ = "2.54.0"
+__version__ = "2.55.0"
 
 # Where the app looks for new releases (shows "Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -5433,6 +5433,16 @@ def save_chat_box(box):
         os.replace(tmp, CHAT_BOX_FILE)
 
 
+def chat_box_at():
+    """(x, y) on screen of the text in chat's text box, as it was seen last, or None."""
+    try:
+        with open(CHAT_BOX_FILE, encoding="utf-8") as f:
+            x, y = f.read(40).split()[:2]
+        return int(x), int(y)
+    except (OSError, ValueError):
+        return None
+
+
 def read_whispers_sent(failed=False):
     """The numbers (save_whispers) the auto-post script has sent. failed: the click numbers it couldn't send."""
     try:
@@ -5825,6 +5835,7 @@ public static class RqTab {
     const int Tall = 11, First = 13;                     // letters before TRADING
     const int IconW = 22, IconH = 19, RecruitAt = 135;
     static int[] icon, icon2; static int[][] spots, spots2; static int[] iconAt;
+    static int left, top;                                // where the picture is on the screen: `at` and `iconAt` are in the screen's pixels, whatever part is looked at
     static int[] pic, pic2; static int wide; static int[][] letters, letters2, probes, trading; static int[] at; static bool seen;
     // A picture, half a byte a pixel.
     static int[] Dots(string packed, int tall) {
@@ -5938,8 +5949,10 @@ public static class RqTab {
     // Where the last Look saw the gray text: x, y, the bright and dark spots in it (probes) as x,y,dark x;... and those in TRADING, or "".
     public static string Box() {
         if (!seen) return "";
-        return at[0] + " " + at[1] + " " + Said(probes) + " " + Said(trading);
+        return at[0] - left + " " + (at[1] - top) + " " + Said(probes) + " " + Said(trading);
     }
+    // Where the Trade tab's icon was the last time: "x y" on the screen, or "".
+    public static string IconAt() { return iconAt == null ? "" : iconAt[0] + " " + iconAt[1]; }
     static string Said(int[][] pairs) {
         var s = new System.Text.StringBuilder();
         foreach (var p in pairs) s.Append(s.Length > 0 ? ";" : "").Append(p[0]).Append(',').Append(p[1]).Append(',').Append(p[2]);
@@ -5961,9 +5974,9 @@ public static class RqTab {
         return false;
     }
     static bool White(byte[] px, int S, int x, int y) { int i = y * S + x * 4; return Math.Min(px[i], Math.Min(px[i + 1], px[i + 2])) >= 225; }
-    public static string Look(Bitmap shot) {
+    public static string Look(Bitmap shot, int x0, int y0) {
         int W = shot.Width, H = shot.Height;
-        seen = false;
+        seen = false; left = x0; top = y0;
         if (W < wide || H < Tall) return "";
         var d = shot.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         int S = d.Stride; var px = new byte[S * H];
@@ -5977,24 +5990,61 @@ public static class RqTab {
         return open == "other" && Private(px, S, W, H) ? "private" : open;
     }
     static string Open(byte[] v, int W, int H) {
-        if (at != null && at[0] + wide <= W && at[1] + Tall <= H) {       // where it was the last time
-            string tab = Tab(v, W, at[0], at[1]);
+        int ax = at == null ? -1 : at[0] - left, ay = at == null ? -1 : at[1] - top;
+        if (ax >= 0 && ay >= 0 && ax + wide <= W && ay + Tall <= H) {     // where it was the last time
+            string tab = Tab(v, W, ax, ay);
             if (tab != "") { seen = true; return tab; }
         }
         for (int y = H - Tall; y >= 0; y--) for (int x = 0; x + wide <= W; x++) {
             string tab = Tab(v, W, x, y);
-            if (tab != "") { at = new[] { x, y }; seen = true; return tab; }
+            if (tab != "") { at = new[] { x + left, y + top }; seen = true; return tab; }
         }
-        if (iconAt != null && iconAt[0] + IconW <= W && iconAt[1] + IconH <= H) {
-            string tab = Tabs(v, W, H, iconAt[0], iconAt[1]);
+        ax = iconAt == null ? -1 : iconAt[0] - left; ay = iconAt == null ? -1 : iconAt[1] - top;
+        if (ax >= 0 && ay >= 0 && ax + IconW <= W && ay + IconH <= H) {
+            string tab = Tabs(v, W, H, ax, ay);
             if (tab != "") return tab;
         }
         for (int y = 0; y + IconH <= Math.Min(H, Math.Max(180, H / 3)); y++) for (int x = 0; x + IconW <= W; x++) {
             string tab = Tabs(v, W, H, x, y);
-            if (tab != "") { iconAt = new[] { x, y }; return tab; }
+            if (tab != "") { iconAt = new[] { x + left, y + top }; return tab; }
         }
         return "";
     }
+}
+// What's on the screen, from a few thin strips of it: a few milliseconds, so the readers only work when there's something for them (Lookout in gui).
+public static class RqGlance {
+    // h: the line under a menu's name, top left (Trading Post, Inventory). u: the two lines around the reroll screen's button, 48 px apart. Both strips are 340 px
+    // wide at 1080p. How much of the line is there, in %. v: how many pixels have the color of a riven's words, in every second row and column.
+    public static int Look(Bitmap shot, char what) {
+        int W = shot.Width, H = shot.Height;
+        var d = shot.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        int S = d.Stride; var px = new byte[S * H];
+        Marshal.Copy(d.Scan0, px, 0, px.Length);
+        shot.UnlockBits(d);
+        if (what == 'v') {
+            int n = 0;
+            for (int y = 0; y < H; y += 2) for (int i = y * S, end = i + W * 4; i < end; i += 8)
+                if (Math.Abs(px[i] - 213) < 14 && Math.Abs(px[i + 1] - 131) < 14 && Math.Abs(px[i + 2] - 172) < 14) n++;
+            return n;
+        }
+        var line = new int[H]; int near = Math.Max(4, (int)Math.Round(W / 85.0)), step = Math.Max(1, W / 56), all = 0;
+        for (int x = step; x < W - step; x += step) all++;
+        for (int y = near + 1; y < H - near - 1; y++) {
+            int n = 0;
+            for (int x = step; x < W - step; x += step) {
+                int on = Math.Max(V(px, S, x, y), Math.Max(V(px, S, x, y - 1), V(px, S, x, y + 1)));
+                if (on - Math.Max(V(px, S, x, y - near), V(px, S, x, y + near)) >= 8) n++;
+            }
+            line[y] = n * 100 / all;
+        }
+        int best = 0, apart = (int)Math.Round(48 * W / 340.0);
+        for (int y = 0; y < H; y++) {
+            if (what == 'h') { best = Math.Max(best, line[y]); continue; }
+            for (int k = apart - 1; k <= apart + 1 && y + k < H; k++) best = Math.Max(best, Math.Min(line[y], line[y + k]));
+        }
+        return best;
+    }
+    static int V(byte[] px, int S, int x, int y) { int i = y * S + x * 4; return Math.Max(px[i], Math.Max(px[i + 1], px[i + 2])); }
 }
 public static class RqRead {
     public const int Tall = 20, Low = 16, Ph = 4;        // rows of pixels per text row, those with letters; pen positions per pixel
@@ -6997,6 +7047,7 @@ while ($true) {
             $shot = New-Object System.Drawing.Bitmap $file.Width, $file.Height
             $g = [System.Drawing.Graphics]::FromImage($shot); $g.Clear([System.Drawing.Color]::Black)
             $g.DrawImage($file, 0, 0, $file.Width, $file.Height); $file.Dispose()
+            $x, $y = $(if ($parts.Count -gt 4) { [int]$parts[3]; [int]$parts[4] } else { 0; 0 })      # (where on the screen it's from: fake_game.py)
             $parts = @('0', '0', '0', '0', $parts[1])
         } else {
             $x, $y, $w, $h = $parts[0..3] | ForEach-Object { [int]$_ }
@@ -7005,8 +7056,13 @@ while ($true) {
             $g.CopyFromScreen($x, $y, 0, 0, $shot.Size)
         }
         if ($parts[4] -eq 'b') {
-            $said = [RqTab]::Look($shot); $g.Dispose(); $shot.Dispose()
-            [Console]::Out.WriteLine('{"tab":"' + $said + '","box":"' + [RqTab]::Box() + '"}'); [Console]::Out.Flush()
+            $said = [RqTab]::Look($shot, $x, $y); $g.Dispose(); $shot.Dispose()
+            [Console]::Out.WriteLine('{"tab":"' + $said + '","box":"' + [RqTab]::Box() + '","icon":"' + [RqTab]::IconAt() + '"}'); [Console]::Out.Flush()
+            continue
+        }
+        if ('huv'.Contains($parts[4])) {
+            $said = [RqGlance]::Look($shot, [char]$parts[4]); $g.Dispose(); $shot.Dispose()
+            [Console]::Out.WriteLine('{"there":' + $said + '}'); [Console]::Out.Flush()
             continue
         }
         if ($parts.Count -gt 5) {
@@ -7331,23 +7387,66 @@ def _helper_parts():
     return base64.b64encode(script.encode("utf-16-le")).decode(), base64.b64encode(source.encode()).decode()
 
 
+TABS_UP = 5           # how far above it find_tabs looks, in steps of 160 pixels
 TAB_AROUND = 60       # how far above and under the picked area the tabs and the box you type in are looked for (pixels)
 
 
-class ScreenReader:
-    """Reads the text in a part of the screen. One helper process, started on first use; close() ends it for
-    good: a read after that raises OcrError instead of starting a new helper nobody would close."""
+class _Helper:
+    """The program that reads the screen (OCR_PS1): one for all ScreenReaders, however many are on. It starts with the first question and ends when the last reader is closed."""
 
     def __init__(self):
-        self.proc = None
+        self.proc, self.lock = None, threading.RLock()  # (one question at a time)
+        self.users, self.users_lock = set(), threading.Lock()         # the readers that asked it something and aren't closed
+        self.fresh()
+
+    def fresh(self):
+        """What a program that just started knows: nothing."""
+        self.known = self.font = None                   # the names it looks for (read_names), the learned letters (use_font)
+        self.icon_at = None                             # where the Trade tab's icon was (chat_there)
+
+    def drop(self, reader):
+        """That reader is closed. The last one takes the program with it."""
+        with self.users_lock:                            # (not the other lock: that would wait for what someone else is reading)
+            self.users.discard(reader)
+            p, self.proc = (None, self.proc) if self.users else (self.proc, None)
+        if p and p.poll() is None:
+            try:
+                p.stdin.write("quit\n")
+                p.stdin.flush()
+                p.wait(timeout=2)
+            except (OSError, ValueError, Exception):  # noqa: BLE001 - it's going away either way
+                p.kill()
+
+
+_helper = _Helper()
+
+
+class ScreenReader:
+    """Reads the text in a part of the screen. All of them share one helper process (_Helper), started on first use; close() is for
+    good: a read after that raises OcrError instead of starting a new helper nobody would close.
+    alone: with a helper of its own, for one that takes seconds a look (chat in another size), so the others don't wait for it."""
+
+    def __init__(self, alone=False):
+        self.helper = _Helper() if alone else _helper
         self.closed = False
-        self.lock = threading.Lock()
         self.skip = []                          # [(x, y, w, h)] on screen that's painted over before it's read
         self.cover = []                         # ...and these, only for the look going on now (read_trade)
         self.box = None                         # where chat's text box is, as in CHAT_BOX_FILE
-        self.known = None                       # the relics the helper knows the names of (read_names)
         self.asking = False                     # the game asked "...accept this trade?" in the last look (read_names)
         self.learner = None                     # a ChatLearner: gets the new rows of chat, and gives the letters it learned
+
+    @property
+    def proc(self):
+        return self.helper.proc
+
+    @property
+    def known(self):
+        """The names the helper looks for (read_names), whichever reader told it."""
+        return self.helper.known
+
+    @known.setter
+    def known(self, names):
+        self.helper.known = names
 
     def _start(self):
         import subprocess
@@ -7356,9 +7455,11 @@ class ScreenReader:
             ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
             encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        self.proc, self.known = proc, None
+        self.helper.proc = proc
+        self.helper.fresh()
         if self.closed:                         # Stop pressed while it was starting: close() missed this one
             self._end(proc)
+            self.helper.proc = None
             raise OcrError("stopped")
         try:
             try:
@@ -7369,16 +7470,12 @@ class ScreenReader:
             first = self._reply(proc)
         except OcrError:
             self._end(proc)
-            self.proc = None
+            self.helper.proc = None
             raise
         if not first.get("ready"):
             self._end(proc)                     # (not close(): the next look may try again)
-            self.proc = None
+            self.helper.proc = None
             raise OcrError(first.get("error") or "Windows text recognition didn't start")
-        if self.learner and self.learner.font:
-            said = self._say(proc, f"font {self.learner.font}")
-            if said.get("error"):               # (it goes on with the built-in letters)
-                logger.warning("chat letters: the learned ones don't load: %s", said["error"])
 
     @staticmethod
     def _end(proc):
@@ -7413,7 +7510,15 @@ class ScreenReader:
     def read_chat(self, x, y, w, h):
         """Trade chat by the shapes of the game's letters (RqRead): [(middle of the row, text, where it ends)], top to
         bottom. Nothing where chat has another size. In the text the character 1 is a picture, 2 the platinum one."""
-        rows = self._ask(x, y, w, h, "l" if self.learner else "t").get("chat") or []
+        with self.helper.lock:
+            font = getattr(self.learner, "font", None)
+            if font and font != self.helper.font:       # (a helper that started for someone else has only the built-in letters)
+                try:
+                    self.use_font(font)
+                except OcrError as e:                   # (it goes on with the built-in letters)
+                    logger.warning("chat letters: the learned ones don't load: %s", e)
+                    self.helper.font = font
+            rows = self._ask(x, y, w, h, "l" if self.learner else "t").get("chat") or []
         if self.learner:
             try:
                 # (seen just now: the last tab it saw counts a while longer when it can't tell)
@@ -7430,15 +7535,16 @@ class ScreenReader:
         their "slug", "kind", "rank" (None: not clear) and "top" (their highest)."""
         known, names, self.asking = sorted(known) + sorted(parts or ()) + sorted(ranked or ()), None, False
         cards = {token.partition("*")[0]: its for token, its in (ranked or {}).items()}
-        for _ in range(2):                      # (a new helper doesn't know the names yet)
-            if self.known != known:
-                self._tell("names " + ";".join(known))
-                self.known = known
-            said = self._ask(x, y, w, h, "r")
-            names, self.asking = said.get("names"), bool(said.get("asks"))
-            if names is not None:
-                break
-            self.known = None
+        with self.helper.lock:                  # (nobody else's names in between)
+            for _ in range(2):                  # (a new helper doesn't know the names yet)
+                if self.known != known:
+                    self._tell("names " + ";".join(known))
+                    self.known = known
+                said = self._ask(x, y, w, h, "r")
+                names, self.asking = said.get("names"), bool(said.get("asks"))
+                if names is not None:
+                    break
+                self.known = None
         found = []
         for name, left, top, wide, high, end, ref in names or []:
             box = (x + left, y + top, wide, high)
@@ -7462,6 +7568,7 @@ class ScreenReader:
     def use_font(self, packed):
         """Read chat with these letters from now on (packed like CHAT_FONT)."""
         self._tell(f"font {packed}")
+        self.helper.font = packed
 
     def check(self, inks):
         """What RqRead makes of pieces of ink (base64 of its bytes): [(text, misfit)]."""
@@ -7472,7 +7579,7 @@ class ScreenReader:
             proc.stdin.write(line + "\n")
             proc.stdin.flush()
         except (OSError, ValueError) as e:
-            self.proc = None
+            self.helper.proc = None
             raise OcrError(f"Windows text recognition stopped: {e}") from None
         return self._reply(proc)
 
@@ -7490,7 +7597,32 @@ class ScreenReader:
                     self.box = box
                 except OSError as e:            # (the next look tries again)
                     logger.warning("chat's text box not saved for the auto-poster: %s", e)
+        if said.get("icon"):
+            self.helper.icon_at = tuple(int(n) for n in said["icon"].split())
         return said.get("tab") or ""
+
+    def find_tabs(self, x, y, w, h):
+        """Chat was read there, but chat_there says it's closed: something is typed in the text box, and the tabs aren't in the area you picked. So look for the Trade tab's icon
+        further up, where chat_there finds it from then on. True: there it is."""
+        for up in range(TABS_UP):
+            if (top := y - TAB_AROUND - 160 * (up + 1)) + 180 < 0:
+                break
+            said = self._ask(x - 40, max(0, top), w + 80, 180, "b")
+            if said.get("tab") and said.get("icon"):
+                self.helper.icon_at = tuple(int(n) for n in said["icon"].split())
+                return True
+        return False
+
+    def chat_there(self):
+        """Is chat on screen, by only the two spots where its text box and the Trade tab's icon were? None: it was never read by those, so it can't tell."""
+        spots = [chat_box_at(), self.helper.icon_at]
+        if not spots[0]:
+            return None
+        return any(self._ask(x - 2, y - 2, 240, 23, "b").get("tab") for x, y in filter(None, spots))
+
+    def glance(self, x, y, w, h, what):
+        """How much of what is there in that strip (RqGlance): "h" a menu's line (or the one under the rewards of a relic), "u" the reroll screen's button, "v" a riven's words."""
+        return self._ask(x, y, w, h, what).get("there") or 0
 
     def _ask(self, x, y, w, h, passes):
         x, y, w, h = int(x), int(y), max(1, int(w)), max(1, int(h))
@@ -7498,29 +7630,25 @@ class ScreenReader:
         return self._tell(f"{x} {y} {w} {h} {passes} {skip}".rstrip())
 
     def _tell(self, line):
-        with self.lock:
+        with self.helper.lock:
             if self.closed:
                 raise OcrError("stopped")
+            with self.helper.users_lock:
+                self.helper.users.add(self)
             if self.proc is None or self.proc.poll() is not None:
                 self._start()
-            proc = self.proc                    # close() may clear self.proc while this waits for the reply
-            if proc is None:
-                raise OcrError("stopped")
-            reply = self._say(proc, line)
+            proc = self.proc                    # (None: it was closed just now)
+            reply = self._say(proc, line) if proc else {}
+        if self.closed:                         # Stop pressed while it was reading
+            self.helper.drop(self)
+            raise OcrError("stopped")
         if reply.get("error"):
             raise OcrError(reply["error"])
         return reply
 
     def close(self):
         self.closed = True
-        p, self.proc = self.proc, None
-        if p and p.poll() is None:
-            try:
-                p.stdin.write("quit\n")
-                p.stdin.flush()
-                p.wait(timeout=2)
-            except (OSError, ValueError, Exception):  # noqa: BLE001 - it's going away either way
-                p.kill()
+        self.helper.drop(self)
 
 
 def overlap(a, b):
@@ -10449,16 +10577,19 @@ def effect_text(stats):
 
 def load_item_effects(max_age=7 * DAY):
     """Get EFFECTS_FILE again if it's older than max_age: {"items": {game path: [name, [what it does at R0, R1, ...]]}, "cards": what
-    _card_facts gives}. One text when DE has none per rank. True if it's new. Never raises."""
+    _card_facts gives, "looks": what _mod_looks gives}. One text when DE has none per rank. True if it's new. Never raises."""
     saved = _read_json(EFFECTS_FILE, {})
-    if saved.get("items") and "cards" in saved and time.time() - saved.get("ts", 0) < max_age:
+    if saved.get("items") and "looks" in saved and time.time() - saved.get("ts", 0) < max_age:
         return False
     try:
-        items, cards, index = {}, {}, _de_index()
+        items, cards, index, upgrades, manifest, looks = {}, {}, _de_index(), {}, {}, {}
         for kind in ("ExportUpgrades", "ExportRelicArcane"):
             data = _de_export(kind, index)
             if kind == "ExportUpgrades":
-                cards = _card_facts(data, _de_export("ExportManifest", index))
+                upgrades, manifest = data, _de_export("ExportManifest", index)
+                cards = _card_facts(upgrades, manifest)
+            else:
+                looks = _mod_looks(upgrades, data, manifest)
             for u in (data.get(kind) or []) + (data.get("ExportAvionics") or []):       # (Railjack's mods have their own list in there)
                 info = u.get("description") or ""
                 texts = [effect_text(level.get("stats") or ()) for level in u.get("levelStats") or ()]
@@ -10467,7 +10598,7 @@ def load_item_effects(max_age=7 * DAY):
                 if any(texts) and u.get("uniqueName") and "/Projections/" not in u["uniqueName"]:        # (not the relics)
                     items[u["uniqueName"]] = [u.get("name") or "", texts]
         if items:
-            _write_json(EFFECTS_FILE, {"ts": time.time(), "items": items, "cards": cards})
+            _write_json(EFFECTS_FILE, {"ts": time.time(), "items": items, "cards": cards, "looks": looks})
             _effects["at"] = None                    # (two saves within a tick of Windows' clock have the same time)
             return True
     except Exception as e:  # noqa: BLE001 - the ones on this PC still show, or none
@@ -10485,9 +10616,9 @@ def _saved_effects():
         saved = _read_json(EFFECTS_FILE, {})
         items = saved.get("items") or {}
         # a few have another path there. The beginner's copy of a mod shares its name, not its numbers
-        _effects.update(at=at, paths={k: k for k in items}, names={name.lower(): k for k, (name, _texts) in items.items() if "Beginner" not in k},
+        _effects.update(at=at, paths={k: k for k in items}, names={name.lower(): k for k, (name, _texts) in items.items() if "/Beginner/" not in k},
                         called={k: name for k, (name, _texts) in items.items()},
-                        texts={k: texts for k, (_name, texts) in items.items()}, cards=saved.get("cards") or {})
+                        texts={k: texts for k, (_name, texts) in items.items()}, cards=saved.get("cards") or {}, looks=saved.get("looks") or {})
     return _effects
 
 
@@ -10541,6 +10672,28 @@ def _card_facts(upgrades, manifest):
                        [group.get("numUpgradesInSet") or len(group["stats"]), effect_text(group["stats"][:1])] if group.get("stats") else None]
     mark = next((art[path] for path in _UNVEILED_TYPES if art.get(path)), "")
     return {**cards, RIVEN_ART: mark}
+
+
+def _mod_looks(upgrades, arcanes, manifest):
+    """{name in small letters: [name, rarity, max rank, artwork]} of every mod and arcane, also the ones whose card isn't drawn: a build shows them small (mod_look)."""
+    art = {m.get("uniqueName"): (m.get("textureLocation") or "").replace("\\", "/") for m in manifest.get("Manifest") or []}
+    looks = {}
+    for u in (upgrades.get("ExportUpgrades") or []) + (arcanes.get("ExportRelicArcane") or []):
+        path, name = u.get("uniqueName") or "", u.get("name") or ""
+        if name and u.get("rarity") and "/Beginner/" not in path and "/Projections/" not in path:
+            top = u.get("fusionLimit")
+            looks[name.lower()] = [name, u["rarity"].capitalize(), max(0, len(u.get("levelStats") or ()) - 1) if top is None else top, art.get(path) or ""]
+    return looks
+
+
+def mod_look(name):
+    """{"name", "tier", "top": its max rank, "art": for card_art, "does": what it does at its max rank} of a mod or arcane by its name, None if there's none like that."""
+    saved = _saved_effects()
+    got = saved.get("looks", {}).get(str(name).lower())
+    if not got:
+        return None
+    texts = saved["texts"].get(saved["names"].get(got[0].lower())) or [""]
+    return {"name": got[0], "tier": got[1], "top": got[2], "art": got[3], "does": texts[min(got[2], len(texts) - 1)]}
 
 
 def mod_card(item):
@@ -13065,7 +13218,10 @@ RIVEN_RANKS = ["God", "Top", "Good", "Decent", "Unclear", "Trash?"]      # best 
 RIVEN_MY_ROLLS_FILE = os.path.join(HERE, "reliquary_my_riven_rolls.json")       # rolls you added (an update of the sheet doesn't touch it)
 RIVEN_MY_NEGS_FILE = os.path.join(HERE, "reliquary_my_riven_negs.json")         # negatives you called harmless on a weapon: {weapon: [stats]}
 RIVEN_BUILDS_FILE = os.path.join(HERE, "reliquary_riven_builds.json")           # rolls per build with their damage, put there by hand
+RIVEN_BUILDS_BY = "Best in Slots"        # the Discord they come from, named and linked wherever they show (its staff asked for the credit)
+RIVEN_BUILDS_PAGE = "https://discord.gg/bestinslots"
 RIVEN_BUILD_RANKS = ((0.97, "God"), (0.90, "Top"), (0.80, "Good"), (0, "Decent"))       # at least this much of a build's best damage
+RIVEN_BUILD_LEAST = 0.5        # a file of theirs has every mix there is: rolls that add less than this much of what the best one adds aren't kept
 RIVEN_FINE_NEG = ("Impact", "Puncture", "Slash", "Zoom")     # less impact, puncture or slash even helps: more of the other statuses
 RIVEN_MY_RANKS = RIVEN_RANKS[:4]                                                # what a roll of yours can count as
 _SHEET_STATS = {
@@ -13330,18 +13486,257 @@ def my_negs(weapon, sheet):
 
 
 def load_riven_builds():
-    """{weapon: [{"name": 'fire, 12m', "rolls": [{"pos": stats, "gain": how many % it adds to the build's damage}]}]}, best roll first."""
+    """{weapon: [{"name": 'fire, 12m', "general": do its rolls hold for the weapon in general, so they count for the rating (you said so), "neg": the negatives
+    it was worked out with, "pick": the roll its makers highlight, {"pos": [the stats for a spot], "neg": stats} or None, "note": their notes (you add those two, they aren't in the file),
+    "mods": the build itself, what read_mods gives, or None (you add that too), "file": what its file calls it (its name can be changed), "rolls": [{"pos": stats, "gain": how many % it adds to the build's damage}]}]}, best roll first."""
     saved = _read_json(RIVEN_BUILDS_FILE, {})
-    out = {}
+    out, words = {}, lambda x: [str(s) for s in x or ()]
+    mods = lambda x: {"mods": [str(m) for m in x["mods"]], **{k: str(x.get(k) or "") for k in ("exilus", "arcane", "evolutions")}} if x and x.get("mods") else None
+    pick = lambda x: {"pos": [words(slot) for slot in x["pos"] if slot], "neg": words(x.get("neg"))} if x and any(x["pos"]) else None
     try:
         for weapon, builds in saved["weapons"].items():
-            out[weapon] = [{"name": str(b["name"]), "rolls": sorted(({"pos": [str(s) for s in x["pos"]], "gain": float(x["gain"])} for x in b["rolls"]),
-                                                                    key=lambda x: -x["gain"])} for b in builds if b["rolls"]]
+            out[weapon] = [{"name": str(b["name"]), "general": b.get("general") is True, "neg": words(b.get("neg")), "pick": pick(b.get("pick")), "note": str(b.get("note") or ""), "mods": mods(b.get("mods")), "file": str(b.get("file") or b["name"]),
+                            "rolls": sorted(({"pos": [str(s) for s in x["pos"]], "gain": float(x["gain"])} for x in b["rolls"]),
+                                            key=lambda x: -x["gain"])} for b in builds if b["rolls"]]
     except (KeyError, TypeError, ValueError, AttributeError) as e:
         if saved:
             logger.warning("riven builds can't be read: %r", e)
         return {}
     return {w: builds for w, builds in out.items() if builds}
+
+
+_VARIANTS = {"kuva", "tenet", "coda", "mk1", "prisma", "mara", "synoid", "telos", "vaykor", "secura", "sancti", "rakta", "carmine", "dex"}
+
+
+_NICKNAMES = {"dtox": "Dual Toxocyst", "dualtox": "Dual Toxocyst"}       # what their files call a weapon
+_FILE_WORDS = {"roll", "rolls", "data", "copy", "riven", "rivens"}        # in a file's name, but not part of the build's
+NO_BUILD_NAME = "Unnamed build"
+
+
+def build_file_name(path, weapons):
+    """What a build's file is about, by its name: 'phantasma_nonviral_splice v2 (1).csv' is ("Phantasma", "Nonviral splice", version), a higher version is newer. The weapon is what it starts with, or the longest one that's in
+    there; words for a version of it stay with the build. (None, name, version) when no weapon is. weapons: names."""
+    name = re.sub(r"\s*\(\d+\)$", "", os.path.splitext(re.split(r"[\\/]", path)[-1])[0].strip())
+    version, known, found = (0, 0), {_fold(w): w for w in weapons}, []
+    known = {**{_fold(nick): w for nick, w in _NICKNAMES.items() if w in weapons}, **known}
+    words = re.findall(r"[^\s_-]+", re.sub(r"(?i)(?<![a-z])(ver(?:sion)?\.?|v)[\s_]+(?=\d)", r"\1", name))
+    while len(words) > 1:
+        m = re.fullmatch(r"[(\[]*(?:v(?:er(?:sion)?)?\.?(\d+(?:\.\d+)?)|(updated?|new|newest|latest|fixed|revised))[)\]]*", words[-1], re.I)
+        if m:
+            version = max(version, (float(m[1]), 0) if m[1] else (0, 1))
+        elif words[-1].lower() not in _FILE_WORDS:
+            break
+        words.pop()
+    first = next((k for k, w in enumerate(words) if _fold(w) not in _VARIANTS), 0)
+    for a in range(len(words)):
+        for b in range(a + 1, len(words) + 1):
+            if (key := _fold("".join(words[a:b]))) in known:
+                found.append((a <= first, len(key), -a, a, b, known[key]))
+    if not found:
+        return None, name, version
+    *_, a, b, weapon = max(found)
+    rest = " ".join(words[:a] + words[b:])
+    return weapon, rest[:1].upper() + rest[1:] or NO_BUILD_NAME, version
+
+
+def _build_stat(word, names):
+    """A stat as their files write it ('Critical Chance', 'Cold Damage', 'Fire Rate/Attack Speed', 'Ammo Maximum'), as it's called here. names: riven_stat_names'.
+    Raises ValueError for one it doesn't know."""
+    for one in word.split("/"):
+        said = re.sub(r"^damage to ", "", re.sub(r"\s+", " ", one.strip().lower())).replace("critical", "crit").replace("maximum", "max")
+        for stat in names:
+            if stat.lower() in (said, said.removesuffix(" damage"), said.removesuffix(" capacity"), said.removeprefix("weapon "), said.removeprefix("melee "), said.replace(" flight", "")):
+                return stat
+        if said == "additional combo count chance" and "Extra Combo Chance" in names:
+            return "Extra Combo Chance"
+    raise ValueError(f"it has a stat that isn't known here: {word.strip()[:40] or 'an empty one'}")
+
+
+def parse_build_file(text, kind):
+    """
+    One of their files, a build with every mix of stats: {"neg", "rolls"} as load_riven_builds has them. The same stats are in there once for each mod the riven can replace: the best one
+    counts. Raises ValueError with what's wrong, in words for the user. kind: the weapon's riven type.
+    """
+    rows = csv.DictReader(io.StringIO(text))
+    if not {"positives", "dps_delta_percent"} <= set(rows.fieldnames or ()):
+        raise ValueError("it isn't one of their roll files")
+    names, best, negs = riven_stat_names(kind), {}, set()
+    for row in rows:
+        pos = tuple(sorted(_build_stat(s, names) for s in (row["positives"] or "").split("+")))
+        try:
+            gain = float((row["dps_delta_percent"] or "").strip().rstrip("%").replace(",", ""))
+        except ValueError:
+            gain = math.nan
+        if not math.isfinite(gain):
+            raise ValueError("a number in it can't be read")
+        best[pos] = max(gain, best.get(pos, gain))
+        if (row.get("negative_stat") or "").strip():
+            neg = _build_stat(row["negative_stat"], names)
+            negs.add("Chance to Gain Combo" if neg == "Extra Combo Chance" else neg)         # (as a negative it's the game's other one)
+    top = max(best.values(), default=0)
+    rolls = [{"pos": list(pos), "gain": gain} for pos, gain in sorted(best.items(), key=lambda x: -x[1]) if gain > 0 and gain >= RIVEN_BUILD_LEAST * top]
+    if not rolls:
+        raise ValueError("there are no rolls in it")
+    return {"neg": sorted(negs), "rolls": rolls}
+
+
+def _change_builds(change):
+    """change(weapons) on what's saved, and saved again. Raises OSError rather than writing over a file it can't read."""
+    with _file_lock:
+        saved = _read_json(RIVEN_BUILDS_FILE, None if os.path.exists(RIVEN_BUILDS_FILE) else {"weapons": {}}, sure=True)
+        if not isinstance(saved, dict) or not isinstance(saved.get("weapons"), dict):
+            raise OSError(f"can't read {os.path.basename(RIVEN_BUILDS_FILE)}, so it wasn't changed")
+        change(saved["weapons"])
+        saved["weapons"] = {w: builds for w, builds in saved["weapons"].items() if builds}
+        _write_json(RIVEN_BUILDS_FILE, saved)
+
+
+def read_build_files(paths, kinds):
+    """What's in the files you picked, nothing saved yet: ({(weapon, build): parse_build_file's}, [(file, why not)], [(weapon, build)] that were there more than once). They post a new file
+    when a build changes and leave the old one: of two with the same name the highest version counts, then the newest file. kinds: load_riven_kinds'."""
+    got, left, twice = {}, [], []
+    for path in paths:
+        name = os.path.basename(path)
+        weapon, build, version = build_file_name(path, kinds)
+        if weapon is None:
+            left.append((name, "there's no weapon in its name"))
+            continue
+        try:
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                new, age = parse_build_file(f.read(), kinds[weapon]), (version, os.path.getmtime(path))
+        except UnicodeDecodeError:
+            left.append((name, "it isn't one of their roll files"))
+        except (OSError, ValueError, csv.Error) as e:
+            left.append((name, str(e)))
+        else:
+            key = next((k for k in got if k[0] == weapon and _fold(k[1]) == _fold(build)), (weapon, build))
+            if key in got and new != got[key][1]:
+                twice += [key] if key not in twice else []
+            if key not in got or age > got[key][0]:
+                got[key] = age, new
+    return {key: new for key, (_age, new) in got.items()}, left, twice
+
+
+def _is_build(b, build):
+    """Is that the name of build b, in its file or as you changed it?"""
+    return _fold(build) in (_fold(b.get("file") or b["name"]), _fold(b["name"]))
+
+
+def builds_like(weapon, build, builds):
+    """The names of builds you have for the weapon that might be an older version of this one: the same words, but another number or order. [] when it's clear: one with the same name (that's
+    replaced), or nothing like it. A file that doesn't name its build is only like another one that didn't: that can be a different build. builds: load_riven_builds'."""
+    names, same = [b["name"] for b in builds.get(weapon, [])], [b["name"] for b in builds.get(weapon, []) if _is_build(b, build)]
+    if same:
+        return same if build == NO_BUILD_NAME else []
+    words = lambda name: sorted(w for w in re.findall(r"[a-z]+", re.sub(r"\d+(?:\.\d+)?(?:m|p)?\b", " ", name.lower())))
+    return [n for n in names if words(n) == words(build)]
+
+
+def add_builds(found, instead=None):
+    """Saves read_build_files' builds. One with the same name is replaced; so is the one instead[(weapon, build)] names, and with None there both stay. Whether it counts, the roll they highlight and the notes stay.
+    -> [(weapon, build)] that had a roll, notes or mods from before."""
+    kept, instead = [], instead or {}
+
+    def change(weapons):
+        for (weapon, build), got in found.items():
+            builds = weapons.setdefault(weapon, [])
+            said = instead.get((weapon, build), "")
+            old = next((b for b in builds if (b["name"] == said if said else _is_build(b, build))), None) if said is not None else None
+            if old is None:
+                taken, name = {b["name"] for b in builds}, build
+                while name in taken:
+                    name = f"{build} {int(name[len(build):] or 1) + 1}"
+                builds.append({"name": name, "file": build, "general": False, **got})
+                continue
+            if (old.get("pick") or old.get("note") or old.get("mods")) and old["rolls"] != got["rolls"]:
+                kept.append((weapon, build))
+            renamed = old.get("file") and old["file"] != old["name"]
+            builds[builds.index(old)] = {**old, "name": old["name"] if renamed or not said or build == NO_BUILD_NAME else build, "file": build, **got}
+    if found:
+        _change_builds(change)
+    return kept
+
+
+def set_build(weapon, build, **what):
+    """Changes a build of yours: name, general (does it count for the rating), pick (the roll they highlight, {"pos": [stats for a spot], "neg": stats}, None = none), note and mods (read_mods').
+    Nothing = take it out. Raises ValueError for a name another one has."""
+    def change(weapons):
+        if what.get("name", build) != build and any(_fold(b["name"]) == _fold(what["name"]) for b in weapons.get(weapon, []) if b["name"] != build):
+            raise ValueError("There's already a build with that name.")
+        if not what:
+            weapons[weapon] = [b for b in weapons.get(weapon, []) if b["name"] != build]
+        for b in weapons.get(weapon, []):
+            if b["name"] == build:
+                b.setdefault("file", build)
+                b.update(what)
+                break
+    _change_builds(change)
+
+
+_MOD_NICKNAMES = {"caustic trigger": "Caustic Induction"}               # what their build site calls a mod
+RIVEN_SPOT = "Riven"
+
+
+def read_mods(text):
+    """
+    A build's mods, typed in the order of the slots: 'Vital Sense, riven, ..., exilus Vigilante Supplies, Primary Deadhead, evolutions II.1 III.3' -> ({"mods": names, RIVEN_SPOT where the
+    riven goes, "exilus", "arcane", "evolutions": '' = none}, [names it doesn't know]). None for nothing. An arcane is known by its name, or by the word in front. A rank that isn't the highest
+    stays behind the name: 'Targeting Subsystem R2'.
+    """
+    out, odd = {"mods": [], "exilus": "", "arcane": "", "evolutions": ""}, []
+    for part in re.split(r"[,;\n]", text):
+        part = " ".join(part.split())
+        said = re.match(r"(exilus|arcane|evolutions?|incarnon)\s*:?\s+(.+)", part, re.I)
+        what, name = (said[1].lower(), said[2]) if said and not mod_look(mod_rank(part)[0]) else ("", part)
+        if not name:
+            continue
+        if what.startswith(("evo", "inc")):
+            out["evolutions"] = " ".join(name.upper().split())
+            continue
+        if re.fullmatch(r"(?:the )?riven(?: mod)?", name, re.I):
+            out["mods"].append(RIVEN_SPOT)
+            continue
+        name, rank = mod_rank(name)
+        look = mod_look(_MOD_NICKNAMES.get(name.lower(), name))
+        if look is None:
+            odd.append(name)
+        elif rank is not None and rank >= look["top"]:
+            rank = None
+        said_as = (look["name"] if look else name) + ("" if rank is None else f" R{rank}")
+        if what == "arcane" or not what and look and "/CosmeticEnhancers/" in look["art"]:
+            out["arcane"] = said_as
+        elif what == "exilus":
+            out["exilus"] = said_as
+        else:
+            out["mods"].append(said_as)
+    return (out if out["mods"] else None), odd
+
+
+def mod_rank(name):
+    """('Targeting Subsystem', 2) of 'Targeting Subsystem R2', and None for the rank when there's none in it."""
+    m = re.fullmatch(r"(.+?)[ (]+(?:r|rank ?)(\d+)\)?", name, re.I)
+    return (m[1], int(m[2])) if m else (name, None)
+
+
+def mods_text(mods):
+    """A build's mods on one line, the way read_mods takes them."""
+    if not mods:
+        return ""
+    return ", ".join([*mods["mods"], *(f"{word} {mods[key]}" for key, word in (("exilus", "exilus"), ("arcane", "arcane"), ("evolutions", "evolutions")) if mods.get(key))])
+
+
+def build_ties(build):
+    """How many rolls of a build do as much as its best one. More than 1 = which of them is on top means nothing."""
+    return sum(x["gain"] == build["rolls"][0]["gain"] for x in build["rolls"])
+
+
+def weapons_without_build(rivens, builds):
+    """[(weapon, how many rivens you have for it)] without a build, the most first. rivens: rivens_you_have's, builds: load_riven_builds'."""
+    have, count = {_fold(w) for w in builds}, {}
+    for r in rivens:
+        if "pos" in r and _fold(r["weapon"]) not in have:
+            count[r["weapon"]] = count.get(r["weapon"], 0) + 1
+    return sorted(count.items(), key=lambda x: (-x[1], x[0]))
 
 
 def riven_rolls():
@@ -13352,13 +13747,14 @@ def riven_rolls():
 
 
 def can_rate_rivens(sheet):
-    """Is there anything to rate them by? A harmless negative alone isn't. sheet: riven_rolls'."""
-    return any((sheet or {}).get(key) for key in ("weapons", "mine", "builds"))
+    """Is there anything to rate them by? A harmless negative alone isn't, nor are builds that don't count. sheet: riven_rolls'."""
+    sheet = sheet or {}
+    return bool(sheet.get("weapons") or sheet.get("mine") or any(b.get("general") for builds in (sheet.get("builds") or {}).values() for b in builds))
 
 
 def riven_builds(weapon, pos, sheet):
     """
-    The weapon's builds: [{"name", "rolls", "share", "gain"}], the ones a riven with these positives does best in first. share: its damage
+    The weapon's builds: [{"name", "general", "rolls", "share", "gain"...}], the general ones first, then the ones a riven with these positives does best in. share: its damage
     as a part of what the build's best roll does (1 = it is that one), None = the build doesn't list it. sheet: riven_rolls'.
     """
     builds = next((b for w, b in ((sheet or {}).get("builds") or {}).items() if _fold(w) == _fold(weapon)), [])
@@ -13366,18 +13762,24 @@ def riven_builds(weapon, pos, sheet):
     for b in builds:
         gain = max((x["gain"] for x in b["rolls"] if set(x["pos"]) == set(pos)), default=None)
         out.append({**b, "gain": gain, "share": None if gain is None else (100 + gain) / (100 + b["rolls"][0]["gain"])})
-    return sorted(out, key=lambda b: -(b["share"] or 0))
+    return sorted(out, key=lambda b: (not b.get("general"), -(b["share"] or 0)))
+
+
+def build_note(builds):
+    """What to say about a riven that's at least Good for a build that doesn't count, "" when it isn't. builds: riven_builds'."""
+    b = max((b for b in builds if not b.get("general") and (b["share"] or 0) >= RIVEN_BUILD_RANKS[2][0]), key=lambda b: b["share"], default=None)
+    return f" In one build, {b['name']}, it does {b['share']:.0%} of the damage of the best roll." if b else ""
 
 
 def _rate_by_builds(builds, pos, neg, fine=(), yours=()):
     """
     (rank, why) in the build a riven fits best, or None when none lists its positives. builds: riven_builds'. fine: negatives that do no harm
-    on this weapon, beside RIVEN_FINE_NEG. Any other one, or one on a stat the build uses, costs a tier, but never one in yours (my_negs).
+    on this weapon, beside RIVEN_FINE_NEG. Only general ones rate a riven, build_note says it fits another. Any other one, or one on a stat the build uses, costs a tier, but never one in yours (my_negs).
     """
     fine = {*fine, *RIVEN_FINE_NEG, *yours}
     found = []
     for i, b in enumerate(builds):
-        if b["share"] is None:
+        if b["share"] is None or not b.get("general"):
             continue
         rank, whole = next(r for least, r in RIVEN_BUILD_RANKS if b["share"] >= least), len(pos) == 3 and neg
         cuts = [n for n in neg if n not in yours and any(n in x["pos"] for x in b["rolls"])]
@@ -13387,7 +13789,7 @@ def _rate_by_builds(builds, pos, neg, fine=(), yours=()):
             at = min(at + 1, RIVEN_RANKS.index("Decent"))
             why += f" -{' and -'.join(cuts)} hurts something the build uses, so it's one tier lower."
         elif neg:
-            bad = [] if "Anything" in fine else [n for n in neg if n not in fine]
+            bad = [] if "Anything" in fine else [n for n in neg if n not in fine and n not in b.get("neg", ())]
             if bad:
                 at = min(at + 1, RIVEN_RANKS.index("Decent"))
                 why += f" -{' and -'.join(bad)} might not be harmless here, so it's one tier lower."
@@ -13449,7 +13851,7 @@ def _fit_roll(stats, slots):
 def rate_riven(weapon, kind, pos, neg, sheet):
     """
     How a riven's stats compare with your own rolls and the sheet: {"rank" (RIVEN_RANKS, "" = nothing to go by), "why", "roll" (which
-    of "rolls" it's closest to, None = none), "rolls" (yours first, those have "mine": what it counts as; then sheet_rolls), "builds" (riven_builds)}. pos, neg: names of stats, as
+    of "rolls" it's closest to, None = none), "rolls" (yours first, those have "mine": what it counts as; then sheet_rolls), "builds" (riven_builds), "fits": is it good for a build that doesn't count}. pos, neg: names of stats, as
     _riven_stat gives them ('Crit Chance'), so any riven can be rated, not only yours.
 
     A negative you called harmless on this weapon (my_negs) is, whatever the rest says. A roll you added decides. Then the weapon's builds, if one lists these positives: RIVEN_BUILD_RANKS. Else, from
@@ -13466,17 +13868,18 @@ def rate_riven(weapon, kind, pos, neg, sheet):
     listed = _rate_by_builds(builds, pos, neg, {s for r in rolls for step in r["neg"] for s, _ in step}, yours)
     if listed:
         said = {"rank": listed[0], "why": listed[1], "roll": said["roll"]}
-    elif builds:
+    elif any(b.get("general") for b in builds):
         said["why"] += " It's not one of the best rolls for its builds either."
     step = lambda s: [[(s, "")]]
     shown = [{"pos": [step(s) for s in r["pos"]], "neg": [[(s, "") for s in r["neg"]]] if r["neg"] else [], "note": r["note"], "any": False,
               "mine": r["rank"]} for r in mine] + rolls
     order = lambda rank: RIVEN_RANKS.index(rank) if rank else len(RIVEN_RANKS)
     if got and (got[3] or order(got[0]) < order(said["rank"])):
-        return {"rank": got[0], "why": got[1], "roll": got[2], "rolls": shown, "builds": builds}
+        return {"rank": got[0], "why": got[1], "roll": got[2], "rolls": shown, "builds": builds, "fits": bool(build_note(builds))}
     if mine and not rolls and not builds:
         said["why"] = "It's not like any roll you added, and this weapon isn't on the sheet."
-    return {**said, "roll": None if said["roll"] is None else said["roll"] + len(mine), "rolls": shown, "builds": builds}
+    said["why"] += build_note(builds)
+    return {**said, "roll": None if said["roll"] is None else said["roll"] + len(mine), "rolls": shown, "builds": builds, "fits": bool(build_note(builds))}
 
 
 def _rate_by_sheet(rolls, pos, neg, mine=(), yours=()):
@@ -14256,10 +14659,10 @@ RIVEN_KEEP_OVER = 1.5        # a roll that sold for this many times the trash pr
 
 
 def riven_reroll(r):
-    """Should you reroll this one instead of keeping it as it is? Why, "" = no. Not one you list or have in a build, only one that's rated Trash? or Unclear, and not
+    """Should you reroll this one instead of keeping it as it is? Why, "" = no. Not one you list or have in a build, only one that's rated Trash? or Unclear and isn't good for any build, and not
     when the same roll sold for clearly more than a trash one. r: a rivens_you_have row with "rate" and "past" (riven_past's)."""
     low = (r.get("low") or {}).get("low")
-    if r.get("rate") not in ("Trash?", "Unclear") or r["equipped"] or r.get("price") or r.get("listed") or \
+    if r.get("rate") not in ("Trash?", "Unclear") or r.get("fits") or r["equipped"] or r.get("price") or r.get("listed") or \
             any(x["price"] >= RIVEN_KEEP_OVER * (low or 0) for x in r.get("past") or ()):
         return ""
     return "It's not a good roll as far as the sheet knows, you don't have it listed, and it's not in a build." + (
@@ -14838,6 +15241,51 @@ class GameLog:
             return out
         return {"ts": round(self.began + ts, 3), "user": hidden_name(m[1]), "account": self.account,
                 "gave": things(text[:m.start()]), "got": things(text[m.end():])}
+
+
+class MissionLog:
+    """
+    Says from Warframe's log if you're in a mission that isn't a fissure. It only ever reads. The level that loaded says mission or ship (relays, the dojo and the open worlds
+    count as the ship here), and the mission you picked says fissure, before it loads.
+    """
+    _SAYS = re.compile(rb"Game successfully connected to: (?P<level>[^\s]+)|Set squad mission:(?P<picked>[^\n]*)|(?P<fissure>activeMissionTag=Void|Got Mission: [^\n]*Fissure)")
+
+    def __init__(self, path=None):
+        self.path = path or GAME_LOG
+        self.at, self.head, self.rest = 0, b"", b""      # how far it's read, how the file starts, a line not whole yet
+        self.mission = self.fissure = False
+
+    def resting(self):
+        """In a mission that isn't a fissure, as far as the log says. False without a log."""
+        return self.where() == "mission"
+
+    def where(self):
+        """"ship", "mission" or "fissure"."""
+        try:
+            with _open_shared(self.path) as f:
+                head = f.read(256)
+                if f.seek(0, 2) < self.at or not head.startswith(self.head):
+                    self.at, self.rest, self.mission, self.fissure = 0, b"", False, False         # the game was started again
+                self.head = head
+                f.seek(self.at)
+                while data := f.read(1 << 20):
+                    self.at += len(data)
+                    lines, _, self.rest = (self.rest + data).rpartition(b"\n")
+                    for m in self._SAYS.finditer(lines):
+                        self._says(m)
+        except OSError:
+            return "ship"
+        return "ship" if not self.mission else "fissure" if self.fissure else "mission"
+
+    def _says(self, m):
+        if m["level"]:
+            self.mission = b"/Levels/Proc/" in m["level"] and b"/PlayerShip/" not in m["level"]
+            if not self.mission:
+                self.fissure = False
+        elif m["picked"] is not None:
+            self.fissure = b'VoidT' in m["picked"]
+        else:
+            self.fissure = True
 
 
 def _plain_name(name):
@@ -16279,7 +16727,7 @@ def plan_run(run, have):
         lead = f"{at} {label} + " if at else ""
         return {**out, "status": "refine", "text": f"{lead}refine {refine} to {ref}: {traces} traces"}
     if higher:
-        return {**out, "status": "higher", "text": f"Only higher refinements ({higher}), can't refine down"}
+        return {**out, "status": "higher", "text": f"Only higher refinements ({higher})"}
     return {**out, "status": "none", "text": "Don't own"}
 
 

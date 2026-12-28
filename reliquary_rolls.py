@@ -108,6 +108,22 @@ def cards_on(rows, least=2):
     return sorted(out, key=lambda c: c["mid"])
 
 
+ASIDE = 322                                              # at 1080p: from the riven in the middle of the reroll screen to the other one
+
+
+def _spot(card, area):
+    """Which of the reroll screen's places that card is in: 0 the middle, -1 / 1 beside it, None: another one."""
+    x, _y, w, h = area
+    off = (card["mid"] - x - w / 2) * 1080 / h
+    return next((at for at in (0, -1, 1) if abs(off - at * ASIDE) < 40), None)
+
+
+def _two_there(cards, area):
+    """Two rivens where the reroll screen has them while you pick? That's enough to know it, also without its button."""
+    spots = sorted((_spot(c, area) for c in cards), key=str) if len(cards) == 2 else []
+    return 0 in spots and spots in ([-1, 0], [0, 1])
+
+
 def look_at(reader, area, kinds, near=None, whole=True, known=()):
     """
     One look at the game's picture, area: (x, y, w, h) on the screen. -> (screen, cards, near): which_screen's word, the rivens on it, left to right, as riven_in_picture
@@ -136,8 +152,17 @@ def look_at(reader, area, kinds, near=None, whole=True, known=()):
             rows, near = (rows if around == near else boxed(reader.read(*around, LOOK))), around
             rows += [] if which_screen(rows)[0] else [found]
     screen, button = which_screen(rows)
-    many = 2 if screen == "two" else 1
     cards = cards_on(rows, 1 if screen else 2)
+    pick = {"text": "", "mid": area[0] + area[2] / 2, "y": area[1] + area[3] * 0.84, "h": area[3] * 0.014}          # (where CONFIRM is)
+    if not screen and len(cards) == 1 and _spot(cards[0], area) is not None and (around := _around_button(pick, area)) != near:
+        wide = boxed(reader.read(*around, LOOK))         # (is the other one beside it? it may be outside the part that's read)
+        if _two_there(more := cards_on(wide), area):
+            rows, cards, near = wide, more, around
+            screen, button = which_screen(rows)
+    if screen in ("", "one") and _two_there(cards, area):          # (d, Dec 28: "it only shows the left riven", CONFIRM wasn't seen)
+        logger.info("riven rolls: two rivens, but no CONFIRM. Under them: %s", " / ".join(r["text"] for r in rows if r["y"] > area[1] + area[3] * 0.8) or "nothing")
+        screen, button = "two", pick
+    many = 2 if screen == "two" else 1
     if screen != "wait" and len(cards) < many and (screen or not cards):          # (one of them wasn't seen: a bigger picture helps)
         again = boxed(reader.read(*near, "2" + LOOK[1:]))
         more = cards_on(again, 1 if screen else 2)
@@ -197,13 +222,23 @@ def _around(rows, cards, area):
     x, y, w, h = area
     _screen, button = which_screen(rows)
     if button is not None:
-        mid, wide, top, low = button["mid"], h * 0.56, y + h * 0.48, button["y"] + 3 * button["h"]
-    elif cards:
+        return _around_button(button, area)
+    if cards:
         size = cards[0]["h"]
         mid, wide, top, low = (cards[0]["mid"] + cards[-1]["mid"]) / 2, max(16 * size, (cards[-1]["mid"] - cards[0]["mid"]) / 2 + 14 * size), \
             min(c["top"] for c in cards) - 3 * size, max(c["low"] for c in cards) + 8 * size
     else:
         return None
+    return _inside(mid, wide, top, low, area)
+
+
+def _around_button(button, area):
+    _x, y, _w, h = area
+    return _inside(button["mid"], h * 0.56, y + h * 0.48, button["y"] + 3 * button["h"], area)
+
+
+def _inside(mid, wide, top, low, area):
+    x, y, w, h = area
     left, right, top, low = max(x, mid - wide), min(x + w, mid + wide), max(y, top), min(y + h, low)
     return (int(left), int(top), int(right - left), int(low - top)) if right - left > 50 and low - top > 50 else None
 
@@ -423,6 +458,12 @@ def pool(weapon, kind):
     return good, [s for s in good if s not in _NEVER_BAD[side]] + list(_ONLY_BAD[side])
 
 
+def never_on(weapon, kind):
+    """The stats its kind of riven has, but this weapon doesn't (pool)."""
+    good = pool(weapon, kind)[0]
+    return [s for s in _ALWAYS["melee" if kind in ("Melee", "Zaw") else "gun"] if s not in good]
+
+
 # Splices: a Riven Splicer makes two of a riven's stats into one that never rolls (Update 44.1; the wiki's Riven Mods page). The new one is always a positive and as good as the
 # better one of the two, and a random stat takes the other's place, a negative if one of the two was one. One a riven. Rerolls leave it alone: that's no lock, so the Kuva
 # stays the same and one more stat can be locked, and like with a lock the riven keeps its shape.
@@ -444,16 +485,16 @@ def splices(kind):
 
 class Wish:
     """A roll you want. pos: for each of up to 3 positives the stats that are fine there ([] = any). neg: the same for the negative ([] = whatever, also none at all), with
-    HARMLESS and NO_NEG among them. harmless: the stats HARMLESS stands for (core.riven_harmless)."""
+    HARMLESS and NO_NEG among them. harmless: the stats HARMLESS stands for (core.riven_harmless). shape: the only one of SHAPES that's fine, None = any."""
     HARMLESS, NO_NEG = "Any harmless one", "No negative"
 
-    def __init__(self, pos, neg=(), harmless=()):
-        self.slots = tuple(frozenset(slot) for slot in pos if slot)
+    def __init__(self, pos, neg=(), harmless=(), shape=None):
+        self.shape, self.slots = shape, tuple(frozenset(slot) for slot in pos if slot)
         self.neg, self.harmless = frozenset(neg), frozenset(harmless) if self.HARMLESS in neg else frozenset()
         self.splice = next((s for slot in self.slots if len(slot) == 1 for s in slot if s in SPLICED), "")      # the stat of it that has to be spliced, if any
 
     def key(self):
-        return tuple(sorted(tuple(sorted(slot)) for slot in self.slots)), tuple(sorted(self.neg)), tuple(sorted(self.harmless))
+        return tuple(sorted(tuple(sorted(slot)) for slot in self.slots)), tuple(sorted(self.neg)), tuple(sorted(self.harmless)), self.shape or ()
 
     def __eq__(self, other):
         return isinstance(other, Wish) and self.key() == other.key()
@@ -470,7 +511,11 @@ class Wish:
         return not self.neg or (self.NO_NEG in self.neg if neg is None else neg in self.neg or neg in self.harmless or "Anything" in self.harmless)
 
     def fit(self, pos, neg):
-        return self.neg_fit(neg) and self.pos_fit(pos)
+        return self.shape in (None, (len(pos), int(neg is not None))) and self.neg_fit(neg) and self.pos_fit(pos)
+
+    def can_be(self, shape):
+        """Is there a riven of that shape with all of it?"""
+        return shape[0] >= len(self.slots) and (self.neg != {self.NO_NEG} if shape[1] else self.neg_fit(None))
 
     def wanted(self, r):
         """The positives of a riven that are what you want there, one for every slot (not the ones that can be anything), the best ones if there's a choice. [] when it doesn't fit."""
@@ -478,10 +523,38 @@ class Wish:
         return list(max(ways, key=lambda order: sorted(map(how_good, order)), default=()))
 
 
+class Rated(str):
+    """A rating you want (one of core.RIVEN_RANKS), on a riven of that shape."""
+    shape = None
+
+    def __new__(cls, rating, shape):
+        self = super().__new__(cls, rating)
+        self.shape = shape
+        return self
+
+
+def only_shape(want):
+    """The one shape what you want can have, None when there are more."""
+    can = [shape for shape in SHAPES if want.can_be(shape)] if isinstance(want, Wish) else ()
+    return getattr(want, "shape", None) or (can[0] if len(can) == 1 else None)
+
+
 _WISH_NEG = {**dict.fromkeys(("any harmless one", "any harmless", "harmless one", "harmless neg", "harmless"), Wish.HARMLESS),
              **dict.fromkeys(("no negative", "no neg", "nothing", "none"), Wish.NO_NEG)}
 _WISH_ANY = ("anything", "any", "x", "?")
 _WISH_ALSO = {"corro": "Corrosive", "rad": "Radiation", "rs": "Reload Speed", "ps": "Projectile Speed", "eff": "Heavy Attack Efficiency", "mag": "Magazine"}       # (beside what people write in chat)
+
+
+def read_pick(text, weapon, kind):
+    """The roll a build's makers highlight, typed the way people write it: 'ms, elec, sdmg, -ammo' -> ({"pos": [stats for a spot], "neg": stats}, ""), (None, "") for nothing, or
+    (None, what's wrong with it)."""
+    if not text.strip():
+        return None, ""
+    wish, wrong = read_wish(text, weapon, kind, unsaid=())
+    pos = [slot for slot in wish["pos"] if slot] if wish else []
+    if wrong or len(pos) < 2:
+        return None, wrong or "A roll has 2 or 3 positives."
+    return {"pos": pos, "neg": [s for s in wish["neg"] if s not in (Wish.HARMLESS, Wish.NO_NEG)]}, ""
 
 
 def wish_text(wish):
@@ -555,7 +628,7 @@ class Odds:
         rolls = core.sheet_rolls(weapon, kind, sheet or {})
         named = {s for r in rolls for slot in [*r["pos"], r["neg"]] for step in slot for s, _ in step} | set(core.my_negs(weapon, sheet))
         named |= {s for r in core.my_rolls(weapon, sheet) for s in (*r["pos"], *r["neg"])}
-        named |= {s for b in core.riven_builds(weapon, (), sheet) for r in b["rolls"] for s in r["pos"]}
+        named |= {s for b in core.riven_builds(weapon, (), sheet) if b.get("general") for r in b["rolls"] for s in r["pos"]}
         self.named, self._known = named, {}
 
     @staticmethod
@@ -619,17 +692,18 @@ class Odds:
     def chance(self, want, shape=None, lock=None, splice=None):
         """How likely one roll is what you want: rated that (one of core.RIVEN_RANKS) or better, or a Wish. shape None: any, as when nothing is locked."""
         shapes = [shape] if shape else SHAPES
+        fine = [s for s in shapes if getattr(want, "shape", None) in (None, s)]
         if isinstance(want, Wish):
-            return sum(self._wished(want, s, lock, splice) for s in shapes) / len(shapes)
+            return sum(self._wished(want, s, lock, splice) for s in fine) / len(shapes)
         top = core.RIVEN_RANKS.index(want)
-        return sum(sum(p for rank, p in self.table(s, lock, splice).items() if rank <= top) for s in shapes) / len(shapes)
+        return sum(sum(p for rank, p in self.table(s, lock, splice).items() if rank <= top) for s in fine) / len(shapes)
 
     def locks(self, want, shape=None, stats=None, splice=None, least=0.0):
         """
         What each lock does for the odds: [{"lock": (stat, is it a positive) or None, "shape", "chance", "rolls": on average until it's what you want, "kuva", "worth": is it
         one to lock on the way (way)}], the least Kuva first. A lock also keeps the shape. want: as in chance. shape, stats [(stat, is it a positive)]: only for a
         riven like that, else every shape and stat. splice: (the spliced stat on your riven, its shape), both stay whatever you lock. The one without a lock also has "way": the
-        Kuva it takes with locks on the way, and "way_rolls". least: how good a positive has to be before you'd lock it on the way, 0 to 1 like core.riven_zones.
+        Kuva it takes with locks on the way, and "way_rolls", and "hold": {(a lock that only keeps the shape, that shape): the Kuva from there on} (holds). least: how good a positive has to be before you'd lock it on the way, 0 to 1 like core.riven_zones.
         """
         spliced, every = splice[0] if splice else None, shape is None and stats is None
         shape = splice[1] if splice else shape
@@ -642,32 +716,52 @@ class Odds:
         for x in out:
             x["rolls"] = 1 / x["chance"] if x["chance"] > 1e-9 else None
             x["kuva"] = x["rolls"] * KUVA_MOST * (LOCKED if x["lock"] else 1) if x["rolls"] else None
-        free["way"], free["way_rolls"] = self.way(want, {(x["lock"], x["shape"]): x["kuva"] for x in out if x["lock"] and x["kuva"]}, splice, least) if every else (free["kuva"], free["rolls"])
+        costs = {(x["lock"], x["shape"]): x["kuva"] for x in out if x["lock"] and x["kuva"]}
+        free["hold"] = self.holds(want, costs, least) if every and not splice and free["chance"] else {}
+        free["way"], free["way_rolls"] = self.way(want, costs, splice, least, free["hold"]) if every else (free["kuva"], free["rolls"])
         for x in out:
             x["worth"] = bool(x["lock"] and x["kuva"] and x["chance"] < 0.999 and (free["way"] is None or x["kuva"] < free["way"]))     # (else you have it already)
         return sorted(out, key=lambda x: (x["kuva"] is None, x["kuva"] or 0))
 
-    def way(self, want, costs, splice=None, least=0.0):
+    def holds(self, want, costs, least=0.0):
+        """
+        The locks that only keep the shape, when what you want has to be one: {(lock, shape): the Kuva it takes from there on, going over to a better lock once there's one}.
+        d, Dec 28: "this is saying nothing to lock, even though I want a 3p1n in the end. It should tell me to lock something to keep it a 3p1n". Mostly that's the
+        negative: all the positives can still change then.
+        """
+        shape = only_shape(want)
+        if shape is None:
+            return {}
+        locks = [(s, False) for s in self.bad] * shape[1] + [(s, True) for s in self.good]
+        got = {(lock, shape): self.way(want, costs, least=least, keep=(lock, shape))[0] for lock in locks}
+        return {key: kuva for key, kuva in got.items() if kuva and kuva < costs.get(key, math.inf) * 0.999}                     # (the others are worth it by themselves)
+
+    def way(self, want, costs, splice=None, least=0.0, holds=(), keep=None):
         """
         (the Kuva it takes on average the cheapest way, how many rolls): roll without a lock until it's there, or until there's a stat that's worth locking, and go on with that
-        one locked. costs: {((stat, is it a positive), shape): the Kuva from there on}. (None, None): it never happens. splice, least: as in locks.
+        one locked. costs: {((stat, is it a positive), shape): the Kuva from there on}. (None, None): it never happens. splice, least: as in locks. holds: like costs, for
+        locks that only keep the shape. keep: (lock, shape), one of those: that stays until there's a better one.
         """
         done, ends = 0, {}                               # how likely one roll is what you want, {the best lock's cost: how likely a roll has it}
         top = None if isinstance(want, Wish) else core.RIVEN_RANKS.index(want)
-        stay, shapes = splice[:1] if splice else (), [splice[1]] if splice else SHAPES
+        stay, shapes, only, (held, positive) = splice[:1] if splice else (), [splice[1]] if splice else [keep[1]] if keep else SHAPES, getattr(want, "shape", None), keep[0] if keep else ("", False)
+        stay, pool_, price = (held,) if positive else stay, [s for s in self.good if s != held], KUVA_MOST * (LOCKED if keep else 1)
         for shape in shapes:
             many, has_bad = shape[0] - len(stay), shape[1]
-            each = 1 / len(shapes) / math.comb(len(self.good), many)
+            each = 1 / len(shapes) / math.comb(len(pool_), many)
             good, bad = ({s: costs[(s, way), shape] for s in stats if ((s, way), shape) in costs} for stats, way in ((self.good, True), (self.bad, False)))
-            for drawn in itertools.combinations(self.good, many):
+            hold = {lock: kuva for (lock, to), kuva in dict(holds).items() if to == shape}
+            for drawn in itertools.combinations(pool_, many):
                 pos = (*stay, *drawn)
-                bads = [s for s in self.bad if s not in pos] if has_bad else [None]
-                some, fits = sorted(good[s] for s in pos if s in good), top is None and want.pos_fit(pos)
+                bads = [held] if keep and not positive else [s for s in self.bad if s not in pos] if has_bad else [None]
+                right = only in (None, shape)
+                some, fits = sorted(good[s] for s in drawn if s in good), right and top is None and want.pos_fit(pos)
+                holding = min((hold[s, True] for s in pos if (s, True) in hold), default=math.inf) if hold else math.inf
                 for neg in bads:
-                    if (fits and want.neg_fit(neg)) if top is None else self.rank(pos, neg) <= top:
+                    if (fits and want.neg_fit(neg)) if top is None else right and self.rank(pos, neg) <= top:
                         done += each / len(bads)
                     else:                                # (a positive only counts when it rolled good enough: the best one that did. A negative always does)
-                        left, last = each / len(bads), bad.get(neg, math.inf)
+                        left, last = each / len(bads), min(bad.get(neg, math.inf), hold.get((neg, False), math.inf), holding)
                         for cost in some:
                             if cost >= last or left < 1e-15:
                                 break
@@ -675,7 +769,7 @@ class Odds:
                             left *= least
                         if last < math.inf and left > 1e-15:
                             ends[last] = ends.get(last, 0) + left
-        spent, sure, rolls = KUVA_MOST, done, 1
+        spent, sure, rolls = price, done, 1
         for cost in sorted(ends):
             if sure and cost >= spent / sure:            # (from here on it's cheaper to roll again)
                 break
@@ -837,7 +931,7 @@ class Plan:
                         "why": ("The splice is as good as the better one. " if grade else "") + ("The other half can also be the negative"
                                 if any(s in self.odds.bad for s in self.parts) else f"{self.stat} is {self.made_of()}"), "part": self.HALF})
         if here["do"] != "last":
-            out.append({"do": f"Splice them into {self.stat}", "why": "Takes a Riven Splicer from The Icebind. A random stat takes the other spot", "part": None})
+            out.append({"do": f"Splice them into {self.stat}", "why": "Takes a Riven Splicer. A random stat takes the other spot", "part": None})
         ends = [shape for (x, shape) in self.kuva if x == self.SPLICE]
         shape = at[1] if at else max(ends, key=lambda s: sum(p for (_x, to), p in self.first.items() if to == s))
         lock = here["lock"] if here["do"] == "last" else None
@@ -848,7 +942,7 @@ class Plan:
         want = " + ".join(filter(None, [*rest, neg if not lock or lock[1] else ""]))
         if count.get(self.LAST) or here["do"] == "last":
             out.append({"do": (f"Lock {lock[0] if lock[1] else 'the negative'} too, roll" if lock else "Roll") + f" until it has {want}",
-                        "why": f"{self.stat} stays by itself, that's free" + (f". Lock {one_of(worth)} when it comes up" if worth and not lock else ""), "part": self.LAST})
+                        "why": f"{self.stat} stays by itself" + (f". Lock {one_of(worth)} when it comes up" if worth and not lock else ""), "part": self.LAST})
         price = {self.FREE: KUVA_MOST, self.HOLD: KUVA_MOST * LOCKED, self.HALF: KUVA_MOST * LOCKED}
         for step in out:
             part = step.pop("part")
@@ -893,6 +987,7 @@ def spliced_on(r):
 class Goal:
     """What it takes to get what you want on a weapon: "rows" are Odds.locks', "plan" is there when it has to be spliced. want, splice: as Odds.locks takes them, least: as Plan does,
     lock: how good a positive has to be before you'd lock it."""
+    KEEP = 1.05                                          # a lock that keeps the shape may cost so much more than rolling free: about the same is good enough (c)
 
     def __init__(self, odds, want, splice=None, least=0.0, lock=0.0):
         self.lock = lock
@@ -910,17 +1005,24 @@ class Goal:
     def done(self, r):
         """Is that riven what you want already?"""
         pos, neg = [x["stat"] for x in r["pos"]], next((x["stat"] for x in r["neg"]), None)
-        return self.want.fit(pos, neg) if isinstance(self.want, Wish) else self.odds.rank(pos, neg) <= core.RIVEN_RANKS.index(self.want)
+        return self.want.fit(pos, neg) if isinstance(self.want, Wish) else (
+            getattr(self.want, "shape", None) in (None, (len(pos), len(r["neg"]))) and self.odds.rank(pos, neg) <= core.RIVEN_RANKS.index(self.want))
 
     def on(self, r):
         """What to do with a riven, as Plan.on says it."""
         if self.plan:
             return self.plan.on(r)
         stats, shape = {(x["stat"], True) for x in r["pos"]} | {(x["stat"], False) for x in r["neg"]}, (len(r["pos"]), len(r["neg"]))
-        stats -= too_low(r, self.lock)
+        low, free = too_low(r, self.lock), next((x for x in self.rows if not x["lock"]), {})
+        hold = [(lock, kuva) for (lock, to), kuva in free.get("hold", {}).items() if to == shape and lock in stats and not (lock in low and isinstance(self.want, Wish)
+                and any(lock[0] in slot for slot in self.want.slots))]
+        stats -= low
         here = [{"do": "lock", "lock": x["lock"], "kuva": x["kuva"], "at": None} for x in self.rows if x["lock"] in stats and x["shape"] == shape and x["kuva"] and x["chance"] < 0.999]
         here += [{"do": "roll", "lock": None, "kuva": self.all, "at": None}] * bool(self.all)
-        return min(here, key=lambda x: x["kuva"], default=None)
+        best, keep = min(here, key=lambda x: x["kuva"], default=None), min(hold, key=lambda x: x[1], default=None)
+        if best and keep and keep[1] < best["kuva"] * (1 if best["lock"] else self.KEEP):
+            return {"do": "lock", "lock": keep[0], "kuva": keep[1], "at": None, "hold": shape}
+        return best
 
     def wanted(self, r):
         """The positives of a riven that are what you want there (not the ones that can be anything)."""

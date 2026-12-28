@@ -31,6 +31,7 @@ def gui(monkeypatch, data_dir, web, tmp_path):
     # no real Windows calls (display scaling, cursor, monitors): results would depend on this PC's screens
     import ctypes
     monkeypatch.delattr(ctypes, "windll", raising=False)
+    monkeypatch.setattr(g, "real_game_at", g.game_at, raising=False)
     monkeypatch.setattr(g, "game_at", lambda *a: True)                  # (whatever is on this PC's screen)
     monkeypatch.setattr(g, "PAGE_FIRST", 0)
     g.real_art = g.GameArt.get                                          # (the strip's pictures: a thread and messages of their own)
@@ -1966,6 +1967,9 @@ class FakeReader:
     lines = ["Trade with Tenno", "AXI A1 RELIC [RADIANT]", "LITH G1 RELIC", "40 Platinum"]
     areas = []
 
+    def __init__(self, alone=False):
+        self.alone = alone
+
     def read(self, *area, passes=None):
         FakeReader.areas.append(area)
         return list(FakeReader.lines)
@@ -2258,6 +2262,8 @@ def test_trade_watch_says_it_needs_windows(gui, monkeypatch):
 
 
 def test_trade_watch_labels_go_under_each_relic(gui, monkeypatch):
+    import ctypes
+    monkeypatch.delattr(ctypes, "WinDLL", raising=False)            # (this PC's own display scaling stays out of it)
     monkeypatch.setattr(core, "ScreenReader", FakeReader)
     monkeypatch.setattr(FakeReader, "lines", [            # what ScreenReader returns: word boxes in screen pixels
         {"text": "Trade", "words": [("Trade", 300, 300, 40, 12)]},
@@ -2321,20 +2327,36 @@ def test_tag_text_is_short(gui):
 
 def test_to_tk_point_follows_display_scaling(gui, monkeypatch):
     import ctypes
+    aware = []                                                        # is this thread told the real pixels?
 
-    class User32:
-        def GetParent(self, hwnd):
-            return 0
+    def tell(context):
+        aware.append(context == -4)
+        return -1
 
-        def PhysicalToLogicalPointForPerMonitorDPI(self, hwnd, ref):
-            pt = ref._obj
-            pt.x, pt.y = round(pt.x / 1.25), round(pt.y / 1.25)       # 125% scaling
-            return 1
-    monkeypatch.setattr(ctypes, "windll", types.SimpleNamespace(user32=User32()), raising=False)
-    w = types.SimpleNamespace(winfo_id=lambda: 7)
-    assert gui.to_tk_point(500, 250, w) == (400, 200)
-    monkeypatch.delattr(ctypes, "windll")
-    assert gui.to_tk_point(500, 250, w) == (500, 250)                 # no Windows: unchanged
+    def info(screen, ref):
+        by = 1 if aware and aware[-1] else 1.25                       # 125% scaling
+        ref._obj.rect.right, ref._obj.rect.bottom = int(1920 / by), int(1080 / by)
+        return 1
+
+    def window(point):
+        seen.append((point.x, point.y, bool(aware and aware[-1])))
+        return 7
+    seen = []
+    fake = types.SimpleNamespace(SetThreadDpiAwarenessContext=tell, MonitorFromPoint=lambda point, how: 1, GetMonitorInfoW=info,
+                                 WindowFromPhysicalPoint=window, GetAncestor=lambda hwnd, how: hwnd, FindWindowW=lambda a, b: 7,
+                                 GetWindowThreadProcessId=lambda hwnd, ref: 0, GetWindowTextW=lambda hwnd, name, size: setattr(name, "value", "Warframe"))
+    for name in ("SetThreadDpiAwarenessContext", "GetAncestor", "FindWindowW", "WindowFromPhysicalPoint", "MonitorFromPoint", "GetMonitorInfoW",
+                 "GetWindowThreadProcessId", "GetWindowTextW"):
+        call = getattr(fake, name)
+        setattr(fake, name, lambda *a, call=call: call(*a))           # (its own: argtypes get set on it)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name: fake, raising=False)
+    monkeypatch.setattr(ctypes, "windll", types.SimpleNamespace(kernel32=types.SimpleNamespace(GetCurrentProcessId=lambda: 5)), raising=False)
+    assert gui.to_tk_point(500, 250, None) == (400, 200)              # wherever the app's own window is, minimized too
+    assert gui.to_tk_point(1919, 1079, None) == (1535, 863)
+    assert gui.real_game_at((0, 0, 1920, 1080)) and (1536, 864, True) in seen and all(real for _, _, real in seen)
+    assert aware[-1] is False                                         # put back after
+    monkeypatch.delattr(ctypes, "WinDLL")
+    assert gui.to_tk_point(500, 250, None) == (500, 250)              # no Windows: unchanged
 
 
 def test_trade_watch_cards_fit_the_gap_with_display_scaling(gui, monkeypatch):
@@ -6556,14 +6578,17 @@ def test_adding_a_good_riven_roll(gui, monkeypatch, data_dir):
     assert app.rolls_dlg is None and app.open_my_rolls(r).at == 0                               # it's yours already: change it
 
 
-def test_builds_in_the_riven_pane(gui, data_dir):
+def test_builds_in_the_riven_pane(gui, data_dir, monkeypatch):
     from test_core import INV_CATALOGUE, INV_DAT, INV_INFO, RIVEN_DAT, RIVEN_INFO
     core.save_my_items(core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO), time.time(), core.inventory_rivens(RIVEN_DAT, RIVEN_INFO))
     r = core.rivens_you_have()[0]
     core._write_json(core.RIVEN_BUILDS_FILE, {"weapons": {r["weapon"]: [
-        {"name": "other", "rolls": [{"pos": ["Heat", "Cold"], "gain": 50}]},
-        {"name": "fits", "rolls": [{"pos": [x["stat"] for x in r["pos"]], "gain": 200}, {"pos": ["Heat", "Cold"], "gain": 50}]}]}})
+        {"name": "other", "general": True, "rolls": [{"pos": ["Heat", "Cold"], "gain": 50}]},
+        {"name": "odd", "pick": {"pos": [["Gas"], ["Slash", "Viral"]], "neg": ["Zoom"]}, "note": "With Bane", "rolls": [{"pos": ["Heat", "Cold"], "gain": 50}]},
+        {"name": "fits", "general": True, "rolls": [{"pos": [x["stat"] for x in r["pos"]], "gain": 200}, {"pos": ["Heat", "Cold"], "gain": 50}]}]}})
     app = gui.App()
+    buttons = []
+    app.roll_pane.text.window_create = lambda at, window, **k: buttons.append(window.cget("text"))
     app._data = {"catalogue": INV_CATALOGUE}
     app.cfg["aleca_dat"] = True
     app.nb.select(gui.TAB_INV)
@@ -6573,8 +6598,80 @@ def test_builds_in_the_riven_pane(gui, data_dir):
     t.selection_set((next(i for i in t.get_children("") if app._inv_rows[i][0]["name"] == r["name"]),))
     app._show_riven_graph()
     text = app.roll_pane.text.get("1.0", "end")
-    assert "this one: 100%" in text and text.index("Fits") < text.index("Other") and "+200%" in text
+    assert "this one: 100%" in text and text.index("Fits") < text.index("Other") < text.index("Odd\n") < text.index("Their pick:  Gas + Slash/Viral  \u2212Zoom") < text.index("With Bane") and "+200%" in text
+    assert "Builds from Best in Slots on Discord" in text and not buttons
+    monkeypatch.setattr(app, "_get_effects", lambda *a: None)
+    core.set_build(r["weapon"], "fits", pick={"pos": [["Heat"], ["Cold"]], "neg": ["Zoom"]}, mods={"mods": ["Vital Sense", core.RIVEN_SPOT, "Crack Shot R2"], "exilus": "", "arcane": "Cascadia Flare", "evolutions": "II.1"})
+    app.my_rolls_changed()
+    pane = app.roll_pane
+    build = lambda: next(b for b in pane._rating()["builds"] if b["mods"])
+    assert buttons[-1] == "Show build"
+    pane.show_build(build())
+    win = app.build_win
+    assert buttons[-1] == "Hide build"
+    assert win.build["name"] == "fits" and win.build["mods"]["arcane"] == "Cascadia Flare"
+    win.draw()
+    win.follow("Hek", [])                                                                       # another riven, without a build: it stays open and says so
+    assert app.build_win is win and win.build is None
+    win.draw()
+    pane.show(r)
+    assert win.build["name"] == "fits"
+    pane.show_build(build())                                                                    # the same button again: closed
+    assert app.build_win is None and buttons[-1] == "Show build"
     assert t.set(t.selection()[0], "rate") in ("God", "Top")
+
+
+def test_adding_builds_from_files(gui, data_dir, monkeypatch, tmp_path):
+    from test_core import BUILD_CSV
+    monkeypatch.setattr(core, "load_riven_kinds", lambda *a, **k: {"Sobek": "Shotgun"})
+    app = gui.App()
+    dlg = app.open_builds()
+    paths = [str(tmp_path / n) for n in ("sobek_slam.csv", "what.csv")]
+    for path in paths:
+        with open(path, "w", newline="") as f:
+            f.write(BUILD_CSV)
+    monkeypatch.setattr(gui.filedialog, "askopenfilenames", lambda **k: paths, raising=False)
+    dlg.pick()
+    for _ in range(400):
+        run_queue(app)
+        if "Reading" not in dlg.lbl_say.cget("text"):
+            break
+        threading.Event().wait(0.005)
+    assert "Added Sobek: Slam." in dlg.lbl_say.cget("text") and "Left out what.csv" in dlg.lbl_say.cget("text")
+    (row,) = dlg.tree.get_children("")
+    dlg.count()
+    assert "Pick a build" in dlg.lbl_say.cget("text")
+    dlg.tree.selection_set((row,))
+    dlg.count()
+    build = lambda: core.load_riven_builds()["Sobek"][0]
+    assert build()["general"] and dlg.tree.set(dlg.tree.get_children("")[0], "general") == "yes"
+    dlg.tree.selection_set(dlg.tree.get_children(""))
+    dlg.picked()
+    dlg.v_pick.set("ms, luck")
+    dlg.save()
+    assert "Don't know" in dlg.lbl_say.cget("text") and build()["pick"] is None
+    dlg.v_pick.set("ms, cold/heat, -zoom")
+    dlg.v_note.set(" with  Bane ")
+    dlg.v_mods.set("Vital Sense, riven")
+    dlg.save()
+    assert build()["pick"] == {"pos": [["Multishot"], ["Cold", "Heat"]], "neg": ["Zoom"]} and build()["note"] == "with Bane"
+    assert build()["mods"]["mods"] == ["Vital Sense", core.RIVEN_SPOT] and "no mod called Vital Sense" in dlg.lbl_say.cget("text")      # (no list of them here)
+    dlg.tree.selection_set(dlg.tree.get_children(""))
+    dlg.picked()
+    assert dlg.v_pick.get() == "ms, cold/heat, -z" and dlg.v_name.get() == "Slam" and dlg.v_mods.get() == "Vital Sense, Riven"
+    asked = []
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: asked.append(a[1]) or len(asked) == 2, raising=False)
+    found = {("Sobek", "Slam 2"): {"neg": [], "rolls": [{"pos": ["Heat", "Cold"], "gain": 9}]}}
+    dlg.added((found, [], []))
+    assert len(core.load_riven_builds()["Sobek"]) == 2                                          # No = both stay
+    core.set_build("Sobek", "Slam 2")
+    dlg.added((found, [], []))
+    assert len(asked) == 2 and [b["name"] for b in core.load_riven_builds()["Sobek"]] == ["Slam 2"] and "Check if their roll" in dlg.lbl_say.cget("text")
+    dlg.tree.selection_set(dlg.tree.get_children(""))
+    dlg.remove()
+    assert core.load_riven_builds() == {} and not dlg.tree.get_children("")
+    dlg.close()
+    assert app.builds_dlg is None
 
 
 # ---------- listing on warframe.market ----------
@@ -10529,6 +10626,33 @@ def test_reward_prices_go_when_the_names_do(gui, monkeypatch):
     assert [s[0] for s in said] == [["akstiletto_prime_barrel"], None]
 
 
+def test_reward_prices_dont_wait_for_the_log(gui, monkeypatch):
+    a, now, place, line = _named("Akstiletto Prime Barrel", 500), [1000.0], ["mission"], [90]
+    monkeypatch.setattr(gui, "game_at", lambda *x: True)
+    log = iter([])
+    _app, watch, said = _reward_watch(gui, monkeypatch, iter([[], [a], [a], [], [], []]), log)
+    monkeypatch.setattr(gui.time, "monotonic", lambda: now[0])
+    asked = []
+    watch.reader.glance = lambda *area: asked.append(area) or line[0]
+    watch.missions = types.SimpleNamespace(where=lambda: place[0])
+
+    def check(secs):
+        now[0] += secs
+        watch._check()
+        return [s[0] for s in said]
+    assert check(1) == [] and not asked                             # only in a fissure
+    place[0], line[0] = "fissure", 20
+    assert check(1) == [] and asked == [(790, 470, 340, 40, "h")]
+    line[0] = 90
+    assert check(0.1) == [] and len(asked) == 1                     # (not that often)
+    assert check(1) == [] and len(asked) == 2                       # a line, but no names
+    assert check(1) == [["akstiletto_prime_barrel"], None]
+    line[0], watch.log = 0, types.SimpleNamespace(look=lambda: "open", late=8)
+    assert len(check(5)) == 2                                       # the log says it too, late
+    watch.reader.read_names = lambda *x: [a] if len(said) < 3 else []
+    assert check(60)[2:] == [["akstiletto_prime_barrel"], None]     # the line wasn't seen: then the log does
+
+
 def test_reward_cards_have_the_sets_price_and_one_to_take(gui):
     app = gui.App()
     its = {"name": "X Prime", "price": 50, "done": False, "left": 2, "need": False, "extra": 0, "built": True, "mastered": False,
@@ -10549,6 +10673,21 @@ def test_reward_cards_have_the_sets_price_and_one_to_take(gui):
     assert not any(c.shown for c in cards.cards)
     cards.close()
     assert cards.cards == []
+
+
+def test_boxes_over_the_game_with_display_scaling(gui, monkeypatch):
+    app = gui.App()
+    app._preload()
+    monkeypatch.setattr(gui, "to_tk_point", lambda x, y, widget: (int(x * 0.8), int(y * 0.8)))      # 125%: Tk's pixels are bigger
+    monkeypatch.setattr(gui.threading.Thread, "start", lambda self: None)
+    watch, shown = gui.RewardWatch(app), []
+    monkeypatch.setattr(watch.cards, "show", lambda *a: shown.append(a))
+    watch.on_say(["row"], [(1000, 500), (1218.4, 500)], 1.0)
+    assert shown == [(["row"], [(800, 400), (974, 400)], 0.8, 0.8)]
+    assert gui.RewardCard(app, app, 0.8, least=0.8).scale == 0.8 and gui.RewardCard(app, app, 0.8).scale == 1.0       # as big as without scaling, and side by side
+    rolls = gui.RollWatch(app)
+    rolls.now = {**rolls.now, "area": (0, 0, 1920, 1080)}
+    assert rolls.game() == (0, 0, 1536, 864)
 
 
 def test_reward_cards_go_where_you_drag_them(gui):
@@ -10866,11 +11005,12 @@ def test_roll_odds_says_what_to_lock(gui, monkeypatch):
     row = lambda lock, shape, chance, each=7000, **more: {"lock": lock, "shape": shape, "chance": chance, "rolls": 1 / chance if chance else None, "kuva": each / chance if chance else None,
                                                           "worth": bool(lock) and chance > 0.2, **more}
     rows = [row(("Toxin", True), (3, 0), 0.32), row(("Multishot", True), (2, 1), 0.25), row(None, None, 0.039, 3500, way=45000), row(("Zoom", False), (2, 1), 0.05), row(("Magazine", True), (3, 0), 0)]
-    goal = lambda rows, all_of_it: types.SimpleNamespace(rows=rows, plan=None, all=all_of_it, splice=None, lock=0, done=lambda r: False, on=lambda r: {"do": "lock"})
+    goal = lambda rows, all_of_it: types.SimpleNamespace(rows=rows, plan=None, all=all_of_it, want="Good", splice=None, lock=0, done=lambda r: False, on=lambda r: {"do": "lock"})
     monkeypatch.setattr(app.odds, "get", lambda weapon, kind, want, splice=None, least=0, lock=0: {"Sobek": goal(rows, 45000), "Boar": None, "Furis": goal([row(None, None, 0, way=None)], None)}[weapon])
     app.go("Roll odds")
     page, says = app.roll_odds, lambda: (app.roll_odds.say.cget("text"), app.roll_odds.note.cget("text"))
     assert page.v_weapon.get() == "Sobek"                                                       # yours, without picking anything
+    page.v_least.set("Good or better")
     page.v_riven.set("Any")
     page.show()
     assert says()[0] == "About 1 in 26 Sobek rolls is Good or better, that's 90,000 Kuva on average. Cheaper, about 45,000: roll until it has Toxin or Multishot on a " \
@@ -10892,7 +11032,7 @@ def test_roll_odds_says_what_to_lock(gui, monkeypatch):
     assert says()[0] == "Pick a weapon."
     page.v_least.set("Top or better")
     page.keep()
-    assert app.cfg["odds_least"] == "Top or better"
+    assert app.cfg["odds_get"] == "Top or better"
 
 
 def test_what_to_lock_over_the_game(gui, monkeypatch):
@@ -10915,13 +11055,16 @@ def test_what_to_lock_over_the_game(gui, monkeypatch):
     app.cfg["odds_wishes"] = {"Sobek": wish}
     odds.v_least.set(gui.ODDS_PICK)
     made = {}
-    monkeypatch.setattr(app.odds, "get", lambda weapon, kind, want, splice=None, least=0, lock=0: made.get(lock) or made.setdefault(lock, R.Goal(R.Odds(weapon, kind, {}), want, splice, least, lock)))
+    monkeypatch.setattr(app.odds, "get", lambda weapon, kind, want, splice=None, least=0, lock=0: made.get((lock, want.shape)) or made.setdefault((lock, want.shape), R.Goal(R.Odds(weapon, kind, {}), want, splice, least, lock)))
     see("two", {**good}, {**bad, "mr": 13})
-    assert app.v_lock.get() == "B or better" and set(made) == {0.425}
-    assert "Lock Multishot  \u00b7  about " in said(w)["old"] and "Don't lock Multishot, it's only C+" in said(w)["new"]
+    assert app.v_lock.get() == "B or better" and {lock for lock, _shape in made} == {0.425}
+    assert "Lock Multishot  \u00b7  about " in said(w)["old"] and "Lock \u2212Impact to keep 3p1n  \u00b7  about " in said(w)["new"]
+    app.roll_odds.v_shape.set("Any")
+    app.roll_odds.keep()
+    assert "Lock Multishot  \u00b7  about " in said(w)["old"] and "Don't lock Multishot, it's only C+" in said(w)["new"] and app.cfg["odds_shape"] == "Any"
     app.v_lock.set("Any")
     app._lock_picked()
-    assert "Lock Multishot  \u00b7  about " in said(w)["new"] and app.cfg["lock_least"] == "Any" and set(made) == {0.425, 0}
+    assert "Lock Multishot  \u00b7  about " in said(w)["new"] and app.cfg["lock_least"] == "Any" and {lock for lock, _shape in made} == {0.425, 0}
     app.v_lock.set("B or better")
     app._lock_picked()
     line = lambda *a, grade="A-": gui.lock_short(app.odds.get("Sobek", "Shotgun", odds.want("Sobek", "Shotgun")[0], None, 0, app.lock_least()), {**(r := a_roll("X", "Good", *a)),
@@ -10933,6 +11076,64 @@ def test_what_to_lock_over_the_game(gui, monkeypatch):
     assert "ock Multishot" not in said(w)["new"] and "Lock Multishot" in said(w)["old"]
     say = gui.goal_say(app.odds.get("Sobek", "Shotgun", odds.want("Sobek", "Shotgun")[0], None, 0, app.lock_least()), bad, gui.ODDS_PICKED)
     assert say.startswith("Multishot is worth locking, but not when it's only C+. Reroll it until it has ") and "(B or better)" in say
+
+
+def test_for_sale_rows_are_short(gui, monkeypatch):
+    """d, Dec 28: "try to condense the for sale section to make it less crowded": the price, the grades under your stats' short names ("since it only gives the grades I can't tell"), and the negative when it's another one."""
+    monkeypatch.setattr(gui, "text_width", lambda _cv, text, _font: 6 * len(text))
+    look = gui.roll_look(gui.PALETTES["dark"], "#15181f", "#ffffff", "#aaaaaa", "#888888")
+    s = lambda stat, grade: {"stat": stat, "grade": grade}
+    ad = lambda n, neg: {"id": n, "price": 80, "ts": time.time() - 3 * 86400, "same": not n, "pos": [s("Multishot", "S"), s("Heat", "A-")], "neg": neg}
+    ads = [ad(0, [s("Zoom", "B")]), ad(1, [s("Recoil", "B")]), ad(2, []), ad(3, [])]
+
+    def texts(wide, found=ads):
+        cv = DrawnOn()
+        gui.draw_for_sale(cv, look, 0, 0, wide, {"pos": [s("Heat", "B"), s("Multishot", "B")]}, found)
+        return [k["text"] for name, _a, k in cv.drawn if name == "create_text"]
+    assert texts(262) == ["For sale now", "3 of 4", "HEAT", "MS", "80p", "A\u2212", "S", "identical", "80p", "A\u2212", "S", "\u2212Recoil", "80p", "A\u2212", "S", "no negative"]
+    assert "3 d" in texts(400) and texts(262, [])[1] == "none" and texts(262, ads[:2])[1] == ""                   # how old it is only with room, on the page
+
+
+def test_what_to_lock_is_never_cut_off(gui, monkeypatch):
+    """d, Dec 28: "the riven grade boxes are a bit too wide". Narrower, so the line gets shorter in words, and the stat stays whole."""
+    monkeypatch.setattr(gui, "text_width", lambda cv, text, font: 6 * len(text))
+    fit = lambda text, letters: gui.lock_fits(None, text, 9, 6 * letters)[0]
+    long = "Lock Multishot  \u00b7  about 270,000 Kuva to go"
+    assert fit(long, 50) == long and fit(long, 42) == "Lock Multishot  \u00b7  about 270,000 Kuva" and fit(long, 35) == "Lock Multishot  \u00b7  270,000 Kuva" and fit(long, 20) == "Lock Multishot"
+    assert fit("Matches your target, but Multishot is only C", 40) == "Your target, but Multishot is only C"
+
+
+def test_it_says_what_to_lock_to_keep_the_shape(gui, monkeypatch):
+    """d, Dec 28, about this Kohm: "this is saying nothing to lock, even though I want a 3p1n in the end. It should tell me to lock something to keep it a 3p1n"."""
+    R = gui.reliquary_rolls
+    monkeypatch.setattr(gui.core, "_sales_of", lambda weapon: [])
+    monkeypatch.setattr(gui.core, "riven_rolls", lambda: {})
+    kohm = a_roll("Hera-lexipha", "Unclear", ("Zoom", "Heat", "Punch Through"), ("Corpus",))
+    app = gui.App()
+    app._riven_kinds = {"Sobek": "Shotgun"}
+    odds = app.roll_odds
+    odds.v_least.set(gui.ODDS_PICK)
+    app.cfg["odds_wishes"] = {"Sobek": {"pos": [["Multishot"], ["Crit Damage"], []], "neg": []}}
+    assert odds.v_shape.get() == "3p1n"
+
+    def says(r, shape="3p1n", wish=None):
+        app.cfg["odds_wishes"] = {"Sobek": wish or {"pos": [["Multishot"], ["Crit Damage"], []], "neg": []}}
+        odds.v_shape.set(shape)
+        want, called = odds.want("Sobek", "Shotgun")
+        goal = R.Goal(R.Odds("Sobek", "Shotgun", {}), want, None, 0, 0.425)
+        return gui.lock_short(goal, r)[0], gui.goal_say(goal, r, called), goal
+    short, long, _goal = says(kohm)
+    assert short.startswith("Lock \u2212Corpus to keep 3p1n  \u00b7  about ") and long.startswith("Lock \u2212Corpus to keep it a 3p1n, and switch the lock when it gets ")
+    assert "Multishot" in long and "Crit Damage" in long and "(B or better)" in long
+    assert says(kohm, "Any")[0] == "Nothing to lock, reroll it"
+    assert says({**kohm, "neg": []})[0] == "Nothing to lock, reroll for a 3p1n" and "Reroll it until it's a 3p1n." in says({**kohm, "neg": []})[1]
+    three = {**kohm, "neg": []}
+    assert " to keep 3p  " in says(three, "3p")[0] and "\u2212" not in says(three, "3p")[0]                    # no negative on that one: a positive keeps it
+    assert says(a_roll("X", "Good", ("Multishot", "Crit Damage", "Heat"), ()))[0] == "Nothing to lock, reroll for a 3p1n" or "Lock" not in says(three)[0]
+    assert says(a_roll("X", "Good", ("Multishot", "Crit Damage", "Heat"), ("Zoom",)))[0] == "Matches your target roll"
+    assert says(a_roll("X", "Good", ("Multishot", "Cold", "Heat"), ("Zoom",)))[0].startswith("Lock Multishot  ")          # a stat you want goes first
+    none = {"pos": [["Multishot"], ["Crit Damage"], []], "neg": [R.Wish.NO_NEG]}
+    assert says(kohm, "3p1n", none)[2].want.shape is None                                                # no negative at all can't be a 3p1n: then what you picked goes first
 
 
 def test_your_target_roll_goes_before_the_rating(gui, monkeypatch):
@@ -10951,6 +11152,7 @@ def test_your_target_roll_goes_before_the_rating(gui, monkeypatch):
     w, page, odds, made = app.roll_watch, app.roll_grades, app.roll_odds, {}
     app.cfg["odds_wishes"] = {"Sobek": {"pos": [["Multishot"], ["Crit Damage"], []], "neg": ["Zoom", "Impact", "Puncture", "Ammo Max", "Recoil"]}}
     ready = [True]
+    odds.v_least.set("Good or better")
     monkeypatch.setattr(app.odds, "get", lambda weapon, kind, want, splice=None, least=0, lock=0: ready[0] and (
         made.get((want, lock)) or made.setdefault((want, lock), R.Goal(R.Odds(weapon, kind, {}), want, splice, least, lock))) or None)
 
@@ -10996,6 +11198,65 @@ def test_a_high_offer_for_a_riven_never_means_a_maxed_one(gui):
     assert gui.TradeWatch._price_tells(tw, want("mods", 90)) and not gui.TradeWatch._price_tells(tw, want("rivens", 90))
 
 
+def test_the_stats_you_want_are_picked_on_roll_grades(gui, monkeypatch):
+    """d, Dec 28: "how do i choose the stats I want to roll for? this should ideally be in the same tab", and "i want to be able to choose any riven stats"."""
+    monkeypatch.setattr(gui.RollWatch, "_loop", lambda self, stop: None)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    monkeypatch.setattr(gui.core, "rivens_you_have", lambda *a, **k: [])
+    app = gui.App()
+    app._riven_kinds = {"Sobek": "Shotgun", "Boar": "Shotgun"}
+    app.go("Roll grades")
+    page, odds = app.roll_grades, app.roll_odds
+    odds.v_shape.set("Any")                                                                          # (these two are a 2p1n)
+    rows = lambda: {key: stats for key, _name, stats, _more, _note in page.wish_rows.rows}
+    assert odds.v_least.get() == gui.ODDS_PICK                                                       # d: "it should default to a custom riven stat"
+    assert not page.wishing and page.goes.cget("text") == "Pick a weapon."
+    app.b_roll_watch.cget("command")()
+    old, new = a_roll("Igni-hexalis", "Good", pos=("Heat", "Zoom")), a_roll("Sati-toxitis", "Unclear", pos=("Multishot", "Crit Damage"))
+    app.q.put(rolls_seen(app.roll_watch, "two", old, new))
+    run_queue(app)
+    assert odds.v_weapon.get() == "Sobek" and page.wishing and rows()["must"] == [] and "Good or better" in page.goes.cget("text")
+    assert "KEEP IT" in said(app.roll_watch)["old"]                                                  # by the rating
+    odds.v_least.set("Top or better")
+    odds.keep()
+    assert "goes by the rating, Top or better." in page.goes.cget("text")
+    page.pick_stats("must")
+    assert odds.v_least.get() == gui.ODDS_PICK and set(odds.wish_dlg.ticks) >= set(gui.reliquary_rolls._ALWAYS["gun"])          # every stat there is
+    for stat in ("Multishot", "Crit Damage"):
+        odds.wish_dlg.ticks[stat].set(True)
+        odds.wish_dlg.keep()
+    odds.wish_dlg.close()
+    assert rows()["must"] == ["Multishot", "Crit Damage"] == odds.wish_rows.rows[0][2] and "your target" in page.goes.cget("text")
+    assert "TAKE IT" in said(app.roll_watch)["new"] and "KEEP IT" not in said(app.roll_watch)["old"]          # right away, also over the game
+    page.wish_rows.drop("must", "Crit Damage")
+    assert rows()["must"] == ["Multishot"]
+    odds.v_least.set("Good or better")                                                               # back to the rating: what you picked is kept
+    odds.keep()
+    assert rows()["must"] == [] and odds.v_line.get() == "" and "KEEP IT" in said(app.roll_watch)["old"] and odds.wish("Sobek")["pos"][0] == ["Multishot"]
+    odds.v_line.set("ms, cd")                                                                        # typing does it too
+    odds.read_line()
+    odds.v_line.set("ms, banana")
+    odds.read_line()
+    assert "banana" in page.goes.cget("text") and rows()["must"] == ["Multishot", "Crit Damage"]                       # it says so, and what you had stays
+    odds.v_line.set("ms, cd")
+    odds.read_line()
+    assert odds.v_least.get() == gui.ODDS_PICK == app.cfg["odds_get"] and rows()["must"] == ["Multishot", "Crit Damage"] and odds.v_line.get() == "ms, cd"
+    odds.v_weapon.set("Boar")                                                                        # another weapon than the one on screen: it doesn't jump back
+    app.q.put(rolls_seen(app.roll_watch, "two", old, new))
+    run_queue(app)
+    assert odds.v_weapon.get() == "Boar"
+    # the list of rolls is folded until you click it
+    assert page.lbl_rolls.cget("text") == "\u25b8  Rolls since you started" and not app.cfg.get("rolls_open")
+    page.open_rolls(True)
+    assert page.lbl_rolls.cget("text").startswith("\u25be") and app.cfg["rolls_open"]
+    # a stat the weapon can't have isn't there, and it says so
+    monkeypatch.setattr(gui.reliquary_rolls, "pool", lambda weapon, kind: ([s for s in gui.reliquary_rolls._ALWAYS["gun"] if s not in ("Slash", "Zoom")], ["Recoil"]))
+    assert gui.reliquary_rolls.never_on("Boar", "Shotgun") == ["Zoom", "Slash"]
+    page.pick_stats("must")
+    assert "Slash" not in odds.wish_dlg.ticks
+    odds.wish_dlg.close()
+
+
 def test_odds_of_a_roll_you_pick(gui, monkeypatch):
     app, asked = gui.App(), []
     W = gui.reliquary_rolls.Wish
@@ -11007,10 +11268,12 @@ def test_odds_of_a_roll_you_pick(gui, monkeypatch):
     monkeypatch.setattr(gui.core, "can_rate_rivens", lambda sheet: False)                           # that's only needed for the ratings
     free = {"lock": None, "shape": None, "chance": 0.0001, "rolls": 10000, "kuva": 35e6, "worth": False, "way": 2.1e6}
     rows = [{"lock": ("Multishot", True), "shape": (3, 1), "chance": 0.0035, "rolls": 285.7, "kuva": 2e6, "worth": True}, free]
-    monkeypatch.setattr(app.odds, "get", lambda weapon, kind, want, splice=None, least=0, lock=0: asked.append((weapon, want, splice)) or types.SimpleNamespace(
+    monkeypatch.setattr(app.odds, "get", lambda weapon, kind, want, splice=None, least=0, lock=0: asked.append((weapon, want, splice)) or types.SimpleNamespace(want=want,
         rows=rows, plan=None, all=rows[-1]["way"], splice=splice, lock=0, done=lambda r: False, on=lambda r: {"do": "lock"}))
+    app.roll_odds.v_least.set("Good or better")
     app.go("Roll odds")
     page, says = app.roll_odds, lambda: app.roll_odds.say.cget("text")
+    page.v_shape.set("Any")
     assert not page.wishing and says().startswith("First it has to know")
     page.v_weapon.set("Sobek")
     page.v_riven.set("Any")
@@ -11142,6 +11405,7 @@ def test_find_a_riven_to_start_from(gui, monkeypatch):
     page, says = app.find_riven, lambda: app.find_riven.say.cget("text")
     odds = app.roll_odds
     odds.v_weapon.set("Sobek")
+    odds.v_shape.set("Any")
     odds.v_least.set(gui.ODDS_PICK)
     odds.keep()
     assert says() == "Say which roll you want." and app.b_find.cget("state") == "disabled"
@@ -11324,7 +11588,7 @@ def test_rivens_like_the_ones_you_reroll_that_are_for_sale(gui, monkeypatch):
     rows, opened = page.cv.items.values(), []
     texts = [o.get("text") for kind, _at, o in rows if kind == "text"] if hasattr(page.cv, "items") else []
     if texts:
-        assert "900p" in texts and "1 identical  \u00b7  1 similar" in texts and "warframe.market didn't answer" in texts
+        assert "900p" in texts and "identical" in texts and "\u2212Impact" in texts and "warframe.market didn't answer" in texts
     monkeypatch.setattr(gui.webbrowser, "open", opened.append)
     monkeypatch.setattr(page.cv, "gettags", lambda _what: ("sale", "sale:b", "current"), raising=False)
     page.open_sale(None)
@@ -11358,7 +11622,7 @@ def test_the_box_over_the_reroll_screen_can_be_dragged(gui, monkeypatch):
     see("two", old, new)
     left, right = w.overs["old"], w.overs["new"]
     wide, high = left.size
-    assert wide == 392 and right.size == (wide, high) and [left.spot, right.spot] == [(960 - 466 - 392, 662 - high / 2), (960 + 466, 662 - high / 2)]          # on both sides, lined up
+    assert wide == 290 and right.size == (wide, high) and [left.spot, right.spot] == [(960 - 466 - 290, 662 - high / 2), (960 + 466, 662 - high / 2)]          # on both sides, lined up
     was, stays = left.spot, right.spot
     # d, Dec 26: "the overlay keeps shifting". On the reroll screen nothing moves them, whatever is read
     for args, more in ((("one", old), {}), (("two", old), {}), (("two", old, new), {}), (("two", None, new), {"warn": ("old",)}), (("two", new, old), {}), (("two", old, new), {})):
@@ -11366,11 +11630,11 @@ def test_the_box_over_the_reroll_screen_can_be_dragged(gui, monkeypatch):
         assert left.spot == was and left.size == (wide, high) and (not right.shown or right.spot == stays and right.size == left.size)
     see("", old, at=(960, 300))                                                                      # a chat link's: beside it, and it only follows when that riven really moves
     linked = left.spot
-    assert linked == (960 - 162 - 392, 300) and not right.shown
+    assert linked == (960 - 162 - 290, 300) and not right.shown
     see("", old, at=(975, 320))
     assert left.spot == linked
-    see("", old, at=(500, 320))
-    assert left.spot == (662, 320)                                                                   # no room left of it
+    see("", old, at=(420, 320))
+    assert left.spot == (582, 320)                                                                   # no room left of it
     see("two", old, new)
     assert (left.spot, right.spot) == (was, stays)
     left._take(mouse(500, 400))
@@ -11413,6 +11677,46 @@ def test_the_box_over_the_reroll_screen_can_be_dragged(gui, monkeypatch):
         page.show_back()
     w.move("old", 192, 108)
     assert w.moved("old") == (0.1, 0.1)
+
+
+def test_best_rolls_fold_on_the_box(gui, monkeypatch):
+    """d, Dec 28: "i want to be able to hide the best rolls tab directly from the overlay, just a collapsible section"."""
+    monkeypatch.setattr(gui.RollWatch, "_loop", lambda self, stop: None)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    monkeypatch.setattr(gui, "to_tk_point", lambda x, y, _widget: (x, y))
+    monkeypatch.setattr(gui, "virtual_screen", lambda _widget=None: (0, 0, 1920, 1080))
+    app = gui.App()
+    app.go("Roll grades")
+    app.b_roll_watch.cget("command")()
+    w, saved = app.roll_watch, []
+    monkeypatch.setattr(app, "save_cfg", lambda: saved.append(app.cfg.get("roll_best_folded")))
+    a = {"pos": [[[("Multishot", "")]], [[("Toxin", "")]]], "neg": [], "note": "", "any": False}
+    old, new = {**a_roll("Igni-hexalis", "Unclear"), "best": [a]}, {**a_roll("Sati-toxitis", "Good"), "best": [a]}
+
+    def see(*args, **k):
+        app.q.put(rolls_seen(w, *args, **k))
+        run_queue(app)
+
+    def click(box, move=0):
+        at = types.SimpleNamespace(x_root=box.spot[0] + 50, y_root=box.spot[1] + sum(box.fold_at) / 2)
+        box._take(at)
+        box._drag(types.SimpleNamespace(x_root=at.x_root + move, y_root=at.y_root))
+        box._let_go(w.moved_it)
+    see("two", old, new)
+    left, right = w.overs["old"], w.overs["new"]
+    high, where = left.size[1], left.fold_at
+    click(right)
+    assert saved == [True] and all("Best rolls folded" in text for text in said(w).values())         # both, with one click
+    assert left.size == right.size and left.size[1] < high and left.spot[1] == right.spot[1] == round(662 - left.size[1] / 2) and left.fold_at == where
+    see("two", old, None)                                                                            # the next roll: still folded
+    assert all("Best rolls folded" in text for text in said(w).values())
+    click(left, move=60)                                                                             # dragging it by that line only moves it
+    assert app.cfg["roll_best_folded"] and w.moved("old")
+    click(left)
+    assert not app.cfg["roll_best_folded"] and left.size[1] == high and "folded" not in said(w)["old"]
+    see("two", {**old, "best": []}, {**new, "best": []})                                             # nothing to fold: a click there does nothing
+    click(left)
+    assert left.fold_at == (0, 0) and not app.cfg["roll_best_folded"]
 
 
 class DrawnOn:
@@ -11465,7 +11769,7 @@ def test_best_rolls_highlight_what_is_on_the_old_and_the_new_roll(gui, monkeypat
     assert on(old, new) == {"Multishot": ["new"], "Crit Damage": ["old", "new"], "Toxin": ["old"], "Zoom": ["old"], "Recoil": ["new"]}          # half and half on both
     assert on(old) == {"Crit Damage": ["old"], "Toxin": ["old"], "Zoom": ["old"]} and on(None, new)["Crit Damage"] == ["new"] and on(None) == {}
     assert on(riven(["Zoom"], ["Multishot"])) == {}                                                  # a positive isn't a negative
-    assert on(old, wide=250).keys() == {"Crit Damage", "Toxin"}                                      # too narrow for three columns: the negatives are a line
+    assert on(old, wide=250) == on(old)                                                              # too narrow for three columns: the negatives go under them, marked too
 
 
 def test_odds_are_worked_out_once_on_their_own_thread(gui, monkeypatch):
@@ -11486,3 +11790,287 @@ def test_odds_are_worked_out_once_on_their_own_thread(gui, monkeypatch):
         t.join(10)
     app.odds.done()
     assert len(made) == 2 and len(app.odds.known) == 1
+
+
+# ---------- one look for all the tools (Lookout), and always on
+
+class Signs:
+    """core.ScreenReader for the lookout: what's on screen is in .there."""
+    there, asked = {}, []
+
+    def __init__(self, alone=False):
+        pass
+
+    def chat_there(self):
+        Signs.asked.append("chat")
+        return Signs.there.get("chat")
+
+    def glance(self, x, y, w, h, what):
+        Signs.asked.append(what)
+        return Signs.there.get(what, 0)
+
+    def close(self):
+        pass
+
+
+def lookout_app(gui, monkeypatch, on=("Trade Watch", "Relic Runs", "Roll grades"), **cfg):
+    monkeypatch.setattr(core, "ScreenReader", Signs)
+    monkeypatch.setattr(Signs, "there", {"chat": False})
+    monkeypatch.setattr(Signs, "asked", [])
+    monkeypatch.setattr(gui, "game_picture", lambda: (0, 0, 1920, 1080))
+    monkeypatch.setattr(gui, "game_window", lambda: True)
+    monkeypatch.setattr(gui, "game_at", lambda *a: True)
+    areas = {"watch_area_chat": [10, 600, 500, 300], "watch_area": [900, 200, 500, 300]}
+    tool = types.SimpleNamespace(asleep=False, area=lambda what: areas[gui.WATCH_AREAS[what]])
+    return types.SimpleNamespace(cfg={**areas, **cfg}, _watches=lambda page: page in on, _tool=lambda page: tool)
+
+
+def one_look(lookout, riven=True):
+    needs = lookout._needs()
+    game, area = lookout._where(needs)
+    lookout._tell(game, lookout._signs(Signs(), area, needs, riven) if game == "on" else {})
+
+
+def test_the_lookout_says_which_tool_has_something_to_read(gui, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(gui.time, "monotonic", lambda: now[0])
+    look = gui.Lookout(lookout_app(gui, monkeypatch))
+    assert all(look.on(kind) for kind in ("chat", "menu", "reroll", "riven"))                    # nothing known yet: as without it
+    one_look(look)
+    assert look.game == "on" and not look.on("chat", "menu", "reroll", "riven") and "v" not in Signs.asked       # (no chat and no menu: no riven to look for)
+    Signs.there = {"chat": True}
+    one_look(look)
+    assert look.on("chat") and not look.on("menu", "reroll", "riven")
+    Signs.there = {"chat": False, "h": 100, "u": 100, "v": 2000}
+    now[0] += look.HOLD + 1
+    one_look(look)
+    assert look.on("menu") and look.on("reroll") and look.on("riven") and not look.on("chat")
+    Signs.there = {"chat": False}
+    now[0] += 1
+    one_look(look)
+    assert look.on("reroll")                                                                     # (one missed look isn't gone)
+    now[0] += look.HOLD
+    one_look(look)
+    assert not look.on("reroll", "menu", "riven")
+    Signs.there = {"chat": None}                                                                 # it can't tell where chat is: that one looks all the time
+    one_look(look)
+    assert look.on("chat") and not look.on("menu")
+
+
+def test_the_lookout_only_asks_what_the_tools_need(gui, monkeypatch):
+    for on, asks in ((("Relic Runs",), {"chat"}), (("Trade Watch",), {"chat", "h"}), (("Roll grades",), {"chat", "h", "u"})):
+        look = gui.Lookout(lookout_app(gui, monkeypatch, on))
+        one_look(look)
+        assert set(Signs.asked) == asks
+
+
+def test_nothing_is_read_while_the_game_is_away(gui, monkeypatch):
+    app = lookout_app(gui, monkeypatch)
+    look = gui.Lookout(app)
+    monkeypatch.setattr(gui, "game_picture", lambda: None)                                       # minimized
+    one_look(look)
+    assert look.game == "away" and not look.on("chat", "menu", "reroll", "riven") and not Signs.asked
+    stop, looks = threading.Event(), []
+    t = threading.Thread(target=lambda: [looks.append(1) for _ in iter(lambda: look.sleep(stop, 0.01, "chat"), True)], daemon=True)
+    t.start()
+    threading.Event().wait(0.2)
+    assert looks == [1]                                                                          # one more, so its boxes go
+    monkeypatch.setattr(gui, "game_picture", lambda: (0, 0, 1920, 1080))
+    Signs.there = {"chat": True}
+    one_look(look)
+    threading.Event().wait(0.2)
+    stop.set()
+    t.join(2)
+    assert len(looks) > 4 and not t.is_alive()
+    monkeypatch.setattr(gui, "game_picture", lambda: None)
+    monkeypatch.setattr(gui, "game_window", lambda: False)                                       # no window by that name: streamed, or a picture of it
+    one_look(look)
+    assert look.game == "?" and look.on("chat")
+    app.cfg["always_on"] = True
+    one_look(look)
+    assert look.game == "away"
+
+
+def test_nothing_is_read_in_a_mission_that_isnt_a_fissure(gui, monkeypatch):
+    now, rests = [1000.0], [True]
+    monkeypatch.setattr(gui.time, "monotonic", lambda: now[0])
+    look = gui.Lookout(lookout_app(gui, monkeypatch))
+    look.missions = types.SimpleNamespace(resting=lambda: rests[0])
+
+    def looks(secs=0):
+        now[0] += secs
+        Signs.asked.clear()
+        look._tell(*look._look(now[0]))
+        return look.game, bool(Signs.asked)
+    assert looks() == ("away", True) and looks(2) == ("away", False) and looks(look.MISSION_SECS) == ("away", True)
+    rests[0] = False                                                                             # you left, or it's a fissure
+    assert looks(2) == ("on", True) and not look.on("chat")
+    rests[0] = True
+    assert looks(1) == ("away", False)
+    Signs.there = {"chat": True}                                                                 # chat is open: the log is late, or you want to trade in the mission
+    assert looks(look.MISSION_SECS) == ("on", True) and look.on("chat")
+    Signs.there = {"chat": False}
+    assert looks(look.UP_SECS - 1) == ("on", True) and looks(2) == ("away", False)
+    monkeypatch.setattr(gui, "game_picture", lambda: None)
+    assert looks(look.MISSION_SECS) == ("away", False)
+
+
+def test_a_tool_wakes_up_when_its_sign_comes(gui, monkeypatch):
+    look, stop, looks = gui.Lookout(lookout_app(gui, monkeypatch)), threading.Event(), []
+    one_look(look)
+    t = threading.Thread(target=lambda: [looks.append(1) for _ in iter(lambda: look.sleep(stop, 0.05, "chat"), True)], daemon=True)
+    t.start()
+    threading.Event().wait(0.3)
+    assert not looks                                                                             # (its next one would be after SLOW seconds)
+    Signs.there = {"chat": True}
+    one_look(look)
+    threading.Event().wait(0.3)
+    stop.set()
+    t.join(2)
+    assert len(looks) > 2
+
+
+def test_a_sign_that_misses_isnt_trusted(gui, monkeypatch):
+    look = gui.Lookout(lookout_app(gui, monkeypatch))
+    one_look(look)
+    for n in range(look.MISSES):
+        assert not look.on("menu")
+        look.found("menu")                                                                       # Trade Watch read a trade anyway
+    assert look.on("menu") and not look.on("chat")
+    one_look(look)
+    assert look.on("menu")
+
+
+def test_a_missed_chat_looks_for_its_tabs(gui, monkeypatch):
+    look, asked = gui.Lookout(lookout_app(gui, monkeypatch)), []
+    reader = types.SimpleNamespace(find_tabs=lambda *area: asked.append(area) or True)
+    one_look(look)
+    look.found("chat", reader, [10, 600, 500, 300])
+    assert asked == [(10, 600, 500, 300)] and not look.on("chat")
+    Signs.there = {"chat": True}
+    one_look(look)
+    look.found("chat", reader, [10, 600, 500, 300])
+    assert len(asked) == 1 and look.on("chat")
+
+
+def always_on(gui, monkeypatch, **cfg):
+    for tool in (gui.RunWatch, gui.TradeWatch):
+        monkeypatch.setattr(tool, "_loop", lambda self: None)
+    monkeypatch.setattr(gui.RollWatch, "_loop", lambda self, stop: None)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    monkeypatch.setattr(core, "ScreenReader", FakeReader)
+    now, game = [time.monotonic()], [False]
+    monkeypatch.setattr(gui.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(gui, "game_window", lambda: game[0])
+    app = gui.App()
+    app._preload()
+    run_queue(app)
+    app.cfg.update(watch_area_chat=[10, 600, 500, 300], always_on=True, **cfg)
+    app.go("Relics")
+    app.set_always_on()
+    return app, now, game
+
+
+def test_always_on_starts_and_stops_the_tools_with_the_game(gui, web, monkeypatch):
+    app, now, game = always_on(gui, monkeypatch)
+    tools = list(gui.WATCHERS)
+    assert not any(app._watches(p) for p in tools) and all(app._waits(p) for p in tools)
+    assert "waiting for Warframe" in app._eye_says("Relic Runs") and app._runs_say() == gui.WATCH_WAITS and app.b_run_watch.cget("text") == "Stop"
+    game[0] = True
+    app._quiet_clock()
+    assert all(app._watches(p) for p in tools) and app._page() == "Relics"                       # you stay on your page
+    now[0] += 3600
+    app._quiet_clock()
+    assert all(app._watches(p) for p in tools) and not app._rested                                # an hour without chat or a riven: still on
+    game[0] = False
+    app._quiet_clock()
+    assert all(app._watches(p) for p in tools)                                                   # (it may only be starting again)
+    now[0] += gui.GAME_GONE_SECS
+    app._quiet_clock()
+    assert not any(app._watches(p) for p in tools)
+    assert not app._rested and app.trade_watch.asleep and app.trade_watch.lbl.cget("text") == gui.WATCH_WAITS
+    tw, game[0] = app.trade_watch, True
+    app._quiet_clock()
+    assert app.trade_watch is tw and not tw.asleep                                               # its lists are still there
+
+
+def test_an_eye_leaves_a_tool_out_of_always_on(gui, web, monkeypatch):
+    app, now, game = always_on(gui, monkeypatch)
+    app.click_eye("Relic Runs")                                                                  # while it waits
+    assert app.cfg["always_off"] == ["Relic Runs"] and not app._waits("Relic Runs")
+    game[0] = True
+    app._quiet_clock()
+    assert app._watches("Trade Watch") and not app._watches("Relic Runs")
+    app.click_eye("Trade Watch")                                                                 # while it's on
+    app._quiet_clock()
+    assert app.trade_watch is None and app.cfg["always_off"] == ["Relic Runs", "Trade Watch"]
+    app.click_eye("Relic Runs")
+    assert app._watches("Relic Runs") and app.cfg["always_off"] == ["Trade Watch"]
+    game[0] = False
+    app.click_eye("Trade Watch")
+    assert app._waits("Trade Watch") and app.trade_watch is None and app.cfg["always_off"] == []
+
+
+def test_always_on_never_starts_a_tool_that_doesnt_know_where_chat_is(gui, web, monkeypatch):
+    app, now, game = always_on(gui, monkeypatch)
+    app.cfg["watch_area_chat"], game[0] = None, True
+    app._quiet_clock()
+    assert app._watches("Roll grades") and not app._watches("Trade Watch") and not app._watches("Relic Runs")
+
+
+def test_always_on_in_settings(gui, web, monkeypatch):
+    app = gui.App()
+    dlg, turned = gui.SettingsDialog(app), []
+    monkeypatch.setattr(app, "set_always_on", lambda: turned.append(1))
+    monkeypatch.setattr(app, "watch_rewards", lambda: None)
+    assert not dlg.v_always.get() and not app.cfg["always_on"]                                   # off until you tick it
+    dlg.v_always.set(True)
+    dlg.save()
+    assert app.cfg["always_on"] and turned == [1]
+
+
+def bar(app):
+    """Is the line about always on there?"""
+    return "_pack" in app.always_bar.__dict__
+
+
+def test_starting_a_tool_says_once_that_it_can_do_that_by_itself(gui, web, monkeypatch):
+    app, now, game = always_on(gui, monkeypatch)
+    app.always_bar.pack_forget = lambda: app.always_bar.__dict__.pop("_pack", None)
+    app.cfg.update(always_on=False, always_told=False)
+    app.set_always_on()
+    assert not bar(app)                                                                # you know about the tick when you turned it off there
+    app.cfg["always_told"] = False
+    for page in gui.WATCHERS:
+        app._toggle_tool(page)
+        assert bar(app)
+        app._toggle_tool(page)
+    app._answer_always(False)
+    app._toggle_tool("Roll grades")
+    assert not bar(app) and not app.cfg["always_on"] and app._watches("Roll grades")
+    app.cfg["always_told"] = False
+    app._toggle_tool("Relic Runs")
+    app.cfg["always_off"], game[0] = ["Trade Watch"], True
+    app.b_always.cget("command")()
+    assert not bar(app) and app.cfg["always_on"] and all(app._watches(page) for page in gui.WATCHERS)
+    app._toggle_tool("Relic Runs")
+    app._toggle_tool("Relic Runs")
+    assert not bar(app)
+
+
+def test_new_trades_come_in_fast_only_while_theres_chat(gui, web, monkeypatch):
+    app, now, game = always_on(gui, monkeypatch, stats_sync_min=15)
+    asked = []
+    monkeypatch.setattr(app, "_auto_sync", lambda: asked.append(1))
+    monkeypatch.setattr(app, "after", lambda ms, *a: asked.append(ms))
+    game[0] = True
+    app._quiet_clock()
+    asked.clear()
+    app._schedule_stats_sync()
+    now[0] += gui.SYNC_CHAT_SECS + 1
+    app._quiet_clock()
+    app._schedule_stats_sync()
+    assert [x for x in asked if x != gui.SOON_SECS * 1000] == [gui.TRADE_SYNC_SECS * 1000, 15 * 60_000]
+    app.chat_seen()
+    app._quiet_clock()
+    assert asked[-2] == 1                                                                        # chat is back: right away

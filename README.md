@@ -112,6 +112,7 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
 - **Riven ratings and best rolls:** two sheets made by players, the [community sheet](https://docs.google.com/spreadsheets/d/1OQGKpWXeoPaN0Cy7mTvVZMRcwvZXgIC3EO1AIRAkwDg)
   and [rolls for selling](https://docs.google.com/spreadsheets/d/1zbaeJBuBn44cbVKzJins_E3hTDpnmvOk8heYN-G8yy8). Read when you click
   "Get the sheet of best rolls" or Update, and kept on your PC; nothing of them is in this repository.
+- **Riven builds:** the roll files of the [Best in Slots](https://discord.gg/bestinslots) Discord, thanks! You add them yourself, none are in this repository.
 - **Pictures:** the catalogue's `thumb` (the item) and `subIcon` (the part type) under
   `warframe.market/static/assets/`, downloaded once into `reliquary_images/`.
 - **Price history:** the v1 `/items/{slug}/statistics` 90 days (the same request as the Steady price), saved in
@@ -132,8 +133,8 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
   Kuva isn't in there: it comes from AlecaFrame's saved inventory, noted at every sync in `reliquary_my_kuva.json`.
 - **Trades:** also from Warframe's log, `%LOCALAPPDATA%\Warframe\EE.log`, read-only (English game; can be turned off in Settings).
   A trade in both counts once. Of the other player only the first 3 letters are kept.
-- **Relic rewards:** with "Show prices on the relic reward screen" ticked in Settings (off at first), the same log says when the rewards are up. Then their names are
-  read off the screen, and cards show what they sell for, how many you have of each part of the set, and if you crafted and mastered it. It never clicks or types.
+- **Relic rewards:** with "Show prices on the relic reward screen" ticked in Settings (off at first), the same log says when you're in a fissure. There a small spot on
+  the screen tells when the rewards are up. Then their names are read, and cards show what they sell for, how many you have of each part of the set, and if you crafted and mastered it. It never clicks or types.
 - **Owned relics:** AlecaFrame relic inventory API (`/api/stats/public/getRelicInventory?publicToken=`), a JSON string of base64-encoded binary, decoded in `decode_aleca_relics`.
 
 ## Files the app creates (next to the script / exe, git-ignored)

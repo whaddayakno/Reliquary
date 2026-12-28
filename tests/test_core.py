@@ -5572,8 +5572,8 @@ def test_rated_by_the_build_it_fits_best(monkeypatch, tmp_path):
         monkeypatch.setattr(core, const, str(tmp_path / const))
     roll = lambda pos, gain: {"pos": pos.split(", "), "gain": gain}                          # (made up)
     core._write_json(core.RIVEN_BUILDS_FILE, {"weapons": {"Sobek": [
-        {"name": "one", "rolls": [roll("Heat, Cold, Slash", 100), roll("Heat, Cold, Gas", 84), roll("Heat, Cold, Blast", 65), roll("Heat, Cold", 20)]},
-        {"name": "two", "rolls": [roll("Heat, Gas, Cold", 298), roll("Heat, Gas, Range", 300)]}]}})
+        {"name": "one", "general": True, "rolls": [roll("Heat, Cold, Slash", 100), roll("Heat, Cold, Gas", 84), roll("Heat, Cold, Blast", 65), roll("Heat, Cold", 20)]},
+        {"name": "two", "general": True, "rolls": [roll("Heat, Gas, Cold", 298), roll("Heat, Gas, Range", 300)]}]}})
     rate = lambda pos, neg="Zoom": core.rate_riven("Sobek", "Shotgun", pos.split(", "), [neg] if neg else [], core.riven_rolls())
     assert rate("Slash, Heat, Cold")["rank"] == "God" and rate("Slash, Heat, Cold", "")["rank"] == "Top"      # God takes a negative
     assert rate("Heat, Cold, Slash", "Blast")["rank"] == "Top"                                              # a negative on what it uses
@@ -5590,6 +5590,153 @@ def test_rated_by_the_build_it_fits_best(monkeypatch, tmp_path):
     assert core.rate_riven("Hek", "Shotgun", ["Heat", "Cold"], [], core.riven_rolls())["builds"] == []
     core._write_json(core.RIVEN_BUILDS_FILE, {"weapons": {"Sobek": [{"name": "x"}]}})
     assert core.load_riven_builds() == {}
+
+
+def test_a_build_only_rates_a_riven_when_you_say_so(monkeypatch, tmp_path):
+    """The makers' worry: people take the numbers as a fact and use them for another build."""
+    for const in ("RIVEN_SHEET_FILE", "RIVEN_MY_ROLLS_FILE", "RIVEN_BUILDS_FILE"):
+        monkeypatch.setattr(core, const, str(tmp_path / const))
+    roll = lambda pos, gain: {"pos": pos.split(", "), "gain": gain}                          # (made up)
+    odd = {"name": "slam", "rolls": [roll("Zoom, Impact, Recoil", 300), roll("Zoom, Impact, Cold", 20)]}
+    plain = {"name": "one", "general": True, "rolls": [roll("Heat, Cold, Slash", 100)]}
+    rate = lambda pos: core.rate_riven("Sobek", "Shotgun", pos.split(", "), [], core.riven_rolls())
+    core._write_json(core.RIVEN_BUILDS_FILE, {"weapons": {"Sobek": [odd]}})
+    got = rate("Zoom, Impact, Recoil")
+    assert got["rank"] == "" and got["fits"] and "100% of the damage" in got["why"] and "In one build, slam, it" in got["why"]
+    assert not rate("Zoom, Impact, Cold")["fits"] and "In one build" not in rate("Zoom, Impact, Cold")["why"]
+    assert not core.can_rate_rivens(core.riven_rolls())
+    assert "for its builds" not in rate("Heat, Cold, Slash")["why"]                                         # nothing general to compare with
+    core._write_json(core.RIVEN_BUILDS_FILE, {"weapons": {"Sobek": [odd, plain]}})
+    assert [b["name"] for b in rate("Zoom, Impact, Recoil")["builds"]] == ["one", "slam"]                    # general ones first, also when another fits
+    assert rate("Heat, Cold, Slash")["rank"] == "Top" and not rate("Heat, Cold, Slash")["fits"]
+    r = {"rate": "Trash?", "equipped": False, "rolls": 3}
+    assert core.riven_reroll(r) and not core.riven_reroll({**r, "fits": True})
+    core._write_json(core.RIVEN_BUILDS_FILE, {"weapons": {"Sobek": [{"name": "x"}]}})
+    assert core.load_riven_builds() == {}
+
+
+BUILD_CSV = """rank,positives,replaced_mod,dps_delta_percent,negative_stat,extra_swaps\r
+1,Multishot + Fire Rate/Attack Speed + Status Damage,Mod A,"1,100.00%",Ammo Maximum,\r
+2,Critical Chance + Cold Damage,Mod A,900.5%,Ammo Maximum,\r
+3,Cold Damage + Critical Chance,Mod B,800%,Ammo Maximum,Mod A -> Mod C\r
+4,Critical Damage + Weak Point Damage,Mod B,100%,Ammo Maximum,\r
+5,Damage + Multishot,Mod B,-98%,Ammo Maximum,\r
+"""
+
+
+def test_a_build_file_says_its_weapon_in_its_name():
+    whole = lambda path: core.build_file_name(path, ["Phantasma", "Dual Coda Torxica", "Nukor", "Lex", "Coda Bassocyst", "Soma"])
+    name = lambda path: whole(path)[:2]
+    assert name("C:\\x y\\phantasma_nonviral_splice (1).csv") == ("Phantasma", "Nonviral splice")
+    assert name("/a/phantasma nonviral splice.csv") == ("Phantasma", "Nonviral splice")
+    assert name("dual coda torxica viral 32m.csv") == ("Dual Coda Torxica", "Viral 32m") and name("Coda Bassocyst.csv") == ("Coda Bassocyst", "Unnamed build")
+    assert name("kuva nukor soma.csv") == ("Nukor", "Kuva soma")                       # a version of it stays with the build, what it starts with goes first
+    assert name("best phantasma.csv") == ("Phantasma", "Best") and name("lexicon.csv") == (None, "lexicon") and name(".csv")[0] is None
+    for path in ("phantasma_nonviral_splice_v2.csv", "phantasma nonviral splice (updated).csv", "phantasma nonviral splice new (3).csv", "phantasma nonviral splice Ver 1.5.csv"):
+        assert name(path) == ("Phantasma", "Nonviral splice") and whole(path)[2] > whole("phantasma nonviral splice.csv")[2]
+    assert whole("soma x v3.csv")[2] > whole("soma x v2 updated.csv")[2] and name("soma viral.csv")[1] == "Viral" and name("soma v2.csv") == ("Soma", "Unnamed build")
+
+    theirs = lambda path: core.build_file_name(path, ["Burston", "Dual Toxocyst", "Magistar", "Riot-848"])[:2]                       # as they write them
+    assert theirs("burston-rolls-data.csv") == ("Burston", "Unnamed build") and theirs("Magistar-Tau-Rolls.csv") == ("Magistar", "Tau")
+    assert theirs("dtox-crack-shot-Copy-rolls-data.csv") == theirs("dual tox crack shot.csv") == ("Dual Toxocyst", "Crack shot") and theirs("riot-848-viral.csv") == ("Riot-848", "Viral")
+    assert core.build_file_name("dtox x.csv", ["Soma"])[0] is None
+
+
+def test_a_melee_build_file_and_one_with_more_columns():
+    text = "0,positives,replaced_mod,dps_delta_percent,negative_stat,extra_swaps\n" + "".join(
+        f"{k},{pos},Mod,{gain}%,Additional Combo Count Chance,\n" for k, (pos, gain) in enumerate((("Melee Damage + Critical Chance", 900), ("Initial Combo + Slam Damage", 900), ("Heavy Attack Damage + Critical Damage", 800)), 1))
+    got = core.parse_build_file(text, "Melee")
+    assert got["neg"] == ["Chance to Gain Combo"] and [x["pos"] for x in got["rolls"]] == [["Crit Chance", "Damage"], ["Initial Combo", "Slam Damage"], ["Crit Damage", "Heavy Attack Damage"]]
+    assert core.build_ties(got) == 2                                                                     # which of the two is on top means nothing
+    text = "positives,replaced_mod,dps_delta_percent,negative_stat,tweak_refined\nCritical Chance + Damage,Mod,+123.40%,Zoom,true\n"
+    assert core.parse_build_file(text, "Rifle")["rolls"] == [{"pos": ["Crit Chance", "Damage"], "gain": 123.4}]
+
+
+def test_builds_you_named_and_files_that_do_not(monkeypatch, tmp_path):
+    monkeypatch.setattr(core, "RIVEN_BUILDS_FILE", str(tmp_path / "builds.json"))
+    got = lambda gain: {"neg": [], "rolls": [{"pos": ["Heat", "Cold"], "gain": gain}]}
+    names, key = lambda: [(b["name"], b["rolls"][0]["gain"]) for b in core.load_riven_builds()["Soma"]], ("Soma", core.NO_BUILD_NAME)
+    core.add_builds({key: got(1)})
+    assert core.builds_like(*key, core.load_riven_builds()) == [core.NO_BUILD_NAME]                      # another build maybe: it asks
+    core.add_builds({key: got(2)}, {key: None})
+    assert names() == [("Unnamed build", 1), ("Unnamed build 2", 2)]
+    core.set_build("Soma", "Unnamed build", name="Incarnon")
+    with pytest.raises(ValueError):
+        core.set_build("Soma", "Unnamed build 2", name="incarnon")
+    core.add_builds({key: got(3)}, {key: "Incarnon"})
+    assert names() == [("Incarnon", 3), ("Unnamed build 2", 2)]                                          # your name stays
+    core.add_builds({("Soma", "Viral"): got(4)})
+    core.set_build("Soma", "Viral", name="Mine")
+    core.add_builds({("Soma", "Viral"): got(5)})
+    assert names()[2:] == [("Mine", 5)]
+
+
+def test_a_builds_mods(data_dir, monkeypatch, tmp_path):
+    monkeypatch.setattr(core, "RIVEN_BUILDS_FILE", str(tmp_path / "builds.json"))
+    mod = lambda name, top, path="/Mods/": {"uniqueName": path + name, "name": name, "rarity": "RARE", "fusionLimit": top, "levelStats": [{"stats": [f"+{n}% Heat"]} for n in range(top + 1)]}
+    data = {"ExportUpgrades": [mod("Vital Sense", 5), mod("Targeting Subsystem", 5), mod("Caustic Induction", 3), mod("Primed Pistol Gambit", 10, "/Mods/ModBeginnerExpert"), mod("Vital Sense", 3, "/Mods/Beginner/")],
+            "ExportRelicArcane": [{**mod("Primary Deadhead", 5), "fusionLimit": None}],
+            "Manifest": [{"uniqueName": "/Mods/Primary Deadhead", "textureLocation": "\\Lotus\\CosmeticEnhancers\\x.png"}]}
+    data["ExportRelicArcane"][0].pop("fusionLimit")
+    monkeypatch.setattr(core, "_de_index", lambda: "")
+    monkeypatch.setattr(core, "_de_export", lambda kind, index: data)
+    assert core.mod_look("Vital Sense") is None and core.load_item_effects()
+    look = core.mod_look("vital sense")
+    assert (look["name"], look["tier"], look["top"], look["does"]) == ("Vital Sense", "Rare", 5, "+5% Heat") and core.mod_look("primary deadhead")["top"] == 5 and core.mod_look("Luck") is None
+    mods, odd = core.read_mods("vital sense r5, Riven mod, caustic trigger,, primed pistol gambit, Luck, exilus: targeting subsystem (R2), primary deadhead, evolutions ii.1  iii.3")
+    assert mods == {"mods": ["Vital Sense", core.RIVEN_SPOT, "Caustic Induction", "Primed Pistol Gambit", "Luck"], "exilus": "Targeting Subsystem R2", "arcane": "Primary Deadhead",
+                    "evolutions": "II.1 III.3"} and odd == ["Luck"]
+    assert core.read_mods(core.mods_text(mods)) == (mods, ["Luck"]) and core.read_mods(" ") == (None, []) and core.mods_text(None) == ""
+    got = lambda gain: {"neg": [], "rolls": [{"pos": ["Heat", "Cold"], "gain": gain}]}
+    core.add_builds({("Soma", "Viral"): got(1)})
+    assert core.load_riven_builds()["Soma"][0]["mods"] is None
+    core.set_build("Soma", "Viral", mods=mods)
+    assert core.add_builds({("Soma", "Viral"): got(2)}) == [("Soma", "Viral")] and core.load_riven_builds()["Soma"][0]["mods"] == mods     # a newer file: they stay, to be checked
+
+
+def test_which_build_a_file_replaces():
+    have = {"Soma": [{"name": n} for n in ("Nonviral splice", "Viral 32m", "Viral")]}
+    like = lambda build: core.builds_like("Soma", build, have)
+    assert like("nonviral splice") == [] and like("Splice nonviral") == ["Nonviral splice"] and like("Nonviral splice 2") == ["Nonviral splice"]
+    assert like("Viral 40m") == ["Viral 32m", "Viral"] and like("Corrosive") == [] and core.builds_like("Hek", "Viral", have) == []
+
+
+def test_builds_from_files(monkeypatch, tmp_path):
+    monkeypatch.setattr(core, "RIVEN_BUILDS_FILE", str(tmp_path / "builds.json"))
+    got = core.parse_build_file(BUILD_CSV, "Shotgun")
+    assert got["neg"] == ["Ammo Max"] and [(x["pos"], x["gain"]) for x in got["rolls"]] == [
+        (["Fire Rate", "Multishot", "Status Damage"], 1100.0), (["Cold", "Crit Chance"], 900.5)]     # once each, the best mod to replace; the weak ones are out
+    for text in ("a,b\n1,2\n", BUILD_CSV.replace("900.5", "nan"), BUILD_CSV.replace("Cold Damage", "Luck"), BUILD_CSV.split("1,Multi")[0]):
+        with pytest.raises(ValueError):
+            core.parse_build_file(text, "Shotgun")
+    files = {"sobek_slam.csv": BUILD_CSV, "sobek heat.csv": BUILD_CSV, "nothing.csv": BUILD_CSV, "hek odd.csv": BUILD_CSV.replace("Cold Damage", "Luck")}
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, newline="")
+    kinds = {"Sobek": "Shotgun", "Hek": "Shotgun"}
+    found, left, twice = core.read_build_files([str(tmp_path / n) for n in files], kinds)
+    assert core.load_riven_builds() == {} and twice == [] and core.add_builds(found) == []
+    assert list(found) == [("Sobek", "Slam"), ("Sobek", "Heat")] and [n for n, _why in left] == ["nothing.csv", "hek odd.csv"] and "Luck" in left[1][1]
+    pick = {"pos": [["Multishot"], ["Cold", "Heat"]], "neg": ["Zoom"]}
+    core.set_build("Sobek", "Slam", general=True, pick=pick, note="With Bane")
+    assert core.add_builds({("Sobek", "Slam"): found["Sobek", "Slam"]}) == []                            # the same again: nothing to check
+    newer = tmp_path / "sobek_slam_v2.csv"
+    newer.write_text(BUILD_CSV.replace("900.5", "1000"), newline="")
+    again, _left, twice = core.read_build_files([str(newer), str(tmp_path / "sobek_slam.csv")], kinds)    # both in one folder: v2 counts, whatever the order
+    assert twice == [("Sobek", "Slam")] and core.add_builds(again) == [("Sobek", "Slam")]
+    slam, heat = core.load_riven_builds()["Sobek"]                                                       # replaced, and what you said about it stays
+    assert (slam["general"], slam["pick"], slam["note"], slam["rolls"][1]["gain"]) == (True, pick, "With Bane", 1000) and not heat["general"]
+    core.add_builds({("Sobek", "Hot"): found["Sobek", "Heat"]}, {("Sobek", "Hot"): "Heat"})
+    assert [b["name"] for b in core.load_riven_builds()["Sobek"]] == ["Slam", "Hot"]
+    rate = lambda neg: core.rate_riven("Sobek", "Shotgun", ["Multishot", "Fire Rate", "Status Damage"], [neg], {"builds": core.load_riven_builds()})["rank"]
+    assert rate("Ammo Max") == "God" and rate("Magazine") == "Top"                                       # what they worked it out with is harmless
+    assert core.weapons_without_build([{"weapon": w, "pos": []} for w in ("Hek", "Sobek", "Hek", "Boar")], core.load_riven_builds()) == [("Hek", 2), ("Boar", 1)]
+    core.set_build("Sobek", "Slam")
+    core.set_build("Sobek", "Hot")
+    assert core.load_riven_builds() == {}
+    (tmp_path / "builds.json").write_text("broken")
+    with pytest.raises(OSError):
+        core.add_builds(found)
+    assert (tmp_path / "builds.json").read_text() == "broken"
 
 
 # ---------- signing in to warframe.market, and listing things there ----------
@@ -5933,6 +6080,48 @@ def test_game_log_says_when_a_trade_cant_be_read(data_dir):
     _write_log("3.000 Sys [Info]: no clock\r\n" + _log_trade(20, ["A"], ["Platinum x 5"]))
     log = core.GameLog()
     assert log.read() == [] and log.unread == 1
+
+
+def _log_mission(picked="", level="/Lotus/Levels/Proc/Grineer/GrineerOceanDefense/ANrA.lp"):
+    return (f'10.000 Net [Info]: Set squad mission: {{{picked}"name":"SolNode122_ActiveMission"}}\r\n' if picked is not None else "") + (
+        f"12.000 Sys [Info]: ===[ Game successfully connected to: {level} ]===\r\n")
+
+
+SHIP = _log_mission(None, "/Lotus/Levels/Proc/PlayerShip/AeAr.lp")
+
+
+def test_mission_log_says_when_youre_in_a_mission_that_isnt_a_fissure(data_dir):
+    log = core.MissionLog()
+    assert not log.resting()                                        # no log
+    _write_log(_log_head() + SHIP)
+    assert not log.resting()
+    _write_log(_log_mission(), "ab")
+    assert log.resting() and log.resting()
+    _write_log(SHIP[:-20], "ab")
+    assert log.resting()                                            # the line isn't whole yet
+    _write_log(SHIP[-20:], "ab")
+    assert not log.resting()
+    _write_log(_log_mission('"voidTier":"VoidT3",'), "ab")
+    assert not log.resting()                                        # a fissure
+    _write_log(SHIP + _log_mission(), "ab")
+    assert log.resting() and core.MissionLog().resting()            # also when Reliquary starts in the middle of one
+    _write_log("13.000 Script [Info]: ProceduralLevel.lua: Got Mission: Neo Fissure difficulty: 0.6\r\n", "ab")
+    assert not log.resting()                                        # somebody else picked it
+    _write_log(SHIP + _log_mission() + _log_mission(None, "/Lotus/Levels/Hub/SomeRelay.level"), "ab")
+    assert not log.resting()
+    _write_log(_log_mission(), "ab")
+    assert log.resting()
+    _write_log(_log_head())                                         # the game was started again
+    assert not log.resting()
+
+
+def test_find_tabs_looks_further_up(monkeypatch):
+    reader, asked = core.ScreenReader(), []
+    monkeypatch.setattr(reader, "_ask", lambda *a: asked.append(a) or ({"tab": "other", "icon": "33 210"} if len(asked) == 3 else {"tab": "", "icon": "1 1"}))
+    assert reader.find_tabs(50, 800, 400, 200) and reader.helper.icon_at == (33, 210)
+    assert asked == [(10, 580, 480, 180, "b"), (10, 420, 480, 180, "b"), (10, 260, 480, 180, "b")]
+    assert not reader.find_tabs(50, 20, 400, 200)
+    reader.close()
 
 
 def test_log_trade_names_things_like_alecaframe():
@@ -6855,7 +7044,7 @@ def test_negatives_you_call_harmless(data_dir):
     rate = lambda weapon, sheet, pos, neg: core.rate_riven(weapon, "Shotgun", pos, neg, sheet)["rank"]
     mine = {"mine": {w: [{"pos": ["Multishot", "Viral"], "neg": ["Zoom"], "rank": "Good", "note": ""}] for w in ("Hek", "Sobek")}}
     assert [rate(w, with_(mine), ["Multishot", "Viral"], ["Recoil"]) for w in ("Hek", "Sobek")] == ["Good", "Decent"]
-    builds = {"builds": {w: [{"name": "one", "rolls": [{"pos": ["Multishot", "Viral"], "gain": 50.0}, {"pos": ["Crit Damage", "Viral"], "gain": 10.0}]}] for w in ("Hek", "Sobek")}}
+    builds = {"builds": {w: [{"name": "one", "general": True, "rolls": [{"pos": ["Multishot", "Viral"], "gain": 50.0}, {"pos": ["Crit Damage", "Viral"], "gain": 10.0}]}] for w in ("Hek", "Sobek")}}
     assert [rate(w, with_(builds), ["Multishot", "Viral"], ["Recoil"]) for w in ("Hek", "Sobek")] == ["Top", "Good"]
     assert [rate(w, with_(builds), ["Multishot", "Viral"], ["Crit Damage"]) for w in ("Hek", "Sobek")] == ["Top", "Good"]      # (even one the build uses)
     sheet = {"weapons": {w: [{"pos": ["MS", "CD", "VIR"], "neg": "Z", "note": ""}] for w in ("Hek", "Sobek")}}
@@ -8614,6 +8803,22 @@ def test_both_rolls_on_the_reroll_screen(data_dir):
     assert rolls.which_screen(rolls.boxed(sure.read(*FULL_HD, "1m"))) == ("wait", None)
 
 
+def test_two_rivens_without_a_button_are_the_reroll_screen(data_dir):
+    core._write_json(core.DE_ITEMS_FILE, SOBEK_INFO)
+    old, new, clicked = riven_card(638, big=False, **OLD_ROLL), riven_card(960, **NEW_ROLL), riven_card(1282, big=False, **NEW_ROLL)
+    look = lambda screen, **kw: rolls.look_at(screen, FULL_HD, SOBEK_KINDS, **kw)
+    sides = lambda got: (got[0], [(c["side"], c["rolls"]) for c in got[1]])
+    assert sides(look(ScreenOf(old, new))) == ("two", [(-1, 41), (0, 42)])
+    assert sides(look(ScreenOf(riven_card(960, **OLD_ROLL), clicked))) == ("two", [(0, 41), (1, 42)])
+    assert sides(look(ScreenOf(old, new, CYCLE))) == ("two", [(-1, 41), (0, 42)])                  # (that button is from the screen before)
+    for one, there in ((old, 638), (new, 960)):                                                     # it only looked at one of them
+        near = there - 250, 560, 500, 420
+        assert sides(look(ScreenOf(old, new), near=near)) == ("two", [(-1, 41), (0, 42)])
+        assert look(ScreenOf(one), near=near)[0] == "" and len(look(ScreenOf(one), near=near)[1]) == 1
+    assert look(ScreenOf(riven_card(500, **OLD_ROLL), riven_card(960, **NEW_ROLL)))[0] == ""        # somewhere else: not that screen
+    assert look(ScreenOf(old, new, [("YES", 800, 700, 24), ("NO", 1100, 700, 24)]))[0] == "wait"
+
+
 @pytest.mark.parametrize("stat, read, number", [
     ("Heat", ("+", "104", "14"), 104.4), ("Heat", ("+", "77", "14"), 77.4), ("Heat", ("+", "714", "4"), 74.4), ("Heat", ("+", "1014", "4"), 104.4),
     ("Grineer", ("x", "1", "514"), 1.54), ("Grineer", ("x", "1", "143"), 1.43)])
@@ -8886,6 +9091,31 @@ def test_the_odds_of_a_roll_you_pick(data_dir, monkeypatch):
     assert next(x for x in odds.locks(W([["Gas"], ["Heat"]])) if not x["lock"])["way"] is None      # without a splice it never gets there
 
 
+def test_a_lock_that_only_keeps_the_shape(data_dir, monkeypatch):
+    """d, Dec 28: "It should tell me to lock something to keep it a 3p1n". What it says that takes, played out."""
+    monkeypatch.setattr(core, "_sales_of", lambda weapon: [])
+    odds, wish, rng = rolls.Odds("Sobek", "Shotgun", {}), rolls.Wish([["Multishot"], ["Crit Damage"]], shape=(3, 1)), random.Random(5)
+    assert not wish.fit(("Multishot", "Crit Damage", "Heat"), None) and not wish.fit(("Multishot", "Crit Damage"), "Zoom") and wish.fit(("Multishot", "Crit Damage", "Heat"), "Zoom")
+    assert odds.chance(wish, (3, 0)) == 0 and odds.chance(wish) == pytest.approx(odds.chance(wish, (3, 1)) / 4)
+    rows = odds.locks(wish)
+    free, cost = next(x for x in rows if not x["lock"]), {x["lock"]: x["kuva"] for x in rows if x["worth"]}
+    hold = free["hold"][("Corpus", False), (3, 1)]
+    assert set(cost) == {("Multishot", True), ("Crit Damage", True)} and hold < free["way"] and not set(cost) & {lock for lock, _shape in free["hold"]}
+    spent, tries = 0, 20000
+    for _ in range(tries):
+        while True:                                      # -Corpus locked: the three positives are new every time
+            spent, pos = spent + 7000, rng.sample([s for s in odds.good if s != "Corpus"], 3)
+            if wish.fit(pos, "Corpus"):
+                break
+            if {"Multishot", "Crit Damage"} & set(pos):
+                spent += cost["Multishot", True]
+                break
+    assert spent / tries == pytest.approx(hold, rel=0.03)
+    good, other = rolls.Rated("Good", (3, 1)), rolls.Rated("Good", None)
+    assert good == other == "Good" and rolls.only_shape(good) == (3, 1) and rolls.only_shape(other) is None
+    assert rolls.only_shape(rolls.Wish([["Heat"], ["Cold"], ["Toxin"]], ["Zoom"])) == (3, 1) and rolls.only_shape(rolls.Wish([["Heat"]])) is None
+
+
 def test_a_plan_for_a_splice_takes_what_it_says(data_dir, monkeypatch):
     """d, Dec 26: "add 1, 2, 3", 2 being which two stats to get, what to lock, and the rolls and Kuva for each step. Rolls like that a few thousand times."""
     monkeypatch.setattr(core, "_sales_of", lambda weapon: [])
@@ -9062,3 +9292,80 @@ def test_the_scale_goes_through_every_grade():
     for k in range(0, 1001):                                                                         # it always fits the grade itself
         how = k / 1000 + (0.0001 if k < 1000 else 0)
         assert core.riven_grade(how * core._RIVEN_ROLL) == next(g for g, low, high in zones if low <= how <= high)
+
+
+# ---------- one helper for every reader of the screen
+
+class HelperPipe:
+    """Stands in for the program that reads the screen: answers every line."""
+    made = []
+
+    def __init__(self, *a, **k):
+        HelperPipe.made.append(self)
+        self.said, self.gone, self.stdin, self.stdout = [], False, self, self
+        self.out = ['{"ready": true}\n']
+
+    def write(self, line):
+        self.said.append(line.strip())
+        if len(self.said) > 1:
+            self.out.append('{"there": 7, "lines": [], "tab": "", "names": []}\n')
+
+    def flush(self):
+        pass
+
+    def readline(self):
+        return self.out.pop(0)
+
+    def poll(self):
+        return 0 if self.gone else None
+
+    def wait(self, timeout=None):
+        self.gone = True
+
+    kill = wait
+
+
+def test_all_readers_share_one_program(monkeypatch):
+    import subprocess
+    HelperPipe.made = []
+    monkeypatch.setattr(subprocess, "Popen", HelperPipe)
+    chat, rolls, slow = core.ScreenReader(), core.ScreenReader(), core.ScreenReader(alone=True)
+    chat.read(0, 0, 5, 5)
+    assert rolls.glance(1, 2, 3.6, 4, "u") == 7 and HelperPipe.made[0].said[-1] == "1 2 3 4 u"
+    assert len(HelperPipe.made) == 1
+    slow.read(0, 0, 5, 5)                                       # (seconds a look: the others don't wait for it)
+    assert len(HelperPipe.made) == 2
+    chat.close()
+    assert not HelperPipe.made[0].gone and rolls.read(0, 0, 5, 5) == []
+    with pytest.raises(core.OcrError):
+        chat.read(0, 0, 5, 5)
+    rolls.close()
+    assert HelperPipe.made[0].gone and HelperPipe.made[0].said[-1] == "quit" and not HelperPipe.made[1].gone
+    again = core.ScreenReader()
+    again.read(0, 0, 5, 5)                                      # a new one, the first is gone
+    assert len(HelperPipe.made) == 3
+
+
+def test_the_names_and_letters_are_told_to_the_shared_program_again(monkeypatch):
+    import subprocess
+    HelperPipe.made = []
+    monkeypatch.setattr(subprocess, "Popen", HelperPipe)
+    one, two = core.ScreenReader(), core.ScreenReader()
+    count = lambda what: sum(x.startswith(what) for x in HelperPipe.made[0].said)
+    one.read_names(0, 0, 5, 5, ["Axi A1"])
+    one.read_names(0, 0, 5, 5, ["Axi A1"])
+    assert count("names ") == 1
+    two.read_names(0, 0, 5, 5, ["Lith B1"])                     # another reader's names
+    one.read_names(0, 0, 5, 5, ["Axi A1"])
+    assert count("names ") == 3
+
+
+def test_where_chat_was_is_looked_at_only_when_known(monkeypatch, data_dir):
+    import subprocess
+    monkeypatch.setattr(subprocess, "Popen", HelperPipe)
+    HelperPipe.made = []
+    reader = core.ScreenReader()
+    assert core.chat_box_at() is None and reader.chat_there() is None and not HelperPipe.made
+    core.save_chat_box("52 870 12.4 trading")
+    assert core.chat_box_at() == (52, 870) and reader.chat_there() is False
+    assert HelperPipe.made[0].said[-1] == "50 868 240 23 b"

@@ -143,6 +143,7 @@ def nothing_starts_for_real(monkeypatch):
     monkeypatch.setattr(core, "_open_here", no_account)
     monkeypatch.setattr(core, "_Socket", no_account)
     monkeypatch.setattr(core, "game_running", lambda: False)
+    monkeypatch.setattr(core, "_helper", core._Helper())     # the reading program is shared: none left over from another test
     monkeypatch.setattr(core, "DAILY_URL", "")
     monkeypatch.setattr(core, "RIVEN_URL", "")
     monkeypatch.setattr(core, "RIVEN_SALES_URL", "")
