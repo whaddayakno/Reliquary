@@ -112,9 +112,11 @@ GETTING AROUND
     what the page is for, then the filters, then the list. That line goes away once you've opened a page 3 times,
     after that it's in the page's ⓘ (× hides it right away, Settings brings it back).
   - "More filters" shows the filters you don't need that often. One you're using always shows.
-  - Lists show the prices saved so far straight away. "Check prices" (top right) gets today's for every
-    page. It's blue when there are new ones, gray when you have the newest. Press it again and it only
+  - Lists show the prices saved so far straight away. Today's come in by themselves a moment after you open
+    Reliquary (PC), and your trades and listings too. "Check prices" (top right) does it right now, for every
+    page. It's blue when yours are old, gray when you have the newest. Press it again and it only
     gets what's new since: prices change once a day, your own warframe.market listings any time.
+    When it couldn't get newer ones, a line at the bottom says which day yours are from.
     In boxes like the minimum price, Enter does the same.
   - Without the day's price file (consoles, or GitHub can't be reached) it only checks the page you're on.
   - When that would take over 2 minutes, Reliquary asks first and says how long. On Mods, Arcanes, Sets, Misc
@@ -278,7 +280,8 @@ RIVENS
   "Has" finds rivens with one, two or three stats at once; filter by the negative and by 2p, 2p1n, 3p or
   3p1n too. Rerolls sorts like any other column.
   Trash price = what an unrolled riven for that weapon goes for on warframe.market: the middle one of the 3
-  cheapest that sellers who are online offer. Check prices gets yesterday's for all weapons at once. For
+  cheapest that sellers who are online offer. If there's only one seller and they suddenly want a lot more,
+  it stays at the usual price. They update by themselves when Reliquary opens, and once a day while it's open. For
   the price at this moment, right-click a riven > "Look up trash price now".
   Sold price = the most the same roll or a similar one sold for (with a $), or the trash price if that's higher or there are no past
   sales. Sort by it to get your most expensive ones on top.

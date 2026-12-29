@@ -2,6 +2,12 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.56 (2026-12-29)
+- **Rivens, no more fake price jumps:** when only one person sells a weapon's riven and suddenly wants 1500p, its trash price stays at what it usually is.
+- **Prices update by themselves** when Reliquary opens and there are new ones, and once a day while it's open (PC). Rivens, your listings and your trades too.
+- **Tells you when prices are out of date:** if it couldn't get new ones, a line at the bottom says which day yours are from.
+- **Opens without the light flash:** in dark mode the window was light for a moment. Now you only see it once everything is there, and it opens a bit faster.
+
 ## 2.55 (2026-12-28)
 - **Reads the screen by itself:** tick "Read the screen by itself while Warframe is open" in Settings, and Trade Watch, Relic Runs and Roll grades start and stop with
   the game. Open chat, trade or roll a riven and it's already on. Click an eye in the sidebar to leave that one off.

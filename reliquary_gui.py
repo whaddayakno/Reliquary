@@ -187,6 +187,10 @@ TODAY_HELP = ("The boxes: trades you have left, what's wrong with your listings,
               "goes for.")
 TIP_TIMES = 3             # how many times you open a page before the line that says what it's for goes away
 PRICES_AGAIN = 2 * 3600   # seconds before Check prices is blue again after it found nothing newer (today's prices can be hours late)
+AUTO_MS = 2500            # so long after the item list was loaded, everything that's quick is updated (App.auto_update)
+QUICK_CHECK = 10          # seconds: what it may check one by one then. The rest waits for Check prices
+OLD_AFTER = 8 * 3600      # the line about old prices waits this long after new ones can be out: on GitHub they're about 7 hours late
+RIVENS_LATE = 2           # riven prices this many days behind: the line says so
 CHAT_HELP = """Makes messages for trade chat. Pick a list at the top. What goes in is on the left, the messages are on the right.
 
 Relics: every relic with a part worth your min or more. "up to 5p" = the most you can pay for one and still get a good deal, and the number on its picture is how many you have. Prime parts: parts or whole sets worth that much. If your min is 0, stuff without a price is in there too. It uses your saved prices, Check prices gets new ones.
@@ -274,7 +278,7 @@ QUICK_START = """Reliquary shows what your relics, prime parts and other Warfram
 
 EVERY PAGE WORKS THE SAME
 •  Pick a page on the left. Items, Market and History have more pages, as tabs on top. Mine = what you have, All = everything.
-•  You see the saved prices. Check prices (top right) gets today's, for every page at once. It's blue when there are new ones.
+•  Prices, your trades and your listings update by themselves when you open Reliquary (prices only on PC). Check prices (top right) does it right now, for every page at once. It's blue when yours are old.
 •  More filters shows the ones you don't need that often.
 •  Right-click a list to copy it or send it to Trade Chat. Click a column title to sort.
 •  Ctrl+F finds any item, page or tab. Things like varzia, baro, vaulted sets or fissures work too.
@@ -286,7 +290,7 @@ EVERY PAGE WORKS THE SAME
 FIRST TIME
 1.  Settings, AlecaFrame: tick "Read AlecaFrame's saved inventory", and paste your public token for your trades and stats. Then press Sync AlecaFrame (bottom left).
      No AlecaFrame? On Relics: More, then "Load a relic list from a file…" (one per line, like "Axi A1 x3").
-2.  Press Check prices to get today's prices.
+2.  Today's prices come in by themselves. On a console, press Check prices.
 
 WHERE TO FIND STUFF
 •  What should I do now?  Today
@@ -4661,7 +4665,8 @@ RANK_HELP = ("Mods: You make = how much more a maxed one goes for than an R0 one
              "since selling the copies takes more trades.\nYou have = copies you can put in, a ranked one counts as the copies it's made of. Ones "
              f"in a build don't count.\n\nPrices are what things sold for in the last 7 days. It only shows what sells {core.RANK_SALES} or more a "
              f"week maxed, and mods that make {core.RANK_LEAST}p or more.")
-WEAPON_HELP = ("Trash price = what the cheapest unrolled rivens for that weapon go for.\n30 days = how much that changed, sorted by plat: 10p to 20p is +100% too, but only 10p.\nSold for = what unrolled ones "
+WEAPON_HELP = ("Trash price = what the cheapest unrolled rivens for that weapon go for. If there's only one seller and they suddenly want a lot more, it stays "
+               "at the usual price.\n30 days = how much that changed, sorted by plat: 10p to 20p is +100% too, but only 10p.\nSold for = what unrolled ones "
                "really sold for last week, from Warframe's own numbers.\nRolled = what rolled ones usually went for, good and bad rolls together.\nBest "
                "= the most expensive one that likely sold.\nLikely sold/wk = how many went a week, rolled or not.\n\nWarframe.market doesn't say if a "
                "riven sold. Rolled, Best and Likely sold are listings that disappeared, and about 1 in 3 of those might not have sold. PC only.")
@@ -13616,18 +13621,21 @@ class ChatLinesDialog(tk.Toplevel):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
+        self.attributes("-alpha", 0)                     # not seen until it's all drawn (_show_drawn): Windows shows a new window empty and white
         # Every Tk call lets other threads run, and while one is working the window waits this long to go on. From 1 ms up Windows makes that
         # up to 15 ms, for each of the thousands of calls a page takes. Under it, it hardly waits.
         sys.setswitchinterval(0.0005)
         setup_fonts(self)
         self.title("Reliquary")
-        self._set_icon()
-        self.minsize(980, 600)
-
         try:
             self.cfg, self._cfg_read = {**DEFAULTS, **core.load_settings(sure=True).get("gui", {})}, True
         except OSError:                                  # another program has the file open: the usual ones for now (save_cfg)
             self.cfg, self._cfg_read = dict(DEFAULTS), False
+        # the theme before anything is in it: setting it at the end drew everything twice, light first
+        self.configure(background=style_ttk(self, resolve_mode(self.cfg["theme"]))["bg"])
+        self._set_icon()
+        self.minsize(980, 600)
+
         self._open_size()
         self._striped = []              # tables with every other row shaded (_tree)
         self._icon_trees = []           # tables with a picture in front of each row (_tree)
@@ -13679,6 +13687,9 @@ class App(tk.Tk):
         self._sold = None, {}                            # listing_sales: (what it was made from, core.listing_sales')
         self._backup_tried = 0.0                         # when check_backup last did something
         self._last_sold = None, {}                       # last_sales: the same
+        self._rivens_asking, self._rivens_asked, self._riven_day = False, 0.0, None         # ask_rivens; the day the riven prices are from
+        self._old_later = None                           # the old prices you clicked Later for (_tell_old)
+        self._auto_asking, self._auto_at = False, None   # auto_update: is it looking, and when it last did
         self._sellers, self._sellers_busy, self._sellers_asked = (None, {}), False, 0.0       # sell_speed: (what it's from, core.load_popularity's)
         self._sync_job, self._stats_syncing, self._sync_thread = None, False, None
         self._data_lock = threading.Lock()
@@ -13749,7 +13760,6 @@ class App(tk.Tk):
         self.after(100, self._poll)
         self.update_dlg = None          # the "new version" popup, while it's open
         self.after(1500, self._check_updates)
-        self.after(300, lambda: threading.Thread(target=self._preload, daemon=True).start())
         self._schedule_stats_sync()
         self._dat_mtime, self._dat_busy, self._dat_error = None, False, None
         self._sync_failed = False                        # the last automatic stats sync didn't work
@@ -13767,11 +13777,18 @@ class App(tk.Tk):
         self.long_dlg, self._long_ok, self._all_note = None, False, ""
         self.v_threshold.trace_add("write", lambda *_: self._threshold_typed())
         self._ready = True
+        self._show_drawn()
+        self.after(1, lambda: threading.Thread(target=self._preload, daemon=True).start())
         if not self._cfg_read:
             self.after(700, lambda: messagebox.showwarning("Settings", "Couldn't read your settings, another program has the file open. Nothing is lost: "
                                                            "close Reliquary and open it again to get them back. What you change until then isn't saved."))
         elif not self.cfg.get("seen_intro"):
             self.after(700, self.show_quick_start)
+
+    def _show_drawn(self):
+        """The first you see of the window: all there, in its colors, with its title bar too."""
+        self.update()
+        self.attributes("-alpha", 1)
 
     # ---------- icon ----------
 
@@ -13825,6 +13842,7 @@ class App(tk.Tk):
             self.trade_watch._draw()
         if self.always_bar.winfo_manager():
             self._tell_always()
+        self._tell_old()
         self._say_rested()
         self.roll_pane.draw()
         for cards in self._all_cards():
@@ -14764,14 +14782,15 @@ class App(tk.Tk):
             self.b_search.pack_forget()
             self.run_box.config(width=1)             # (the same here)
 
-    def _prices_old(self):
-        """Are there newer prices than the saved ones, as far as the clock can tell? They change once a day."""
+    def _prices_old(self, quiet=True):
+        """Are there newer prices than the saved ones, as far as the clock can tell? They change once a day. quiet: not for a while after
+        there was nothing newer yet."""
         got, now = self.cfg.get("prices_got"), time.time()
         if self.cfg["by"] != "steady" or not isinstance(got, dict) or got.get("platform") != self.cfg["platform"]:
             return True
         if got.get("day") is None:                       # (checked one by one)
             return got.get("ts", 0) < core.steady_rollover(now)
-        return got["day"] < core.daily_wanted(now) and not 0 <= now - got.get("ts", 0) < PRICES_AGAIN
+        return got["day"] < core.daily_wanted(now) and not (quiet and 0 <= now - got.get("ts", 0) < PRICES_AGAIN)
 
     def _color_check(self):
         """Check prices: blue when the prices are old, gray when they're the newest there are. On Listings the sellers count too, and what
@@ -14780,6 +14799,52 @@ class App(tk.Tk):
         if calm and self._page() == "Listings":
             calm = self.listings.when is not None and self.listings.mins() < Listings.OLD_MINS
         self.b_search.config(style="Calm.TButton" if calm else "Accent.TButton")
+        self._tell_old()
+
+    def _old_prices(self):
+        """(what's old, what the line says about it, can Check prices do something about it?), None when nothing is."""
+        got, now = self.cfg.get("prices_got"), time.time()
+        tried = self._auto_at is not None and not self._auto_asking                  # (they may be about to come in by themselves)
+        if tried and isinstance(got, dict) and got.get("platform") == self.cfg["platform"] and self.cfg["by"] == "steady" and self._prices_old(False):
+            day, out = got.get("day"), core.daily_wanted(now - OLD_AFTER)
+            if day is not None and day < out:
+                return ("prices", out), f"Your prices are from {self._day_name((day + 0.5) * core.DAY)}, couldn't get newer ones yet", True
+            if day is None and got.get("ts", 0) < core.steady_rollover(now - OLD_AFTER):                     # (checked one by one)
+                return ("prices", out), f"You last checked prices on {self._day_name(got.get('ts', 0))}, new ones should be out", True
+        if self._riven_day is not None and self.cfg["platform"] == "pc" and int(now // core.DAY) - 1 - self._riven_day >= RIVENS_LATE:
+            return ("rivens", self._riven_day), f"Riven prices are from {self._day_name((self._riven_day + 0.5) * core.DAY)}, couldn't get newer ones yet", False
+        return None
+
+    def _tell_old(self):
+        """d, Dec 29: "also notification if prices are out of date". A line at the bottom, until you check them or click Later. Also after the theme changed."""
+        old = self._old_prices()
+        if old is None or old[0] == self._old_later or self._busy():
+            self.old_bar.pack_forget()
+            return
+        p = PALETTES[current_mode()]
+        back = mix(p["bg"], p["accent"], 0.22)
+        self.old_bar.config(background=back)
+        self.lbl_old.config(background=back, foreground=p["fg"], text=old[1])
+        self.b_old_later.config(text="Later" if old[2] else "OK")
+        if old[2]:
+            self.b_old_check.pack(side="right", pady=6)
+        else:
+            self.b_old_check.pack_forget()
+        if not self.old_bar.winfo_manager():
+            self.old_bar.pack(fill="x", side="bottom", before=self.nb)
+
+    def _answer_old(self, check):
+        old = self._old_prices()
+        if not check:
+            self._old_later = old and old[0]
+        elif not self._busy():
+            if self.b_search.winfo_manager() and self.b_search.cget("text") == CHECK:
+                self.start()
+            else:                                        # a page without that button: only the prices
+                self._begin()
+                self.worker = threading.Thread(target=self._check_all, daemon=True)
+                self.worker.start()
+        self._tell_old()
 
     def _check_tip(self):
         if self.b_search.cget("text") != CHECK:
@@ -16072,7 +16137,8 @@ class App(tk.Tk):
                   "lot more than a trash one. On a card it's a ↻. Tick To reroll above the list to only see those.\n\n"
                   "Check a riven (top right) = type in one that someone's selling to see the same things for it.\n\n"
                   f"Trash price = what an unrolled riven for that weapon goes for, going by the {core.RIVEN_ASKS} cheapest from sellers who are "
-                  "online (* = only offline ones). Check prices gets yesterday's for all weapons at once. Right-click a riven to look it up right "
+                  "online (* = only offline ones). If there's only one seller and they suddenly want a lot more, it stays at the usual price. "
+                  "They update by themselves once a day. Right-click a riven to look it up right "
                   "now.\n\nSold price = the most the same roll or a similar one sold for ($), or the trash price if that's higher or there are no "
                   "past sales. Sort by it to get your most expensive ones on top.\n\n"
                   "Click a riven for its weapon's price history. The orange line is what unrolled ones sold for each week, from Warframe itself.\n\n"
@@ -17032,7 +17098,9 @@ class App(tk.Tk):
 
     def _world_clock(self):
         self.world.ask()
+        self.auto_update()
         self.ask_sellers()
+        self.ask_rivens()
         self.check_backup()
         self.deals.wanted.look()
         self._color_check()
@@ -17113,6 +17181,84 @@ class App(tk.Tk):
                 logger.exception("seller counts failed")
             self.q.put(("sellers", new))
         threading.Thread(target=work, daemon=True, name="seller counts").start()
+
+    def auto_update(self):
+        """The day's prices when there are newer ones: a moment after Reliquary opens, and while it's open. At the opening also what can change any
+        time: your trades and your listings. d, Dec 29: "update everything that it can do quickly when it opens (if there's new stuff)"."""
+        first, now, platform = self._auto_at is None, time.time(), self.cfg["platform"]
+        old = platform == "pc" and self.cfg["by"] == "steady" and self._prices_old(False)
+        if self._auto_asking or self._busy() or not first and (not old or now - self._auto_at < PRICES_AGAIN):
+            return
+        self._auto_asking, self._auto_at = True, now
+        if first and self.cfg.get("stats_sync_min"):
+            self._auto_sync()
+
+        def work():
+            day = None
+            try:
+                day = core.daily_newest(platform) if old else None
+            except Exception:  # noqa: BLE001 - the saved prices still work
+                logger.exception("today's prices")
+            self.q.put(("auto_day", platform, day, first))
+        threading.Thread(target=work, daemon=True, name="today's prices").start()
+
+    def _auto_day(self, platform, day, first):
+        """auto_update looked: `day` is the newest day there is (None: it has none, or yours was the newest already)."""
+        self._auto_asking = False
+        if self.v_status.get() == core.DAILY_GETTING:
+            self.v_status.set("")
+        got, now = self.cfg.get("prices_got"), time.time()
+        got = got if isinstance(got, dict) and got.get("platform") == platform else {}
+        newer = platform == self.cfg["platform"] and day is not None and (got.get("day") is None or day > got["day"])
+        if newer and self._busy():
+            self._auto_at = 0                            # you started something meanwhile: after that
+        elif newer:
+            self._begin()
+            self.worker = threading.Thread(target=self._check_all, kwargs={"quick": True}, daemon=True)
+            self.worker.start()
+        else:
+            if day is not None and got and day >= core.daily_wanted(now - OLD_AFTER):
+                self.cfg["prices_got"] = {**got, "ts": now}                          # not on GitHub yet: Check prices stays gray for a while
+                self.save_cfg()
+            if first:
+                self._auto_listings()
+        self._color_check()
+
+    def _auto_listings(self):
+        """Your listings, quietly, at the opening when there are no new prices (that check gets them too)."""
+        user = core.load_settings().get("wfm_user", "").strip()
+        if not user:
+            return
+        listed = lambda: [[d.get("items"), d.get("hidden"), d.get("rivens")] for d in (core.load_my_listings(), core.load_my_rivens())]
+
+        def work():
+            was = listed()
+            try:
+                self._get_my_listings(user, self._game_data(self.cfg["platform"], lambda m: None)[0])
+                self._get_my_rivens(user)
+            except Exception as e:  # noqa: BLE001 - the saved ones still show
+                logger.info("listings not updated: %s", e)
+            self.q.put(("auto_listed", listed() != was))
+        threading.Thread(target=work, daemon=True, name="listings").start()
+
+    def ask_rivens(self):
+        """Trash prices and likely sales of rivens, from the day's small files on GitHub, when there are newer ones. By itself, a moment after Reliquary
+        opens and every PRICES_AGAIN after that. d, Dec 29: "yes!" to them updating by themselves."""
+        platform = self.cfg["platform"]
+        if platform != "pc" or self._rivens_asking or time.time() - self._rivens_asked < PRICES_AGAIN or self._rivens_busy() or self._busy():
+            return
+        self._rivens_asking, self._rivens_asked = True, time.time()
+
+        def work():
+            days, new = lambda: (core.riven_saved_day()[0], core.riven_sales_saved()[0]), False
+            try:
+                was = days()
+                got = core.fetch_riven_lows([r for r in core.rivens_you_have() if "pos" in r], platform, core.load_settings().get("wfm_user", "").strip(), look=False)
+                new = bool(got) or days() != was
+            except Exception as e:  # noqa: BLE001 - the saved ones still work
+                logger.warning("riven prices not updated: %s", e)
+            self.q.put(("rivens_new", new, core.riven_saved_day()[0]))
+        threading.Thread(target=work, daemon=True, name="riven prices").start()
 
     def listings_changed(self):
         """You listed, changed or removed something: what's marked as listed, again."""
@@ -17306,7 +17452,8 @@ class App(tk.Tk):
             days = [lows[w]["day"] for w in {r["weapon"] for r in shown} if (lows.get(w) or {}).get("day") is not None]
             if live and n == 1:
                 low = lows[shown[0]["weapon"]]
-                note = f"{shown[0]['weapon']}: " + (f"trash price is {low['low']}p right now, the cheapest one is {low['cheap']}p"
+                note = f"{shown[0]['weapon']}: " + (f"only one person is selling a trash one, for {low['cheap']}p. It's usually {low['low']}p, so it stays at that."
+                                                    if low["low"] and low["low"] < low["cheap"] else f"trash price is {low['low']}p right now, the cheapest one is {low['cheap']}p"
                                                     + (" (only offline sellers)." if low["offline"] else ".")
                                                     if low["low"] else "nobody's selling a trash one right now.")
             elif days and not live:
@@ -21040,13 +21187,14 @@ class App(tk.Tk):
             t0 = time.time()
             core.fetch_trade_prices(list(then.values()), platform, progress=prog, stop=self.stop_evt)
 
-    def _check_all(self, own=None, *args):
+    def _check_all(self, own=None, *args, quick=False):
         """Check prices, on the working thread: every page's prices, then `own`, the page's own check with `args`. That finds
-        its prices saved by now, and does what's only for that page (live orders, seller counts, what the daily files lack)."""
+        its prices saved by now, and does what's only for that page (live orders, seller counts, what the daily files lack).
+        quick: it runs by itself (auto_update)."""
         name = self._checked
         try:
             self._checked = "All prices"
-            note, new = self._update_prices()
+            note, new = self._update_prices(quick) if quick else self._update_prices()
         except core.Stopped as e:
             self.q.put(("status", str(e) or "Stopped. The prices it got so far are saved."))
             self.q.put(("idle",))
@@ -21062,9 +21210,10 @@ class App(tk.Tk):
         else:
             self.q.put(("idle",))
 
-    def _update_prices(self):
-        """For _check_all: (what to say, anything new?). Prices that are still the newest there are aren't asked for again."""
-        log = lambda m: self.q.put(("status", m))
+    def _update_prices(self, quick=False):
+        """For _check_all: (what to say, anything new?). Prices that are still the newest there are aren't asked for again.
+        quick: only what the day's file has, when the rest would take more than QUICK_CHECK."""
+        log, most = lambda m: self.q.put(("status", m)), QUICK_CHECK if quick else core.LONG_CHECK
         platform, missed, new = self.cfg["platform"], [], 0
 
         def step(name, work):                            # one that fails doesn't keep the others from their prices
@@ -21090,7 +21239,9 @@ class App(tk.Tk):
         todo = core.items_to_price([{"slug": it["slug"]} for it in catalogue if "relic" not in (it.get("tags") or [])],
                                    cache, catalogue)
         secs = core.live_checks(todo, platform, self.stop_evt) * core.DELAY
-        if secs > core.LONG_CHECK:                       # no daily file: only what's on the page, which asks when that's long
+        if quick and secs > most:
+            todo = core.daily_has(todo, platform, self.stop_evt)
+        elif secs > most:                                # no daily file: only what's on the page, which asks when that's long
             return f"Only checking this page for now, all {len(todo):,} prices would take {how_long(secs)}.", bool(new)
         if todo:
             log(f"Checking {len(todo):,} prices...")
@@ -21100,12 +21251,12 @@ class App(tk.Tk):
         trades = list(self._stats.get("trades") or [])
         if trades and self.cfg["by"] == "steady":
             def not_now(count):
-                if count * core.DELAY > core.LONG_CHECK:
+                if count * core.DELAY > most:
                     raise RuntimeError(f"{count} prices to check one by one")
             step("trades", lambda: self._get_trade_prices(trades, not_now))
         if platform == "pc":
             new += step("projected prices", lambda: core.save_projections(catalogue, self._game_data(platform, log)[1], cache)) or 0
-        self.q.put(("prices_got", platform, day))
+        self.q.put(("prices_got", platform, day, quick))
         sales = f" (sales up to {self._day_name((day + 0.5) * core.DAY)})" if day else ""
         note = f"Updated {len(todo):,} prices{sales}" if todo else f"Prices are up to date{sales}"
         return note + (f". Not updated: {', '.join(missed)}." if missed else "."), bool(todo or new)
@@ -21180,8 +21331,8 @@ class App(tk.Tk):
             self._auto_sync()
 
     def _auto_sync(self):
-        """Every N minutes while open: grab stats quietly (own thread, a different site from the price checks)."""
-        self._sync_job = None
+        """Every N minutes while open: grab stats quietly (own thread, a different site from the price checks). Also right away, when something
+        asks for it: the one that was waiting is put off then (_schedule_stats_sync), or there would be two from now on."""
         tok = core.load_settings().get("aleca_token", "").strip()
         if tok and not self._stats_syncing:
             self._stats_syncing = True
@@ -21296,6 +21447,13 @@ class App(tk.Tk):
         yes.pack(side="right", pady=6)
         Tooltip(yes, "They only really read when there's chat, a trade or a riven on screen. Click an eye to leave one off, or turn all of it off in Settings")
         self.lbl_always.pack(side="left", padx=12)
+        self.old_bar = tk.Frame(self.main)                   # and when prices are out of date (_tell_old)
+        self.lbl_old = tk.Label(self.old_bar, text="", anchor="w", font=ui_font(10, "bold"))
+        self.b_old_later = ttk.Button(self.old_bar, text="Later", command=lambda: self._answer_old(False))
+        self.b_old_later.pack(side="right", padx=(6, 12), pady=6)
+        self.b_old_check = ttk.Button(self.old_bar, text=CHECK, style="Accent.TButton", command=lambda: self._answer_old(True))
+        self.b_old_check.pack(side="right", pady=6)
+        self.lbl_old.pack(side="left", padx=12)
 
     def _open_log(self):
         path = core.LOG_FILE
@@ -22194,6 +22352,9 @@ class App(tk.Tk):
                 elif kind == "prices_got":
                     self.cfg["prices_got"] = {"platform": msg[1], "day": msg[2], "ts": time.time()}
                     self.save_cfg()
+                    old = self._old_prices()
+                    if old and old[2] and not msg[3]:        # you just tried: the line doesn't have to say it again
+                        self._old_later = old[0]
                     self._color_check()
                 elif kind == "all_checked":
                     self._all_note = msg[1]                  # goes before what the page's own check says (_finish)
@@ -22308,6 +22469,12 @@ class App(tk.Tk):
                         self._lookup_typed()
                     self._refresh_inventory()
                     self._warm_soon()
+                    self.after(AUTO_MS, self.auto_update)
+                elif kind == "auto_day":
+                    self._auto_day(*msg[1:])
+                elif kind == "auto_listed":
+                    if msg[1]:
+                        self.listings_changed()
                 elif kind == "history":
                     if msg[2]:
                         self._pending_note = self._history_note(msg[1])  # shown with the next result message
@@ -22326,6 +22493,13 @@ class App(tk.Tk):
                     self._sellers_busy = False
                     if msg[1] and self._tab() in (TAB_TODAY, TAB_LISTINGS):
                         self._show_view_page()
+                elif kind == "rivens_new":               # they came in by themselves (ask_rivens)
+                    self._rivens_asking, self._riven_day = False, msg[2]
+                    if msg[1] and self._inv_tab_active() and self._inv_sub() == "Rivens":
+                        self._fill_inv()
+                    elif msg[1] and self._tab() == TAB_INSIGHTS and self.insights.view() == "Rivens":
+                        self.insights.show()
+                    self._tell_old()
                 elif kind == "deals":
                     self.deals.got(*msg[1:])
                 elif kind == "baro":

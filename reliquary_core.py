@@ -67,7 +67,7 @@ import urllib.request
 import zipfile
 import zlib
 
-__version__ = "2.55.0"
+__version__ = "2.56.0"
 
 # Where the app looks for new releases (shows "Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -1646,6 +1646,7 @@ _DAILY_COLS = ("mod_rank", "subtype", "amber_stars", "cyan_stars", "moving_avg",
 _daily_lock = threading.Lock()                 # one download, also when two checks start at once
 _daily_failed = {"ts": 0.0}
 _daily_newest = {"day": None, "ts": 0.0}       # the newest day the daily file has, and when that was last looked at
+DAILY_GETTING = "Getting today's prices..."
 daily_say = {"to": None}                       # called with a line for the status bar while the day's file is fetched
 
 
@@ -1821,7 +1822,7 @@ def _daily_from_github(now):
                 newest = lambda: db.execute("SELECT MAX(day) FROM days WHERE items > 0").fetchone()[0] or 0
                 if newest() < last and now - _daily_failed["ts"] >= DAILY_RETRY:
                     if daily_say["to"]:
-                        daily_say["to"]("Getting today's prices...")
+                        daily_say["to"](DAILY_GETTING)
                     got = _daily_download(db)
                     logger.info("daily prices: %s, newest day %s", "file from GitHub" if got else "nothing new on GitHub",
                                 _day_name(newest()))
@@ -1862,7 +1863,7 @@ def _daily_from_relics_run(now, stop=None):
                     return False
                 t0 = time.monotonic()
                 if daily_say["to"]:
-                    daily_say["to"]("Getting today's prices...")
+                    daily_say["to"](DAILY_GETTING)
                 for k, day in enumerate(missing):
                     if stop is not None and stop.is_set():
                         raise Stopped
@@ -3339,11 +3340,11 @@ def daily_statistics(items, platform, stop=None, download=True):
     return out
 
 
-def live_checks(items, platform, stop=None):
-    """How many of these items warframe.market has to be asked about one by one: what a price check's time depends on."""
+def daily_has(items, platform, stop=None):
+    """The ones among these items that are in the day's file. The others are asked about one by one."""
     items = list(items)
     if not items or not daily_ready(platform, stop):
-        return len(items)
+        return []
     try:
         db = _daily_db()
         try:
@@ -3351,8 +3352,14 @@ def live_checks(items, platform, stop=None):
         finally:
             db.close()
     except sqlite3.Error:
-        return len(items)
-    return sum(it.get("id") not in known for it in items)
+        return []
+    return [it for it in items if it.get("id") in known]
+
+
+def live_checks(items, platform, stop=None):
+    """How many of these items warframe.market has to be asked about one by one: what a price check's time depends on."""
+    items = list(items)
+    return len(items) - len(daily_has(items, platform, stop))
 
 
 def _fetch_statistics(items, platform, handle, save, progress=None, stop=None):
@@ -14096,7 +14103,7 @@ def check_riven(weapon, kind, pos, neg, rank=RIVEN_MAX_RANK, rolls=0, mr=None, p
     day, file = riven_saved_day()
     slug = riven_slug(weapon)
     row = file.get(slug) or {}
-    low = load_riven_lows().get(weapon) or ({"low": riven_trash(row["asks"]), "offline": row["offline"], "sold": riven_sold(row, day), "slug": slug} if row else None)
+    low = load_riven_lows().get(weapon) or ({"low": riven_low(row["asks"], row["trash"], day), "offline": row["offline"], "sold": riven_sold(row, day), "slug": slug} if row else None)
     return {"id": None, "weapon": weapon, "path": path, "name": name, "link": f"[{name}]", "type": kind, "rank": rank, "rolls": rolls, "mr": mr,
             "polarity": polarity, "equipped": False, "pos": [x for x, _r in stats[:len(pos)]], "neg": [x for x, _r in stats[len(pos):]],
             "price": None, "low": low, "theirs": True}
@@ -14363,8 +14370,14 @@ RIVEN_URL = f"https://github.com/{GITHUB_REPO}/releases/download/prices/riven-hi
 RIVEN_DAY_FILE = os.path.join(HERE, "reliquary_riven_history.json.gz")      # the last one downloaded
 RIVEN_LATE = 7                                 # days old it may be before one by one
 RIVEN_ASKS = 3                                 # how many of the cheapest make it (the job has to make the old days again)
+# a jump that isn't one: with a single seller the trash price is whatever they ask (Dex Nikana: 50p, 1,500p for a day, 30p)
+RIVEN_JUMP = 2                                 # this many times the usual price
+RIVEN_JUMP_PAST = 4                            # in the days before, where the file doesn't say how many sold it: this many times what's around it
+RIVEN_JUMP_DAYS = 14                           # what's usual: the middle one of this many days before, if at least RIVEN_JUMP_LEAST are known
+RIVEN_JUMP_LEAST = 5
 RIVEN_SOLD_WEEKS = 4                           # nobody traded one last week: the week before, this far back
 _riven_day_failed = {"ts": 0.0}
+_riven_getting = threading.Lock()              # one download at a time: the app gets these by itself, and at Check prices
 _riven_unfiled = {}                            # {weapon: the day of the file that turned out not to have it}
 _riven_read = {"key": None, "got": (None, {})}
 RIVEN_LOWS_FILE = os.path.join(HERE, "reliquary_riven_prices.json")
@@ -14385,6 +14398,39 @@ def riven_trash(asks):
     the first RIVEN_ASKS. None without any. The job, lookups and the graph all use this."""
     asks = asks[:RIVEN_ASKS]
     return asks[(len(asks) - 1) // 2] if asks else None
+
+
+def _riven_usual(past):
+    """What a weapon's trash price usually is, from [(day, plat)] up to then. None: not enough days."""
+    past = [plat for d, plat in past if d >= past[-1][0] - RIVEN_JUMP_DAYS]
+    return int(statistics.median_low(past)) if len(past) >= RIVEN_JUMP_LEAST else None
+
+
+def riven_low(asks, trash, day=None):
+    """riven_trash to show and count with: the usual price instead when only one player sells it, wants RIVEN_JUMP times that or more, and it wasn't
+    already up the two days before. Looked up for 22 days of Nov and Dec 2026: with one seller nine of ten such jumps were gone within three days, with two or more
+    they often stayed (Exergis, Vitrica). trash: the weapon's [(day, plat)] in the daily file, day: the one asks are from (None: now)."""
+    low, past = riven_trash(asks), [x for x in trash if day is None or x[0] < day]
+    usual = _riven_usual(past) if low and len(asks) == 1 else None
+    if usual is None or low < RIVEN_JUMP * usual or all(plat >= 1.5 * usual for _d, plat in past[-2:]):
+        return low
+    return usual
+
+
+def riven_days(row, day):
+    """A weapon's [(day, plat)] trash prices without the jumps that weren't real: the last day's (riven_low), and before that one or two days at
+    over RIVEN_JUMP_PAST times both what was usual and what came after. row: riven_file_check's, day: the file's."""
+    trash, out = row["trash"], []
+    for n, (d, plat) in enumerate(trash):
+        if d == day:
+            if riven_low(row["asks"], trash, day) != riven_trash(row["asks"]):
+                continue
+        else:
+            usual = _riven_usual(trash[:n]) if n else None
+            if usual and plat > RIVEN_JUMP_PAST * usual and any(plat > RIVEN_JUMP_PAST * p for _d, p in trash[n + 1:n + 3]):
+                continue
+        out.append((d, plat))
+    return out
 
 
 def riven_file_check(raw):
@@ -14433,20 +14479,21 @@ def riven_day(platform, now=None):
         return None, {}
     now = now or time.time()
     last = int(now // DAY) - 1
-    day, weapons = riven_saved_day()
-    if RIVEN_URL and (day is None or day < last) and now - _riven_day_failed["ts"] >= DAILY_RETRY:
-        try:
-            raw = http_bytes(RIVEN_URL, timeout=60)
-            got = riven_file_check(raw)
-            if day is None or got[0] > day:
-                day, weapons = got
-                with open(RIVEN_DAY_FILE + ".tmp", "wb") as f:
-                    f.write(raw)
-                os.replace(RIVEN_DAY_FILE + ".tmp", RIVEN_DAY_FILE)
-        except (OSError, ValueError, http.client.HTTPException) as e:
-            logger.warning("riven prices from GitHub: %s", e)
-        if day is None or day < last:
-            _riven_day_failed["ts"] = now
+    with _riven_getting:
+        day, weapons = riven_saved_day()
+        if RIVEN_URL and (day is None or day < last) and now - _riven_day_failed["ts"] >= DAILY_RETRY:
+            try:
+                raw = http_bytes(RIVEN_URL, timeout=60)
+                got = riven_file_check(raw)
+                if day is None or got[0] > day:
+                    day, weapons = got
+                    with open(RIVEN_DAY_FILE + ".tmp", "wb") as f:
+                        f.write(raw)
+                    os.replace(RIVEN_DAY_FILE + ".tmp", RIVEN_DAY_FILE)
+            except (OSError, ValueError, http.client.HTTPException) as e:
+                logger.warning("riven prices from GitHub: %s", e)
+            if day is None or day < last:
+                _riven_day_failed["ts"] = now
     return (day, weapons) if day is not None and day >= last - RIVEN_LATE else (None, {})
 
 
@@ -14457,9 +14504,11 @@ def riven_slug(weapon):
 
 
 def riven_history(slug):
-    """{"trash": [(day since 1970, plat)], "sold": [(day a week's figures came out, plat)]} of a weapon, oldest first."""
-    row = riven_saved_day()[1].get(slug) or {}
-    return {k: row.get(k) or [] for k in ("trash", "sold")}
+    """{"trash": [(day since 1970, plat)], "sold": [(day a week's figures came out, plat)]} of a weapon, oldest first. Without jumps
+    that weren't real (riven_days)."""
+    day, file = riven_saved_day()
+    row = file.get(slug)
+    return {"trash": riven_days(row, day), "sold": row["sold"]} if row else {"trash": [], "sold": []}
 
 
 # What buyers pay for: likely sales of single rivens, per weapon with their stats and what was asked. They're listings that are gone
@@ -14513,7 +14562,11 @@ def riven_sales_saved():
 def fetch_riven_sales(platform, now=None):
     """Download the likely sales when there can be newer ones (tried again after DAILY_RETRY). What's here stays when that
     doesn't work."""
-    now = now or time.time()
+    with _riven_getting:
+        _riven_sales_download(platform, now or time.time())
+
+
+def _riven_sales_download(platform, now):
     day, last = riven_sales_saved()[0], int(now // DAY) - 1
     if platform != "pc" or not RIVEN_SALES_URL or day is not None and day >= last or now - _riven_sales_failed["ts"] < DAILY_RETRY:
         return
@@ -14707,7 +14760,7 @@ def riven_weapon_rows(names, rivens=()):
         mine[riven_slug(r["weapon"])] = mine.get(riven_slug(r["weapon"]), 0) + 1
     out, last = [], riven_sales_saved()[0]
     for slug, row in file.items():
-        weapon, low, past = names.get(slug) or slug.replace("_", " ").title(), riven_trash(row["asks"]), dict(row["trash"])
+        weapon, low, past = names.get(slug) or slug.replace("_", " ").title(), riven_low(row["asks"], row["trash"], day), dict(riven_days(row, day))
         before = next((past[day - 30 - k] for k in range(4) if day - 30 - k in past), None)
         sales = _sales_of(slug)
         rolled = [plat for _d, plat, n, _p, _n in sales if n]
@@ -14797,7 +14850,7 @@ def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None
                 for price in own.get(slug, ()):                                  # not your own
                     if price in asks:
                         asks.remove(price)
-                lows[weapon] = {"low": riven_trash(asks), "cheap": asks[0] if asks else None, "offline": row["offline"],
+                lows[weapon] = {"low": riven_low(asks, row["trash"], day), "cheap": asks[0] if asks else None, "offline": row["offline"],
                                 "sold": riven_sold(row, day), "slug": slug, "ts": (day + 1) * DAY, "day": day}
                 del todo[weapon]
                 filed += 1
@@ -14839,7 +14892,8 @@ def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None
             if reply is None:
                 raise short("warframe.market didn't answer")
             asks, offline = riven_asks(reply, me)
-            lows[weapon] = {"low": riven_trash(asks), "cheap": asks[0] if asks else None, "offline": offline, "slug": slug,
+            past = (file.get(slug) or {}).get("trash") or []
+            lows[weapon] = {"low": riven_low(asks, past), "cheap": asks[0] if asks else None, "offline": offline, "slug": slug,
                             "sold": riven_sold(file.get(slug), file_day) if file else None, "ts": now,
                             **({"asked": True} if live else {})}
             done += 1

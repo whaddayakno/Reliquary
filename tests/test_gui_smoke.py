@@ -44,8 +44,9 @@ def gui(monkeypatch, data_dir, web, tmp_path):
     for _ in range(40):
         left = [t for t in threading.enumerate() if t not in before]
         for t in left:
-            if t.name.endswith("(_loop)"):                       # Trade Watch's: it goes on until it's closed
-                t._target.__self__.stop_evt.set()
+            loop = getattr(t, "_target", None)                   # (gone when it just ended)
+            if t.name.endswith("(_loop)") and loop:              # Trade Watch's: it goes on until it's closed
+                loop.__self__.stop_evt.set()
         if not left:
             break
         try:
@@ -64,6 +65,23 @@ def run(app):
     """Wait for the background worker, then process its messages like the real event loop would."""
     app.worker.join(timeout=10)
     run_queue(app)
+
+
+def test_the_window_opens_all_drawn(gui, monkeypatch):
+    """d, Dec 29: 'it always opens in light mode for a split second, then changes to dark'."""
+    did, style = [], gui.style_ttk
+    gui.core.save_settings(gui={"theme": "dark"})
+    monkeypatch.setattr(gui.App, "attributes", lambda self, *a: did.append(a), raising=False)
+    monkeypatch.setattr(gui.App, "configure", lambda self, **k: did.append(k), raising=False)
+    monkeypatch.setattr(gui.App, "update", lambda self: did.append("drawn"), raising=False)
+    monkeypatch.setattr(gui.App, "_set_icon", lambda self: did.append("made"))           # (that's when Windows gets the window)
+    monkeypatch.setattr(gui.App, "_build_side", lambda self, build=gui.App._build_side: (did.append("filled"), build(self)))
+    monkeypatch.setattr(gui, "style_ttk", lambda root, mode: (did.append(mode), style(root, mode))[1])
+    monkeypatch.setattr(gui, "dark_titlebar", lambda win, dark: did.append(("title bar", dark)))
+    gui.App()
+    dark = {"background": gui.PALETTES["dark"]["bg"]}
+    assert did[:5] == [("-alpha", 0), "dark", dark, "made", "filled"]
+    assert did[-3:] == [("title bar", True), "drawn", ("-alpha", 1)] and "light" not in did
 
 
 def run_queue(app):
@@ -918,6 +936,17 @@ def test_stats_trade_list_and_auto_sync(gui, web):
     app.cfg["stats_sync_min"] = 0                          # 0 = off: nothing scheduled
     app._schedule_stats_sync()
     assert app._sync_job is None
+
+
+def test_a_sync_in_between_doesnt_make_two_timers(gui, monkeypatch):
+    app = gui.App()
+    app.cfg["stats_sync_min"], waiting, n = 15, [], iter(range(1, 99))
+    monkeypatch.setattr(app, "after", lambda ms, *a: (waiting.append(next(n)), waiting[-1])[1])
+    monkeypatch.setattr(app, "after_cancel", waiting.remove)
+    app._schedule_stats_sync()
+    app._auto_sync()                                       # at the opening (auto_update), not from the timer
+    app._auto_sync()
+    assert waiting == [app._sync_job] == [3]
 
 
 def test_my_relics_refinement_columns_and_filter(gui, tmp_path):
@@ -4737,6 +4766,168 @@ def test_what_a_page_is_for_goes_away(gui, data_dir):
     assert up()
 
 
+def test_riven_prices_update_by_themselves(gui, monkeypatch, data_dir):
+    """d, Dec 29: "yes!" to riven prices updating when Reliquary opens."""
+    from test_core import INV_CATALOGUE, INV_DAT, INV_INFO, RIVEN_DAT, RIVEN_INFO
+    core.save_my_items(core.inventory_items(INV_DAT, INV_CATALOGUE, INV_INFO), time.time(), core.inventory_rivens(RIVEN_DAT, RIVEN_INFO))
+    day, loads = int(time.time() // core.DAY) - 1, []
+
+    def file(day, plat):
+        return gzip.compress(json.dumps({"format": 2, "day": day, "days": [day - 1, day], "weeks": [], "weapons": {
+            s: {"asks": [plat] * 3, "trash": [None, plat], "sold": []} for s in ("hek", "sobek")}}).encode())
+    with open(core.RIVEN_DAY_FILE, "wb") as f:
+        f.write(file(day - 1, 1500))
+    there = [file(day, 30)]
+    monkeypatch.setattr(core, "RIVEN_URL", "https://example.test/r.json")
+    monkeypatch.setattr(core, "http_bytes", lambda url, timeout=30: loads.append(url) or there[0])
+    monkeypatch.setattr(core, "get", lambda *a: {"data": []})
+    monkeypatch.setattr(core, "get_v1", lambda *a, **k: 1 / 0)                                    # never one by one
+    app = gui.App()
+    app._data = {"catalogue": INV_CATALOGUE}
+    app.set_view("Insights", "Rivens")
+    app.go("Insights")
+    low = lambda: app.insights.weapon_tree.set("hek", "low")
+    assert low() == "1500p" and not loads                                                         # opening the window waits for nothing
+    app.ask_rivens()
+    until(app, lambda: not app._rivens_asking)
+    assert len(loads) == 1 and low() == "30p" and core.load_riven_lows()["Hek"]["low"] == 30 and app._riven_day == day
+    app.ask_rivens()
+    assert not app._rivens_asking                                                                 # not again for a while
+    app._rivens_asked = 0
+    monkeypatch.setattr(app, "_busy", lambda: True)
+    app.ask_rivens()
+    assert not app._rivens_asking and app._rivens_asked == 0                                      # Check prices is at it
+    monkeypatch.setattr(app, "_busy", lambda: False)
+    monkeypatch.setattr(core, "fetch_riven_lows", lambda *a, **k: 1 / 0)
+    app.ask_rivens()
+    until(app, lambda: not app._rivens_asking)
+    assert low() == "30p"
+
+
+def test_everything_quick_updates_by_itself(gui, monkeypatch, data_dir):
+    """d, Dec 29: "update everything that it can do quickly when it opens (if there's new stuff)"."""
+    app = gui.App()
+    done, cat = [], [{"slug": "a_mod", "id": "1", "tags": ["mod"]}, *({"slug": f"new_{n}", "id": f"n{n}", "tags": ["mod"]} for n in range(50))]
+    app._data = {"catalogue": cat}
+    monkeypatch.setattr(app, "_game_data", lambda *a: (cat, {}, {}))
+    monkeypatch.setattr(app, "_auto_sync", lambda: done.append("trades"))
+    monkeypatch.setattr(app, "_get_my_listings", lambda *a: done.append("listings"))
+    monkeypatch.setattr(app, "_get_my_rivens", lambda *a: done.append("rivens"))
+    monkeypatch.setattr(app, "_tab_changed", lambda *a: done.append("page"))
+    monkeypatch.setattr(core, "save_projections", lambda *a: 0)
+    monkeypatch.setattr(core, "fetch_prices", lambda items, *a, **k: done.append([i["slug"] for i in items]))
+    monkeypatch.setattr(core, "DELAY", 1)
+    monkeypatch.setattr(core, "daily_has", lambda items, *a: [i for i in items if i["id"] == "1"])
+    at = [core.steady_rollover() + gui.OLD_AFTER + 60]
+    monkeypatch.setattr(gui.time, "time", lambda: at[0])
+    there = [core.daily_wanted(at[0])]
+    monkeypatch.setattr(core, "daily_newest", lambda *a: done.append("looked") or there[0])
+    core.save_settings(wfm_user="Tenno")
+
+    def look():
+        done.clear()
+        app.auto_update()
+        until(app, lambda: not app._auto_asking and not app._busy())
+        run_queue(app)
+        for t in threading.enumerate():
+            if t.name == "listings":
+                t.join(5)
+        run_queue(app)
+        return list(done)
+    assert not done                                                                               # opening the window waits for nothing
+    app.cfg["prices_got"] = {"platform": "pc", "day": there[0] - 1, "ts": at[0] - 60}
+    app.v_status.set(core.DAILY_GETTING)
+    assert look() == ["trades", "looked", "listings", "rivens", "looked", ["a_mod"], "page"]      # only what the day's file has: the rest would take long
+    assert app.v_status.get().startswith("Updated 1 prices") and app.cfg["prices_got"]["day"] == there[0]
+    assert look() == []                                                                           # you have the newest
+    at[0] += core.DAY
+    assert look() == ["looked"]                                                                   # nothing newer yet: no check, the line says so
+    assert app._old_prices()[0][0] == "prices" and app._prices_old()
+    assert look() == []                                                                           # not again right away
+    there[0] += 1
+    at[0] += gui.PRICES_AGAIN
+    assert look()[0] == "looked" and ["a_mod"] in done and app._old_prices() is None
+    # opened again
+    app._auto_at = None
+    app.v_status.set("")
+    assert look() == ["trades", "listings", "rivens"]                                             # no new prices: still what can change any time
+    app._auto_at = None
+    at[0] += core.DAY - gui.OLD_AFTER
+    app.v_status.set(core.DAILY_GETTING)
+    assert "looked" in look() and app.v_status.get() == "" and not app._prices_old()              # GitHub needs some hours: Check prices stays gray
+    app._auto_at, there[0] = None, None
+    assert ["a_mod"] not in look()
+    # something else is running
+    app._auto_at, there[0] = 0, core.daily_wanted(at[0])
+    at[0] += gui.PRICES_AGAIN
+    monkeypatch.setattr(app, "_busy", lambda: True)
+    app.auto_update()
+    assert app._auto_at == 0 and not app._auto_asking
+    app._auto_day("pc", there[0], False)
+    assert app._auto_at == 0
+    monkeypatch.setattr(app, "_busy", lambda: False)
+    app.cfg["platform"] = "xbox"                                                                  # one by one there: only when you press it
+    monkeypatch.setattr(core, "daily_newest", lambda *a: 1 / 0)
+    app.auto_update()
+    assert not app._auto_asking
+
+
+def test_a_line_says_when_prices_are_out_of_date(gui, monkeypatch, data_dir):
+    """d, Dec 29: "also notification if prices are out of date"."""
+    app = gui.App()
+    app.go("Stats")
+    line = app.old_bar
+    line.pack_forget = lambda: line.__dict__.pop("_pack", None)
+    up = lambda: (app._color_check(), "_pack" in line.__dict__)[1]
+    out = core.steady_rollover()
+    at = [out + gui.OLD_AFTER + 60]
+    monkeypatch.setattr(gui.time, "time", lambda: at[0])
+    want = core.daily_wanted(at[0])
+    app._auto_at = at[0]
+    assert not up()                                                                               # never checked: the pages say so
+    app.cfg["prices_got"] = {"platform": "pc", "day": want, "ts": at[0]}
+    assert not up()
+    app.cfg["prices_got"] = {"platform": "pc", "day": want - 1, "ts": at[0] - core.DAY}
+    app._auto_at = None
+    assert not up()                                                                               # just opened: they may come in by themselves
+    app._auto_at = at[0]
+    assert up() and app.lbl_old.cget("text") == f"Your prices are from {app._day_name((want - 0.5) * core.DAY)}, couldn't get newer ones yet"
+    at[0] = out + 3600
+    assert app._prices_old() and not up()                                                         # GitHub needs some hours
+    at[0] = out + gui.OLD_AFTER + 60
+    app._answer_old(False)
+    assert not up()
+    at[0] += core.DAY
+    assert up()                                                                                   # Later was for the day before
+    ran = []
+    monkeypatch.setattr(app, "_check_all", lambda *a: ran.append(a))
+    app._answer_old(True)
+    app.worker.join(5)
+    assert ran == [()]                                                                            # Stats has no Check prices of its own
+    app.q.put(("prices_got", "pc", want, False))
+    app.q.put(("idle",))
+    run_queue(app)
+    at[0] += gui.PRICES_AGAIN
+    assert app._prices_old() and not up()                                                         # you just tried: that's enough for today
+    at[0] += core.DAY
+    assert up()
+    app.go("Sets")
+    app.b_search.winfo_manager = lambda: "pack"
+    monkeypatch.setattr(app, "start", lambda: ran.append("start"))
+    app._answer_old(True)
+    assert ran[-1] == "start"                                                                     # what the button on the page does
+    app.cfg["prices_got"] = {"platform": "pc", "day": None, "ts": at[0] - 2 * core.DAY}
+    assert up() and app.lbl_old.cget("text").startswith("You last checked prices on ")
+    # rivens: only when they're days behind, and there's nothing to press
+    app.cfg["prices_got"] = {"platform": "pc", "day": core.daily_wanted(at[0]), "ts": at[0]}
+    app._riven_day = int(at[0] // core.DAY) - 2
+    assert not up()
+    app._riven_day -= 1
+    assert up() and app.lbl_old.cget("text").startswith("Riven prices are from ") and app.b_old_later.cget("text") == "OK"
+    app._answer_old(False)
+    assert not up()
+
+
 def test_check_prices_is_blue_when_prices_are_old(gui, monkeypatch, data_dir):
     app = gui.App()
     app.go("Sets")
@@ -4744,18 +4935,18 @@ def test_check_prices_is_blue_when_prices_are_old(gui, monkeypatch, data_dir):
     at = [core.steady_rollover() + 3600]
     monkeypatch.setattr(gui.time, "time", lambda: at[0])
     assert style() == "Accent.TButton"                                      # never checked
-    app.q.put(("prices_got", "pc", core.daily_wanted(at[0])))
+    app.q.put(("prices_got", "pc", core.daily_wanted(at[0]), False))
     run_queue(app)
     assert app.b_search.cget("style") == "Calm.TButton" and core.load_settings()["gui"]["prices_got"]["platform"] == "pc"
     assert "newest" in app._check_tip()
     at[0] += core.DAY                                                       # the next day's are out
     assert style() == "Accent.TButton"
-    app.q.put(("prices_got", "pc", core.daily_wanted(at[0]) - 1))           # GitHub doesn't have them yet
+    app.q.put(("prices_got", "pc", core.daily_wanted(at[0]) - 1, False))           # GitHub doesn't have them yet
     run_queue(app)
     assert style() == "Calm.TButton"
     at[0] += gui.PRICES_AGAIN
     assert style() == "Accent.TButton"
-    app.q.put(("prices_got", "pc", core.daily_wanted(at[0])))
+    app.q.put(("prices_got", "pc", core.daily_wanted(at[0]), False))
     run_queue(app)
     app.go("Listings")                                                      # the sellers there are from right now
     assert app.b_search.cget("style") == "Accent.TButton"
@@ -4768,7 +4959,7 @@ def test_check_prices_is_blue_when_prices_are_old(gui, monkeypatch, data_dir):
     app.go("Sets")
     app.cfg["platform"] = "xbox"
     assert style() == "Accent.TButton"
-    app.q.put(("prices_got", "xbox", None))                                 # checked one by one
+    app.q.put(("prices_got", "xbox", None, False))                                 # checked one by one
     run_queue(app)
     assert style() == "Calm.TButton"
 
@@ -5096,6 +5287,13 @@ def test_riven_prices_from_the_file_and_looked_up_now(gui, monkeypatch, data_dir
     assert len(asked) == 1 and lows()["Hek"] == "4" and lows()["Sobek"] == "20"
     assert app.v_status.get() == "Hek: trash price is 4p right now, the cheapest one is 4p."
     assert "4p | trash price | 12p | sold last week" in texts()                       # the graph's numbers follow
+    raw = gzip.compress(json.dumps({"format": 2, "day": day, "days": list(range(day - 7, day + 1)), "weeks": [], "weapons": {"hek": past([9], [9] * 8, [])}}).encode())
+    with open(core.RIVEN_DAY_FILE, "wb") as f:
+        f.write(raw)
+    monkeypatch.setattr(core, "get_v1", lambda path, *a, **k: {"payload": {"auctions": [{"buyout_price": 1500, "owner": {"status": "ingame", "ingame_name": "Someone"}}]}})
+    app._start_riven_prices([hek], live=True)
+    done()
+    assert lows()["Hek"] == "9" and app.v_status.get() == "Hek: only one person is selling a trash one, for 1500p. It's usually 9p, so it stays at that."
     app.roll_pane.close()
     app._fill_inv()
     assert app.roll_pane.closed and not t.selection()                             # put away: it stays away
@@ -8343,7 +8541,7 @@ def test_your_listings_page(gui, web, monkeypatch, market, data_dir):
     get = lambda name, *cols: tuple(t.set(row(name), c) for c in cols)
     assert get("max", "name", "of", "ask", "low") == ("Serration", "R10", "75p", "") and page.lbl_when.cget("text") == ""
     # Check prices: your listings, then who else sells them
-    monkeypatch.setattr(app, "_update_prices", lambda: ("", False))
+    monkeypatch.setattr(app, "_update_prices", lambda *a: ("", False))
     app.start()
     run(app)
     assert get("max", "low", "over", "usual") == ("45p", "30p", "46p") and page.lbl_when.cget("text") == "Checked just now"
@@ -8836,7 +9034,7 @@ def test_hiding_asks_you_to_sign_in_and_keeps_the_hidden_ones(gui, web, monkeypa
     core.save_settings(wfm_user="tenno.")
     saved = core.load_my_listings()
     core._write_json(core.LISTINGS_FILE, {**saved, "ts": 0, "hidden": []})
-    monkeypatch.setattr(app, "_update_prices", lambda: ("", False))
+    monkeypatch.setattr(app, "_update_prices", lambda *a: ("", False))
     monkeypatch.setattr(core, "fetch_my_listings", lambda *a: pytest.fail("not needed when you're signed in"))
     app._get_my_listings("tenno.", app._data["catalogue"])
     assert [r["slug"] for r in core.load_my_listings()["hidden"]] == ["serration"]
@@ -8869,7 +9067,7 @@ def test_listings_without_a_name_in_settings(gui, monkeypatch, data_dir):
     app = gui.App()
     app.go("Listings")
     assert "Put your warframe.market name in Settings" in app.listings.tree._empty.cget("text")
-    monkeypatch.setattr(app, "_update_prices", lambda: ("", False))
+    monkeypatch.setattr(app, "_update_prices", lambda *a: ("", False))
     app.start()
     run(app)
     core.save_settings(wfm_user="tenno.")
@@ -9195,6 +9393,8 @@ def test_tab_helper_answers_the_autopost_script(gui, data_dir, monkeypatch):
         def close(self):
             pass
     monkeypatch.setattr(core, "ScreenReader", Reader)
+    there, answer = threading.Event(), core.answer_tab                  # (Windows doesn't open a file that's just being replaced: read it after that)
+    monkeypatch.setattr(core, "answer_tab", lambda *a: (answer(*a), there.set()))
 
     class App:
         cfg = {"watch_area_chat": [10, 600, 500, 300]}
@@ -9203,9 +9403,8 @@ def test_tab_helper_answers_the_autopost_script(gui, data_dir, monkeypatch):
         App.cfg["watch_area_chat"] = area
         with open(core.CHAT_ASK_FILE, "w", encoding="utf-8") as f:
             f.write(f"{n} 0 0 1920 1080\n")
-        end = time.monotonic() + 5
-        while time.monotonic() < end and not (os.path.exists(core.CHAT_TAB_FILE) and open(core.CHAT_TAB_FILE).read().split(" ")[0] == str(n)):
-            threading.Event().wait(0.02)
+        assert there.wait(5)
+        there.clear()
         assert open(core.CHAT_TAB_FILE).read() == f"{n} {tab}"
     helper.close()
 

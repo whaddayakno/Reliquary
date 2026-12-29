@@ -2792,6 +2792,32 @@ def _auction(price, status="ingame", **k):
     return {"buyout_price": price, "closed": False, "visible": True, "owner": {"status": status, "ingame_name": "x"}, **k}
 
 
+def test_riven_jumps_with_one_seller(data_dir):
+    days = list(range(19991, 20001))
+    past = lambda *last: list(zip(days, ([50, 40, 50, 30, 50, 50, 50, 50, 50, 50] + list(last))[-10:]))
+    assert core.riven_low([1500], past(1500), 20000) == 50 == core.riven_low([1500], past())                     # from the file, and looked up now
+    assert core.riven_low([1500], past(1500, 1500), 20000) == 50                                               # up yesterday too: not yet
+    assert core.riven_low([150], past(90, 110, 150), 20000) == 150                                             # that's three days: it's real
+    assert core.riven_low([99], past(99), 20000) == 99 and core.riven_low([10], past(10), 20000) == 10         # not twice as much, or cheaper
+    assert core.riven_low([1500, 1600], past(1500), 20000) == 1500                                             # two who want that
+    assert core.riven_low([1500], past()[-4:]) == 1500 == core.riven_low([1500], []) and core.riven_low([], past()) is None    # what's usual isn't known
+
+    def save(day, asks, trash):
+        raw = gzip.compress(json.dumps({"format": 2, "day": day, "days": list(range(day - len(trash) + 1, day + 1)), "weeks": [],
+                                        "weapons": {"dex_nikana": {"asks": asks, "trash": trash, "sold": []}}}).encode())
+        with open(core.RIVEN_DAY_FILE, "wb") as f:
+            f.write(raw)
+        got, row = core.riven_history("dex_nikana")["trash"], core.riven_weapon_rows(["Dex Nikana"])[0]
+        return [plat for _d, plat in got], row["low"], row["moved"]
+    flat = [30] * 5 + [50] * 28
+    assert save(20000, [1500], flat + [1500]) == (flat, 50, 20)
+    assert save(20001, [15, 30, 50], flat + [1500, 30]) == (flat + [30], 30, 0)                                # gone from the days before too
+    assert save(20002, [15, 30, 50], flat + [1500, 1500, 30]) == (flat + [30], 30, -20)
+    assert save(20003, [80, 90, 95], flat + [250, 240, 80, 90]) == (flat + [250, 240, 80, 90], 90, 40)         # (one that's real comes down slowly)
+    row = core.riven_saved_day()[1]["dex_nikana"]
+    assert row["trash"][-4][1] == 250                                                                          # (the job keeps what it was)
+
+
 def test_riven_trash_price(data_dir, monkeypatch):
     reply = lambda *a: {"payload": {"auctions": list(a)}}
     who = lambda price, name, status="ingame", **k: _auction(price, owner={"status": status, "ingame_name": name}, **k)
