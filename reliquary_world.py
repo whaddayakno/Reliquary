@@ -142,6 +142,107 @@ WEEKLY = ("Archon Hunt", "The Circuit", "Steel Path Circuit", "Netracells", "Dee
 WEEKLY_USUAL = WEEKLY[:6]
 
 
+# ---------- Tenet and Coda weapons ----------
+# Ergo Glast (Tenet, 40 Corrupted Holokeys each) and Eleanor (Coda, 10 Live Heartcells each) have new ones every four days at 0:00 UTC. Which ones comes
+# from the clock: the Coda weapons take turns, the Tenet ones are always the same five. Their element and bonus are random, that's in the vendors' file
+# (core.vendor_stock), from what players report.
+ROTATION = 4 * DAY
+ELEMENTS = ("Impact", "Heat", "Cold", "Electricity", "Toxin", "Magnetic", "Radiation")
+BONUS = 25, 60                                           # %: the least and the most it can be
+WEAPONS = {
+    "coda": {"name": "Coda", "from": 1742256000, "who": "Eleanor", "where": "Höllvania", "price": "10 Live Heartcells",
+             "batches": (("Coda Hema", "Coda Sporothrix", "Coda Catabolyst", "Coda Pox", "Dual Coda Torxica", "Coda Mire", "Coda Motovore"),
+                         ("Coda Bassocyst", "Coda Bubonico", "Coda Synapse", "Coda Tysis", "Coda Caustacyst", "Coda Hirudo", "Coda Pathocyst"))},
+    "tenet": {"name": "Tenet", "from": 1744934400, "who": "Ergo Glast", "where": "Any relay", "price": "40 Corrupted Holokeys",
+              "batches": (("Tenet Ferrox", "Tenet Grigori", "Tenet Livia", "Tenet Exec", "Tenet Agendus"),)}}
+
+
+def weapons(kind, now, stock=None):
+    """
+    What's in the rotation of WEAPONS[kind]: {"from", "until", "weapons": [{"name", "element", "bonus" (%)}], "next": the names after that, () when they
+    stay the same}. element and bonus are None while nobody reported them. stock: core.vendor_stock's.
+    """
+    w = WEAPONS[kind]
+    turn = int((now - w["from"]) // ROTATION)
+    start, batches = w["from"] + turn * ROTATION, w["batches"]
+    said = (stock or {}).get(kind) or {}
+    known = said.get("weapons") or {} if said.get("from") == start else {}
+    rows = [dict(zip(("name", "element", "bonus"), (name, *known.get(name, (None, None))))) for name in batches[turn % len(batches)]]
+    return {"from": start, "until": start + ROTATION, "weapons": rows, "next": batches[(turn + 1) % len(batches)] if len(batches) > 1 else ()}
+
+
+def stock_missing(stock, now):
+    """Is there something the vendors' file could say that isn't known yet?"""
+    week = resets(now)[1] - WEEK
+    return any(w["element"] is None for kind in WEAPONS for w in weapons(kind, now, stock)["weapons"]) or \
+        any((stock.get(who) or {}).get("from") != week for who in ("acrithis", "natahgasa"))
+
+
+def short_weapon(name):
+    """'Coda Bubonico' -> 'Bubonico', 'Dual Coda Torxica' -> 'Dual Torxica'"""
+    return re.sub(r"\b(Coda|Tenet) ", "", name)
+
+
+def wants(rule, weapon):
+    """Is that one of weapons()'s what this rule is after: {"weapon", "element", "bonus": at least so many %}, all of them can be left out."""
+    if rule.get("weapon") and rule["weapon"] != weapon["name"]:
+        return False
+    if not rule.get("element") and not rule.get("bonus"):
+        return True                                      # (any bonus: also while nobody reported it)
+    return weapon["element"] is not None and rule.get("element") in (None, "", weapon["element"]) and weapon["bonus"] >= (rule.get("bonus") or 0)
+
+
+# ---------- weekly vendors ----------
+# What they have changes on Monday, 0:00 UTC (resets). Teshin's and Bird 3's go around, so those are from the clock, and some always have the same. Acrithis'
+# and Natahgasa's are random: from the vendors' file, like the bonuses.
+WEEKS_FROM = 1798416000                                  # Monday, 2026-12-28: the first one of TESHIN and SHARD_ORDER
+TESHIN = (("Shotgun Riven Mod", 75), ("Umbra Forma", 150), ("50,000 Kuva", 55), ("Kitgun Riven Mod", 75), ("3 Forma", 75), ("Zaw Riven Mod", 75),
+          ("30,000 Endo", 150), ("Rifle Riven Mod", 75))         # Steel Essence
+SHARD_ORDER = ("Crimson", "Azure", "Amber")
+VENDORS = {"teshin": ("Teshin", "Any relay"), "bird3": ("Bird 3", "Sanctum Anatomica, Deimos"), "acrithis": ("Acrithis", "Dormizone, Duviri"),
+           "natahgasa": ("Natahgasa", "Fornax, Tau"), "palladino": ("Palladino", "Iron Wake, Earth"), "yonta": ("Yonta", "Chrysalith, Zariman"),
+           "catulast": ("Catulast", "Perita, Tau")}
+# What Acrithis picks five of
+ACRITHIS_CAN = ("10,000 Kuva", "Forma", "Riven Mods", "Arcane Adapters", "Exilus Adapters", "Orokin Catalyst or Reactor")
+# {a word in what they sell: its art_key}, the first one that fits
+ITEM_ART = {"riven mod": "riven", "riven cipher": "rivenidentifier", "riven splicer": "rivensplicer", "riven transmuter": "transmuter", "kuva": "kuva",
+            "endo": "endo", "umbra forma": "formaumbra", "omni forma": "formaaura", "forma": "forma", "crimson": "shard:amar", "azure": "shard:boreal",
+            "amber": "shard:nira", "primary arcane": "weaponprimaryarcaneunlocker", "secondary arcane": "weaponsecondaryarcaneunlocker",
+            "melee arcane": "weaponmeleearcaneunlocker", "exilus warframe": "utilityunlocker", "exilus weapon": "weaponutilityunlocker",
+            "catalyst": "orokincatalyst", "reactor": "orokinreactor", "vosfor": "distillpoints", "aya": "schismkey", "booster": "creditbooster",
+            "requiem": "relic:requiem"}
+
+
+def item_art(name):
+    """The art_key for something a vendor sells, '' when there's no picture for it."""
+    low = name.lower()
+    return next((key for word, key in ITEM_ART.items() if re.search(rf"\b{word}", low)), "")
+
+
+def vendors(now, stock=None):
+    """
+    Who has something for you this week: [{"id" (VENDORS'), "name", "where", "items": [(what, its price or "")], "each": a price for all of them, "same": do
+    they always have that, "next": what comes after it, "maybe": what it can be while nobody reported it}].
+    """
+    week = int((now - WEEKS_FROM) // WEEK)
+    out = []
+
+    def add(who, items, each="", same=False, then="", maybe=()):
+        name, where = VENDORS[who]
+        out.append({"id": who, "name": name, "where": where, "items": list(items), "each": each, "same": same, "next": then, "maybe": tuple(maybe)})
+    (has, price), (then, _price) = TESHIN[week % len(TESHIN)], TESHIN[(week + 1) % len(TESHIN)]
+    add("teshin", [(has, "")], f"{price} Steel Essence", then=then)
+    add("bird3", [(f"{SHARD_ORDER[week % 3]} Archon Shard", "")], "30,000 Cavia standing", then=SHARD_ORDER[(week + 1) % 3])
+    for who, each, maybe in (("acrithis", "10 Pathos Clamps each", ACRITHIS_CAN), ("natahgasa", "", ())):
+        said = (stock or {}).get(who) or {}
+        items = said.get("items") if said.get("from") == WEEKS_FROM + week * WEEK else None
+        add(who, items or [], each if items else "", maybe=() if items else maybe)
+    add("palladino", [("2 Riven Mods", ""), ("3 Riven Transmuters", ""), ("Veiled Riven Cipher", ""), ("35,000 Kuva", ""), ("6,000 Endo", "")], "10 Riven Slivers each", True)
+    add("yonta", [("35,000 Kuva", "")], "5 Voidplume Pinions", True)
+    add("catulast", [("30 Aya", "")], "450 Distilled Lashali", True)
+    return out
+
+
 # ---------- the world state ----------
 SORTIE_BOSSES = {"HYENA": "Hyena Pack", "KELA": "Kela De Thaym", "VOR": "Captain Vor", "RUK": "Sargas Ruk", "HEK": "Vay Hek", "KRIL": "Lech Kril",
                  "TYL": "Tyl Regor", "JACKAL": "Jackal", "ALAD": "Alad V", "AMBULAS": "Ambulas", "NEF": "Nef Anyo", "RAPTOR": "Raptors",
@@ -914,11 +1015,25 @@ cipherplus|StoreIcons/Resources/CraftingComponents/CorpusSuperCipher.png!00_zgT5
 circuits|StoreIcons/Resources/CraftingComponents/ComponentCircuits.png!00_+aP9ablE073RRT9yo1MHNw
 citrineprime|StoreIcons/Primes/CitrinePrime.png!00_zSO43XppfS93hrNWWoorbA
 citrine|StoreIcons/Warframes/Citrine.png!00_xzmBPA-+F8fG5ocAKQzb8w
+codabassocyst|StoreIcons/Weapons/PrimaryWeapons/Weapons/1999InfShotgunWeapon.png!00_aiAfVT3wbyf26HIY6qSgfg
+codabubonico|StoreIcons/Weapons/PrimaryWeapons/Weapons/CodaBubonico.png!00_JMr5nMoNQjnVRUrIbIV-9Q
+codacatabolyst|StoreIcons/Weapons/SecondaryWeapons/Weapons/CodaCatabolyst.png!00_BZf-WQGmjB9DDKhMWiEeIA
+codacaustacyst|StoreIcons/Weapons/MeleeWeapons/Weapons/CodaCaustacyst.png!00_tUWU1TvrXkH9ksDNiiFlqA
+codahema|StoreIcons/Weapons/PrimaryWeapons/Weapons/CodaHema.png!00_KH8imA8271ZExycv8cjFYQ
+codahirudo|StoreIcons/Weapons/MeleeWeapons/Weapons/CodaHirudo.png!00_iuB+qxEmbTeGGG2ftRpO3Q
+codamire|StoreIcons/Weapons/MeleeWeapons/Weapons/CodaMire.png!00_rW6gpM8u+mBbJJdvFvwv0w
+codamotovore|StoreIcons/Weapons/MeleeWeapons/Weapons/InfLichHammerWeapon.png!00_u-qaiCWXsR9ajve2y5NwDQ
+codapathocyst|StoreIcons/Weapons/MeleeWeapons/Weapons/CodaPathocyst.png!00_GW4LOLrQkWIcwOYtXnswfw
+codapox|StoreIcons/Weapons/SecondaryWeapons/Weapons/CodaPox.png!00_BDsVM7LxIRe-1M6tOepz-Q
+codasporothrix|StoreIcons/Weapons/PrimaryWeapons/Weapons/CodaSporothrix.png!00_jEcreHTy0Y7LbpDs-AE1Nw
+codasynapse|StoreIcons/Weapons/PrimaryWeapons/Weapons/CodaSynapse.png!00_1UOby+sg4CMyC4R0E6QLEQ
+codatysis|StoreIcons/Weapons/SecondaryWeapons/Weapons/CodaTysis.png!00_Rn55v2ygM7KCCAO5fWmpug
 codaweaponbucks|StoreIcons/Resources/1999Wf/LiveHeartcell.png!00_gKU3m3KNBNHoERMvIaC-wg
 concentratedgas|StoreIcons/Resources/CraftingComponents/ComponentConcentratedGas.png!00_CqUWaUlogXWQ49OnNJvEag
 concreteframe|StoreIcons/Warframes/Qorvex.png!00_HeSSFekitoiroKhvNuL4rQ
 controlmodule|StoreIcons/Resources/CraftingComponents/ControlModule.png!00_EFUWE+nv71VHhiR7XywDyw
 cowgirl|StoreIcons/Warframes/Mesa.png!00_1joZeE-z65hzxA+TDAO2wg
+creditbooster|StoreIcons/Boosters/CreditBoosterBronze.png!00_3sDZMYx-Wbg9+dLfDW1i1w
 cryotic|StoreIcons/Resources/CraftingComponents/ComponentCryotic.png!00_zXW5CS9ssNRib00dQ44Oqw
 customizationslotunlocker|StoreIcons/MiscItems/AppearanceSlot.png!00_DZHVR1-sJrl2ffXu6GpJHQ
 cyte09|StoreIcons/Warframes/Frumentarius.png!00_Lt-OWCJmlmOI45Nr0MJ3IA
@@ -936,6 +1051,7 @@ devourer|StoreIcons/Warframes/Grendel.png!00_Hp-EPePTWkLNeAIrUZxs4g
 distillpoints|StoreIcons/MiscItems/DistillPoints.png!00_H06g3MjHffl9uZ8WPqFGAw
 dragon|StoreIcons/Warframes/Chroma.png!00_0zqVAyI8G0Pz6AAVSkoDSA
 dread|StoreIcons/Weapons/PrimaryWeapons/Weapons/Dread.png!00_0uh7sZnF8FDwDwGFKlbkDg
+dualcodatorxica|StoreIcons/Weapons/SecondaryWeapons/Weapons/1999InfSporePistolWeapon.png!00_GS5KcKutpfC5SWvIVFEoOw
 dualichor|StoreIcons/Weapons/MeleeWeapons/Weapons/DualIchor.png!00_jlwFErC9oAr-MW-jajONaA
 dualtoxocyst|StoreIcons/Weapons/SecondaryWeapons/Weapons/DualToxocyst.png!00_vkHR0a5ksuW5vr+7IZ+5EA
 duelist|StoreIcons/Warframes/Narin.png!00_VgbHfTbUXTP2KiDkzvlqlQ
@@ -944,6 +1060,7 @@ eidolonium|StoreIcons/Resources/CraftingComponents/Eidolonium.png!00_nDJNd43-66i
 elitium|StoreIcons/Resources/CraftingComponents/Elitium.png!00_-zKoez2niHV4X+rYe+ZDNQ
 emberprime|StoreIcons/Primes/EmberPrime.png!00_q6G8l1lZPrleOHcWrIRoDQ
 ember|StoreIcons/Warframes/Ember.png!00_af6TVvBndMK+16wcN64jxg
+endo|StoreIcons/Currency/EndoIconRenderLarge.png!00_0Pe5xT9UxQ-aGRdJU2BZtg
 enemy:corpus|Player/FactionCorpus.png!00_1x7iPmQPZxSUhh5gg31gjw
 enemy:corrupted|Player/FactionOrokin.png!00_Q81zRsCwP0XGsx+1VzWKcg
 enemy:grineer|Player/FactionGrineer.png!00_8c-Hv8+UHgLGe1f4SJW4IA
@@ -1135,6 +1252,7 @@ relic:lith|Relics/RelicLithD.png!00_8ZBCTzznu7TW1miPPYOauA
 relic:meso|Relics/RelicMesoD.png!00_YnW-MWrqd3JE32EROH2M1g
 relic:neo|Relics/RelicNeoD.png!00_sTQTN2sGavfbGBesYc0N2w
 relic:omnia|StoreIcons/Currency/Luminous.png!00_PfT+Jag9EM1cS5nMw5VEeg
+relic:requiem|Relics/RelicImmortalD.png!00_2CWBpNZlqM3Qc59yeIuJkw
 revenantprime|StoreIcons/Primes/RevenantPrime.png!00_EDrJYy3O-Al9mX388Eq9ig
 revenant|StoreIcons/Warframes/Revenant.png!00_z1m8G4HXZsdUhDm2Gn-aYQ
 rhinoprime|StoreIcons/Primes/RhinoPrime.png!00_uex4imjfULgsR3CD-pl6LQ
@@ -1142,6 +1260,7 @@ rhino|StoreIcons/Warframes/Rhino.png!00_fUgJNigwzECHlEI-h9bWLg
 rivenfragment|StoreIcons/Consumables/RivenFragment.png!00_eRRMcWZURkoRHAuTkGm6iw
 rivenidentifier|StoreIcons/Gear/RivenCipher.png!00_EZkOI6rJOd1Xia3tcX2QlA
 rivensplicer|StoreIcons/Resources/RivenSplicer.png!00_pRkATMbpPrJ52sJEbjXE0Q
+riven|/Lotus/Interface/Cards/Images/OmegaMod.png!00_ruOfTkt9sdkVr+7q0FwRig
 rubedo|StoreIcons/Resources/CraftingComponents/ComponentRubedo.png!00_IOql-IQcrgKmHNCqFdgz2A
 runner|StoreIcons/Warframes/Gauss.png!00_-c2p4CkQ1H4i7RMiGBxX5w
 salvage1000junctionreward|StoreIcons/Resources/CraftingComponents/ComponentSalvage.png!00_exAVWZ0l1e3Y50TNjZnt8w
@@ -1195,6 +1314,11 @@ taufornaxresourcesentientvitalizer|StoreIcons/Resources/TauFornax/TauFornaxResou
 taufornaxresourceuniversalamniotika|StoreIcons/Resources/TauFornax/TauFornaxResourceUniversalAmniotika.png!00_E1MICMdvlx4sRNM96ItcHw
 tellurium|StoreIcons/Resources/CraftingComponents/Tellurium.png!00_-VvLOdYCaVTOq4vkSc-e0g
 temple|StoreIcons/Warframes/Temple.png!00_u7OaI4+y2l2MSzLqaORcpg
+tenetagendus|StoreIcons/Weapons/MeleeWeapons/Weapons/CrpHammerShield.png!00_pWq497fdbpZky2rsFlvK3g
+tenetexec|StoreIcons/Weapons/MeleeWeapons/Weapons/CrpBigSlash.png!00_oNWg5mktO5T0-I-tYBSX-A
+tenetferrox|StoreIcons/Weapons/PrimaryWeapons/Weapons/TenetFerrox.png!00_6kgLdocOEOhDV5NYO+G9YQ
+tenetgrigori|StoreIcons/Weapons/MeleeWeapons/Weapons/CrpBriefcaseScythe.png!00_iSotI19vKPIUy1qhOWcULA
+tenetlivia|StoreIcons/Weapons/MeleeWeapons/Weapons/CrpBriefcase2HKatana.png!00_mHssncC4cVN1iN8lEOaUIQ
 tengu|StoreIcons/Warframes/Zephyr.png!00_rjNAK4-rth0kgak8s6Pbig
 titaniaprime|StoreIcons/Primes/TitaniaPrime.png!00_33P4mPvvsMDNsjU3Yi2K2w
 titania|StoreIcons/Warframes/Titania.png!00_zkJT1q2bgvS1S+AZNZUKLA
@@ -1203,6 +1327,7 @@ tnwarchonitembase|StoreIcons/MiscItems/NewWar/TNWArchonItemBase.png!00_XAQ+OE1Ez
 tnwarchonitemboreal|StoreIcons/MiscItems/NewWar/TNWArchonItemBoreal.png!00_MOUm0S3RYIpzTLHvxSQIIQ
 tnwarchonitemnira|StoreIcons/MiscItems/NewWar/TNWArchonItemNira.png!00_yjod22dezyI5uhYWtjDQjA
 torid|StoreIcons/Weapons/PrimaryWeapons/Weapons/Torid.png!00_gU076-1G9miDgJJuPslshQ
+transmuter|StoreIcons/Objects/Eidolon/SentientSecretItem.png!00_2r47be5Gm66e-CvyAbchOw
 trapperprime|StoreIcons/Primes/VaubanPrime.png!00_vLH9K4tlkiwRzFFSx2fLog
 trapper|StoreIcons/Warframes/Vauban.png!00_x0Lfyaf1+i2h6XaWJXxumQ
 trinityprime|StoreIcons/Primes/TrinityPrime.png!00_7FMwlwgkrzP+2Rteni7EZQ

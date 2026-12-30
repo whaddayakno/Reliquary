@@ -1,0 +1,48 @@
+name: vendors
+
+# A few times a day: the bonuses of the Tenet and Coda weapons that are in, and what Acrithis and Natahgasa sell this week, from what players report on the Warframe
+# Wiki (three pages), as a small file the app downloads, attached to the release "prices".
+
+on:
+  schedule:                 # they change at 0:00 UTC: the weapons every four days, the vendors on Monday
+    - cron: "17 0 * * *"
+    - cron: "47 0 * * *"
+    - cron: "37 1 * * *"
+    - cron: "7 3 * * *"
+    - cron: "27 5 * * *"
+    - cron: "7 9 * * *"
+    - cron: "7 14 * * *"
+    - cron: "7 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write           # to replace the file on the release
+
+concurrency: vendors
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Read what players reported and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          # Only without that file on the release does a new one start: after a download that failed it would forget the bonuses before these
+          names=$(gh release view prices --json assets --jq '.assets[].name')
+          if grep -qxF game-vendors.json <<< "$names"; then gh release download prices --pattern game-vendors.json; fi
+          code=0
+          python tools/vendor_stock.py game-vendors.json || code=$?
+          if [ "$code" = 3 ]; then exit 0; fi
+          if [ "$code" != 0 ] && [ "$SCHEDULE" != "" ] && [ "$SCHEDULE" != "7 19 * * *" ]; then
+            echo "::warning::That didn't work, a later run tries again"
+            exit 0
+          fi
+          if [ "$code" != 0 ]; then exit "$code"; fi
+          gh release upload prices game-vendors.json --clobber
