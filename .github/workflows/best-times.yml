@@ -1,0 +1,55 @@
+name: best-times
+
+# Once a day: add what sold in every hour to hourly-sales-YYYY-MM.json.gz on the pre-release "prices", and make the small file with the hours most stuff
+# sells in (busy-hours.json) from it. The sales are warframe.market's, saved every night by WarStonks (https://github.com/Py-xxx/WSHistory), thanks!
+# warframe.market itself isn't asked anything.
+
+on:
+  schedule:
+    - cron: "7 5 * * *"     # WarStonks has a new day between 03:20 and 06:20 UTC
+    - cron: "7 9 * * *"     # again, in case it was late or GitHub skipped one; does nothing when it's done
+    - cron: "7 16 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write           # to replace the files on the release
+
+concurrency: best-times
+
+jobs:
+  hours:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Add the new days and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          mkdir hours
+          # Only without a month's file on the release does a new one start: a download that fails ends it here, or it would replace the whole month
+          names=$(gh release view prices --json assets --jq '.assets[].name')
+          for back in 0 1 2 3; do
+            file="hourly-sales-$(date -u -d "$(date -u +%Y-%m-15) -$back month" +%Y-%m).json.gz"
+            if grep -qxF "$file" <<< "$names"; then gh release download prices --pattern "$file" --dir hours; fi
+          done
+          touch before
+          code=0
+          python tools/hourly_sales.py hours || code=$?
+          if [ "$code" = 3 ]; then exit 0; fi
+          if [ "$code" != 0 ] && [ "$SCHEDULE" != "" ] && [ "$SCHEDULE" != "7 16 * * *" ]; then
+            echo "::warning::That didn't work, a later run tries again"
+            exit 0
+          fi
+          if [ "$code" != 0 ]; then exit "$code"; fi
+          for file in $(find hours -name '*.json*' -newer before | sort -r); do       # (the months first: what's in them is never made again)
+            for wait in 10 30 60 end; do            # (--clobber takes the old one away first, so don't give up after one try)
+              if gh release upload prices "$file" --clobber; then break; fi
+              if [ "$wait" = end ]; then exit 1; fi
+              sleep "$wait"
+            done
+          done
