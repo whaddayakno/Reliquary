@@ -95,6 +95,43 @@ jobs:
           if [ "$code" != 0 ]; then exit "$code"; fi
           gh release upload prices riven-sales.json.gz --clobber
 
+  riven-trades:             # everything from Warframe's own weekly report of what rivens were traded for: new on Mondays
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Add this week and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          mkdir made
+          # Only without a file on the release does a new one start: a download that fails ends it here
+          names=$(gh release view prices --json assets --jq '.assets[].name')
+          for file in riven-trades-{pc,ps4,xb1,swi}.json.gz riven-rolled.json.gz; do
+            if grep -qxF "$file" <<< "$names"; then gh release download prices --pattern "$file" --dir made; fi
+          done
+          touch before
+          code=0
+          python tools/riven_trades.py made || code=$?
+          if [ "$code" != 0 ] && [ "$code" != 1 ] && [ "$code" != 3 ]; then exit "$code"; fi
+          for file in $(find made -name '*.gz' -newer before); do
+            for wait in 10 30 60 0; do              # (--clobber takes the old one away first, so don't give up after one try)
+              if gh release upload prices "$file" --clobber; then continue 2; fi
+              sleep "$wait"
+            done
+            exit 1
+          done
+          if [ "$code" = 3 ]; then exit 0; fi
+          if [ "$code" != 0 ] && [ "$SCHEDULE" != "" ] && [ "$SCHEDULE" != "42 15 * * *" ]; then
+            echo "::warning::Not there yet, a later run tries again"
+            exit 0
+          fi
+          exit "$code"
+
   sellers:                  # how many people sell each relic, prime part, set, mod and arcane: once a day, about 17 minutes
     runs-on: ubuntu-latest
     timeout-minutes: 45

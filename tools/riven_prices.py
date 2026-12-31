@@ -112,8 +112,8 @@ def asks(rows):
     return out
 
 
-def weekly_rows(raw):
-    """The rows for one weapon each of one of Warframe's weekly files, which isn't quite JSON, with "slug"."""
+def weekly_rows(raw, veiled=False):
+    """The rows for one weapon each of one of Warframe's weekly files, which isn't quite JSON, with "slug". veiled: the ones without a weapon too, slug ""."""
     text = raw.decode("utf-8")
     try:
         data = json.loads(text)
@@ -121,7 +121,7 @@ def weekly_rows(raw):
         text = re.sub(r"^(\s*)(\w+):", r'\1"\2":', text, flags=re.M)
         text = re.sub(r"'([^'\n]*)'(?=,?\s*$)", lambda m: json.dumps(m[1]), text, flags=re.M)
         data = json.loads(re.sub(r",(\s*[}\]])", r"\1", text))
-    return [{**r, "slug": weekly_slug(r["compatibility"])} for r in data if r.get("compatibility")]
+    return [{**r, "slug": weekly_slug(r.get("compatibility") or "")} for r in data if r.get("compatibility") or veiled]
 
 
 def weekly_slug(name):
