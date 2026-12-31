@@ -52,12 +52,15 @@ def test_it_keeps_every_week_with_everything_in_it(tool, monkeypatch, tmp_path):
     assert got["rolled"]["ack_and_brunt"][-1] == [100, 150, 3.14, 1, 900, 4] and got["unrolled"]["ack_and_brunt"][-1][0] == 9 and got["veiled"]["Melee Riven Mod"][-1][0] == 8
     assert got["names"]["ack_and_brunt"] == ["ACK & BRUNT", "Melee Riven Mod"]
     app = read(small)
-    assert len(app["weeks"]) == tool.KEEP and set(app["weapons"]) == {"ack_and_brunt"} and app["weapons"]["ack_and_brunt"][-1] == [100, 150, 900, 4]
+    assert len(app["weeks"]) == tool.KEEP and set(app["weapons"]) == {"ack_and_brunt"} and app["weapons"]["ack_and_brunt"][-1] == [100, 150, 3.14, 900, 4]
     asked.clear()
     there[tool.WEEKLY.format(platform="PC")] = report(120)                                       # the new one: only that one is asked for, and kept beside the rest
     assert tool.main(folder, TODAY) == 0
     assert [u for u in asked if "PC" in u] == [tool.WEEKLY.format(platform="PC")] and len(read(path)["weeks"]) == 62 and read(small)["weeks"][-1] == tool.number(MONDAY)
     assert tool.main(folder, TODAY) == 3
+    with open(small, "wb") as f:                                                                 # from an older version: made again
+        f.write(gzip.compress(b"{}"))
+    assert tool.main(folder, TODAY) == 0 and read(small)["format"] == 2 and tool.main(folder, TODAY) == 3
     assert not os.path.exists(os.path.join(folder, "riven-trades-ps4.json.gz"))                  # nothing there for it: only PC counts
     there[tool.WEEKLY.format(platform="PS4")] = report(5)
     assert tool.main(folder, TODAY) == 3 and len(read(os.path.join(folder, "riven-trades-ps4.json.gz"))["weeks"]) == 1

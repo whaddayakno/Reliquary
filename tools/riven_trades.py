@@ -27,14 +27,14 @@ WEEKLY = "https://www-static.warframe.com/repos/weeklyRivens{platform}.json"
 ARCHIVE = "https://raw.githubusercontent.com/CloudeaSoft/warframe-weekly-rivens-archive/main/data/{platform}/{week}_weeklyRivens{platform}.json"
 DATES = "https://warframe-weekly-rivens-archive.pages.dev/dates.json"      # {platform: ["2019_W13", ...]}: the weeks the archive has
 FIELDS = ("median", "avg", "stddev", "min", "max", "pop")
-KEEP = 48               # weeks in the app's file: a weapon that rarely trades needs that many (core.riven_top_price)
+KEEP = 24               # weeks in the app's file: a weapon that rarely trades needs that many (core.riven_top_price)
 WHOLE = {"PC": 330, "PS4": 60, "XB1": 60, "SWI": 5}         # weapons with rolled rivens a new week has at least, or it's cut off
 SOURCE = "Digital Extremes' weekly riven file, older weeks from https://github.com/CloudeaSoft/warframe-weekly-rivens-archive (MIT)"
 ALL_ABOUT = {"about": "What rivens were traded for in Warframe on one platform in the week before each of weeks (days counted from 1970). rolled, unrolled: per weapon, veiled: per type of "
                       "riven, one row per week with the numbers in fields, null without trades. pop: how much it's traded, 100 = the most. names: each weapon's name in the report and its "
                       "type of riven. skipped: weeks the archive only has an empty file or another week's for.", "source": SOURCE}
 ABOUT = {"about": "Per weapon, what rolled rivens were traded for on PC in the week before each of weeks (days counted from 1970): "
-                  "[the middle price, the average, the most, popularity: 100 = the most traded].", "source": SOURCE}
+                  "[the middle price, the average, how far prices spread (standard deviation), the most, popularity: 100 = the most traded].", "source": SOURCE}
 KINDS = ("rolled", "unrolled", "veiled")
 
 monday_of = lambda week: dt.date.fromisocalendar(int(week[:4]), int(week[6:]), 1)          # "2019_W13"
@@ -81,10 +81,19 @@ def pack_all(weeks, names, skipped=()):
 
 def pack(weeks):
     """The app's file."""
-    days, at = sorted(weeks)[-KEEP:], [FIELDS.index(k) for k in ("median", "avg", "max", "pop")]
-    row = lambda r: [r[n] for n in at] if r and all(r[n] > 0 for n in at) else None
+    days, at = sorted(weeks)[-KEEP:], [FIELDS.index(k) for k in ("median", "avg", "stddev", "max", "pop")]
+    row = lambda r: [r[n] for n in at] if r and r[0] > 0 and r[-1] > 0 else None
     rows = {slug: [row(weeks[d]["rolled"].get(slug)) for d in days] for slug in sorted({slug for d in days for slug in weeks[d]["rolled"]})}
-    return gzip.compress(json.dumps({"format": 1, **ABOUT, "weeks": days, "weapons": {s: r for s, r in rows.items() if any(r)}}, separators=(",", ":")).encode(), 9, mtime=0)
+    return gzip.compress(json.dumps({"format": 2, **ABOUT, "weeks": days, "weapons": {s: r for s, r in rows.items() if any(r)}}, separators=(",", ":")).encode(), 9, mtime=0)
+
+
+def same(path, raw):
+    """Is there a file with just this in it already?"""
+    try:
+        with open(path, "rb") as f:
+            return gzip.decompress(f.read()) == gzip.decompress(raw)
+    except (OSError, EOFError):
+        return False
 
 
 def add_weeks(platform, weeks, names, skipped, archived, monday):
@@ -134,8 +143,9 @@ def main(folder, today=None):
                 print(f"{platform}: {len(weeks)} weeks")
             if platform == "PC":
                 small = os.path.join(folder, "riven-rolled.json.gz")
-                if weeks and (new or not os.path.exists(small)):
-                    prices.write(small, pack(weeks))
+                raw = pack(weeks) if weeks else None
+                if raw and not same(small, raw):
+                    prices.write(small, raw)
                     new = True
                 code = (0 if new else 3) if number(monday) in weeks else 1
         except (OSError, ValueError) as e:
