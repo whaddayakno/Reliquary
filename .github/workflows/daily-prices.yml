@@ -95,6 +95,31 @@ jobs:
           if [ "$code" != 0 ]; then exit "$code"; fi
           gh release upload prices riven-sales.json.gz --clobber
 
+  riven-hands:              # which rolls change hands: on its own too, all 8 weeks again every day
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: See which rivens changed hands and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          pip install --quiet --only-binary=:all: pyarrow==27.0.0
+          gh release download prices --pattern riven-hands.json.gz || echo "None yet, making the first one"
+          code=0
+          python tools/riven_hands.py riven-hands.json.gz || code=$?
+          if [ "$code" = 3 ]; then exit 0; fi
+          if [ "$code" != 0 ] && [ "$SCHEDULE" != "" ] && [ "$SCHEDULE" != "42 15 * * *" ]; then
+            echo "::warning::Not there yet, a later run tries again"
+            exit 0
+          fi
+          if [ "$code" != 0 ]; then exit "$code"; fi
+          gh release upload prices riven-hands.json.gz --clobber
+
   riven-trades:             # everything from Warframe's own weekly report of what rivens were traded for: new on Mondays
     runs-on: ubuntu-latest
     timeout-minutes: 15
