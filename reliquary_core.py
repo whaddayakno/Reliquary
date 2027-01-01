@@ -14998,6 +14998,7 @@ def fetch_riven_rolled(platform, now=None):
                 with open(RIVEN_ROLLED_FILE + ".tmp", "wb") as f:
                     f.write(raw)
                 os.replace(RIVEN_ROLLED_FILE + ".tmp", RIVEN_ROLLED_FILE)
+                _riven_rolled_read["key"] = None         # (two files of one size in the same moment look the same)
                 day = got
         except (OSError, ValueError, http.client.HTTPException) as e:
             logger.warning("rolled rivens from GitHub: %s", e)
