@@ -69,7 +69,7 @@ import urllib.request
 import zipfile
 import zlib
 
-__version__ = "2.57.0"
+__version__ = "2.58.0"
 
 # Where the app looks for new releases (shows "Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -5001,7 +5001,7 @@ CHAT_BOX_FILE = os.path.join(HERE, "reliquary_chat_box.txt")     # where chat's 
 RUN_WHISPER_FILE = os.path.join(HERE, "reliquary_run_whispers.txt")    # the ones you clicked Send for on Relic Runs
 CHAT_ASK_FILE = os.path.join(HERE, "reliquary_chat_ask.txt")     # the auto-post script asks which chat tab is open (tab_asked)...
 CHAT_TAB_FILE = os.path.join(HERE, "reliquary_chat_tab.txt")     # ...and Reliquary answers (answer_tab)
-AUTOPOST_VERSION = 15
+AUTOPOST_VERSION = 16
 
 
 def save_chat_messages(msgs):
@@ -5115,7 +5115,7 @@ SendNext(trade := false) {
         return SendWhisper()
     msgs := LoadMessages()
     if (msgs.Length = 0) {
-        Tip("No messages yet - make a list in Reliquary's Trade Chat tab first.")
+        Tip("No messages yet - make a list on Reliquary's Post in chat page first.")
         return false
     }
     sig := ""
@@ -5159,8 +5159,8 @@ Buyers(file := WHISPER_FILE) {
 SendWhisper() {
     todo := Buyers()
     if (todo.Length = 0) {
-        Tip("Nobody on your list - nothing sent. Add buyers in Reliquary's Trade Watch (or right-click them there).`n"
-            . "To send your Trade Chat messages, untick '__L_NEXT__ sends my list' there.")
+        Tip("Nobody on your list - nothing sent. Add buyers in Reliquary's Buyers & prices (or right-click them there).`n"
+            . "To send your trade chat messages, untick '__L_NEXT__ sends my list' there.")
         return
     }
     if !Whisper(todo[1])
@@ -5462,7 +5462,7 @@ SendChat(msg, trade := false) {
 ToggleAuto() {
     global auto, autoUntil
     if (!auto && FileExist(WHISPER_FILE)) {
-        Tip("__L_NEXT__ sends your whisper list now. Untick that in Reliquary's Trade Watch to post automatically.")
+        Tip("__L_NEXT__ sends your whisper list now. Untick that in Reliquary's Buyers & prices to post automatically.")
         return
     }
     auto := !auto
@@ -10458,6 +10458,32 @@ def load_forma():
     return _read_json(MY_ITEMS_FILE, {}).get("forma")
 
 
+INCARNON = 512                                           # the bit in a weapon's Features that says it has an Incarnon Genesis
+
+
+def aleca_dat_circuit(inv, info=None):
+    """
+    What you have of what the Circuit gives, from a lastData.dat inventory: {"subsumed": [warframes the Helminth had], "incarnons": [weapons with an Incarnon
+    Genesis on them, and the ones you have an adapter for]}. None for what it doesn't say. info: de_item_info's.
+    """
+    frames, weapons = (info or {}).get("frames") or {}, (info or {}).get("weapons") or {}
+    eaten = (inv.get("InfestedFoundry") or {}).get("ConsumedSuits")
+    subsumed = sorted({frames[s["s"]] for s in eaten if s.get("s") in frames}) if frames and isinstance(eaten, list) else None
+    words = lambda path: re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", path.rsplit("/", 1)[-1])
+    guns = [g for kind in ("LongGuns", "Pistols", "Melee") for g in inv.get(kind) or [] if isinstance(g, dict)]
+    have = {weapons[g["ItemType"]][0] for g in guns if int(g.get("Features") or 0) & INCARNON and g.get("ItemType") in weapons}
+    for m in (*(inv.get("MiscItems") or []), *(inv.get("Recipes") or [])):
+        hit = re.search(r"/IncarnonAdapters/.*?(\w+)Incarnon(?:Unlocker|Blueprint)$", m.get("ItemType") or "")
+        if hit and int(m.get("ItemCount") or 0) > 0:
+            have.add(words(hit[1]))
+    return {"subsumed": subsumed, "incarnons": sorted(have) if guns and weapons else None}
+
+
+def load_circuit():
+    """aleca_dat_circuit's, as of the last lastData.dat read, {} when that isn't known."""
+    return _read_json(MY_ITEMS_FILE, {}).get("circuit") or {}
+
+
 KUVA_PATH = "/Lotus/Types/Items/MiscItems/Kuva"
 KUVA_POINTS_MAX = 10000
 
@@ -10540,7 +10566,8 @@ def import_aleca_dat(catalogue, path=None, last_mtime=None):
         logger.exception("Kuva not saved")
     try:                                          # Sets, Mods, Arcanes, Rivens, Misc
         info = de_item_info()
-        save_my_items(inventory_items(inv, catalogue, info), synced, inventory_rivens(inv, info), aleca_dat_forma(inv), aleca_dat_riven_slots(inv))
+        save_my_items(inventory_items(inv, catalogue, info), synced, inventory_rivens(inv, info), aleca_dat_forma(inv), aleca_dat_riven_slots(inv),
+                      aleca_dat_circuit(inv, info))
     except Exception:  # noqa: BLE001 - the relic list still counts
         logger.exception("inventory items not saved")
     return {"mtime": mtime, "synced": synced, "totals": totals, "detail": detail, "parts": parts, "plat": plat, "unknown": unknown}
@@ -10725,19 +10752,21 @@ _OID = re.compile(r"^[0-9a-f]{24}$")
 
 def de_item_info(max_age=DAY):
     """{"caps": {item path: max rank, where it isn't 30}, "qty": {built path: {part path: how many it takes}},
-    "weapons": {path: [name, riven disposition]}, "rivens": {riven type: {stat tag: base value}}} from DE's Public
+    "weapons": {path: [name, riven disposition]}, "frames": {path: a warframe's name}, "rivens": {riven type: {stat tag: base value}}} from DE's Public
     Export, saved for a day (stale copy, or empty, if it can't be had). Never raises."""
     saved = _read_json(DE_ITEMS_FILE, {})
-    if saved.get("caps") is not None and "rivens" in saved and time.time() - saved.get("ts", 0) < max_age:
+    if saved.get("caps") is not None and "rivens" in saved and "frames" in saved and time.time() - saved.get("ts", 0) < max_age:
         return saved
     try:
-        caps, weapons, index = {}, {}, _de_index()
+        caps, weapons, frames, index = {}, {}, {}, _de_index()
         for kind in ("ExportWeapons", "ExportWarframes", "ExportSentinels"):
             for w in _de_export(kind, index).get(kind) or []:
                 if w.get("maxLevelCap") and w["maxLevelCap"] != 30:
                     caps[w["uniqueName"]] = w["maxLevelCap"]
                 if w.get("omegaAttenuation") and w.get("name"):
                     weapons[w["uniqueName"]] = [re.sub(r"<[^>]*>\s*", "", w["name"]).strip(), w["omegaAttenuation"]]
+                if w.get("productCategory") == "Suits" and w.get("name"):
+                    frames[w["uniqueName"]] = w["name"].strip()
         qty = {}
         for r in _de_export("ExportRecipes", index).get("ExportRecipes") or []:
             need = {}
@@ -10751,14 +10780,14 @@ def de_item_info(max_age=DAY):
             if u.get("uniqueName") in _UNVEILED_TYPES:
                 rivens[_UNVEILED_TYPES[u["uniqueName"]]] = {
                     e["tag"]: abs(e["upgradeValues"][0]["value"]) for e in u.get("upgradeEntries") or [] if e.get("upgradeValues")}
-        info = {"ts": time.time(), "caps": caps, "qty": qty, "weapons": weapons, "rivens": rivens}
+        info = {"ts": time.time(), "caps": caps, "qty": qty, "weapons": weapons, "frames": frames, "rivens": rivens}
         _write_json(DE_ITEMS_FILE, info)
         return info
     except Exception as e:  # noqa: BLE001 - without it: everything maxes at 30, every set takes one of each part
         logger.info("DE item info unavailable: %s", e)
     if saved.get("caps") is not None:
         return saved
-    empty = {"ts": time.time() - max_age + 3600, "caps": {}, "qty": {}, "weapons": {}, "rivens": {}}     # try again in an hour, not every read
+    empty = {"ts": time.time() - max_age + 3600, "caps": {}, "qty": {}, "weapons": {}, "frames": {}, "rivens": {}}     # try again in an hour, not every read
     _write_json(DE_ITEMS_FILE, empty)
     return empty
 
@@ -11230,11 +11259,11 @@ def inv_vaulted(catalogue, relic_data):
     return out
 
 
-def save_my_items(items, ts, rivens=(), forma=None, slots=None):
-    """slots: how many rivens you have room for (aleca_dat_riven_slots)."""
+def save_my_items(items, ts, rivens=(), forma=None, slots=None, circuit=None):
+    """slots: how many rivens you have room for (aleca_dat_riven_slots), circuit: aleca_dat_circuit's."""
     keep = ("have", "ranks", "equipped", "in_use", "built", "mastered", "complete", "parts", "owned", "kinds")
     note_gone_rivens(rivens, ts)
-    _write_json(MY_ITEMS_FILE, {"ts": ts, "rivens": list(rivens), "forma": forma, "riven_slots": slots,
+    _write_json(MY_ITEMS_FILE, {"ts": ts, "rivens": list(rivens), "forma": forma, "riven_slots": slots, "circuit": circuit,
                                 "items": {slug: {k: r[k] for k in keep if k in r} for slug, r in items.items()}})
 
 
@@ -14864,8 +14893,6 @@ def riven_trash_line(slug):
 
 RIVEN_SALES_URL = f"https://github.com/{GITHUB_REPO}/releases/download/prices/riven-sales.json.gz"
 RIVEN_SALES_FILE = os.path.join(HERE, "reliquary_riven_sales.json.gz")      # the last one downloaded
-RIVEN_PAID_OF, RIVEN_PAID_LEAST = 10, 5         # the stats of this many of the dearest are counted, if at least that many went for
-RIVEN_PAID_OVER = 1.5                          # this much more than usual (else it's only what unrolled ones cost)
 _riven_sales_failed = {"ts": 0.0}
 _riven_sales_read = {"key": None, "got": (None, {})}
 
@@ -15159,7 +15186,7 @@ def riven_god_sales(weapon, kind, slots, sheet):
 
 def riven_what_to_roll(kinds, costs, rivens=()):
     """
-    Every weapon's rivens as something to roll and sell: [{"weapon", "slug", "low" (trash price), "good", "middle", "god", "usual", "trades" (riven_roll_prices), "rolls", "god_rolls",
+    Every weapon's rivens as something to roll and sell: [{"weapon", "slug", "low" (trash price), "moved", "change" (riven_moved), "good", "middle", "god", "usual", "trades" (riven_roll_prices), "rolls", "god_rolls",
     "god_roll", "splice" (reliquary_rolls.roll_costs, None: not worked out yet), "per" (plat a Good one makes per roll, over the trash price), "have" (your unveiled ones)}], the most
     plat per roll first. kinds: {weapon: its riven's type}, costs: {weapon: roll_costs'}. PC only, from the saved files.
     """
@@ -15175,33 +15202,10 @@ def riven_what_to_roll(kinds, costs, rivens=()):
         if not got:
             continue
         low, rolls = riven_low(row["asks"], row["trash"], day) if row else None, cost.get("rolls")
-        out.append({"weapon": weapon, "slug": slug, "low": low, **got, "rolls": rolls, "god_rolls": cost.get("god_rolls"), "god_roll": slots, "splice": bool(cost.get("splice")),
+        moved, change = riven_moved(row, day) if row else (None, None)
+        out.append({"weapon": weapon, "slug": slug, "low": low, "moved": moved, "change": change, **got, "rolls": rolls, "god_rolls": cost.get("god_rolls"), "god_roll": slots, "splice": bool(cost.get("splice")),
                     "known": weapon in costs, "per": (got["middle"] - (low or 0)) / rolls if rolls and got["middle"] else None, "have": mine.get(slug, 0)})
     return sorted(out, key=lambda r: (r["per"] is None, -(r["per"] or 0), r["weapon"]))
-
-
-def riven_paid(weapon, kind, most=4, tops=6):
-    """
-    What buyers pay for on a weapon, from the likely sales: {"usual": the middle price of all, "of": how many of the dearest ones are
-    counted (0 = too few went for more than usual), "stats": [(stat, in how many of those)] most first, "tops": the dearest ones [{"price",
-    "pos", "neg", "rerolls", "day"}], "since": the first day in the file}. None without any. kind: the riven's type.
-    (Counting them, 93% were stats a list of good rolls has; the middle price of each stat's sales, 77%: most are unrolled ones.)
-    """
-    _day, by = riven_sales_saved()
-    sales = _sales_of(weapon)
-    if not sales:
-        return None
-    named = lambda stats: tuple("Attack Speed" if kind in ("Melee", "Zaw") and s == "Fire Rate" else s for s in stats)
-    rows = [{"day": d, "price": plat, "rerolls": n, "pos": named(pos), "neg": named(neg)}
-            for d, plat, n, pos, neg in sorted(sales, key=lambda r: (-r[1], -r[0]))]
-    usual = int(statistics.median(r["price"] for r in rows))
-    dear = [r for r in rows[:RIVEN_PAID_OF] if r["price"] >= RIVEN_PAID_OVER * usual]
-    dear = dear if len(dear) >= RIVEN_PAID_LEAST else []
-    has = {}
-    for stat in (s for r in dear for s in r["pos"]):
-        has[stat] = has.get(stat, 0) + 1
-    return {"usual": usual, "of": len(dear), "tops": rows[:tops], "since": min(r[0] for x in by.values() for r in x),
-            "stats": sorted(((s, n) for s, n in has.items() if n >= max(2, 0.3 * len(dear))), key=lambda x: (-x[1], x[0]))[:most]}
 
 
 def _sales_of(weapon):
@@ -15335,30 +15339,11 @@ def riven_says(r, past, asked=None):
     return out
 
 
-def riven_weapon_rows(names, rivens=()):
-    """
-    Which weapons' rivens go for the most: [{"weapon", "slug", "low" (trash price), "change" (its % in 30 days, None if not known), "moved" (the
-    same in plat), "sold" (what unrolled ones went for last week), "week" (likely sales a week), "rolled" (what rolled ones usually went for, from 5 on), "top" (the most
-    expensive one), "have" (your unveiled ones)}], the highest trash price first. names: weapon names. PC only, from the saved files.
-    """
-    day, file = riven_saved_day()
-    if day is None:
-        return []
-    names, mine = {riven_slug(n): n for n in names}, {}
-    for r in rivens:
-        mine[riven_slug(r["weapon"])] = mine.get(riven_slug(r["weapon"]), 0) + 1
-    out, last = [], riven_sales_saved()[0]
-    for slug, row in file.items():
-        weapon, low, past = names.get(slug) or slug.replace("_", " ").title(), riven_low(row["asks"], row["trash"], day), dict(riven_days(row, day))
-        before = next((past[day - 30 - k] for k in range(4) if day - 30 - k in past), None)
-        sales = _sales_of(slug)
-        rolled = [plat for _d, plat, n, _p, _n in sales if n]
-        out.append({"weapon": weapon, "slug": slug, "low": low, "offline": row["offline"], "sold": riven_sold(row, day),
-                    "change": round((low / before - 1) * 100) if low and before else None, "moved": round(low - before) if low and before else None,
-                    "week": round(sum(d > last - 28 for d, *_ in sales) / 4, 1) if last else None,
-                    "rolled": int(statistics.median(rolled)) if len(rolled) >= 5 else None,
-                    "top": max((plat for _d, plat, *_ in sales), default=None), "have": mine.get(slug, 0)})
-    return sorted(out, key=lambda r: (-(r["low"] or 0), r["weapon"]))
+def riven_moved(row, day):
+    """What a weapon's trash price did in 30 days: (plat, percent), (None, None) when it's not known. row: its one in the daily file (riven_saved_day), day: the file's."""
+    low, past = riven_low(row["asks"], row["trash"], day), dict(riven_days(row, day))
+    before = next((past[day - 30 - k] for k in range(4) if day - 30 - k in past), None)
+    return (round(low - before), round((low / before - 1) * 100)) if low and before else (None, None)
 
 
 def riven_sold(row, day):

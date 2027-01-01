@@ -719,13 +719,13 @@ def test_stats_tab_graph_summary_and_hover(gui, web):
     facts = lambda: dict(app.stat_sum.numbers)
     tile = lambda name: next(t for t in app.stat_tiles.tiles if t["id"] == name)
     app._set_stat("stat_range", "All time")
-    assert facts()["Now"] == "4,000" and facts()["Gained"] == "+3,500" and facts()["Used"] == "−500"
+    assert not facts()                                                   # no band that says what the boxes say (d, Jan 1)
     assert c.count("line") >= 2 and c.count("oval") == 4                 # line + 4 points
     assert {"1,000", "2,000", "3,000", "4,000"} <= set(c.texts())        # y-axis gridline labels
     assert len(app.stat_tiles.tiles) == 8 and tile("Platinum")["note"] == "▲ 3,000"
 
     app._set_stat("stat_range", "Last 7 days")           # only the 6-day and 1-day points
-    assert c.count("oval") == 2 and facts()["Net"] == "+1,500"
+    assert c.count("oval") == 2 and tile("Platinum")["note"] == "▲ 1,500"
     assert app.cfg["stat_range"] == "Last 7 days"        # remembered
 
     x_last = app._stats_pts[-1][0]
@@ -745,7 +745,7 @@ def test_stats_tab_graph_summary_and_hover(gui, web):
     x0, y0, x1, y1, _ = next(p for p in app.stat_tiles.places if p[4] == "Trades")
     app.stat_tiles._click(type("E", (), {"x": (x0 + x1) / 2, "y": (y0 + y1) / 2})())      # a click on its box
     assert app.v_stat.get() == app.cfg["stat"] == "Trades"
-    assert c.count("rect") == 4 and facts()["Total"] == "4"              # counts: bars, not a line
+    assert c.count("rect") == 4 and tile("Trades")["number"] == "4"      # counts: bars, not a line
     app.stat_tiles._step(1)                              # the Right key, round to the first
     assert app.v_stat.get() == "Platinum"
 
@@ -769,7 +769,7 @@ def test_stats_where_the_plat_came_from_trades_left_and_week(gui, web):
     assert "7 of 12 trades left" in app.lbl_stats_updated.cget("text")
     assert next(t for t in app.stat_tiles.tiles if t["id"] == "Trades")["note"] == "7 left today"
     app._set_stat("stat", "Trades")
-    assert dict(app.stat_sum.numbers)["Today"] == "5 of 12" and dict(app.stat_sum.numbers)["Left today"] == "7"
+    assert not app.stat_sum.numbers
 
     app._set_stat("stat", "Platinum")
     app._set_stat("stat_view", gui.STAT_FROM)
@@ -778,7 +778,7 @@ def test_stats_where_the_plat_came_from_trades_left_and_week(gui, web):
     app._stats_hover(type("E", (), {"x": x0 + 5, "y": (y0 + y1) / 2})())
     assert any("Most: Strun, 300p" in (t or "") for t in app.stats_canvas.texts())
     app._set_stat("stat", "Ducats")                      # no such thing there: the amount
-    assert app._stat_shows() == "Amount" and app.v_stat_view.get() == gui.STAT_FROM
+    assert app._stat_shows() == "Amount" and app.v_stat_view.get() == gui.STAT_FROM and not app.stat_sum.numbers
 
     app._set_stat("stat_page", "Week")
     tiles = {t["id"]: t["number"] for t in app.week_tiles.tiles}
@@ -889,7 +889,7 @@ def test_stats_shows_kuva_once_the_saved_inventory_has_it(gui, web):
     assert (tile["number"], tile["note"]) == ("6,200", "▲ 1,200")
     assert any("token" in (t or "") for t in app.stats_canvas.texts())       # the rest still needs the token
     app._set_stat("stat", "Kuva")
-    assert dict(app.stat_sum.numbers)["Now"] == "6,200" and not any("token" in (t or "") for t in app.stats_canvas.texts())
+    assert not any("token" in (t or "") for t in app.stats_canvas.texts())
     app._stats = {"points": [{"ts": now, "plat": 5}]}
     app._draw_stats()
     assert len(app.stat_tiles.tiles) == 8                                    # not known: no box for it
@@ -1209,7 +1209,7 @@ def test_guidance_for_new_users(gui, web):
     for name in gui.PAGES:
         for mine in ((True, False) if name in gui.SCOPED else (None,)):
             open_page(app, name, mine)
-            assert app.lbl_page.cget("text") == name
+            assert app.lbl_page.cget("text") == gui.named(name)
             assert app.lbl_tip.cget("text") == (gui.PAGE_TIPS.get((name, mine)) or gui.PAGE_TIPS[name])
             assert app.b_search.cget("text") == "Check prices"
     assert app.b_search.cget("style") == "Accent.TButton"
@@ -1775,19 +1775,19 @@ def test_right_click_copy_and_send_to_trade_chat(gui):
     app._row_menu(app.parts, ev)
     labels = app.row_menu.labels()
     assert labels == ["Copy Ash Prime Systems Blueprint", "Copy as chat link", "-", "Add to your wanted list…", "-", "Copy all 3 shown",
-                      "Copy all 3 shown as chat links", "Send all 3 shown to Trade Chat…"]
+                      "Copy all 3 shown as chat links", "Send all 3 shown to Post in chat…"]
     app.row_menu.pick("Copy as chat link")
     assert app._last_copied == "[Ash Prime Systems]"
     app.row_menu.pick("Copy all 3 shown")
     assert app._last_copied == "Orphan Prime Stock\nAsh Prime Systems Blueprint\nAkstiletto Prime Barrel"
     chat_names = lambda: [app.chat_items.rows[i]["name"] for i in app.chat_items.order]
-    app.row_menu.pick("Send all 3 shown to Trade Chat…")             # priced parts -> the Prime parts list
+    app.row_menu.pick("Send all 3 shown to Post in chat…")             # priced parts -> the Prime parts list
     assert app.nb.cur == 5 and app.v_chat_kind.get() == "Prime parts" and app.v_chat_min.get() == 42
     assert chat_names() == ["Orphan Prime Stock", "Ash Prime Systems Blueprint", "Akstiletto Prime Barrel"]
     open_page(app, "Prime Parts", mine=False)
     app.v_filter.set("ash")                                           # a search Trade Chat can't do itself
     app._row_menu(app.parts, ev)
-    app.row_menu.pick("Send all 1 shown to Trade Chat…")
+    app.row_menu.pick("Send all 1 shown to Post in chat…")
     assert app.v_chat_min.get() == 50 and chat_names() == ["Ash Prime Systems Blueprint"]   # Orphan left out
     assert "1 left out" in app.v_status.get()
     assert [g[0] for g in app.chat_cards.groups] == ["", "Not in your list"]           # at the end, one click away
@@ -1797,13 +1797,13 @@ def test_right_click_copy_and_send_to_trade_chat(gui):
     app.v_filter.set("")
     app.parts.selection_set("orphan_prime_stock", "akstiletto_prime_barrel")
     app._row_menu(app.parts, types.SimpleNamespace(x_root=0, y_root=0, y="orphan_prime_stock"))
-    app.row_menu.pick("Send 2 selected to Trade Chat…")
+    app.row_menu.pick("Send 2 selected to Post in chat…")
     assert chat_names() == ["Orphan Prime Stock", "Akstiletto Prime Barrel"]
     # a list without prices (a part's relics) still goes to Custom messages
     app.chat_custom.insert("1.0", "my old message")
     app.all_pane.relics.insert("", "end", iid="r0", values=("Axi A1", "Rare", "2%", "10%", "Yes"))
     app._row_menu(app.all_pane.relics, ev)
-    app.row_menu.pick("Send all 1 shown to Trade Chat…")             # asks first (fake: yes), then replaces
+    app.row_menu.pick("Send all 1 shown to Post in chat…")             # asks first (fake: yes), then replaces
     assert app.v_chat_kind.get() == core.CUSTOM_KIND and app._chat_messages == ["[Axi A1 Relic]"]
     assert core.load_settings()["gui"]["chat_custom"] == app._chat_messages[0]
     # relic tables: names cleaned up, relic links
@@ -1860,7 +1860,7 @@ def test_send_relics_to_the_relics_list(gui):
     assert set(shown) == {"Lith G1", "Axi A1"}
     app.v_chat_popular.set(True)
     app._row_menu(app.mine, types.SimpleNamespace(x_root=0, y_root=0, y=0))
-    app.row_menu.pick(f"Send all {len(shown)} shown to Trade Chat…")
+    app.row_menu.pick(f"Send all {len(shown)} shown to Post in chat…")
     assert app.v_chat_kind.get() == core.CHAT_KINDS[0]                 # 'Relics with a part worth'
     assert not app.v_chat_popular.get()                                # you picked them: all of them listed
     names = {app.chat_items.rows[i]["name"] for i in app.chat_items.order}
@@ -1878,7 +1878,7 @@ def test_history_is_a_window_opened_from_my_relics(gui):
     assert app.history is first
     open_page(app, "Relic Runs")
     app.set_runs_view("paste")
-    assert app.lbl_page.cget("text") == "Relic Runs"
+    assert app.lbl_page.cget("text") == "Find relic runs"
 
 
 def test_host_in_vrc_from_my_relics(gui):
@@ -3477,7 +3477,7 @@ def test_buyers_offers_have_a_rank(gui, monkeypatch):
     assert shown("WTB [Lavos Prime] set 26p") == ("Bad", "26p") and "0 worth a look" in tw.lbl.cget("text")
     tree.sel = (tree.get_children()[0],)
     tw._pick_buyer()
-    assert "bad offer, 1p under Worth" in tw.lbl_buyer.cget("text")
+    assert "bad offer, 1p under what it goes for" in tw.lbl_buyer.cget("text")
     assert "great" not in tw.lbl.cget("text")
     assert shown("WTB [Lavos Prime] set") == ("", "")                        # no price: neither
     assert shown("WTB [Lavos Prime Systems] 60p") == ("Great", "60p ★")
@@ -3486,7 +3486,7 @@ def test_buyers_offers_have_a_rank(gui, monkeypatch):
     assert shown("WTB [Lavos Prime Set][Saryn Prime Set] 130p") == ("Great", "130p? ★")    # good even for both together
     tree.sel = (tree.get_children()[0],)
     tw._pick_buyer()
-    assert tw.lbl_buyer.cget("text").count("Great offer even if the 130p is for all 2: 43p over Worth") == 1
+    assert tw.lbl_buyer.cget("text").count("Great offer even if the 130p is for all 2: 43p over what they go for") == 1
     assert shown("WTB [Lavos Prime Set][Saryn Prime Set] 87p")[0] == "OK"
     assert shown("WTB [Lavos Prime Set][Saryn Prime Set] 20p")[0] == "Bad"
     assert shown("WTB [Lavos Prime Set][Saryn Prime Set] 80p each") == ("Great", "80p each ★")
@@ -4580,13 +4580,13 @@ def test_whispers_in_your_own_words(gui, monkeypatch):
 
 def test_sidebar_opens_every_page(gui):
     app = gui.App()
-    assert set(app.nav) == set(gui.PAGES) and list(app.nav_groups) == ["Items", "Rivens", "Market", "History"]
+    assert set(app.nav) == set(gui.PAGES) - {"Contracts"} and list(app.nav_groups) == ["Items", "Rivens", "Market", "History"]
     assert [g or "Today" for g, _pages in gui.NAV] == ["Today", "Items", "Rivens", "Market", "Planner", "History", "IN GAME"]      # d's order, "Make rivens its own tab"
     assert app._page() == "Relics" and app.nb.cur == gui.TAB_MINE           # first start: your relics
     for name in gui.PAGES:
         app.go(name)
-        assert app._page() == name and app.lbl_page.cget("text") == name
-        assert [n for n, b in app.nav.items() if b.cget("style") in ("NavOpen.TButton", "TabOpen.TButton")] == [name]
+        assert app._page() == name and app.lbl_page.cget("text") == gui.named(name)
+        assert [n for n, b in app.nav.items() if b.cget("style") in ("NavOpen.TButton", "TabOpen.TButton")] == [gui.SIDE_OF.get(name, name)]
         assert [g for g, b in app.nav_groups.items() if b.cget("style") == "NavOpen.TButton"] == [g for g in [gui.GROUP_OF.get(name)] if g]
         assert app.cfg["page"] == name
     app._next_page(1)                                                       # Ctrl+Tab goes round
@@ -4676,7 +4676,7 @@ def test_a_tool_turns_itself_off_after_3_minutes_without_chat(gui, web, monkeypa
     later(2.9)
     assert not there() and eye("Relic Runs") == "NavLive.TButton" and not first.is_set()
     later(0.2)
-    assert there() and app.lbl_quiet.cget("text") == "Relic Runs turned itself off, no chat for 3 min"
+    assert there() and app.lbl_quiet.cget("text") == "Find relic runs turned itself off, no chat for 3 min"
     assert eye("Relic Runs") == "NavQuiet.TButton" and first.is_set() and app.b_run_watch.cget("text") == "Start"
     assert app.run_watch is w and w.posts and app._runs_say() == gui.WATCH_RESTED                # what it saw stays
     app.q.put(("recruits", [("13:00", "Bob", "H [Axi A1 Relic]")], "on"))                        # a look that was still going on
@@ -4714,7 +4714,7 @@ def test_both_tools_turn_off_and_on_together(gui, web, monkeypatch):
     assert not app._rested
     now[0] += 20
     app._rest_quiet()
-    assert app.lbl_quiet.cget("text") == "Trade Watch and Relic Runs turned themselves off, no chat for 3 min"
+    assert app.lbl_quiet.cget("text") == "Buyers & prices and Find relic runs turned themselves off, no chat for 3 min"
     assert app.trade_watch is tw and tw.asleep and tw.stop_evt.is_set() and len(tw.buy_tree.get_children()) == rows > 0
     assert tw.lbl.cget("text") == gui.WATCH_RESTED and tw.b_own_run.cget("text") == app.b_watch_run.cget("text") == "Start"
     assert app.b_quiet_on.cget("text") == "Turn them back on"
@@ -4836,6 +4836,28 @@ def test_each_list_keeps_its_own_filters(gui):
     assert app.v_riven_shape.get() == "Any +/-" and "clear" not in on()
 
 
+def test_symbols_on_buttons(gui, data_dir):
+    # d, Jan 1: "add icons instead of text wherever it makes sense". The words stay the button's text, and hovering says what it does
+    app = gui.App()
+    app.go("Sets")
+    fold = app._inv_boxes["fold"].button
+    assert app._symbols[fold] == ("filter", False, False) and fold.cget("compound") == "image" and fold.cget("image")
+    fold.cget("command")()
+    assert app._symbols[fold] == ("filter", False, True)                     # lit while the other filters show
+    for b in (app.b_settings, app.b_help, app.listings.b_edit, app.listings.b_hide, app.contracts.b_down, app.b_item_views["Mods", "Cards"]):
+        assert b in app._symbols and b.cget("text") and "<Enter>" in b._binds
+    app.apply_theme()                                                        # (every color again)
+    for what in gui.SYMBOLS:
+        shape = gui.symbol_shape(what, 16)
+        assert len(shape) == 256 and max(shape) > 200 and min(shape) == 0, what
+
+
+def test_no_worth_column_on_the_items_pages(gui, data_dir):
+    # d, Jan 1: "the worth column doesn't make sense", "just take that out"
+    app = gui.App()
+    assert all("worth" not in [c[0] for c in app.INV_COLS[page]] for page in ("Prime Parts", "Misc", "Sets", "Mods", "Arcanes"))
+
+
 def test_more_filters(gui, data_dir):
     # d, Dec 25: the filters you rarely touch go behind a button, like on Trade Chat, and one that's in use always shows
     app = gui.App()
@@ -4882,35 +4904,102 @@ def test_more_filters_on_relics(gui, monkeypatch, data_dir):
     assert shown == [5, 6, 8]                                               # Search, Worth, Good, Show what's inside, the button; + copies; all of them
 
 
-def test_what_a_page_is_for_goes_away(gui, data_dir):
+def test_every_tab_says_what_it_is_for(gui, data_dir):
+    """d, Jan 1: "i find myself not knowing what a tab does sometimes", then of four ways: "D and C together" (names that say it, and a line for the open tab that stays) and "use this on all tabs"."""
     app = gui.App()
     bar, there = app.tip_bar, []
-    bar.pack, bar.pack_forget, bar.winfo_manager = lambda **k: there.append(1), there.clear, lambda: "pack" if there else ""
-    up = lambda: bool(there)
-    app.cfg["tips_seen"] = {}
-    for _ in range(gui.TIP_TIMES):
-        app.go("Trades")
-        app.go("Sets")
-        app._update_head()                                                  # (the same visit)
-        assert up() and app._inv_help.whole() == app._inv_help.help_text
-    app.go("Trades")
+    bar.pack, bar.pack_forget, bar.winfo_manager = lambda **k: there.append(k), there.clear, lambda: "pack" if there else ""
+    says = lambda: app.lbl_tip.cget("text")
+    for _ in range(5):                                                      # (it used to go away after 3 visits)
+        for page in gui.PAGES:
+            app.go(page)
+            row = app.tab_rows.get(gui.GROUP_OF.get(page) or page)
+            assert len(there) == 1 and there[0]["after"] is (row or app.head) and len(says()) > 20, page      # right under the tabs
+    # each view has its own line
+    for page, (_key, views, tips, _help) in gui.VIEW_PAGES.items():
+        app.go(page)
+        seen = {view: (app.set_view(page, view), says())[1] for view in views}
+        assert seen == tips and len(set(seen.values())) == len(views)
+    app.go("Stats")
+    for view in gui.STAT_PAGES:
+        app._set_stat("stat_page", view)
+        assert says() == gui.STAT_TIPS[view]
+    assert set(gui.WATCH_TIPS) == set(gui.WATCH_VIEWS)
+    # a name for every page and view, no two the same, and short enough for the sidebar and a line of tabs
+    names = [gui.named(p) for p in gui.PAGES]
+    assert len(set(names)) == len(names) and max(map(len, names)) <= 18 and set(gui.TAB_NAMES) <= set(gui.PAGES)
+    assert all(len(t) <= 155 for t in gui.PAGE_TIPS.values())
+    assert app.nav["Find a riven"].cget("text") == "Buy one to reroll" and app.nav["Trade Watch"].cget("text") == "Buyers & prices"
+    # off: then it's in the page's ⓘ
     app.go("Sets")
-    assert not up() and app.cfg["tips_seen"]["Sets"] == gui.TIP_TIMES
-    assert app._inv_help.whole().startswith(gui.PAGE_TIPS["Sets"])          # then it's in the ⓘ
-    app.go("Insights")
-    assert up()                                                             # a page you didn't have yet
-    app.set_view("Insights", "Varzia")
-    assert up() and app.cfg["tips_seen"]["Insights, Varzia"] == 1
+    assert app._inv_help.whole() == app._inv_help.help_text
     app.show_tips(False)
-    assert not up()
+    assert not there and app._inv_help.whole().startswith(gui.PAGE_TIPS["Sets"])
     app.go("Planner")
-    assert not up() and not any(k.startswith("Planner") for k in app.cfg["tips_seen"])
-    app.show_tips(True)                                                     # on again in Settings: from the start
-    app.go("Sets")
-    assert up()
-    app.cfg["tips_seen"] = "odd"
-    app.go("Trades")
-    assert up()
+    assert not there
+    app.show_tips(True)
+    assert there
+    # Search everything finds them by both names
+    titles = {p.title: p for p in gui.all_places(app)}
+    for old, new in (("find a riven", "Buy one to reroll"), ("trade watch", "Buyers & prices"), ("lately", "Popular"), ("misc", "Everything else"), ("projections", "Past projections")):
+        assert titles[new].match(old.split()) == 0 and titles[new].match(gui.core._find_words(new)) == 0, new
+    assert titles["Check a riven"].on == "Rivens"
+
+def test_a_tip_goes_when_the_mouse_does(gui, monkeypatch):
+    """d, Jan 1: "sometimes when i hover over a button and it gives the tooltip, it gets stuck there, and stays there until i close reliquary"."""
+    jobs, under, front = [], [".page.button"], [1]
+
+    class Tip:
+        def __init__(self, *a):
+            self.there = True
+        after = lambda self, ms, fn: jobs.append(fn)
+        winfo_exists = lambda self: self.there
+        def destroy(self):
+            self.there = False
+
+    class Named(types.SimpleNamespace):
+        __str__ = lambda self: ".page.button"
+
+    widget = Named(winfo_viewable=lambda: 1, winfo_pointerxy=lambda: (5, 5), tk=types.SimpleNamespace(call=lambda *a: under[0]))
+    if True:
+        monkeypatch.setattr(gui, "window_in_front", lambda: front[0])
+        on = lambda: gui.mouse_on(widget)
+        assert on() and not (under.__setitem__(0, ".page.button2") or on()) and not (under.__setitem__(0, "") or on())      # beside it; another program is over it
+        under[0] = ".page.button.part"
+        assert on()
+        widget.winfo_viewable = lambda: 0                                   # its page isn't the open one anymore
+        assert not on()
+        widget.winfo_viewable = lambda: 1
+
+        def opened():
+            jobs.clear()
+            under[0], front[0] = ".page.button", 1
+            tip, told = Tip(), []
+            gui.watch_tip(tip, widget, lambda: told.append(1))
+            return tip, told
+        tip, told = opened()
+        for _ in range(20):                                                 # as long as you stay on it
+            jobs.pop()()
+        assert tip.there and not told and len(jobs) == 1
+        under[0] = ""
+        jobs.pop()()
+        assert not tip.there and told and not jobs                          # also one nobody knows about anymore: gone() did nothing here
+        tip, told = opened()
+        front[0] = 2                                                        # Alt+Tab, with the mouse still there
+        jobs.pop()()
+        assert not tip.there and told and not jobs
+        tip, told = opened()
+        tip.destroy()                                                       # closed the usual way
+        jobs.pop()()
+        assert not told and not jobs
+
+    # and a tip that waited doesn't open when the mouse is somewhere else by then
+    made = []
+    monkeypatch.setattr(gui.tk, "Toplevel", lambda *a, **k: made.append(1) or Tip())
+    monkeypatch.setattr(gui, "mouse_on", lambda w: False)
+    gui.Tooltip(gui.tk.Label(), "help", delay=400).show()
+    assert not made
+
 
 
 def test_riven_prices_update_by_themselves(gui, monkeypatch, data_dir):
@@ -4931,10 +5020,13 @@ def test_riven_prices_update_by_themselves(gui, monkeypatch, data_dir):
     monkeypatch.setattr(core, "get_v1", lambda *a, **k: 1 / 0)                                    # never one by one
     app = gui.App()
     app._data = {"catalogue": INV_CATALOGUE}
-    app.set_view("Insights", "Rivens")
-    app.go("Insights")
-    low = lambda: app.insights.weapon_tree.set("hek", "low")
-    assert low() == "1500p" and not loads                                                         # opening the window waits for nothing
+    monkeypatch.setattr(core, "riven_rolled_saved", lambda: (20815, {"hek": [(20815, 60, 100, 90, 900, 22)]}))
+    monkeypatch.setattr(app, "_get_riven_kinds", lambda *a, **k: None)
+    monkeypatch.setattr(app.what_to_roll.worker, "work", lambda *a: None)
+    app._riven_kinds = {"Hek": "Shotgun"}
+    app.go("What to roll")
+    low = lambda: app.what_to_roll.tree.set("hek", "low")
+    assert low() == "1,500p" and not loads                                                         # opening the window waits for nothing
     app.ask_rivens()
     until(app, lambda: not app._rivens_asking)
     assert [u for u in loads if "rolled" not in u] == ["https://example.test/r.json"] and low() == "30p" and core.load_riven_lows()["Hek"]["low"] == 30 and app._riven_day == day
@@ -5822,16 +5914,16 @@ def test_rivens_to_trade_chat_without_prices(gui, data_dir):
     ev = types.SimpleNamespace(x_root=0, y_root=0, y="r0")
     text = lambda: app.chat_custom.get("1.0", "end")
     app._row_menu(t, ev)
-    app.row_menu.pick("Send all 3 shown to Trade Chat, no prices…")
+    app.row_menu.pick("Send all 3 shown to Post in chat, no prices…")
     assert "[Sobek Crita-acrican]" in text() and "1000p" not in text() and "Hek" not in text()   # Hek: in a build
     open_page(app, "Rivens")
     app._row_menu(t, ev)
-    app.row_menu.pick("Send all 3 shown to Trade Chat…")
+    app.row_menu.pick("Send all 3 shown to Post in chat…")
     assert "[Sobek Crita-acrican] 1000p" in text()
     open_page(app, "Rivens")
     t.selection_set("r0", "r1")
     app._row_menu(t, ev)
-    app.row_menu.pick("Send 2 selected to Trade Chat, no prices…")
+    app.row_menu.pick("Send 2 selected to Post in chat, no prices…")
     assert text().startswith("WTS [Sobek Crita-acrican]") and "1000p" not in text()
 
 
@@ -5920,8 +6012,7 @@ def test_trades_page_ranks_sales(gui, web):
     app._price_trades()
     app.worker.join(timeout=10)
     run_queue(app)
-    assert shown("market", "vs", "deal") == [("40", "-50%", "Great"), ("", "", ""), ("40", "+50%", "Great"),
-                                             ("40", "0%", "OK"), ("40", "-3%", "Bad")]
+    assert shown("vs", "deal") == [("-50%", "Great"), ("", ""), ("+50%", "Great"), ("0%", "OK"), ("-3%", "Bad")]
     assert "2 great, 0 good, 1 ok, 1 bad" in app.lbl_trades.cget("text")
     assert "sold 16% over market" in app.lbl_trades.cget("text")              # 139p for 120p worth
     app.trades.selection_set(app.trades.order[2])
@@ -5936,7 +6027,7 @@ def test_trades_page_ranks_sales(gui, web):
         app.v_trade_show.set(show)
         app._fill_trades()
         assert len(app.trades.order) == n
-    assert "market" not in app.trades._show and "best" in app.trades._show
+    assert "vs" not in app.trades._show and "best" in app.trades._show
 
 
 def test_trades_page_as_cards(gui, web):
@@ -6341,7 +6432,7 @@ def test_sets_to_trade_chat_prices_can_be_left_out(gui, data_dir):
     core.save_cache("pc", {"kronen_prime_set": {"steady": 50, "n_steady": 10}})     # (a check left running by another test
     app._fill_inv()                                                      # can write over the saved prices)
     app._row_menu(app.inv_trees["Sets"], types.SimpleNamespace(x_root=0, y_root=0, y="kronen_prime_set"))
-    app.row_menu.pick("Send all 2 shown to Trade Chat, no prices…")
+    app.row_menu.pick("Send all 2 shown to Post in chat, no prices…")
     assert text() == "WTS [Kronen Prime]" and tick() == (False, "normal")
     click(True)
     assert text() == "WTS [Kronen Prime] 50p"
@@ -6736,6 +6827,10 @@ def test_riven_page_has_small_cards(gui, monkeypatch, data_dir):
     at = lambda x, y: types.SimpleNamespace(x=x, y=y, x_root=0, y_root=0, state=0)
     assert cards.art_at(at(x0 + 5, y0 + 5)) == iid and cards.art_at(at(x0 - 5, y0 + 5)) is None
     cards._say(at(x0 + 5, y0 + 5))
+    assert cards.tip is not None
+    cards.cv._binds["<Leave>"](at(x0 + 5, y0 + 5))                          # d, Jan 1: its tip "gets stuck there": another page or window over it, the mouse still on the picture
+    assert cards.tip is None and cards.tip_text is None
+    cards._say(at(x0 + 5, y0 + 5))
     assert cards.tip_text == "See the card"
     cards._click(at(x0 + 5, y0 + 5))
     assert app._look.row is app._inv_rows[iid][0]
@@ -6953,7 +7048,7 @@ def test_riven_card_says_what_its_prices_are(gui, monkeypatch, data_dir):
     assert app.v_card_sort.get() == "Name (Z to A)" and names() == sorted(names(), key=str.lower, reverse=True)
     app._sort_cards(turn=True)
     assert app.v_card_sort.get() == "Name (A to Z)"
-    assert {"Trash price", "Goes for", "Listed price"} <= set(app.cb_card_sort.cget("values"))
+    assert {"Trash price", "Goes for", "What you ask"} <= set(app.cb_card_sort.cget("values"))
     app._inv_boxes["fold"].button.cget("command")()
     assert app._inv_boxes["unequipped"] in app.inv_bar.items and app._inv_boxes["spares"] not in app.inv_bar.items
     have[0]["equipped"], have[1]["equipped"], have[2]["equipped"] = True, False, False
@@ -6961,7 +7056,7 @@ def test_riven_card_says_what_its_prices_are(gui, monkeypatch, data_dir):
     assert len(names()) == 2 and have[0]["name"] not in names()
 
 
-def test_mods_sort_by_one_copy_all_copies_or_how_many(gui, monkeypatch, data_dir):
+def test_mods_sort_by_price_or_how_many(gui, monkeypatch, data_dir):
     # d, Dec 23: "the sort by options are a bit vague [...] which single mod is worth the most plat (r0 plat or r10 plat). or which mod is
     # worth the most with all my duplicates combined (add up all the duplicates), or sort by duplicate count"
     app, _asked = item_page(gui, monkeypatch, "Mods")
@@ -6979,10 +7074,11 @@ def test_mods_sort_by_one_copy_all_copies_or_how_many(gui, monkeypatch, data_dir
         return cards.cv.texts()
     r, v = app._inv_rows["serration"]
     assert (v["one"], v["one_rank"], r["have"]) == (46, 10, 301) and v["total"] == 300 * 2.4 + 46
-    assert {"46p", "R10"} <= set(by("one")) and {"2.5p", "R0"} <= set(by("price")) and {"46p", "R10"} <= set(by("max"))
-    assert {"766p", "all 301"} <= set(by("total")) and "9 sold a week" in by("sold")
+    assert {"46p", "R10"} <= set(by("name")) and {"2.5p", "R0"} <= set(by("price")) and {"46p", "R10"} <= set(by("max"))
+    assert not {"one", "total"} & {*sorts, *app.inv_trees["Mods"]._col_ids, *app.inv_trees["Sets"]._col_ids}     # (d, Jan 1: no totals, no best copy)
+    assert "9 sold a week" in by("sold") and "766p" not in cards.cv.texts()
     text = app.item_panes["Mods"].text.get("1.0", "end")
-    assert "All 301 together: 766p" in text and "300 R0 spare, 720p" in text
+    assert "766p" not in text and "300 R0 spare, 720p" in text
     # sorted by a rank you have none of: grey, and it says so
     r["ranks"], r["have"] = {0: 3}, 3
     assert "no R10" in by("max") and "3× R0  ·  1 in a build" in cards.cv.texts() and "no R0" not in by("price")
@@ -7927,7 +8023,7 @@ def test_set_flips_and_what_varzia_sells_next(gui, monkeypatch, data_dir):
     # a set can't be in the Prime parts list of Trade Chat, so it goes to Custom messages
     app._data["platform"] = "pc"
     app._row_menu(app.deals.set_flips.tree, types.SimpleNamespace(x_root=0, y_root=0, y=0))
-    app.row_menu.pick("Send all 1 shown to Trade Chat…")
+    app.row_menu.pick("Send all 1 shown to Post in chat…")
     assert app.v_chat_kind.get() == core.CUSTOM_KIND and app._chat_messages == ["[Kronen Prime]"]
     # Varzia: your spares of what she sells next
     for r in app._inv_items.values():
@@ -8290,40 +8386,44 @@ def test_whats_worth_ranking_up(gui, monkeypatch, data_dir):
     assert app._page() == "Mods" and app._is_mine("Mods") and app.v_inv_find.get() == "Serration"
 
 
-def test_which_weapons_rivens_go_for_the_most(gui, monkeypatch, data_dir):
+def test_what_trash_prices_did_is_on_what_to_roll(gui, monkeypatch, data_dir):
+    """d, Jan 1: "Yes do 10 and 11 too" (11: no rivens on Insights, its Last 30 days goes here)."""
     import gzip
     import json
     app = rivens_app(gui, monkeypatch)
-    app._data["contents"] = {}
-    app.go("Insights")
-    app.set_view("Insights", "Rivens")
-    page, t = app.insights, app.insights.weapon_tree
-    assert t.get_children("") == [] and page.weapon_say.cget("text") == ""
-    raw = gzip.compress(json.dumps({"format": 2, "day": 20000, "days": [19970, 20000], "weeks": [20000], "weapons": {
-        "sobek": {"asks": [30] * 3, "trash": [40, 30], "sold": [25]}, "lex": {"asks": [90] * 3, "trash": [None, 90], "sold": [None]}}}).encode())
+    names = ("Mios", "Batoten", "Hek", "Laetum", "Lex")
+    raw = gzip.compress(json.dumps({"format": 2, "day": 20000, "days": [19970, 20000], "weeks": [20000], "weapons": {n.lower(): {"asks": [now] * 3, "trash": [was, now], "sold": [None]} for n, now, was in
+                                    zip(names, (10, 1450, 40, 240, 90), (5, 600, 90, 173, None))}}).encode())
     with open(core.RIVEN_DAY_FILE, "wb") as f:
         f.write(raw)
-    app.set_view("Insights", "Rivens")
-    assert t.get_children("") == ["lex", "sobek"] and t.set("sobek", "have") == 1 and t.set("sobek", "change") == "\u221210p  (\u221225%)" and t.set("lex", "change") == ""
-    assert page.weapon_say.cget("text") == "Lex: nothing likely sold lately."
-    row = lambda name, low, before: {"weapon": name, "slug": name.lower(), "low": low, "offline": False, "sold": None, "change": round((low / before - 1) * 100), "moved": low - before,
-                                     "week": None, "rolled": None, "top": None, "have": 0}
-    was, page.weapons = page.weapons, [row("Mios", 10, 5), row("Batoten", 1450, 600), row("Hek", 40, 90), row("Laetum", 240, 173)]
-    page._fill_weapons()
+    monkeypatch.setattr(core, "riven_rolled_saved", lambda: (20815, {n.lower(): [(20815, 60, 100, 90, 900, 50)] for n in names}))
+    monkeypatch.setattr(app, "_get_riven_kinds", lambda *a, **k: None)
+    monkeypatch.setattr(app.what_to_roll.worker, "work", lambda *a: None)
+    app._riven_kinds = dict.fromkeys(names, "Rifle")
+    app.cfg["insight"] = "Rivens"                                                                   # the one that's gone was open last
+    app.go("Insights")
+    assert app.insights.view() == "Prices" and "Rivens" not in gui.INSIGHT_VIEWS
+    app.go("What to roll")
+    t = app.what_to_roll.tree
     app._apply_sort(t, "change", True, True)                                                        # d: "a lot of these percents are because the rivens are worth so little"
-    assert [t.set(i, "change") for i in t.get_children("")] == ["+850p  (+142%)", "+67p  (+39%)", "+5p  (+100%)", "\u221250p  (\u221256%)"]
-    page.weapons = was
-    page.v_weapon_mine.set(True)
-    page._fill_weapons()
-    assert t.get_children("") == ["sobek"]
-    page.v_weapon_mine.set(False)
-    page.v_weapon.set("LE")
-    assert t.get_children("") == ["lex"]
-    opened = []
-    monkeypatch.setattr(gui.webbrowser, "open", opened.append)
-    monkeypatch.setattr(t, "identify_row", lambda y: "lex")
-    page._open_weapon(types.SimpleNamespace(y=5))
-    assert len(opened) == 1 and "lex" in opened[0]
+    assert [t.set(i, "change") for i in t.get_children("")] == ["+850p  (+142%)", "+67p  (+39%)", "+5p  (+100%)", "\u221250p  (\u221256%)", ""]
+    assert gui.moved_text(0, 0) == "0p"
+
+
+def test_rivens_for_sale_are_the_other_side_of_listings(gui):
+    """d, Jan 1: "Yes do 10 and 11 too" (10: Contracts inside My listings, with a switch)."""
+    app = gui.App()
+    on = lambda here: [page for (at, page), b in app.b_sides.items() if at == here and b.cget("style") == "ScopeOn.TButton"]
+    assert [b.cget("text") for b in app.b_sides.values()] == ["Items", "Rivens"] * 2 and on("Listings") == ["Listings"] and on("Contracts") == ["Contracts"]
+    app.go("Listings")
+    app.b_sides["Listings", "Contracts"].cget("command")()
+    assert app._page() == "Contracts" and app.nav["Listings"].cget("style") == "TabOpen.TButton" and app.nav_groups["Market"].cget("style") == "NavOpen.TButton"
+    assert app.lbl_tip.cget("text") == gui.PAGE_TIPS["Contracts"]
+    app.go("Today")
+    app.nav_groups["Market"].cget("command")()                                                      # the side you had open last
+    assert app._page() == "Contracts"
+    app.nav["Listings"].cget("command")()
+    assert app._page() == "Listings"
 
 
 def test_what_your_stuff_is_worth_and_the_plat_goal(gui, monkeypatch, data_dir):
@@ -8720,7 +8820,7 @@ def test_the_ducanator_on_prime_parts(gui, web, monkeypatch, data_dir):
     # the least plat per ducat first, one without a price at the end, and the same parts as on Planner, Baro
     order = lambda: list(t.get_children(""))
     assert order() == ["ash_prime_blade", "ash_prime_hilt", "kronen_prime_blade", "ash_prime_grip"] and sorted(order()) == sorted(r["slug"] for r in core.ducat_rows(app._inv_items, prices))
-    assert [t.set("ash_prime_blade", c) for c in ("spare", "ducats", "price", "per", "all", "worth", "vaulted")] == ["2", 100, "4p", "4p", "200", "8p", "Yes"]
+    assert [t.set("ash_prime_blade", c) for c in ("spare", "ducats", "price", "per", "all", "vaulted")] == ["2", 100, "4p", "4p", "200", "Yes"]
     assert t.headings["per"]["text"].endswith(" ▲") and t.selection() == ("ash_prime_blade",) and app.own_panes[gui.DUCATS].card.row["slug"] == "ash_prime_blade"
     app._sort(t, "per", True)
     assert order() == ["kronen_prime_blade", "ash_prime_hilt", "ash_prime_blade", "ash_prime_grip"]
@@ -10456,7 +10556,7 @@ def test_search_everything_finds_what_varzia_and_baro_have(gui, web, monkeypatch
     rows = lambda: [[t.set(i, c) for c in ("name", "page", "have", "price", "more")] for i in t.get_children("")]
     until = core.resurgence_until_text()
     d.v_find.set("varzia")
-    assert found_places(d) == [("Varzia", "Insights")] and [r[:2] for r in rows()] == [["Varzia", "Insights"], ["Axi K1", "Relics"], ["Kronen Prime Set", "Sets"]]
+    assert found_places(d) == [("Varzia", "Insights")] and [r[:2] for r in rows()] == [["Varzia", "Price trends"], ["Axi K1", "Relics"], ["Kronen Prime Set", "Sets"]]
     assert rows()[1][4] == f"Varzia has it until {until}, best part: Kronen Prime Blade" and rows()[2] == ["Kronen Prime Set", "Sets", "2", "100p", f"Varzia has it until {until}, you list 1 for 130p"]
     d.v_find.set("varzia blade")
     assert [r[0] for r in rows()] == ["Axi K1", "Kronen Prime Blade", "Varzia"]                                # her stuff, then the page about her
@@ -10616,7 +10716,8 @@ def test_what_sells_and_what_does_not_on_the_lists(gui, web, monkeypatch, market
     monkeypatch.setattr(app, "last_sales", lambda: {("serration", 0): now - 2 * core.DAY})
     page.show()
     get = lambda col: {i: t.set(i, col) for i in t.get_children("")}
-    assert get("speed") == {"serration rank=10": "Slow", "serration rank=0": "Fast", "kronen_prime_set": "Normal"}
+    assert get("sold") == {"serration rank=10": "100", "serration rank=0": "600", "kronen_prime_set": "70"} and "speed" not in t._col_ids      # (d, Jan 1: one of the two)
+    assert {i: gui.speed_word(r["speed"]) for i, r in page.rows.items()} == {"serration rank=10": "Slow", "serration rank=0": "Fast", "kronen_prime_set": "Normal"}
     assert get("idle") == {"serration rank=10": "5 weeks", "serration rank=0": "2 days", "kronen_prime_set": "3 days"}
     assert page.cb_idle.cget("text") == "Not selling (1)"
     page.v_idle.set(True)
@@ -10632,7 +10733,7 @@ def test_what_sells_and_what_does_not_on_the_lists(gui, web, monkeypatch, market
     # what you'd list
     d = gui.ListSeveralDialog(app, [{"slug": s, "name": s, "of": of, "item": app._item_of(s), "own": 1, "usual": 20, "sold": n} for s, of, n in (
         ("serration", {"rank": 0}, 600), ("kronen_prime_set", {}, 3), ("kronen_prime_blade", {}, 90))])
-    assert [d.tree.set(i, "speed") for i in ("serration rank=0", "kronen_prime_set", "kronen_prime_blade")] == ["Fast", "Slow", ""]       # (nobody counted that one)
+    assert [d.tree.set(i, "sold") for i in ("serration rank=0", "kronen_prime_set", "kronen_prime_blade")] == ["600", "3", "90"]
     d.close()
     assert gui.long_time(13 * core.DAY) == "13 days" and gui.long_time(100 * core.DAY) == "3 months" and gui.long_time(None) == "" and gui.long_time(60) == "under a day"
     # new counts come in by themselves, at most every half hour
@@ -11395,17 +11496,50 @@ def test_your_week(gui, monkeypatch, data_dir):
     bar.tick_weekly("Archon Hunt")
     bar.tick_weekly("Archon Hunt")
     box = lambda: next(c for c in bar.cells(now[0]) if c["id"] == "weekly")
-    assert bar.weekly(SEEN)[1] == ["Netracells"] and box()["say"][0] == "5 to do" and "Netracells" not in box()["lines"]
+    assert bar.weekly(SEEN)[1] == ["Netracells"] and box()["say"][0] == "12 to do" and "Netracells" not in box()["lines"]
     win.toggle_edit()
-    win.change([*usual[3:], "Buy Kuva", "Buy Kuva"])
-    assert bar.weekly(SEEN) == ([*usual[3:], "Buy Kuva"], ["Netracells"]) and core.load_settings()["gui"]["weekly_list"][-1] == "Buy Kuva"
-    for what in [*usual[4:], "Buy Kuva"]:
+    win.change([*usual[3:6], "Buy Kuva", "Buy Kuva"])
+    assert bar.weekly(SEEN) == ([*usual[3:6], "Buy Kuva"], ["Netracells"]) and core.load_settings()["gui"]["weekly_list"][-1] == "Buy Kuva"
+    for what in [*usual[4:6], "Buy Kuva"]:
         bar.tick_weekly(what)
     assert box()["say"] == ["All done"]
     now[0] += 7 * 86400                                                                                                # another week
     assert bar.weekly(now[0])[1] == [] and box()["say"][0] == "4 to do"
     win.change([])
     assert box()["say"] == ["Nothing"]
+
+
+def test_vendors_and_the_circuit_in_your_week(gui, monkeypatch, data_dir):
+    world = sys.modules["reliquary_world"]
+    now = world.WEEKS_FROM + 3600
+    monkeypatch.setattr(gui.time, "time", lambda: now)
+    monkeypatch.setattr(gui.GameArt, "get", lambda self, key, size, kind=None: None)
+    # a list from before there were vendors gets them once
+    core.save_settings(gui={"weekly_list": ["Archon Hunt", "The Circuit", "Steel Path Circuit", "Buy Kuva"]})
+    app = gui.App()
+    bar, vendors = app.world_bar, list(world.VISITS.values())
+    assert bar.weekly(now)[0] == ["Archon Hunt", "The Circuit", "Steel Path Circuit", "Buy Kuva", *vendors]
+    bar.world = {"circuit": {"until": now + 9999, "frames": ["Nekros", "Valkyr", "Oberon"], "weapons": ["Vectis", "Stug", "Ballistica", "Destreza", "Obex"]}}
+    about = bar.about_weekly(now)
+    assert about["Teshin's weekly item"] == "Shotgun Riven Mod" and about["Palladino"] == "2 Riven Mods, 3 Riven Transmuters and 3 more" and "The Circuit" not in about
+    assert bar.skip_text(now) == "" and bar.more("circuit", now)[3] == ""                                               # AlecaFrame's file wasn't read: says nothing
+    bar.click("weekly")
+    win = bar.window
+    core.save_my_items({}, now, circuit={"subsumed": ["Nekros", "Valkyr", "Oberon"], "incarnons": ["Vectis Prime"]})
+    bar.got_inventory()
+    todo = bar.weekly(now)[0]
+    assert "The Circuit" not in todo and "Steel Path Circuit" in todo and bar.about_weekly(now)["Steel Path Circuit"] == "You need Stug, Ballistica, Destreza and Obex"
+    assert bar.skip_text(now) == "No Circuit this week, you already subsumed this week's warframes" and "The Circuit" not in win.ticks and "Teshin's weekly item" in win.ticks
+    title, _right, rows, foot = bar.more("circuit", now)
+    assert rows[1][1] == ("✓ Nekros", "green") and rows[3][2] == ("Stug", "fg") and "Next warframes you need: Hydroid Jan 4, Mirage Jan 4" in foot
+    assert foot.startswith("✓ subsumed or an incarnon you have\n") and "No Circuit this week" in bar.more("weekly", now)[3]
+    # taking something off doesn't take the Circuit off too, and what you took off doesn't come back
+    win.toggle_edit()
+    assert "The Circuit" in win.ticks
+    win.change([w for w in bar.weekly_list() if w not in ("Yonta", "Buy Kuva")])
+    assert bar.weekly_list() == ["Archon Hunt", "The Circuit", "Steel Path Circuit", *(w for w in vendors if w != "Yonta")]
+    bar.world["circuit"]["frames"] = ["Hydroid", "Mirage", "Limbo"]                                                     # next week's
+    assert "The Circuit" in bar.weekly(now)[0]
 
 
 def vendors_now(now):
@@ -11438,7 +11572,7 @@ def test_vendors_on_the_strip(gui, monkeypatch, data_dir):
     board.click("teshin")
     board.click("acrithis")
     assert bar.visited(SEEN) == ["teshin", "acrithis"] and box()["say"][0] == "5 to visit" and "Teshin" not in bar.more("vendors", now[0])[3]
-    assert core.load_settings()["gui"]["weekly_done"]["done"] == ["Netracells", "Teshin's weekly item", "Acrithis"] and bar.weekly(SEEN)[1] == ["Netracells"]
+    assert core.load_settings()["gui"]["weekly_done"]["done"] == ["Netracells", "Teshin's weekly item", "Acrithis"] and bar.weekly(SEEN)[1] == ["Netracells", "Teshin's weekly item", "Acrithis"]
     bar.set_weekly(["Netracells", "Teshin's weekly item"])
     assert bar.weekly(SEEN)[1] == ["Netracells", "Teshin's weekly item"]
     board.click("teshin")
@@ -12661,6 +12795,19 @@ def test_find_a_riven_to_start_from(gui, monkeypatch):
     assert set(page.rows) == {"done"}
     page.v_grade.set("Any")
     page.keep()
+    # nothing that saves much: why, not just 0
+    found = page.found["rows"]
+    page.found.update(rows=[r for r in found if r["id"] != "done"], at=1)
+    page.LESS = 0.999
+    page.show()
+    assert says() == "4 for sale with a stat you want, but they barely save you any Kuva."
+    assert "The most one saves you is about" in page.note.cget("text") and not page.rows
+    page.found.update(rows=[], at=2)
+    page.show()
+    assert says() == "0 rivens for sale that get you closer." and not page.rows
+    page.found.update(rows=found, at=3)
+    page.LESS = 0.05
+    page.show()
     odds.v_line.set("gas, ms, -z")                                                               # another roll: other rivens
     odds.read_line()
     wait_for_odds(app)

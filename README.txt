@@ -9,7 +9,7 @@ GETTING STARTED
      (The app isn't signed, so Windows and some antivirus tools are wary of it.)
      It saves its settings and prices in that folder, so keep it there.
 
-  2. If you use AlecaFrame, connect it: Settings (bottom left) -> tick "Read AlecaFrame's saved
+  2. If you use AlecaFrame, connect it: Settings (the gear, bottom left) -> tick "Read AlecaFrame's saved
      inventory on this PC". That's your relics, parts, mods, arcanes and rivens.
      For your trades and stats too: in AlecaFrame, Stats tab -> Create Public Link -> tick "relics" ->
      Generate token, and paste it under "Public token". Save, then press "Sync AlecaFrame" (bottom left).
@@ -43,7 +43,10 @@ the one you had last)
                 year). On every page except Today it's one line, with only the next good arbitration
                 and the fissures. The arrow at the right makes it big or small. Click something for
                 more: all the open fissures, the fast ones first, or what you still have to do this
-                week, to tick off (Edit list... changes what's on it). The running man marks the fast
+                week, to tick off (Edit list... changes what's on it). That has the weekly vendors with
+                what they sell, and from AlecaFrame's file which of the Circuit's warframes you didn't
+                subsume and which incarnons you don't have. None left: it's off the list that week.
+                The running man marks the fast
                 fissures, click beside a mission to put it on or take it off. Pick in Notifications
                 which fissures to tell you about when they open, over the game (a click closes that).
                 Click the arbitration for the whole schedule: pick the tiers you want to see, click a
@@ -66,53 +69,52 @@ the one you had last)
                 Click a part on any of them for its price graph. warframe.market keeps 90 days; Reliquary
                 saves every day it checks, so the graph goes back further the longer you use it.
                 Click a relic that drops it to see everything in that relic, and a part in there to open it.
-  Sets, Mods, Arcanes, Misc
+  Sets, Mods, Arcanes, Everything else
                 What you have (or All there is), with prices. Right-click for WTS messages.
                 Click a set, mod or arcane for its price graph. List / Cards is top right.
   Rivens        Your unveiled rivens: every stat graded F to S, rerolls, and what the weapon's
                 unrolled rivens go for. Click one for past prices. Check a riven does the same for one
                 someone else is selling, from a screenshot or the stats you type in.
-                Roll grades: both rolls graded off your screen while you reroll. Roll odds: how likely
-                a good roll is, and what to lock. Find a riven: ones for sale that already have a stat you need.
-                What to roll: which weapon's rivens are worth rolling to sell.
+                Grade my rolls: both rolls graded off your screen while you reroll. Odds & Kuva cost: how likely
+                a good roll is, and what to lock. Buy one to reroll: ones for sale that already have a stat you need.
+                Roll to sell: which weapon's rivens are worth rolling to sell.
   MARKET
-  Listings      Your warframe.market listings next to the cheapest seller who's online, and how many you
-                own and can still rank up. As a list or as cards (top right). Sells says if something
-                goes fast or slow, and "Not selling" shows what's been up for 2 weeks without a sale.
-  Contracts     Your rivens that are up on warframe.market, next to what rolls like them go for (PC).
-                Red = you don't have it anymore.
+  My listings   Your warframe.market listings next to the cheapest seller who's online, and how many you
+                own and can still rank up. As a list or as cards (top right). Cards say if something
+                sells fast or slow, and "Not selling" shows what's been up for 2 weeks without a sale.
+                Rivens (top right): your rivens that are up on warframe.market, next to what rolls like them
+                go for (PC). Red = you don't have it anymore.
   Deals         What people just listed on warframe.market for a lot less than it goes for, with the
                 whisper to copy. It looks once a minute while the page is open (PC).
-                Wanted (top right): a list of things you want and the most you'd pay. When someone lists
+                My wanted list (top right): a list of things you want and the most you'd pay. When someone lists
                 one for that or less you get a notification over the game, with the whisper to copy.
                 Click one for its price history, with a line at what you'd pay.
                 Right-click anything to add it, or press the button on Planner's Finish sets for the parts
                 you're missing. Reliquary has to be open.
                 Set flips (top right): sets that sell for more than their parts cost.
-  Insights      Prices: are prices up or down, and why. Varzia: her relics by plat per Aya, and what to
+  Price trends  Prices: are prices up or down, and why. Varzia: her relics by plat per Aya, and what to
                 sell before she sells it too.
-                Rivens: which weapons' rivens go for the most, and which stats sell. Projections: every
-                projected price, and what it really came to. The first ones come due 3 months after your
+                Past projections: every projected price, and what it really came to. The first ones come due 3 months after your
                 first price check.
   Planner       Finish sets: the sets you're closest to, and which of your relics have the missing parts.
                 What to crack: your best relics, all of them or one era, what one gets you on
                 average, and what's in the one you click. My best relics in the Fissures window takes you
                 there.
-                Rank up: mods and arcanes that sell for more once they're maxed. Baro: which spare prime
+                Rank up to sell: mods and arcanes that sell for more once they're maxed. Baro: which spare prime
                 parts to turn into ducats, and what's worth buying from him. Vosfor: which spare arcanes
                 to dissolve.
   IN GAME
-  Trade Chat    Builds trade chat messages (relics, sets, parts, your rivens and listings) to
+  Post in chat  Builds trade chat messages (relics, sets, parts, your rivens and listings) to
                 copy into the game - or let the auto-poster send them.
-  Trade Watch   Reads your screen while you play: prices the relics someone puts in a trade, or finds
+  Buyers & prices: reads your screen while you play: prices the relics someone puts in a trade, or finds
                 people in chat who want something you have.
-  Relic Runs    Reads recruiting chat, or paste hosts' messages, to see which runs you can join with
+  Find relic runs: reads recruiting chat, or paste hosts' messages, to see which runs you can join with
                 the relics you have.
   HISTORY
-  Trades        Your trades, from Warframe's log and AlecaFrame, ranked Bad / OK / Good / Great.
+  Past trades   Your trades, from Warframe's log and AlecaFrame, ranked Bad / OK / Good / Great.
   Stats         Your plat, ducats, endo, kuva, credits, aya and vitus essence over time, and your profit:
                 what you sold for minus what you paid, per week and month.
-  Stats and Relics' History need your AlecaFrame token. New trades also come without it. Sets, Mods, Arcanes, Rivens and Misc
+  Stats and Relics' History need your AlecaFrame token. New trades also come without it. Sets, Mods, Arcanes, Rivens and Everything else
   need AlecaFrame's saved inventory (step 2 above).
 
 =========================================================================================
@@ -123,7 +125,7 @@ GETTING AROUND
   - Every page works the same way. Mine = what you have, All = everything there is. Under the name is
     what the page is for, then the filters, then the list. That line goes away once you've opened a page 3 times,
     after that it's in the page's ⓘ (× hides it right away, Settings brings it back).
-  - "More filters" shows the filters you don't need that often. One you're using always shows.
+  - The funnel (More filters) shows the filters you don't need that often. One you're using always shows.
   - Lists show the prices saved so far straight away. Today's come in by themselves a moment after you open
     Reliquary (PC), and your trades and listings too. "Check prices" (top right) does it right now, for every
     page. It's blue when yours are old, gray when you have the newest. Press it again and it only
@@ -131,7 +133,7 @@ GETTING AROUND
     When it couldn't get newer ones, a line at the bottom says which day yours are from.
     In boxes like the minimum price, Enter does the same.
   - Without the day's price file (consoles, or GitHub can't be reached) it only checks the page you're on.
-  - When that would take over 2 minutes, Reliquary asks first and says how long. On Mods, Arcanes, Sets, Misc
+  - When that would take over 2 minutes, Reliquary asks first and says how long. On Mods, Arcanes, Sets, Everything else
     and your Prime Parts it then checks what's worth your "Worth at least" or has no price yet, and the rest
     keep their saved price: press "Check prices" again to get those too.
   - "Worth at least" works the same on every page: empty = everything. Relics and Prime Parts share one number.
@@ -150,7 +152,7 @@ GETTING AROUND
   - Ctrl+Tab goes to the next page. Reliquary opens on the page you left it on, at the size you left it.
   - Right-click any list of parts or relics to copy one, copy everything shown (as names or as chat
     links like [Ash Prime Systems]), or send everything shown (or the ones you ticked; Ctrl or Shift + click
-    works too) to Trade Chat. Parts go to its "Prime
+    works too) to Post in chat. Parts go to its "Prime
     parts" list and relics to "Relics with a part worth", with the minimum set to match and anything you
     weren't looking at left out - e.g. filter Prime Parts to 30p+ and send it. Lists without prices go to
     Custom messages.
@@ -158,7 +160,7 @@ GETTING AROUND
     Compare > "Host in VRC...", pick the method, refinement and squad size, and Copy - then paste it in
     VRC's #recruitment ("@relicbot Neo S15", one host per line). Several relics ticked =
     one host each, in one message.
-    For a traces farm ("@relicbot Traces Axi"), use Relic Runs > "Host a run..." and pick the era.
+    For a traces farm ("@relicbot Traces Axi"), use Find relic runs > "Host a run..." and pick the era.
   - The small i icons explain things in detail: hover over them, or click to keep the text open.
   - Help (bottom left) shows where to find what - it also opens the first time.
   - Relics > More > "Share my relics..." saves your list to send a friend; "Compare with a friend..." opens
@@ -230,7 +232,7 @@ RELICS, Mine
   your trades since then.
   Each relic shows how many you have (and how many at each refinement: Int / Exc / Flaw / Rad),
   its most valuable part and what one crack
-  is worth on average ("Avg/crack"; compare with "Avg Rad" to see if refining pays off).
+  is worth on average ("Avg/crack"; compare with "If Radiant" to see if refining pays off).
   Search by relic (A1), era (Axi) or part name (chroma), and filter by refinement (e.g. only Radiant).
   "Worth at least" shows only relics with a part worth that much. Empty it to see them all, with the
   ones worth it in green.
@@ -249,7 +251,7 @@ RELICS, All
   that has it. Click a relic to see every part, chance and price.
   Saved prices show instantly, then any older than 2 hours update live as they come in.
   "Check prices" gets every part live.
-  "Pay up to" = the most to pay per relic (and for 6) that's still a Good deal (see Trades below). Parts that Varzia
+  "Pay up to" = the most to pay per relic (and for 6) that's still a Good deal (see Past trades below). Parts that Varzia
   sells next count 10% less in it, since they'll get cheaper.
 
 SETS, MODS, ARCANES, MISC
@@ -267,14 +269,14 @@ SETS, MODS, ARCANES, MISC
   that's saved). The x closes it and brings the other columns back.
   Click a mod's or arcane's picture for a big one and what it does at every rank (Esc or a click beside it closes it).
   Most mods show as a card like the game's; Galvanized, Archon, Peculiar, Railjack and Requiem ones have warframe.market's picture.
-  They open as cards. List / Cards (top right, not for Misc) turns that into a list; each page remembers its own.
-  Sort by, mods and arcanes: the price at max rank or unranked, all your copies added up, how many you have,
+  They open as cards. List / Cards (top right, not for Everything else) turns that into a list; each page remembers its own.
+  Sort by, mods and arcanes: the price at max rank or unranked, how many you have,
   and more. The list (top right) sorts by any column.
-  Spare = copies past the ones you keep: 1, or how many sit in builds. What your copies or spares are worth is every
+  Spare = copies past the ones you keep: 1, or how many sit in builds. What your spares are worth is every
   one times its price, each rank at its own: 300 Serrations at 3p are 900p, even if they'd take a while to sell.
   An arcane has no spares until you own one at max rank: "8 more for R5" says how many R0 copies that takes.
   30 R0 spare = 30 unranked ones you can sell. "no R5" with a gray price: you don't have one at that rank.
-  Right-click > "Send ... to Trade Chat" makes WTS messages for your spares, with prices or without. "Add
+  Right-click > "Send ... to Post in chat" makes WTS messages for your spares, with prices or without. "Add
   prices" there takes them off or puts them back.
   Good to sell now: tick it for your spares whose price is high compared with their own past, best first. The card, the
   list and what's beside it say why, like "highest in 2 years (+29p)": 29p over what it usually goes for. "Still 7p over usual, was 34p" = it went for 34p in the last 30
@@ -311,7 +313,7 @@ RIVENS
   for that weapon only. They count for the rating, past sales and what to reroll.
   Reroll (a round arrow on a card) = not worth keeping as it is: rated Trash? or Unclear, not listed, not in a build, and rolls like it didn't sell
   for a lot more than a trash one. "To reroll" above the list only shows those.
-  Roll grades (a tab on top) = press Start there, or click the eye next to Rivens, and reroll in Warframe. Reliquary reads
+  Grade my rolls (a tab on top) = press Start there, or click the eye next to Rivens, and reroll in Warframe. Reliquary reads
   both rolls off your screen and shows their grades, their rating and what rolls like it sold for, also in a box beside each
   riven in the game: the better one is green. Better = the higher rating, and if that's the same, the roll that sold for more. But if you
   picked the stats you want, that's your target and goes first: the roll that matches it is better, whatever its rating, and gets a
@@ -327,7 +329,7 @@ RIVENS
   of your budget is left there and over the game, and how likely that's enough for what you want. It's for all your rivens together, until you press Start over.
   Stats you want, under the two rolls = click + Add and tick them, or type them like "ms, cd, sc/sd". Tick several under "One of these"
   if any of them is fine. Shape = how many positives and negatives it has to end up with, and with 3p1n it also says what to
-  lock to keep a 3p1n. It switches to the weapon you're rerolling, and it's the same roll as on Roll odds.
+  lock to keep a 3p1n. It switches to the weapon you're rerolling, and it's the same roll as on Odds & Kuva cost.
   Drag both boxes over the game anywhere you want, they stay there. A double-click on one, or "Put the boxes back" on the
   page, brings it back beside its riven. Click "Best rolls" on a box to hide them in both, and again to show them. Click "Rolls since you started" for a list of every roll you got. It also grades any other riven the game shows
   with its stats, like one from a chat link. It only looks, it never clicks anything. After 15 minutes without a riven it
@@ -335,27 +337,27 @@ RIVENS
   Sounds... there = hear it when the new roll matches your target, when it's Good or better, when it has a stat you're after (with a grade you pick), or
   when it can't read the new roll. Every one has its own sound.
   The game has to be in English, in Borderless Fullscreen or Windowed.
-  Roll odds (a tab on top) = pick a weapon, and one of your rivens if you like: the cheapest way to a good roll, how many rolls and how
+  Odds & Kuva cost (a tab on top) = pick a weapon, and one of your rivens if you like: the cheapest way to a good roll, how many rolls and how
   much Kuva that takes on average, and which stats are worth locking when they come up. DE doesn't publish the odds, so it's a guess: every stat
   and every shape (2p, 2p1n, 3p, 3p1n) counts as equally likely, like in the unrolled rivens that sold.
   Under Get, "A roll I pick" lets you say which roll you want. Type it like "ms, fr, sc/sd/cd": Multishot, Fire Rate, one of
-  Status Chance, Status Duration and Crit Damage, and any harmless negative. Add "-zoom" if you want that one, "-any" if the
+  Status Chance, Status Duration and Crit Damage, and any harmless negative. Add "-zoom" if you want that one, "-h" is short for -harmless, "-any" if the
   negative doesn't matter, or "-none" for a roll without one. x is anything. Or click + Add in the rows under it,
   those always say the same as what you typed. What's in the list is worth locking when it comes up.
   Best rolls = the best ones for that weapon, click one to go for it. Type part of a weapon's name and the ones that fit show up, Enter
-  takes the first. With Roll grades on, it fills in the weapon you're rerolling, and the boxes over the game say what to lock for the roll you picked.
+  takes the first. With Grade my rolls on, it fills in the weapon you're rerolling, and the boxes over the game say what to lock for the roll you picked.
   Splices: put one in the roll, like "gas, cd", and it shows the cheapest way there step by step: which two stats make it,
   what to lock, when to splice, and the rolls and Kuva for each step. Pick one of your rivens and it starts from that one.
   "Splice from" = how good one of the two has to be before you splice, because the splice is as good as the better one.
-  Find a riven (a tab on top) = say which roll you want, the same way, and press Search. It looks on warframe.market for
+  Buy one to reroll (a tab on top) = say which roll you want, the same way, and press Search. It looks on warframe.market for
   rivens that already have a stat that's worth locking, or a half of the splice, the cheapest first. Kuva to go = what it still
   takes from there on average, Saves you = how much less that is than with an unrolled one. Green = nothing cheaper gets you
   closer. Copy whisper copies a message for the seller. It only looks when you press Search.
-  What to roll (a tab on top) = every weapon, the most plat per roll first (PC). God roll = what the most expensive ones
+  Roll to sell (a tab on top) = every weapon, the most plat per roll first (PC). God roll = what the most expensive ones
   sold for: the average of the top 1 in 20 rolled ones traded in the last 12 weeks. It's worked out from Warframe's own weekly
   report, which doesn't say which rolls they were, so a really good god roll can go for a lot more. Good roll = about what
   half of the ones rated Good or better go for, that's a guess. Rolls for good / god = how many it takes on average, with the
-  cheapest locks.
+  cheapest locks. Last 30 days = how much the trash price changed.
   Too few sold = fewer than 30 trades in 24 weeks, so nobody can tell. Click a weapon for what the very best ones went for and
   which stats a god roll has. The first time, working out the rolls for every weapon takes a few minutes. It starts with the
   ones you have, and you can keep using Reliquary.
@@ -381,10 +383,10 @@ RIVENS
   or all at once, like "cd 100.1 ms 140 fr 87.7 -zoom 68". You get its grades, what an unrolled one goes for, and what
   rolls like it likely sold for. Type what they want for it to compare. Check the numbers it read, it can misread one. They
   have to be the ones at the rank it's at; if they fit another rank, it says so.
-  Listed price = what you ask for yours there (put your warframe.market name in Settings), read from your profile
+  You ask = what you ask for yours there (put your warframe.market name in Settings), read from your profile
   each time you press Check prices.
   Double-click a riven to open that weapon's rivens on warframe.market.
-  Right-click > "Send ... to Trade Chat" makes WTS messages with the prices you list them at, or pick
+  Right-click > "Send ... to Post in chat" makes WTS messages with the prices you list them at, or pick
   "no prices" for the names only.
   Click the small picture of a riven's card to see it big, with its grades.
   "Picture..." makes one picture of the rivens you tick (or the list as you filtered it, 30 at most): their cards, with
@@ -394,19 +396,19 @@ TRADE WATCH
   Watches two things on your screen at once: trade chat, for people buying something you have, and the trade window, where it
   prices the relics, prime parts, mods and arcanes the other player puts in before you accept. It only looks at the two areas you pick, about once a
   second, and only while it's on. Reading never clicks or types anything in the game, and it only starts by itself if you tick that in
-  Settings: "Read the screen by itself while Warframe is open". Then Trade Watch, Relic Runs and Roll grades start and stop
+  Settings: "Read the screen by itself while Warframe is open". Then Buyers & prices, Find relic runs and Grade my rolls start and stop
   with the game, and don't turn themselves off in between. Click an eye in the sidebar to leave that one off. It takes a quick
   look at a few small spots twice a second and only really reads when there's chat, a trade or a riven. Nothing is read while
   the game is minimized or behind something, or in a mission that isn't a fissure (Warframe's log says so). Open chat there
   and it reads again within a few seconds.
   1. In Warframe, search trade chat for "wtb" and leave it open (Borderless Fullscreen or Windowed, so Reliquary can stay on top).
-  2. Open Trade Watch and press Start. The first time, press "Pick chat..." and drag a box around the messages. Do the same
+  2. Open Buyers & prices and press Start. The first time, press "Pick chat..." and drag a box around the messages. Do the same
      with "Pick trade window..." when you're in a trade: a box around all six slots on the other player's side.
      Both are remembered; Options has the same two buttons.
   The eye beside its name in the sidebar turns it on and off too, from any page: green = on, crossed out = off.
   When it can't see chat it looks less and less often, and after 3 minutes without chat it turns itself off, so you can't leave
   it on by accident. The eye is orange then, and a line at the bottom of every page has a button to turn it back on. Your list
-  stays. Any chat tab counts. Relic Runs does the same.
+  stays. Any chat tab counts. Find relic runs does the same.
   3. There are two tabs, and both go on whichever is open. Buyers: who wants something you have. Price check: every relic it
      sees, and where. The ones on screen now come first, then a private message you have open, then trade chat, best price
      first. Click a relic to see everything in it, and again to close it.
@@ -426,7 +428,7 @@ TRADE WATCH
   check its name is inside the trade window's area. Press Stop to turn it off.
   It's a page like the others. Tick "In its own window", top right, to take it out, e.g. for a second screen: reading and your
   list go on, and it's remembered. "Back to Reliquary" in that window puts it back. Untick "Always on top" to let other
-  windows cover it; Trade Watch in the sidebar then brings it back to the front.
+  windows cover it; Buyers & prices in the sidebar then brings it back to the front.
   The window and the labels are in your screenshots. Only while the window is over an area being read it isn't, because
   Reliquary has to see through it there; the window says so.
   Relics in chat stay in the list after they have left chat, until you press Clear, which empties the open tab. The ones in a
@@ -436,15 +438,15 @@ TRADE WATCH
   once a second. One line per buyer: what they want that you have, the price they offer, what it's worth and
   how many you have. Click a line and what they wrote opens right under it, with the whisper you'd send and each thing by
   itself; what you don't have is gray, with x0 (+2 = two more).
-  An offer has the color of its rank, the same ranks as your trades: red = Bad, under Worth. Only bold = OK, at Worth.
+  An offer has the color of its rank, the same ranks as your trades: red = Bad, under what it goes for. Only bold = OK, about that.
   Green = Good, 10% and 2p or more over it. Green with a star = Great, 25% and 5p or more over. The line under the list
   says so too. An orange time = posted over 3 minutes ago.
   The whisper offers everything they want that you have, cheap things too. "Copy 5 of 7" = the rest doesn't fit in one
   message, or you have none maxed; hold the mouse on it to see what.
-  Worth is in whole plat. For several things it's the price of each, in the order of their names (+2 = two more).
-  Worth is green when they name no price and it's worth your minimum ("Worth at least" on the Relics page).
+  Goes for is in whole plat. For several things it's the price of each, in the order of their names (+2 = two more).
+  It's green when they name no price and it's worth your minimum ("Worth at least" on the Relics page).
   Purple = something expensive you have, 50p or more (you set the amount under Options): the whole line if
-  they name no price, only its name and Worth if they do.
+  they name no price, only its name and what it goes for if they do.
   If they name no rank, it's an unranked one they want: with only a maxed one you don't match. If they offer far
   more than an unranked one costs, it's a maxed one they mean, and the whisper says "maxed".
   "6 for 40p" = 40p for all six ("6x40p" in chat). If you have fewer, the whisper offers yours at a fair share: 4 for 27p.
@@ -454,11 +456,11 @@ TRADE WATCH
   or a riven with stats they name.
   Rivens you don't list go by the weapon's trash price, and trade chat pays less for those: Bad = under 75% of it, OK = from
   there, Good = the trash price or more, Great = 25% over it. Rivens you list go by what you ask. Click a buyer
-  to see their message, and how far their offer is over or under Worth. It follows how people write: "khora neuro and bp" (a warframe means its Prime, the only one that
+  to see their message, and how far their offer is over or under what it goes for. It follows how people write: "khora neuro and bp" (a warframe means its Prime, the only one that
   trades; a weapon doesn't), "R5", "any riv", "relic Limbo
   chassis" (click it to see which of your relics fit), "[Hydroid Prime] mods" (his augment mods you have). You have = what you could sell: mods, arcanes and rivens
   in a build don't count (a riven you list on warframe.market does). Mods and arcanes say the rank:
-  "1 R0" = one, not ranked up; "1 max" = one at its highest rank; "6 R0 / 1 max" = both, and Worth then has both prices.
+  "1 R0" = one, not ranked up; "1 max" = one at its highest rank; "6 R0 / 1 max" = both, and Goes for then has both prices.
   "1 (rank up)" = none at the rank they want yet, but you can make one: 21 arcanes at R0 make an R5. Click the
   line to see what it takes, and rank it up before you trade.
   It knows what you have from AlecaFrame's saved inventory (turn it on in Settings) and your relic list.
@@ -473,7 +475,7 @@ TRADE WATCH
   Show: a lit button = you see those, click it to change that. One for each kind (Relics, Prime parts, Sets, ...), and under Options
   "Things I don't have" (everyone who's buying, in gray) and "Mods/arcanes I have 1 of" (off = you don't sell your only
   one, or your only maxed arcane; copies in a build count as yours too). "Lowballs" off hides who offers 25% or more
-  under Worth, and the top line says how many there are. Someone who names no price stays, and so does one who offers
+  under what it goes for, and the top line says how many there are. Someone who names no price stays, and so does one who offers
   enough for one of several things, or who you clicked, whispered or put on your list.
   Only show and Never show (Options) are for words from an
   item's name or a buyer's name. Right-click a line to hide that item, kind or buyer.
@@ -483,12 +485,12 @@ TRADE WATCH
   Nothing is sent if Warframe isn't running or chat isn't in view (closed, a loading screen); the buyer is on your F9 list then.
   If chat is open but its text box isn't selected, the box is clicked first and the mouse goes back to where it was. If the
   text still doesn't get in, nothing counts as sent and a note says so. (F9 and F10 do the same. It needs chat at the size it
-  has on a 1920x1080 screen, and Trade Watch must have seen the empty box once.)
+  has on a 1920x1080 screen, and Buyers & prices must have seen the empty box once.)
   To collect buyers first, untick "Send right away" under Options (or right-click a line): the button is Add then and puts them on a list, 1 goes first, and each press of F9 (your Auto-post send key) in game
   whispers the next one. Nobody else gets one, and it stops when the list is empty. Click a number to take that
   buyer off. Buyers on the list stay in the window until they had theirs, and what they get goes by their
   newest message. A check mark shows who had theirs. "F9 sends my list" goes on by itself when you add the
-  first buyer. Automatic posting (F10) is off meanwhile; untick it and F9 sends your Trade Chat messages again.
+  first buyer. Automatic posting (F10) is off meanwhile; untick it and F9 sends your trade chat messages again.
   Old messages, over 3 minutes: a note at the mouse says how old it is when you copy a whisper or add the buyer
   to the list. The line under the list says it too, and so does the note in game when F9 gets to them. It's
   still copied or sent.
@@ -497,7 +499,7 @@ TRADE WATCH
   Options has what you set once: what's in the list, your whisper, sending, the area that's read. In a wide window it opens
   beside the list, in a tall one under it, in a small one in its place.
   Message = your whisper, {items} is where the items go. "Say the price" off leaves the prices out. +20 % asks a fifth
-  more than Worth, "at least + 5 p" makes that 5p or more, for cheap things (8p: 13p instead of 10p), and Nearest 5
+  more than what it goes for, "at least + 5 p" makes that 5p or more, for cheap things (8p: 13p instead of 10p), and Nearest 5
   or Nearest 10 rounds it. A price the buyer named stays as it is.
   The second Copy and Send ask a higher price: a bigger % on top, 20 unless you change it, and at least 15p. The whisper
   says what you ask, and the buyer can say no. When the buyer named a price they aren't there: the whisper asks what
@@ -508,7 +510,7 @@ TRADE WATCH
   area you pick doesn't need the tabs in it, as long as they're right above it.
   Names are read exactly with the game at 1920x1080. At another size Buyers uses Windows' text recognition:
   slower, and now and then a name is a letter off.
-  Learning: tick "Learn from what it sees" in Settings (off at first) and Buyers and Relic Runs get better at the game's
+  Learning: tick "Learn from what it sees" in Settings (off at first) and Buyers and Find relic runs get better at the game's
   letters while they read, at 1920x1080. By itself it only learns from item names and times it is certain of. Lines it isn't
   sure about are saved, up to 300: "Check lines" in Settings shows each one, and you fix the text or say it's right.
   They have players' names in them. All of it stays on your PC, in reliquary_chat_lines.json and
@@ -528,9 +530,7 @@ HISTORY  (Relics > History...)
 STATS
   A box for each of Platinum, Ducats, Endo, Kuva, Credits, Aya, Vitus Essence, relics opened and trades: what
   you have now and how it changed. Click a box to see its graph, and pick a period: 24 hours, 7 / 30 / 90 days or
-  all time. Amount = what you had over time. Gained / used = what came in and went out, per day. Above the graph:
-  Gained = every increase added up, Used = every decrease, Net = the two together, your best day, and the same
-  number of days before. Hover over the graph for exact values. A day runs from the game's daily reset to the next.
+  all time. Amount = what you had over time. Gained / used = what came in and went out, per day. Hover over the graph for exact values. A day runs from the game's daily reset to the next.
   Platinum also has Where from: what you sold for plat (sets, mods, rivens...) and what you spent it on.
   An Ayatan next to something else is a present: the plat goes to the other things.
   Trades left: as many a day as your mastery rank, founders 2 more; new ones come at the daily reset.
@@ -539,7 +539,7 @@ STATS
   Profit (top right): what you sold for minus what you paid in trades, today, this week, this month and last month. Click a box to
   see what it came from, and what you bought and then sold. What you farmed or cracked cost nothing, and a relic counts as paid on
   the day you buy it. It's on the strip at the bottom too.
-  Worth (top right): what everything you could sell goes for, and what it's made of. When you have more of something than
+  Net worth (top right): what everything you could sell goes for, and what it's made of. When you have more of something than
   people buy in a month, only that many count. What's in a build doesn't, a set counts as its parts, a relic as what
   cracking it gets you on average, a riven as its weapon's trash price. It's saved once a day, when your prices are no more
   than 4 days old, so the graph starts the day you get this version. Plat goal: click it, type how much plat you want, and it
@@ -548,7 +548,7 @@ STATS
   counted from the first time Reliquary read it.
   AlecaFrame keeps about one point a day, so Reliquary also saves a snapshot every time it syncs:
   with every "Sync AlecaFrame" and automatically every 15 minutes while it's open (Settings), or every 30
-  seconds while Trade Watch looks for buyers.
+  seconds while Buyers & prices looks for buyers.
 
 TRADES
   Your trades come from two places, and one that's in both counts once:
@@ -557,8 +557,8 @@ TRADES
     before you start Warframe again. Only with the game in English.
   - AlecaFrame, with your token. It has older trades too.
   Every trade is compared with warframe.market's Steady price (7-day average of
-  completed sales) on the day of the trade. Market is that price for everything in the trade, vs market
-  how far over or under it you were, and Rank says how good that is. Selling: under it = Bad, at it = OK,
+  completed sales) on the day of the trade. vs market is how far over or under it you were, for everything
+  in the trade, and Rating says how good that is. Selling: under it = Bad, at it = OK,
   10% and at least 2p over = Good, 25% and at least 5p over = Great. Buying is the other way round: over
   it = Bad, and half price is as good as selling for double.
   All the parts of a set together count as the set. Several things are added up, and so is anything
@@ -583,12 +583,12 @@ TRADES
   for the lot. The single trades are beside the cards, or under the arrow in the table.
   "Pay up to" on Relics, All uses the same rule: the most to pay per relic (and for 6)
   that's still a Good deal.
-  Cards / Table (top right): cards show each trade with its picture under the day it was on, and sort by
+  Cards / List (top right): cards show each trade with its picture under the day it was on, and sort by
   newest, most plat, best or worst deals. The band above them has your plat and how many trades got
   each rank. The table has every number in columns.
   Best sellers (top right): what you sold for plat, the most plat per trade first. Usually for = the middle
   one of what a trade with it brought. You have = the ones you could sell now, not in a build, at that rank.
-  + puts it in a WTS message on Trade Chat, under Custom messages. What you gave away isn't a sale.
+  + puts it in a WTS message on Post in chat, under Custom messages. What you gave away isn't a sale.
   Riven sales (top right): every riven you sold for plat, its positives, and what a trash one went for then. The negative
   and rerolls are only there if you still had it the last time AlecaFrame's inventory was read. "Group by weapon" makes
   it one row per weapon, with the sales under the arrow.
@@ -620,10 +620,10 @@ TRADE CHAT
   Sellers = how many people sell the item on warframe.market, counted once a day for everyone (PC): you
   don't have to check anything. "Most sellers first" (the default) puts common relics in the first messages and rare ones
   at the end; switch to "Highest price first" to order by price.
-  "More filters": only Warframes / Weapons / Companions & other, vaulted or not, and "Popular" (relics): for each part
+  The funnel (More filters): only Warframes / Weapons / Companions & other, vaulted or not, and "Popular" (relics): for each part
   worth your min, the relic with the most trades in 90 days and the one with the most sellers (often the same). Relics
   under the min sellers (8 by default) are left out. A filter you use stays in view.
-  "More options": "Fill last message" tops up the last message from the start of the list, so every post is full
+  The gear (More options): "Fill last message" tops up the last message from the start of the list, so every post is full
   (6 rivens: 1-5, then 6 + 1-4), and "Between items" is what goes between them (e.g. | for "[A] 500p | [B] 200p").
   Each list remembers its own Start / Between / End text, order and Add prices.
   Auto-post (needs AutoHotkey v2, free): types the messages into Warframe's chat for you.
@@ -641,9 +641,9 @@ TRADE CHAT
 
 RELIC RUNS
   IN CHAT
-  Press Start (or click the eye beside Relic Runs in the sidebar) and open chat on the Recruiting tab. It reads the
+  Press Start (or click the eye beside Find relic runs in the sidebar) and open chat on the Recruiting tab. It reads the
   messages off your screen while you play, and types nothing unless you press Send. "Pick chat..." shows it where your
-  chat is (the same spot as Trade Watch uses).
+  chat is (the same spot as Buyers & prices uses).
   Each player has one line per relic, from their last message, for 5 minutes: is it Hosting, Looking (they want
   someone else to host) or Either ("lf/h"), what you have, and its best part.
   The newest is at the bottom, like in chat, and the list follows along unless you scroll up. Click Posted for newest first.
@@ -653,8 +653,8 @@ RELIC RUNS
   Click a line to see the message it comes from.
   You have = how many of that relic you have. What to do: Ready = you have one, "Refine: 100" = refine one first for 100
   traces, Host = they need someone to host it and you can. Best part leaves out "Prime", and bp = blueprint.
-  "Best part at least" hides relics whose best part sells for less than you type, on Lately too. Empty = everything.
-  Clear empties the list. New messages still show up, and Lately keeps what it counted.
+  "Best part at least" hides relics whose best part sells for less than you type, on Popular too. Empty = everything.
+  Clear empties the list. New messages still show up, and Popular keeps what it counted.
   Beep: a sound for new runs you have the relic for. Type a price to only hear it for a part worth that much, or words
   like icebind to hear it for any group with one of those.
   Only want relic runs? Search for "relic" in chat in game. Want the rest too, like Icebind or bounties? Tick

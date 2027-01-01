@@ -1,5 +1,5 @@
 """
-Make the file with likely sales of single rivens, for the app to download: what buyers pay for (core.riven_paid).
+Make the file with likely sales of single rivens, for the app to download: what rolls like yours went for.
 
   python tools/riven_sales.py riven-sales.json.gz        # needs pyarrow
 

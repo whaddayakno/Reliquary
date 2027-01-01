@@ -1561,7 +1561,7 @@ def test_count_trades_and_popularity_staleness():
 
 def test_autopost_background_mode():
     text = core.AUTOPOST_AHK
-    assert "BACKGROUND   := true" in text and "script version 15" in text
+    assert "BACKGROUND   := true" in text and "script version 16" in text
     text = text[text.index("\nAutoTick() {"):]
     # brings Warframe forward to send, then puts your window back; still waits for you to stop typing
     i_idle, i_bring, i_send, i_back = (text.index(x) for x in (
@@ -2863,8 +2863,8 @@ def test_riven_jumps_with_one_seller(data_dir):
                                         "weapons": {"dex_nikana": {"asks": asks, "trash": trash, "sold": []}}}).encode())
         with open(core.RIVEN_DAY_FILE, "wb") as f:
             f.write(raw)
-        got, row = core.riven_history("dex_nikana")["trash"], core.riven_weapon_rows(["Dex Nikana"])[0]
-        return [plat for _d, plat in got], row["low"], row["moved"]
+        got, row = core.riven_history("dex_nikana")["trash"], core.riven_saved_day()[1]["dex_nikana"]
+        return [plat for _d, plat in got], core.riven_low(row["asks"], row["trash"], day), core.riven_moved(row, day)[0]
     flat = [30] * 5 + [50] * 28
     assert save(20000, [1500], flat + [1500]) == (flat, 50, 20)
     assert save(20001, [15, 30, 50], flat + [1500, 30]) == (flat + [30], 30, 0)                                # gone from the days before too
@@ -2930,7 +2930,7 @@ def test_de_item_info_failure_is_remembered(data_dir, monkeypatch):
     calls = []
     monkeypatch.setattr(core, "http_bytes", lambda *a, **k: calls.append(1) or (_ for _ in ()).throw(OSError("down")))
     assert core.de_item_info() == {"ts": pytest.approx(time.time() - core.DAY + 3600, abs=5), "caps": {}, "qty": {},
-                                   "weapons": {}, "rivens": {}}
+                                   "weapons": {}, "frames": {}, "rivens": {}}
     core.de_item_info()
     assert len(calls) == 1                                                         # not again for an hour
 
@@ -5452,24 +5452,6 @@ def test_broken_riven_sales_files_are_refused(raw):
         core.riven_sales_check(raw)
 
 
-def test_what_buyers_pay_for(data_dir):
-    # d, Dec 24: "I also definitely want to use the most expensive riven sales ... its immensely helpful to know what sells"
-    assert core.riven_paid("Hek", "Shotgun") is None                                              # no file yet
-    dear = [[20800 + n, 300 + n, 9, [0, 1, 4 if n < 3 else 2], [3]] for n in range(6)]
-    plain = [[20790, 20, 0, [2, 3], []]] * 9
-    with open(core.RIVEN_SALES_FILE, "wb") as f:
-        f.write(_sales_file(20809, {"hek": dear + plain, "dark_split_sword_(dual_swords)": plain[:3]}))
-    got = core.riven_paid("Hek", "Shotgun")
-    assert (got["usual"], got["of"], got["since"]) == (20, 6, 20790)
-    assert got["stats"] == [("Crit Damage", 6), ("Multishot", 6), ("Fire Rate", 3), ("Viral", 3)]
-    assert [x["price"] for x in got["tops"]] == [305, 304, 303, 302, 301, 300]
-    assert got["tops"][0] == {"price": 305, "pos": ("Crit Damage", "Multishot", "Fire Rate"), "neg": ("Zoom",), "rerolls": 9, "day": 20805}
-    # nobody pays more than usual: no stats to name. A melee's fire rate is its attack speed
-    got = core.riven_paid("Dark Split-Sword (Dual Swords)", "Melee")
-    assert got["of"] == 0 and got["stats"] == [] and got["tops"][0]["pos"] == ("Attack Speed", "Zoom")
-    assert core.riven_paid("Torid", "Rifle") is None
-
-
 def test_the_riven_sales_file_is_only_fetched_when_there_can_be_a_newer_one(data_dir, monkeypatch):
     got, now = [], 20810 * core.DAY + 9 * 3600
     monkeypatch.setattr(core, "RIVEN_SALES_URL", "https://example.test/riven-sales.json.gz")
@@ -7337,17 +7319,9 @@ def test_a_rivens_name_says_its_positives():
     assert core.riven_name_stats("Cronican", True) == ("Attack Speed", "Multishot") and core.riven_name_stats("Cronican") == ("Fire Rate", "Multishot")
 
 
-def test_which_weapons_rivens_pay(data_dir):
-    assert core.riven_weapon_rows(["Hek"]) == []                                                                       # no file yet
-    raw = gzip.compress(json.dumps({"format": 2, "day": 20000, "days": [19970, 20000], "weeks": [19993, 20000], "weapons": {
-        "hek": {"asks": [30, 30, 30], "trash": [20, 30], "sold": [None, 25]}, "lex": {"asks": [90, 90, 90], "trash": [None, 90], "sold": [None, None]}}}).encode())
-    with open(core.RIVEN_DAY_FILE, "wb") as f:
-        f.write(raw)
-    with open(core.RIVEN_SALES_FILE, "wb") as f:
-        f.write(_sales_file(20000, {"hek": [[19990 + n % 9, 100 + n, 3, [0, 1], []] for n in range(7)] + [[19991, 30, 0, [0, 1], []]]}))
-    lex, hek = core.riven_weapon_rows(["Hek", "Lex"], [{"weapon": "Hek"}] * 2)
-    assert (lex["weapon"], lex["change"], lex["sold"], lex["week"], lex["rolled"], lex["top"], lex["have"]) == ("Lex", None, None, 0, None, None, 0)
-    assert (hek["moved"], lex["moved"]) == (10, None) and (hek["weapon"], hek["change"], hek["sold"], hek["week"], hek["rolled"], hek["top"], hek["have"]) == ("Hek", 50, 25, 2, 103, 106, 2)
+def test_what_a_trash_price_did_in_30_days(data_dir):
+    row = lambda *trash: {"asks": [trash[-1]] * 3, "trash": list(zip((19970, 20000), trash)), "sold": []}
+    assert core.riven_moved(row(20, 30), 20000) == (10, 50) and core.riven_moved(row(None, 90), 20000) == (None, None)
 
 
 def test_every_riven_weapons_type_is_saved(data_dir, monkeypatch):
@@ -8725,6 +8699,42 @@ def test_tenet_and_coda_weapons_that_are_in():
     assert all(world.art(world.art_key(name)) for about in world.WEAPONS.values() for batch in about["batches"] for name in batch)
 
 
+CIRCUIT_INFO = {"frames": {"/P/Necro/Necro": "Nekros", "/P/Berserker/Berserker": "Valkyr"},
+                "weapons": {"/W/PrimeVectisRifle": ["Vectis Prime", 1.0], "/W/PrimeBoar": ["Boar Prime", 1.0], "/W/TennoCutlass": ["Nami Solo", 1.0], "/W/Stug": ["Stug", 1.0]}}
+
+
+def test_what_you_have_from_the_circuit(data_dir):
+    adapters = "/Lotus/Types/Items/MiscItems/IncarnonAdapters/"
+    inv = {"InfestedFoundry": {"ConsumedSuits": [{"s": "/P/Necro/Necro"}, {"s": "/P/Brand/New"}]},
+           "LongGuns": [{"ItemType": "/W/PrimeVectisRifle", "Features": 547}, {"ItemType": "/W/PrimeBoar", "Features": 35}], "Pistols": [{"ItemType": "/W/Stug"}],
+           "Melee": [{"ItemType": "/W/TennoCutlass", "Features": 512}],
+           "MiscItems": [{"ItemType": adapters + "Melee/CeramicDaggerIncarnonUnlocker", "ItemCount": 1}, {"ItemType": adapters + "Melee/ObexIncarnonUnlocker", "ItemCount": 0}],
+           "Recipes": [{"ItemType": "/Lotus/Types/Recipes/Weapons/EntFistIncarnonBlueprint", "ItemCount": 3}]}
+    got = core.aleca_dat_circuit(inv, CIRCUIT_INFO)
+    assert got == {"subsumed": ["Nekros"], "incarnons": ["Ceramic Dagger", "Nami Solo", "Vectis Prime"]}
+    # not known isn't the same as none
+    assert core.aleca_dat_circuit(inv) == core.aleca_dat_circuit({"MiscItems": []}, CIRCUIT_INFO) == {"subsumed": None, "incarnons": None}
+    assert core.load_circuit() == {}
+    core.save_my_items({}, 1.0, circuit=got)
+    assert core.load_circuit() == got
+
+
+def test_what_you_still_need_from_the_circuit():
+    import reliquary_world as world
+    now = world.WEEKS_FROM + 60
+    week = {"frames": ["Nekros", "Valkyr", "Oberon"], "weapons": ["Vectis", "Stug", "Ballistica", "Destreza", "Obex"]}
+    mine = {"subsumed": ["Nekros", "Valkyr", "Oberon", "Mesa", "Chroma"], "incarnons": ["Vectis Prime", "Rakta Ballistica", "Boltor Prime", "Ack & Brunt"]}
+    assert world.circuit_needed(week, mine) == {"frames": [], "weapons": ["Stug", "Destreza", "Obex"]}
+    assert world.circuit_needed(week, {}) == world.circuit_needed(None, mine) == {}
+    assert world.circuit_needed(week, {"subsumed": None, "incarnons": []}) == {"weapons": week["weapons"]}
+    assert world.circuit_needed({"weapons": ["Bo", "Ack And Brunt", "Boltor"]}, mine) == {"weapons": ["Bo"]}
+    later = world.circuit_later(week, mine, now)
+    assert later["frames"][0] == ("Hydroid", world.WEEKS_FROM + world.WEEK) and ("Atlas", world.WEEKS_FROM + 2 * world.WEEK) in later["frames"]
+    assert not {"Mesa", "Nekros"} & {n for n, _when in later["frames"]} and len(later["frames"]) == 28
+    # it doesn't go around like that anymore
+    assert "frames" not in world.circuit_later({**week, "frames": ["Nekros", "Valkyr", "Uriel"]}, mine, now)
+
+
 def test_weekly_vendors():
     at = lambda *d: calendar.timegm((*d, 0, 0, 0))
     has = lambda who, now, stock=None: next(v for v in world.vendors(now, stock) if v["id"] == who)
@@ -9611,6 +9621,9 @@ def test_a_roll_you_type(data_dir, monkeypatch):
     """d, Dec 26: "I like both b and c for the odds": b is a line like "ms, fr, sc/sd/cd, -harmless"."""
     monkeypatch.setattr(core, "_sales_of", lambda weapon: [])
     W, read = rolls.Wish, lambda text, *more: rolls.read_wish(text, "Sobek", "Shotgun", *more)
+    # d, Jan 1: "-h = -harmless". Only behind a minus: h alone could be heat
+    assert read("sd, sc, heat, -h") == read("sd, sc, heat, -harmless") and read("ms, -imp/h")[0]["neg"] == ["Impact", W.HARMLESS] and read("ms, h") == (None, "Don't know \u201ch\u201d.")
+    assert read("crit dmg, status dur, wp cc, -mag")[0] == {"pos": [["Crit Damage"], ["Status Duration"], ["Weak Point Crit Chance"]], "neg": ["Magazine"]}
     want = {"pos": [["Multishot"], ["Fire Rate"], ["Status Chance", "Status Duration", "Crit Damage"]], "neg": [W.HARMLESS]}
     for text in ("ms, fr, sc/sd/cd, -harmless", "MS FR SC>SD>CD \u2212harmless", "multishot + fire rate + status chance or status duration or crit damage without any harmless", "ms,fr,sc/sd/cd,harmless", "ms, fr, sc/sd/cd", "ms fr sc/sd/cd -"):
         assert read(text) == (want, ""), text

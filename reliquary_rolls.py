@@ -758,7 +758,17 @@ def only_shape(want):
 _WISH_NEG = {**dict.fromkeys(("any harmless one", "any harmless", "harmless one", "harmless neg", "harmless"), Wish.HARMLESS),
              **dict.fromkeys(("no negative", "no neg", "nothing", "none"), Wish.NO_NEG)}
 _WISH_ANY = ("anything", "any", "x", "?")
-_WISH_ALSO = {"corro": "Corrosive", "rad": "Radiation", "rs": "Reload Speed", "ps": "Projectile Speed", "eff": "Heavy Attack Efficiency", "mag": "Magazine"}       # (beside what people write in chat)
+_WISH_ALSO = {"corro": "Corrosive", "rad": "Radiation", "rs": "Reload Speed", "ps": "Projectile Speed", "eff": "Heavy Attack Efficiency", "mag": "Magazine",       # (beside what people write in chat)
+              **{word: stat for stat, words in {
+                  "Crit Damage": ("crit dmg", "critdmg", "cdmg", "critd"), "Crit Chance": ("cchance", "critc"), "Status Chance": ("schance",), "Status Duration": ("status dur", "sdur"),
+                  "Status Damage": ("status dmg",), "Fire Rate": ("rof",), "Attack Speed": ("attack spd", "atk speed", "atk spd", "atkspd", "aspd"), "Reload Speed": ("reload spd",),
+                  "Magazine": ("mag cap", "mag size", "mag capacity"), "Ammo Max": ("max ammo",), "Ammo Efficiency": ("ammo eff",), "Projectile Speed": ("proj speed", "proj"),
+                  "Punch Through": ("punch thru",), "Damage": ("base damage", "base dmg"), "Corrosive": ("corr",), "Toxin": ("toxic",), "Infested": ("infest", "dmg to infested"),
+                  "Corpus": ("dmg to corpus",), "Grineer": ("dmg to grineer",), "Weak Point Crit Chance": ("wpcc", "wp cc", "wp crit", "weak point crit", "weakpoint crit"),
+                  "Weak Point Damage": ("wp dmg", "wp damage", "weakpoint dmg", "weak point dmg"), "Heavy Attack Efficiency": ("heavy eff", "heavy attack eff", "hae"),
+                  "Heavy Attack Damage": ("heavy dmg", "heavy damage", "heavy attack dmg"), "Finisher Damage": ("finisher dmg", "fin dmg"), "Slam Damage": ("slam dmg",),
+                  "Slide Crit Chance": ("slide crit", "slide cc"), "Combo Duration": ("combo dur",), "Initial Combo": ("init combo",)}.items() for word in words}}
+_WISH_H = ("h", "harm")                                  # harmless, but only behind a minus: "h" alone could be heat. d, Jan 1: "-h = -harmless"
 
 
 def read_pick(text, weapon, kind):
@@ -794,19 +804,21 @@ def read_wish(text, weapon, kind, unsaid=(Wish.HARMLESS,)):
     """
     (good, bad), spliced = pool(weapon, kind), can_splice(weapon, kind)
     names = core._riven_said_names(kind)
-    names = {**names, **{k: v for k, v in _WISH_ALSO.items() if v in (*good, *spliced)}, **{core.riven_short(s).lower(): s for s in (*good, *bad, *spliced)}, **{s.lower(): s for s in spliced}}
+    names = {**names, **{k: v for k, v in _WISH_ALSO.items() if v in (*good, *bad, *spliced)}, **{core.riven_short(s).lower(): s for s in (*good, *bad, *spliced)}, **{s.lower(): s for s in spliced}}
     words = "|".join(re.escape(w) for w in sorted({*names, *_WISH_NEG, *_WISH_ANY}, key=len, reverse=True))
     slots, neg, down, same = [], [], False, False
     for m in re.finditer(rf"(?P<word>(?<![a-z])(?:{words})(?![a-z]))|(?P<same>[/>|]|\bor\b)|(?P<down>-|\bwithout\b|\bw/o\b)|(?P<gap>[\s,+&]+|\band\b)|(?P<what>[^\s,/>+-]+)",
                          text.lower().replace("\u2212", "-").replace("\u2013", "-")):
-        word = m["word"]
-        if m["what"]:
+        word = m["word"] or ("harmless" if down and m["what"] in _WISH_H else None)
+        if m["what"] and not word:
             return None, f"Don't know \u201c{m['what']}\u201d."
         if m["same"] or m["down"]:
             same, down = bool(m["same"]), down or bool(m["down"])
         if not word:
             continue
         stat = "" if word in _WISH_ANY else _WISH_NEG.get(word) or names[word]                  # ("" = anything)
+        if down and stat and stat not in bad and _WISH_ALSO.get(word) in bad:          # (-mag: Magnetic can't be a negative, Magazine can)
+            stat = _WISH_ALSO[word]
         if down or word in _WISH_NEG:                    # (harmless and no neg are clear without a minus)
             if stat and stat not in (*bad, Wish.HARMLESS, Wish.NO_NEG):
                 return None, f"{stat} can't be the negative on {weapon}."

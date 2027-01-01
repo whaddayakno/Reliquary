@@ -2,6 +2,25 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.58 (2027-01-01)
+- **Tabs say what you do there.** A lot of pages have a clearer name: Roll grades is Grade my rolls, Roll odds is Odds & Kuva cost, Find a riven is Buy one to reroll, What to roll is Roll to sell,
+  Listings is My listings, Insights is Price trends, Misc is Everything else, Trades is Past trades, Trade Chat is Post in chat, Trade Watch is Buyers & prices and
+  Relic Runs is Find relic runs. Under the tabs is a line that says what the open one is for, and holding the mouse on a tab says it too. Ctrl+F still finds them by their old names.
+- **Your week:** the list has the weekly vendors on it now, with what they have this week. The Circuit says which warframes you didn't subsume yet and the Steel Path one which incarnons
+  you don't have, and when there are none it's off the list for that week. Click the Circuit box to see when the next ones you need come. Needs your inventory from AlecaFrame's file (Settings).
+- **Symbols instead of words** on a lot of buttons: a funnel for more filters, a gear for Settings, and a pencil and a garbage can for your wanted list. Hover over one to see what it does.
+- **Fewer columns that say the same thing twice:** no more Worth on Prime Parts and Misc, Best copy and All copies on Mods and Arcanes, All full sets on Sets,
+  All plat on Ducanator, Baro, Vosfor and Varzia, Sells on My listings (Sold/wk stays), or Market on Past trades (vs market and Rating stay).
+- **Stats:** no more row of numbers between the boxes and the graph. Where from still has it.
+- **Contracts is part of My listings now:** click Rivens at the top right of that page.
+- **No more Rivens under Insights.** Trash prices and what they did in the last 30 days are on Rivens > Roll to sell, next to what good rolls go for.
+- **Buyers & prices, Buyers:** Worth is called Goes for now, it's the price of one.
+- **Clearer column names,** like Part price, Max price, To finish and Over cheapest.
+- **Typing a roll:** -h is short for -harmless, and more short forms work, like cdmg, sdur and rof.
+- **Buy one to reroll** says so when the ones for sale have a stat you want but barely save you any Kuva.
+- **Fixed:** "crit dmg" in a roll counted as Crit Chance and Damage.
+- **Fixed:** a tooltip could get stuck on the screen, on top of every window, until you closed Reliquary.
+
 ## 2.57 (2026-12-31)
 - **Tenet and Coda weapons, and the weekly vendors:** a new Vendors box on the strip at the bottom of Today. Click it for the weapons that are in right now with their element and
   bonus, which Coda ones come next, and what Teshin, Bird 3, Acrithis, Natahgasa, Palladino, Yonta and Catulast have this week, with a tick for the ones you visited.

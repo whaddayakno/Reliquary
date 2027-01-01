@@ -138,8 +138,8 @@ def art(key):
 # ---------- your week ----------
 # What you can only do once a week, all of it starts over on Monday, 0:00 UTC (resets). The first ones are in the list until you change it.
 WEEKLY = ("Archon Hunt", "The Circuit", "Steel Path Circuit", "Netracells", "Deep Archimedea", "Temporal Archimedea", "The Descendia", "Kahl's mission",
-          "Maroo's Ayatan hunt", "1999 calendar", "Nightwave weeklies", "Teshin's weekly item")
-WEEKLY_USUAL = WEEKLY[:6]
+          "Maroo's Ayatan hunt", "1999 calendar", "Nightwave weeklies")
+WEEKLY_FIRST = WEEKLY[:6]                                # (up to 2.57 that was all of it)
 
 
 # ---------- Tenet and Coda weapons ----------
@@ -202,6 +202,8 @@ SHARD_ORDER = ("Crimson", "Azure", "Amber")
 VENDORS = {"teshin": ("Teshin", "Any relay"), "bird3": ("Bird 3", "Sanctum Anatomica, Deimos"), "acrithis": ("Acrithis", "Dormizone, Duviri"),
            "natahgasa": ("Natahgasa", "Fornax, Tau"), "palladino": ("Palladino", "Iron Wake, Earth"), "yonta": ("Yonta", "Chrysalith, Zariman"),
            "catulast": ("Catulast", "Perita, Tau")}
+VISITS = {who: "Teshin's weekly item" if who == "teshin" else name for who, (name, _where) in VENDORS.items()}         # what they're called on your list for the week
+WEEKLY_USUAL = (*WEEKLY_FIRST, *VISITS.values())
 # What Acrithis picks five of
 ACRITHIS_CAN = ("10,000 Kuva", "Forma", "Riven Mods", "Arcane Adapters", "Exilus Adapters", "Orokin Catalyst or Reactor")
 # {a word in what they sell: its art_key}, the first one that fits
@@ -240,6 +242,44 @@ def vendors(now, stock=None):
     add("palladino", [("2 Riven Mods", ""), ("3 Riven Transmuters", ""), ("Veiled Riven Cipher", ""), ("35,000 Kuva", ""), ("6,000 Endo", "")], "10 Riven Slivers each", True)
     add("yonta", [("35,000 Kuva", "")], "5 Voidplume Pinions", True)
     add("catulast", [("30 Aya", "")], "450 Distilled Lashali", True)
+    return out
+
+
+# ---------- what you still need from the Circuit ----------
+# What it has goes around, a row a week from WEEKS_FROM on. Only for what comes later: what's in it now is in the world state.
+CIRCUIT_WEEKS = {
+    "frames": ("Nekros Valkyr Oberon", "Hydroid Mirage Limbo", "Mesa Chroma Atlas", "Ivara Inaros Titania", "Nidus Octavia Harrow", "Gara Khora Revenant",
+               "Garuda Baruuk Hildryn", "Excalibur Trinity Ember", "Loki Mag Rhino", "Ash Frost Nyx", "Saryn Vauban Nova"),
+    "weapons": ("Vectis Stug Ballistica Destreza Obex", "Braton Lato Skana Paris Kunai", "Boar Gammacor Angstrum Gorgon Anku", "Bo Latron Furis Furax Strun",
+                "Lex Magistar Boltor Bronco CeramicDagger", "Torid DualToxocyst DualIchor Miter Atomos", "AckAndBrunt Soma Vasto NamiSolo Burston",
+                "Zylok Sibear Dread Despair Hate", "Dera Sybaris Cestra Sicarus Okina")}
+CIRCUITS = {"The Circuit": "frames", "Steel Path Circuit": "weapons"}                     # on your list for the week: which of the circuit's choices it is
+
+
+def circuit_needed(circuit, mine):
+    """
+    What this week's Circuit has that you didn't subsume yet, and the incarnons you don't have: {"frames": [...], "weapons": [...]}. One that isn't known is
+    left out. circuit: read()'s, mine: core.load_circuit's.
+    """
+    plain = lambda name: re.sub(r"[^a-z0-9]+", " ", str(name).lower().replace("&", " and ")).strip()
+    mine, out = mine or {}, {}
+    frames, weapons = (None if mine.get(k) is None else [plain(n) for n in mine[k]] for k in ("subsumed", "incarnons"))
+    if circuit and circuit.get("frames") and frames is not None:
+        out["frames"] = [f for f in circuit["frames"] if plain(f) not in frames]
+    if circuit and circuit.get("weapons") and weapons is not None:       # (the one for the Braton can be on a Braton Prime)
+        out["weapons"] = [w for w in circuit["weapons"] if not any(re.search(rf"\b(?:ak?)?{plain(w)}\b", n) for n in weapons)]
+    return out
+
+
+def circuit_later(circuit, mine, now):
+    """What circuit_needed would say about the weeks after this one, the soonest first: {"frames": [(name, when that week starts)], "weapons": [...]}. {} for
+    one that doesn't go around like CIRCUIT_WEEKS anymore."""
+    week, out = int((now - WEEKS_FROM) // WEEK), {}
+    for kind, weeks in CIRCUIT_WEEKS.items():
+        has = lambda i: [_words(n) for n in weeks[i % len(weeks)].split()]
+        if circuit and sorted(circuit.get(kind) or ()) == sorted(has(week)):
+            later = [(n, WEEKS_FROM + i * WEEK) for i in range(week + 1, week + len(weeks)) for n in circuit_needed({kind: has(i)}, mine).get(kind) or ()]
+            out.update({kind: later} if later else {})
     return out
 
 
