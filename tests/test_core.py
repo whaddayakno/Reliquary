@@ -1,13 +1,16 @@
+import calendar
 import csv
 import gzip
 import hashlib
 import io
 import itertools
 import json
+import math
 import os
 import random
 import re
 import socket
+import statistics
 import string
 import sys
 import threading
@@ -799,6 +802,59 @@ def test_a_week_and_the_one_before():
     assert [d[1:] for d in w["days"]] == [(60, 0), (0, 0), (0, 10)] + [(0, 0)] * 4
     assert w["stats"]["aya"] == (None, None)
     assert core.stat_week(stats, monday - 7 * 86400, now)["sold"] == (750, None)          # before that, there's no history
+
+
+def test_profit_per_week_and_month():
+    now = core.parse_ts("2026-12-23T01:00:00Z")                                           # a Wednesday
+    at = lambda text: core.parse_ts(f"2026-{text}T12:00:00Z")
+    trades = [_trade(at("10-30"), 40), _trade(at("11-30"), -100), _trade(at("12-01"), 300), _trade(at("12-20"), -500), _trade(at("12-21"), 90), _trade(at("12-22"), -20),
+              _trade(now - 60, 5)]
+    got = core.profit_times(trades, now)
+    assert {who: (got[who]["earned"], got[who]["spent"], got[who]["net"]) for who in ("today", "week", "month", "before", "all")} == {
+        "today": (5, 0, 5), "week": (95, 20, 75), "month": (395, 520, -125), "before": (0, 100, -100), "all": (435, 620, -185)}
+    assert got["week"]["bars"] == [90, -20, 5, None, None, None, None]                    # (the days that aren't here yet)
+    assert got["month"]["bars"] == [300, 0, -410, -15, None] and got["today"]["bars"] == []
+    assert got["year"]["net"] == -185 and got["year"]["bars"] == [0] * 9 + [40, -100, -125]
+    new_year = core.profit_times(trades, core.parse_ts("2027-02-03T00:00:00Z"))           # a new year starts at 0, and this February has 4 weeks
+    assert new_year["year"]["count"] == 0 and new_year["all"]["net"] == -185 and new_year["year"]["bars"] == [0, 0] + [None] * 10
+    assert new_year["month"]["bars"] == [0, None, None, None]
+    weeks = core.profit_weeks(trades, now)
+    assert [s["net"] for _start, s in weeks] == [40, 0, 0, 0, 0, 200, 0, -500, 75] and weeks[-1][0] == core.week_start(now)
+    assert len(core.profit_weeks(trades, now, most=3)) == 3
+    assert core.month_start(core.parse_ts("2027-01-05T00:00:00Z"), 1) == core.parse_ts("2026-12-01T00:00:00Z")
+    nothing = core.profit_times([], now)
+    assert nothing["all"]["count"] == 0 and nothing["week"]["net"] == 0 and core.profit_weeks([], now) == []
+
+
+def test_what_you_bought_and_then_sold():
+    from conftest import mk_item
+    ref, relic, dust = "/Lotus/Types/Recipes/", "/Lotus/Types/Game/Projections/A", "/Lotus/Upgrades/CosmeticEnhancers/Dust"
+    parts = ["chassis", "systems", "neuroptics", "blueprint"]
+    items = [mk_item("ash_prime_set", "Ash Prime Set", ["prime", "set"], setRoot=True),
+             *[mk_item(f"ash_prime_{x}", f"Ash Prime {x.capitalize()}", ["prime", "blueprint"], gameRef=ref + x) for x in parts],
+             mk_item("dust", "Arcane Dust", ["arcane_enhancement"], gameRef=dust, maxRank=5),
+             mk_item("axi_a1_relic", "Axi A1 Relic", ["relic"], gameRef=relic)]
+
+    class Prices:
+        def at(self, it, ts, rank=0):
+            return {"ash_prime_chassis": 10, "ash_prime_systems": 30, "dust": 200 if rank else 10}.get(it["slug"]), False
+    rater, riven = core.TradeRater(items, Prices()), core.AF_RIVEN + "Strun/"
+    whole = [(ref + x, 1) for x in parts]
+    trades = [_trade(1, -40, got=[(ref + "chassis", 1), (ref + "systems", 1)]), _trade(2, -50, got=[(riven + "Crita-satitis", 1)]), _trade(3, -18, got=[(relic, 6)]),
+              _trade(4, 100, whole),                                                      # two of the four parts were bought
+              _trade(5, 400, [(riven + "Visi-critatis", 1)]),                             # rolled since
+              _trade(6, 300, [(riven + "Visi-critatis", 1)]),                             # another one, not bought
+              _trade(7, -5, got=[(ref + "chassis", 1)]), _trade(8, 90, whole),            # one of four: too little
+              _trade(9, -150, got=[(dust, 15)]), _trade(10, 200, [(dust, 1)], ranks=[5]),
+              _trade(11, -60, got=[(ref + "systems", 1)]), _trade(12, 25, [(ref + "systems", 1)])]
+    trades[8]["got_ranks"] = [0, None]
+    got = core.resold(trades, rater)
+    assert [(r["name"], round(r["plat"]), round(r["paid"]), r["had"], r["of"], r["bought"], r["ts"]) for r in got] == [
+        ("Ash Prime Set", 100, 40, 2, 4, 1, 4), ("Strun", 400, 50, 1, 1, 2, 5), ("Arcane Dust", 200, 150, 15, 21, 9, 10), ("Ash Prime Systems", 25, 60, 1, 1, 11, 12)]
+    # relics and what's in them are one kind
+    kinds = {k["kind"]: (k["earned"], k["spent"], k["net"]) for k in core.profit_kinds(trades, rater)}
+    assert kinds == {core.PRIME_STUFF: (215, 123, 92), "Rivens": (700, 50, 650), "Arcanes": (200, 150, 50)}
+    assert list(kinds)[0] == "Rivens" and core.resold([], rater) == [] == core.profit_kinds([], rater)
 
 
 # ---------------------------------------------------------------- trades + own snapshots
@@ -4066,6 +4122,16 @@ def test_whisper_line_for_several_things_and_deals():
     assert core.whisper_line("Bob", [list_, item("Bite")]) == "/w Bob hi! wts [Bite] 12p"
 
 
+def test_pixels_of_the_screen(monkeypatch):
+    reader, said = core.ScreenReader(), []
+    monkeypatch.setattr(reader, "_tell", lambda line: said.append(line) or {"w": 2, "h": 1, "px": "AQIDAAQFBgA="})
+    assert reader.pixels(5, 6, 20, 10, 1080 / 1440) == (2, 1, bytes((1, 2, 3, 0, 4, 5, 6, 0))) and said == ["5 6 20 10 c0.7500"]
+    for wrong in ({}, {"w": 3, "h": 1, "px": "AQIDAAQFBgA="}):
+        monkeypatch.setattr(reader, "_tell", lambda line, wrong=wrong: wrong)
+        with pytest.raises(core.OcrError):
+            reader.pixels(0, 0, 9, 9)
+
+
 def test_ocr_helper_fits_windows_command_line():
     import base64
     command, source = core._helper_parts()
@@ -4515,6 +4581,7 @@ def test_riven_past_prices_and_sales(data_dir):
     with open(core.RIVEN_DAY_FILE, "wb") as f:
         f.write(raw)
     assert core.riven_history("hek") == {"trash": [(19998, 7), (20000, 9)], "sold": [(19960, 30), (19993, 14)]}
+    assert core.riven_trash_line("hek") == [(19960, 30), (19993, 14), (19998, 7), (20000, 9)] and core.riven_trash_line("lex") == [(19960, 5)] and core.riven_trash_line("boar") == []
     day, weapons = core.riven_saved_day()
     assert core.riven_sold(weapons["hek"], day) == 14 and core.riven_sold(weapons["lex"], day) is None      # too long ago
     assert core.riven_history("boar") == {"trash": [], "sold": []} and core.riven_sold(None, day) is None
@@ -5301,7 +5368,7 @@ def test_the_second_riven_sheet_is_kept_beside_the_first(monkeypatch, tmp_path):
     pool, toxin = core.second_rolls("Kuva Sobek", sheet)
     assert names(pool) == [["Crit Damage", "Multishot", "Damage"], ["Corrosive", "Weak Point Damage"]] and pool["two"] is None
     assert names(toxin) == [["Toxin"], ["Corpus", "Grineer", "Orokin"]] and toxin["two"] == 1
-    assert not pool["neg"] and [s for s, _extra in toxin["neg"][0]] == ["Zoom", "Recoil"]        # once, under the last one
+    assert pool["neg"] == toxin["neg"] and [s for s, _extra in toxin["neg"][0]] == ["Zoom", "Recoil"]        # one list for the weapon
     melee, = core.second_rolls("Vinquibus (Melee)", sheet)
     assert melee["any"] and [s for s, _extra in melee["neg"][0]] == ["Heavy Attack Efficiency", "Slide Crit Chance"]
     assert names(core.second_rolls("Vinquibus", sheet)[0]) == [["Crit Chance"], ["Crit Damage"], ["Damage"]]
@@ -5446,6 +5513,56 @@ def test_what_counts_as_a_likely_riven_sale():
     got = tool.likely(gone, seen, rolls)
     day = tool.number(dt.date(2026, 12, 1))
     assert got == {day: {"hek": [[day, 30, 3, *stats]]}, day + 1: {"hek": [[day + 1, 90, 0, *stats], [day + 1, 25, 0, *stats]]}}
+
+
+def test_which_rivens_changed_hands(tmp_path, monkeypatch):
+    """d, Dec 31, "yes" to the daily job keeping track of which rolls sell: only rolls, no prices and no players."""
+    import datetime as dt
+    tool = _load_tool("riven_hands")
+    at = lambda days: dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc) + dt.timedelta(days=days)
+    rows, n = [], iter(range(999))
+    listing = lambda riven, owner, listed, left: rows.append({"auction_id": f"a{next(n)}", "riven_id": riven, "weapon_slug": "hek", "owner_name": owner, "created": at(listed), "last_seen": at(left)})
+    listing("old", "x", -40, 0)
+    listing("sold", "a", 1, 3)
+    listing("sold", "b", 4, 6)
+    listing("sold", "c", 8, 9)                                               # twice: once, on its last day
+    listing("again", "a", 1, 3)
+    listing("again", "a", 4, 6)                                              # the same seller
+    listing("both", "a", 1, 9)
+    listing("both", "d", 4, 6)                                               # the first one still had it
+    for k in range(3):
+        listing(f"alt{k}", "e", 1, 2)
+        listing(f"alt{k}", "f", 3, 4)                                        # one player with two accounts
+    listing("back", "g", 1, 2)
+    listing("back", "h", 3, 4)
+    listing("back2", "h", 1, 2)
+    listing("back2", "g", 3, 4)
+    listing("before", "i", -30, 1)
+    listing("before", "j", -20, 2)                                           # both were there before it started
+    day = tool.number(dt.date(2026, 12, 1))
+    moved = tool.changed(rows + rows[:4])
+    assert moved == {"sold": (day + 8, "hek")}
+    # the file
+    monkeypatch.setattr(tool, "LEAST", 1)
+    path = str(tmp_path / "hands.json.gz")
+    rolls = {"sold": (["Crit Damage", "Heat"], ["Zoom"]), "gone": (["Heat"], [])}
+    tool.prices.write(path, tool.pack({**moved, "gone": (day - 60, "hek"), "unknown": (day, "hek")}, rolls, day + 9))
+    assert tool.load(path) == (day + 9, {"sold": (["Crit Damage", "Heat"], ["Zoom"])}) and tool.load(path + "x") == (None, {})
+    with gzip.open(path) as f:
+        text = f.read().decode()
+    assert "hek" in text and not any(f'"{name}"' in text for name in "abcdefgh")
+    # a day later: only what's new is looked up
+    listing("new", "k", 5, 6)
+    listing("new", "l", 9, 10)
+    asked, today = [], dt.date(2026, 12, 12)
+    monkeypatch.setattr(tool, "listings_of", lambda dates: (rows, dates[-1]))
+    monkeypatch.setattr(tool.sales, "rolls_of", lambda dates, wanted: asked.append((dates[0], sorted(wanted.values()))) or {i: (["Heat", "Cold"], []) for i in wanted})
+    assert tool.main(path, today) == 0 and asked == [(dt.date(2026, 12, 10), ["new", "new"]), (dt.date(2026, 12, 11), ["new", "new"])]
+    assert set(tool.load(path)[1]) == {"sold", "new"} and tool.main(path, today) == 3
+    with open(path, "wb") as f:
+        f.write(b"broken")
+    with pytest.raises(ValueError):
+        tool.load(path)
 
 
 def test_a_likely_sale_cant_cost_more_than_the_dearest_real_one(monkeypatch):
@@ -5963,6 +6080,75 @@ def test_your_rivens_are_looked_up_at_your_profiles_own_address(market, caplog):
         with pytest.raises(core.MarketError, match="moved the address Reliquary uses to show your riven listings"):
             core.market_rivens(signed_in(market))
     assert set(mine()) == {"/v1/profile/tenno./auctions"}
+
+
+def contract(n, price, bid=False, **more):
+    """A made-up riven listing as warframe.market has it."""
+    return {"id": f"c{n}", "starting_price": price, "buyout_price": None if bid else price, "minimal_reputation": 3, "note": "", "note_raw": "hi", "private": False, "visible": True,
+            "closed": False, "top_bid": None, "created": "2026-12-20T00:00:00Z", "item": {"type": "riven", "weapon_url_name": "sobek", "name": "crita-acrican", "mastery_level": 12,
+                                                                                         "re_rolls": 7, "mod_rank": 8, "attributes": []}, **more}
+
+
+def test_changing_a_contract(market, monkeypatch):
+    """d, Jan 1: "alecaframe is able to"."""
+    account = signed_in(market)
+    market.auctions = [contract(0, 500), contract(1, 90, bid=True), contract(2, 300, starting_price=200), contract(3, 70, closed=True)]
+    sent = lambda: [(m, p, b) for m, p, b in market.asked if m not in ("GET",) and "/auth/" not in p]
+    assert [a["id"] for a in core.market_contracts(account)] == ["c0", "c1", "c2"]
+    # a price: a normal sale stays one, and the rest goes back as it was
+    mine = core.market_change_contract(account, "c0", "price", "450", 500)
+    same = {"minimal_reputation": 3, "private": False, "note": "hi"}
+    assert sent() == [("PUT", "/v1/auctions/entry/c0", {"starting_price": 450, "buyout_price": 450, **same})]
+    assert core.contract_price(mine[0]) == 450 and len(mine) == 3
+    core.market_change_contract(account, "c1", "price", 95, 90)
+    core.market_change_contract(account, "c2", "price", 250, 300)
+    core.market_change_contract(account, "c2", "price", 150, 250)
+    assert [(b["starting_price"], b["buyout_price"]) for _m, _p, b in sent()[1:]] == [(95, None), (200, 250), (150, 150)]
+    # not what you saw, a bid on it, gone, no price: nothing is sent
+    n = len(sent())
+    market.auctions[2]["top_bid"] = 20
+    for args, why in ((("c0", "price", 400, 500), "450p there now"), (("c0", "down", None, 500), "450p there now"), (("c2", "down", None, 150), "already bid"),
+                      (("c3", "down", None, 70), "isn't up"), (("zz", "show", False, 1), "isn't up"), (("c0", "price", "0", 450), "needs to be from"), (("c0", "price", "x", 450), "whole number")):
+        with pytest.raises(core.MarketError, match=why) as e:
+            core.market_change_contract(account, *args)
+        assert e.value.kind == "local" and len(sent()) == n
+    # hidden, and back
+    mine = core.market_change_contract(account, "c0", "show", False, 450)
+    assert sent()[-1][2] == {"starting_price": 450, "buyout_price": 450, **same, "private": True} and core.contract_hidden(mine[0])
+    core.market_change_contract(account, "c0", "price", 460, 450)
+    assert sent()[-1][2]["private"] is True                                          # (another price doesn't bring it back)
+    assert not core.contract_hidden(core.market_change_contract(account, "c0", "show", True, 460)[0])
+    # down
+    mine = core.market_change_contract(account, "c0", "down", None, 460)
+    assert sent()[-1] == ("PUT", "/v1/auctions/entry/c0/close", {}) and [a["id"] for a in mine] == ["c1", "c2"] and market.auctions[0]["closed"]
+
+
+def test_hiding_a_contract_that_doesnt_work(market, monkeypatch):
+    account = signed_in(market)
+    monkeypatch.setattr(core.urllib.request, "urlopen", market)                      # (what others see goes without your sign-in)
+    market.auctions, market.hides = [contract(0, 500)], False
+    with pytest.raises(core.MarketError, match="didn't hide it") as e:               # others still see it: put back
+        core.market_change_contract(account, "c0", "show", False, 500)
+    assert e.value.kind == "refused" and [b["private"] for m, _p, b in market.asked if m == "PUT"] == [True, False]
+    market.fail["PUT", "/v1/auctions/entry/c0"] = "lost"                             # no answer: it isn't sent again
+    with pytest.raises(core.MarketError) as e:
+        core.market_change_contract(account, "c0", "price", 400, 500)
+    assert e.value.kind == "unsure" and market.auctions[0]["buyout_price"] == 400 and sum(m == "PUT" for m, _p, _b in market.asked) == 3
+
+
+def test_hidden_contracts_are_kept(market, data_dir):
+    weapons = [{"slug": "sobek", "rivenType": "shotgun", "i18n": {"en": {"name": "Sobek"}}}]
+    both = [contract(0, 500), contract(1, 90, private=True, visible=False)]
+    ids = lambda: [(r["id"], r["hidden"]) for r in core.my_contracts()]
+    core.market_note_rivens(both, "tenno.", "pc", weapons, True)
+    assert ids() == [("c0", False), ("c1", True)] and len(core.load_my_rivens()["rivens"]) == 1
+    core.market_note_rivens(both[:1], "tenno.", "pc", weapons)                       # (a look that can't see hidden ones)
+    assert ids() == [("c0", False), ("c1", True)]
+    core.market_note_rivens([both[0], contract(1, 90)], "tenno.", "pc", weapons)
+    assert ids() == [("c0", False), ("c1", False)]
+    core.market_note_rivens(both, "tenno.", "pc", weapons, True)
+    core.market_note_rivens(both[:1], "tenno.", "pc", weapons, True)
+    assert ids() == [("c0", False)]
 
 
 def test_a_listing_that_is_sent_elsewhere_stops_there(market, caplog):
@@ -7086,14 +7272,6 @@ def test_negatives_you_call_harmless(data_dir):
     assert not {"Heat", "Viral"} & set(core.riven_neg_names("Shotgun")) and "Zoom" in core.riven_neg_names("Shotgun") and "Range" in core.riven_neg_names("Melee")
 
 
-def test_the_price_a_riven_is_sorted_by():
-    # d, Dec 26: "Make that use the highest price, either trash or more likely what the similar roll sold for"
-    past = [{"price": 300}, {"price": 900}]
-    assert core.riven_sold_price({"low": 50}, past) == (900, True) and core.riven_sold_price({"low": 1000}, past) == (1000, False)
-    assert core.riven_sold_price({"low": 50}, []) == (50, False) and core.riven_sold_price(None, past) == (900, True)
-    assert core.riven_sold_price(None, []) == core.riven_sold_price({"low": None}, []) == (None, False)
-
-
 def test_which_rivens_to_reroll():
     # d, Dec 26: "I plan to keep 10-15 rivens for several weapons. But this can still show me which rivens to roll instead of keeping as is"
     r = {"rate": "Trash?", "equipped": False, "price": None, "low": {"low": 40}, "rolls": 12, "past": []}
@@ -8142,6 +8320,23 @@ def test_a_listing_that_changed_isnt_taken_down(market):
     assert core.market_change_listings(account, [{**change, "was": 4}], {"a": {"id": "id-a", "slug": "a"}})["done"] and market.orders == []
 
 
+def test_marking_as_sold(market):
+    """d, Jan 1: "add a + and - button to mark as sold"."""
+    account, items = signed_in(market), {"a": {"id": "id-a", "slug": "a"}}
+    market.orders = [{"id": "o0", "itemId": "id-a", "type": "sell", "platinum": 5, "quantity": 3, "visible": True}]
+    row = lambda qty: {"slug": "a", "of": {}, "price": 5, "qty": qty}
+    change = lambda qty, n: core.market_change_listings(account, [core.listing_change(row(qty), "sold", n)], items)
+    assert change(3, 1)["done"] and market.orders[0]["quantity"] == 2 and market.asked[-1] == ("POST", "/v2/order/o0/close", {"quantity": 1})
+    n = len(market.asked)
+    got = change(3, 1)                                                               # somebody else, like AlecaFrame, lowered it already
+    assert not got["done"] and "could be marked already" in got["left"][0][1] and len(market.asked) == n + 1
+    assert change(2, 3)["left"] and market.orders[0]["quantity"] == 2                # (more than there are)
+    market.fail["POST", "/v2/order/o0/close"] = "lost"                               # no answer: never sent again
+    got = change(2, 1)
+    assert got["problem"].kind == "unsure" and market.orders[0]["quantity"] == 1
+    assert change(1, 1)["done"] and market.orders == []
+
+
 # ---------- deals ----------
 
 def deals_market(monkeypatch, tmp_path):
@@ -8509,6 +8704,125 @@ def world_now():
                 "countedItems": [{"ItemType": "/Lotus/Types/Recipes/Weapons/WeaponParts/SnipetronVandalReceiver", "ItemCount": 1}]}}]}
 
 
+def test_tenet_and_coda_weapons_that_are_in():
+    at = lambda *d: calendar.timegm((*d, 0, 0, 0))
+    coda, tenet = world.weapons("coda", at(2026, 12, 30)), world.weapons("tenet", at(2026, 12, 30))
+    assert (coda["from"], coda["until"], tenet["from"], tenet["until"]) == (at(2026, 12, 30), at(2027, 1, 3), at(2026, 12, 29), at(2027, 1, 2))
+    names = lambda got: [w["name"] for w in got["weapons"]]
+    assert "Coda Bubonico" in names(coda) and "Coda Hema" in coda["next"] and names(world.weapons("coda", at(2027, 1, 3))) == list(coda["next"])
+    assert names(world.weapons("coda", at(2027, 1, 3) - 1)) == names(coda) and len(names(tenet)) == 5 and tenet["next"] == ()
+    assert {w["element"] for w in coda["weapons"] + tenet["weapons"]} == {None}                                      # nobody said so yet
+    stock = {"coda": {"from": coda["from"], "weapons": {"Coda Bubonico": ("Heat", 54.0)}}, "tenet": {"from": tenet["from"] - world.ROTATION, "weapons": {"Tenet Exec": ("Cold", 30)}}}
+    got = {w["name"]: (w["element"], w["bonus"]) for w in world.weapons("coda", at(2026, 12, 31), stock)["weapons"]}
+    assert got["Coda Bubonico"] == ("Heat", 54.0) and got["Coda Tysis"] == (None, None)
+    assert {w["element"] for w in world.weapons("tenet", at(2026, 12, 31), stock)["weapons"]} == {None}              # (that's the rotation before)
+    # which ones you want
+    known, unknown = {"name": "Coda Bubonico", "element": "Heat", "bonus": 54.0}, {"name": "Coda Tysis", "element": None, "bonus": None}
+    assert all(world.wants(rule, known) for rule in ({"weapon": "Coda Bubonico"}, {"element": "Heat"}, {"bonus": 50}, {"weapon": "Coda Bubonico", "element": "Heat", "bonus": 54}))
+    assert not any(world.wants(rule, known) for rule in ({"weapon": "Coda Tysis"}, {"element": "Cold"}, {"bonus": 55}, {"weapon": "Coda Bubonico", "element": "Cold"}))
+    assert world.wants({"weapon": "Coda Tysis"}, unknown) and not world.wants({"weapon": "Coda Tysis", "bonus": 30}, unknown)
+    assert world.short_weapon("Dual Coda Torxica") == "Dual Torxica"
+    assert all(world.art(world.art_key(name)) for about in world.WEAPONS.values() for batch in about["batches"] for name in batch)
+
+
+def test_weekly_vendors():
+    at = lambda *d: calendar.timegm((*d, 0, 0, 0))
+    has = lambda who, now, stock=None: next(v for v in world.vendors(now, stock) if v["id"] == who)
+    assert time.gmtime(world.WEEKS_FROM).tm_wday == 0
+    teshin = has("teshin", at(2026, 12, 30))
+    assert (teshin["items"][0][0], teshin["each"], teshin["next"]) == ("Shotgun Riven Mod", "75 Steel Essence", "Umbra Forma")
+    assert [has("teshin", at(*d))["items"][0][0] for d in ((2024, 11, 4), (2026, 11, 23), (2026, 12, 7), (2026, 12, 27), (2027, 1, 4))] == [
+        "Shotgun Riven Mod", "Kitgun Riven Mod", "Zaw Riven Mod", "Rifle Riven Mod", "Umbra Forma"]
+    assert [has("bird3", at(*d))["items"][0][0] for d in ((2024, 11, 4), (2026, 12, 7), (2026, 12, 28), (2027, 1, 4), (2027, 1, 11))] == [
+        f"{shard} Archon Shard" for shard in ("Amber", "Crimson", "Crimson", "Azure", "Amber")]
+    # Acrithis and Natahgasa: only what's reported about this week
+    assert has("acrithis", at(2026, 12, 30))["items"] == [] and "Forma" in has("acrithis", at(2026, 12, 30))["maybe"] and has("natahgasa", at(2026, 12, 30))["maybe"] == ()
+    stock = {"acrithis": {"from": at(2026, 12, 28), "items": [("Forma", "")]}}
+    assert has("acrithis", at(2027, 1, 3), stock)["items"] == [("Forma", "")] and has("acrithis", at(2027, 1, 4), stock)["items"] == []
+    assert world.stock_missing(stock, at(2026, 12, 30))
+    # everything has a picture
+    things = [name for name, _price in world.TESHIN] + [f"{s} Archon Shard" for s in world.SHARD_ORDER] + [what for v in world.vendors(at(2026, 12, 30)) for what, _price in v["items"]]
+    assert all(world.art(world.item_art(what)) for what in [*things, "Exilus Weapon Adapter", "Melee Arcane Adapter", "Omni Forma", "Orokin Reactor", "3 Day Credit Booster"])
+    assert world.item_art("Omni Forma") == "formaaura" and world.item_art("Something new") == ""
+
+
+def test_what_the_vendors_have_comes_from_one_file(data_dir, monkeypatch):
+    now, asked, there = SEEN, [], {}
+
+    def http_bytes(url, timeout=30, packed=False):
+        asked.append(url)
+        if not there:
+            raise urllib.error.HTTPError(url, 404, "nope", {}, None)
+        return json.dumps(there).encode()
+    monkeypatch.setattr(core, "http_bytes", http_bytes)
+    assert core.vendor_stock() == {} and not core.vendors_due(True, now)                                             # (tests have no address)
+    monkeypatch.setattr(core, "VENDORS_URL", "https://example.com/game-vendors.json")
+    assert core.vendors_due(True, now) and core.get_vendors(now) is None and not core.vendors_due(True, now + 60)     # not there: once per half hour
+    assert core.vendors_due(True, now + core.DAILY_RETRY)
+    there.update(made=now, about="...", before={"Coda Hema": ["Heat", 30]}, coda={"from": 5, "weapons": {"Coda Hema": ["Heat", 49.4], "Coda Pox": ["Cold", "a lot"], "Coda Mire": [1]}},
+                 tenet={"weapons": {}}, acrithis={"from": 7, "items": [["Forma", ""], ["Kuva"], "?"]}, natahgasa=[])
+    want = {"coda": {"from": 5, "weapons": {"Coda Hema": ("Heat", 49.4)}}, "acrithis": {"from": 7, "items": [("Forma", "")]}}
+    assert core.get_vendors(now) == want == core.vendor_stock()                                                      # what doesn't look right is left out
+    later = now + core.DAILY_RETRY
+    assert core.vendors_due(True, later) and not core.vendors_due(False, later) and core.vendors_due(False, now + core.VENDORS_AGAIN)
+    there.clear()
+    there["made"] = now
+    assert core.get_vendors(later) is None and core.vendor_stock() == want
+
+
+def test_the_job_that_reads_what_the_vendors_have(tmp_path, monkeypatch, capsys):
+    monkeypatch.syspath_prepend(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+    import vendor_stock as job
+    at, file = lambda *d: calendar.timegm((*d, *[0] * (6 - len(d)))), str(tmp_path / "game-vendors.json")
+    element = lambda e: f'<span class="tooltip" data-param-name="{e}"><a href="/w/D"><img src="x"></a>&#160;<a href="/w/D"><span style="color:red;">{e}</span></a></span>'
+    row = lambda name, e, n: f'<tr><td><span><a title="{name}"><img></a>&#160;{name.replace(" ", "&#160;")}</span></td><td>{element(e)}</td><td><span>{n}%</span></td></tr>'
+    bonuses = {"Tenet Ferrox": ("Magnetic", "36.4"), "Tenet Exec": ("Impact", "30.1"), "Coda Bubonico": ("Electricity", "54.0"), "Coda Hema": ("Heat", "99"), "Lex": ("Heat", "50")}
+    price = lambda n, what: f'<div class="offeringsBoxPrice"><span data-param-name="{what}"><img></span><a><span class="">{n}</span></a></div>'
+    box = lambda name, *prices: f'<div class="offeringsBox" style=""><div class="offeringsBoxIconPrice">{"<br />".join(prices)}</div><a><span class="offeringsBoxName">{name}</span></a></div>'
+    pages, said = {}, {"acrithis": "December 28, 2026", "natahgasa": "December, 28th", "items": "Primary Arcane Adapter, 10,000 Kuva, Forma"}
+
+    def get(page):
+        if pages.get(page) == "down":
+            raise OSError("down")
+        return {"Reset": '<table class="wikitable"><tr><th>Weapon</th><th>Element</th><th>Bonus&#160;%</th></tr>' + "".join(row(n, *two) for n, two in bonuses.items()) + "</table>",
+                "Acrithis/Current_Offerings": f"<p><b>Currently reported (as of {said['acrithis']}):</b> {said['items']}\n</p>",
+                "Natahgasa": f"<dt>Weekly Rotation - Updated {said['natahgasa']}</dt><style>.offeringsBox{{}}</style>" + box("Veiled Riven Cipher", price(10000, "Chips"), price(40, "Hydraulystic Fluid"))
+                             + box("5 X 20000 Kuva", price(550, "Sentient Vitalizer")) + box("Omni Forma", price(70, "Universal Amniotika")) + "<h2>Previously-Offered Wares</h2>" + box("Old")}[page]
+    monkeypatch.setattr(job, "get", get)
+    now = at(2026, 12, 30, 14)
+    assert job.main([file], now) == 0
+    got = core.vendor_stock(json.load(open(file, encoding="utf-8")))
+    assert got["coda"] == {"from": at(2026, 12, 30), "weapons": {"Coda Bubonico": ("Electricity", 54.0)}} and got["tenet"]["weapons"]["Tenet Exec"] == ("Impact", 30.1)
+    assert got["acrithis"] == {"from": at(2026, 12, 28), "items": [("Primary Arcane Adapter", ""), ("10,000 Kuva", ""), ("Forma", "")]}
+    assert got["natahgasa"]["items"] == [("Omni Forma", "70 Universal Amniotika"), ("Veiled Riven Cipher", "10,000 Chips, 40 Hydraulystic Fluid"), ("5x 20,000 Kuva", "550 Sentient Vitalizer")]
+    assert job.main([file], now + 3600) == 3                                                                         # the same again
+    # a new rotation: the wiki has the old ones for a while, then one after the other
+    now = at(2027, 1, 2, 0, 20)
+    assert job.main([file], now) == 0 and core.vendor_stock(json.load(open(file)))["tenet"] == {"from": at(2027, 1, 2), "weapons": {}}
+    bonuses["Tenet Exec"] = ("Cold", "41")
+    assert job.main([file], now + 3600) == 0 and core.vendor_stock(json.load(open(file)))["tenet"]["weapons"] == {"Tenet Exec": ("Cold", 41.0)}
+    assert job.main([file], now + 30 * 3600) == 0 and list(json.load(open(file))["tenet"]["weapons"]) == ["Tenet Exec"]      # (the Coda ones are new now)
+    # Monday: not before somebody said what they have. Sunday evening in America is this week when it's something else
+    now = at(2027, 1, 4, 0, 20)
+    assert not world.stock_missing({}, now) is False and job.main([file], now) in (0, 3) and json.load(open(file))["acrithis"]["from"] == at(2026, 12, 28)
+    said.update(acrithis="January 3, 2027", items="Forma, 10,000 Kuva, Orokin Catalyst", natahgasa="January, 4th")
+    assert job.main([file], now) == 0
+    new = json.load(open(file))
+    assert new["acrithis"]["from"] == new["natahgasa"]["from"] == at(2027, 1, 4) and new["acrithis"]["items"][2] == ["Orokin Catalyst", ""]
+    # a page that's gone or says nothing: what was known stays
+    pages["Reset"], said["items"] = "down", ""
+    assert job.main([file], now + 60) == 3 and "Can't read Acrithis" in capsys.readouterr().out
+    pages.update(dict.fromkeys(job.PAGES.values(), "down"))
+    assert job.main([file], now + 120) == 1
+    # without the file from before, right after a new rotation, nobody can tell if those are the new ones
+    pages.clear()
+    os.remove(file)
+    assert job.main([file], at(2027, 1, 7, 0, 20)) == 0 and json.load(open(file))["coda"]["weapons"] == {}
+    job.main([file], at(2027, 1, 7, 1))
+    assert json.load(open(file))["coda"]["weapons"] == {}
+    assert job.main([file], at(2027, 1, 7, 13)) == 0 and json.load(open(file))["coda"] == {"from": at(2027, 1, 7), "weapons": {"Coda Bubonico": ["Electricity", 54.0]}}
+
+
 def test_day_and_night_match_the_game():
     bounty = world.read(world_now(), SEEN)["bounty"]
     said = lambda now, b: {c["name"]: (c["state"], world.left_text(c["until"] - now), c["next"]) for c in world.cycles(now, b)}
@@ -8827,6 +9141,51 @@ def test_both_rolls_on_the_reroll_screen(data_dir):
     assert what == "two" and [c["rolls"] for c in cards] == [41, 42] and around == rolls.look_at(screen, FULL_HD, SOBEK_KINDS)[2]
     sure = ScreenOf([("CYCLE THIS RIVEN?", 960, 400, 24), ("YES", 800, 600, 24), ("NO", 1100, 600, 24)], CYCLE)
     assert rolls.which_screen(rolls.boxed(sure.read(*FULL_HD, "1m"))) == ("wait", None)
+
+
+def test_your_kuva_on_the_reroll_screen():
+    """d, Jan 1, on the Kuva budget: "can this use the actual on screen kuva count? that way it works for the first 10 rolls too"."""
+    x, y, w, h = rolls.kuva_part(FULL_HD)
+    assert (x, x + w) == (1251, 1866) and y < 45 and y + h > 80 and rolls.kuva_part((0, 0, 2560, 1440))[3] == 64       # (where they are on d's screenshots)
+
+    def picture(*numbers, color=(196, 108, 60), bar=(84, 44, 52)):
+        """Those numbers the way the game writes them, a small picture in front of each."""
+        px, at = bytearray(bytes((*bar, 0)) * (w * h)), 127
+        put = lambda x, y, part: px.__setitem__(slice(4 * (y * w + x), 4 * (y * w + x) + 3), bytes(round(b + (c - b) * part) for b, c in zip(bar, color)))
+        for number in numbers:
+            for k, c in enumerate(number):
+                if c == ",":
+                    for dy in range(5):
+                        put(at, 29 + dy, 1), put(at + 1, 29 + dy, 1)
+                    at += 5
+                    continue
+                for dy in range(14):
+                    for dx in range(10):
+                        ink = int(rolls.KUVA_DIGITS[int(c) * 70 + dy * 10 // 14 * 7 + dx * 7 // 10])
+                        put(at + dx, 17 + dy, min(1, max(0, ink - 2) / 4))
+                at += 12
+            at += 36
+        return w, h, bytes(px)
+    four = "320,980,974", "6,454", "15,062,137", "716,335"
+    assert rolls.kuva_in(*picture(*four)) == (15_062_137, (196, 108, 60))
+    gold = rolls.kuva_in(*picture("12,000", "45", "8,900", "0", color=(100, 172, 188), bar=(20, 20, 20)), known=(196, 108, 60))           # another theme
+    assert gold == (8900, (100, 172, 188))
+    assert rolls.kuva_in(*picture(*four[:3])) is None and rolls.kuva_in(*picture()) is None and rolls.kuva_in(*picture(*four[:2], "15,06,137", four[3])) is None
+
+    def spent(*steps):
+        wallet, out = rolls.Wallet(), [0]
+        for step in steps:
+            out.append(out[-1] + (wallet.roll(-step) if isinstance(step, int) and step < 0 else wallet.see(*step) if isinstance(step, tuple) else wallet.see(step)))
+        return out[1:]
+    assert spent(50_000, -3500, 49_100, -3500, 48_100) == [0, 3500, 900, 4400, 1900]                  # the first rolls are cheaper, whatever it thought
+    assert spent(50_000, 49_100, -3500, 48_100, -3500) == [0, 900, 900, 1900, 1900]                   # it went down before the new roll could be read
+    assert spent(50_000, -3500, -3500, 36_000) == [0, 3500, 7000, 14_000]                             # both with a lock
+    assert spent(50_000, -3500, 39_500) == [0, 3500, 10_500]                                          # two that went too fast
+    assert spent(-3500, -3500) == [3500, 7000]                                                        # it can't read the number
+    assert spent(50_000, -3500, 16_500, 46_500, -3500, 43_000) == [0, 3500, 3500, 3500, 7000, 7000]   # a digit read wrong
+    assert spent(50_000, -3500, 43_500, 46_500, -3500, 43_000) == [0, 3500, 6500, 3500, 7000, 7000]   # ...to one that could be right
+    assert spent(50_000, -3500, 46_500, (90_000, True), -900, 89_100) == [0, 3500, 3500, 3500, 4400, 4400]              # back from getting more
+    assert spent(60_000, -3500, 20_500, 17_000) == [0, 3500, 3500, 3500]                              # the first one was wrong: on from the next
 
 
 def test_two_rivens_without_a_button_are_the_reroll_screen(data_dir):
@@ -9178,6 +9537,22 @@ def test_a_plan_for_a_splice_takes_what_it_says(data_dir, monkeypatch):
         assert sum(x["kuva"] or 0 for x in steps) == pytest.approx(plan.all) and [x["do"] for x in steps].index(f"Splice them into {plan.stat}") >= 1
 
 
+def test_rolls_for_a_god_roll_with_a_splice(data_dir, monkeypatch):
+    """d, Jan 1: "for spliced rivens, the spliced stat is auto locked, and you can lock 1 more stat". What to roll counts those too, with the splice that takes the least."""
+    monkeypatch.setattr(core, "_sales_of", lambda weapon: [])
+    monkeypatch.setattr(core, "riven_harmless", lambda *a: ["Zoom", "Recoil"])
+    assert rolls.one_splice([["Multishot"], ["Heat", "Viral"], ["Gas"]]) == [[["Multishot"], ["Heat"], ["Gas"]]]            # (one splice a riven, so not Viral with Gas)
+    assert rolls.one_splice([["Viral"], ["Gas"], ["Heat"]]) == []
+    odds, key = rolls.Odds("Sobek", "Shotgun", {}), rolls.costs_key("Sobek", "Shotgun", {})
+    monkeypatch.setattr(rolls, "god_roll", lambda *a: ([["Multishot"], ["Crit Damage"], ["Viral", "Corrosive"]], True))
+    got = rolls.roll_costs("Sobek", "Shotgun", {})
+    plans = [rolls.Plan(odds, rolls.Wish([["Multishot"], ["Crit Damage"], [s]], [rolls.Wish.HARMLESS], ["Zoom", "Recoil"], (3, 1))) for s in ("Viral", "Corrosive")]
+    best = min(plans, key=lambda plan: plan.all)
+    assert got["splice"] and got["god_kuva"] == round(best.all) and got["god_rolls"] == round(sum(best.rolls.values())) and rolls.costs_key("Sobek", "Shotgun", {}) != key
+    monkeypatch.setattr(rolls, "god_roll", lambda *a: ([["Gas"], ["Crit Damage"], ["Viral"]], True))
+    assert rolls.roll_costs("Sobek", "Shotgun", {})["god_rolls"] is None
+
+
 def test_what_to_do_with_a_riven_for_a_splice(data_dir, monkeypatch):
     monkeypatch.setattr(core, "_sales_of", lambda weapon: [])
     odds = rolls.Odds("Sobek", "Shotgun", {})
@@ -9395,3 +9770,257 @@ def test_where_chat_was_is_looked_at_only_when_known(monkeypatch, data_dir):
     core.save_chat_box("52 870 12.4 trading")
     assert core.chat_box_at() == (52, 870) and reader.chat_there() is False
     assert HelperPipe.made[0].said[-1] == "50 868 240 23 b"
+
+
+# ---------- when stuff sells (tools/hourly_sales.py makes the file) ----------
+def hours_file(made, **more):
+    sold = [100.0] * 168
+    for day in range(5):
+        for h in range(13, 18):
+            sold[day * 24 + h] = 200.0
+    return {"made": made, "days": 14, "sold": sold, "price": [1.0] * 23 + [1.02], **more}
+
+
+@pytest.mark.skipif(not hasattr(core.time, "tzset"), reason="no way to pick the time zone here")
+def test_busy_hours_are_on_this_pcs_clock(monkeypatch):
+    try:
+        monkeypatch.setenv("TZ", "America/New_York")
+        core.time.tzset()
+        wed, sat = 1798642800, 1798902000                            # 10 AM in New York: Dec 30 and Jan 2
+        got = core.busy_hours(hours_file(wed - 3600), wed)
+        assert (got["from"], got["until"], got["hour"], got["weekend"]) == (8, 13, 10, False) and core.busy_word(got["level"]) == "Busy"
+        assert got["price"][18] == 1.02
+        got = core.busy_hours(hours_file(wed), sat)
+        assert got["weekend"] and core.busy_word(got["level"]) == "Quiet"
+    finally:
+        monkeypatch.undo()
+        core.time.tzset()
+    assert core.busy_hours({}, wed) is None and core.busy_hours(hours_file(wed - core.HOURS_LATE - 1), wed) is None
+    assert core.busy_hours(hours_file(wed, days=3), wed) is None
+
+
+def test_busy_hours_come_from_one_file(data_dir, monkeypatch):
+    now, asked, reply = 1798642800, [], [hours_file(1798640000)]
+    monkeypatch.setattr(core, "http_bytes", lambda url, **k: asked.append(url) or json.dumps(reply[0]).encode())
+    assert not core.hours_ready("pc", now) and not asked              # no address
+    monkeypatch.setattr(core, "HOURS_URL", "https://example.com/busy-hours.json")
+    assert core.hours_ready("pc", now) and core.load_hours()["days"] == 14
+    assert not core.hours_ready("pc", now + 3600) and not core.hours_ready("xbox", now + 2 * core.DAY) and len(asked) == 1       # once a day, only PC
+    reply[0] = {"made": 1798640000, "sold": [1]}
+    assert not core.hours_ready("pc", now + 2 * core.DAY) and core.load_hours()["days"] == 14          # a broken one changes nothing
+    assert not core.hours_ready("pc", now + 2 * core.DAY + 60) and len(asked) == 2
+
+
+def test_the_hourly_job(tmp_path, monkeypatch):
+    import gzip as gz
+    import hashlib
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+    try:
+        import hourly_sales as job
+    finally:
+        sys.path.pop(0)
+    cols = ["item_id", "domain", "order_type", "mod_rank", "subtype", "amber_stars", "cyan_stars", "datetime", "volume", "wa_price"]
+    web, days = {}, []
+
+    def add(day, busy=14, whole=24, **more):
+        rows = [[f"item{n}", "48hours", "closed", 0, None, None, None, f"{day}T{h:02}:00:00.000+00:00", 3 if h == busy else 1, 20.0]
+                for n in range(600) for h in (1, 2, 3, 4, 5, busy)]
+        rows.append(["item0", "90days", "closed", 0, None, None, None, f"{day}T00:00:00.000+00:00", 999, 20.0])
+        raw = gz.compress(json.dumps({"schema": 1, "day": day, "columns": cols, "rows": rows}).encode())
+        url = f"{job.FILES}hourly/{day}.json.gz"
+        web[url] = raw
+        days.insert(0, {"day": day, "coverage_hours": whole, "files": {"closed": {"url": url, "sha256": hashlib.sha256(raw).hexdigest(), **more}}})
+    monkeypatch.setattr(core, "http_bytes", lambda url, **k: json.dumps({"schema": 1, "days": days}).encode() if url == job.INDEX else web[url])
+    monkeypatch.setattr(core, "setup_logging", lambda: None)
+    small = lambda: json.loads((tmp_path / "busy-hours.json").read_text())
+    month = lambda m: json.loads(gz.decompress((tmp_path / f"hourly-sales-{m}.json.gz").read_bytes()))
+    add("2026-12-30")
+    add("2026-12-31")
+    add("2027-01-01", whole=2)                                       # only partly seen: left out
+    assert job.main([str(tmp_path)]) == 0 and job.main([str(tmp_path)]) == 3
+    assert list(month("2026-12")["days"]) == ["2026-12-30", "2026-12-31"] and small()["days"] == 2 and "WarStonks" in small()["credit"]
+    assert small()["sold"][2 * 24 + 14] == 1800 and small()["sold"][2 * 24 + 10] == 0 and small()["sold"][0] is None                   # (Wednesday; no Monday yet)
+    assert month("2026-12")["days"]["2026-12-30"]["item0|0|||"][-1] == [14, 3, 20.0]
+    add("2027-01-02")
+    assert job.main([str(tmp_path)]) == 0 and small()["days"] == 3 and list(month("2027-01")["days"]) == ["2027-01-02"]              # both months count
+
+    was = {f.name: f.read_bytes() for f in tmp_path.iterdir()}
+    add("2027-01-03", sha256="0")
+    assert job.main([str(tmp_path)]) == 1
+    days[0]["files"]["closed"].update(url="https://example.com/2027-01-03.json.gz")
+    assert job.main([str(tmp_path)]) == 1
+    (tmp_path / "hourly-sales-2027-01.json.gz").write_bytes(b"broken")
+    assert job.main([str(tmp_path)]) == 1 and (tmp_path / "hourly-sales-2027-01.json.gz").read_bytes() == b"broken"                    # never replaced by an empty one
+    assert all((tmp_path / n).read_bytes() == raw for n, raw in was.items() if n != "hourly-sales-2027-01.json.gz")
+
+
+def test_the_daily_job_has_a_second_source(data_dir, monkeypatch):
+    import gzip as gz
+    import hashlib
+    files = {d: _daily_day(d) for d in range(19995, 20000)}
+    files[19999] = OSError("down")
+    asked = _daily_web(monkeypatch, files)
+    relics_run, copy = core.http_bytes, {}
+    monkeypatch.setattr(core, "DAILY_BACKUP", "https://example.com/copy/")
+
+    def http_bytes(url, **k):
+        if not url.startswith(core.DAILY_BACKUP):
+            return relics_run(url, **k)
+        if url not in copy:
+            raise urllib.error.HTTPError(url, 404, "nope", {}, None)
+        return copy[url]
+    monkeypatch.setattr(core, "http_bytes", http_bytes)
+    assert not core.daily_ready("pc")                                    # neither has it
+    name, cols = core._day_name(19999), ["item_id", "order_type", *core._DAILY_COLS]
+    rows = [["id-soma", "closed", None, None, None, None, 7.0, 7.0, 7.0, 3, 7.0, 7.0], ["id-soma", "buy", None, None, None, None, 1, 1, 1, 9, 1, 1],
+            ["id-primed-cont", "closed", 10, None, None, None, 88, 88, 88, 2, 88, 88], *([f"id-{n}", "buy", *[None] * 10] for n in range(1000))]
+    raw = gz.compress(json.dumps({"schema": 1, "day": name, "columns": cols, "rows": rows}).encode())
+    copy[f"https://example.com/copy/data-{name[:7]}/wsh_{name}.json.gz"] = raw
+    index = lambda sha: json.dumps({"schema": 1, "days": [{"day": name, "sha256": sha}]}).encode()
+    copy["https://example.com/copy/manifest/manifest.json"] = index("0" * 64)
+    core._daily_failed["ts"] = 0
+    assert not core.daily_ready("pc")                                    # a broken copy isn't used
+    copy["https://example.com/copy/manifest/manifest.json"] = index(hashlib.sha256(raw).hexdigest())
+    core._daily_failed["ts"] = 0
+    assert core.daily_ready("pc") and asked.count(19999) == 3            # relics.run is asked first every time
+    db = core._daily_db()
+    got = [(d["median"], d.get("mod_rank")) for i in ("id-soma", "id-primed-cont") for d in core._daily_sales(db, i, 19999)]
+    db.close()
+    assert got == [(7.0, None), (88, 10)]
+
+
+def _rolled_file(weapons, weeks=(20808, 20815), fmt=2):
+    return gzip.compress(json.dumps({"format": fmt, "weeks": weeks, "weapons": weapons}).encode())
+
+
+@pytest.mark.parametrize("raw", [b"", b"no", gzip.compress(b"[]"), _rolled_file({}, fmt=1), _rolled_file({}, ()), _rolled_file({}, (5, 4)), _rolled_file({}, (5, "x")), _rolled_file({"hek": None}),
+                                 _rolled_file({"hek": [[1, 2, 0, 3, 4]]}), _rolled_file({"hek": [[1, 2, 3, 4], None]}), _rolled_file({"hek": [[1, 0, 2, 3, 4], None]}),
+                                 _rolled_file({"hek": [[1, 2, 0, "9", 4], None]})])
+def test_broken_files_with_rolled_rivens_are_refused(raw):
+    with pytest.raises(ValueError):
+        core.riven_rolled_check(raw)
+
+
+def _figures(prices, pop=1):
+    """What the report says about these trades."""
+    return [statistics.median(prices), round(statistics.mean(prices), 2), round(statistics.pstdev(prices), 2), max(prices), pop]
+
+
+def test_what_good_and_god_rolls_go_for():
+    """d, Dec 31: "base the god roll price off of the highest price sold (filtering for absurdly high priced things, more of an average of the top prices sold)", then "these look a bit high"."""
+    days, bell = [20815 - 7 * n for n in range(23, -1, -1)], statistics.NormalDist(math.log(500), 0.8)
+    sold = [round(math.exp(bell.inv_cdf((n + 0.5) / 990))) for n in range(990)]                   # a week of a popular weapon
+    sold_odd = sold[:-1] + [40000]                                                               # somebody paid something absurd
+    few = [None] * 24
+    few[-20], few[-13], few[-9], few[-2], few[-1] = _figures([20] * 13 + [21]), _figures([9000]), _figures([40, 60, 200, 30, 900, 45, 70]), _figures([30, 35, 80, 1403, 55]), _figures([50, 600, 10, 95, 131])
+    file = {"magistar": [[1, 1, 0, 99999, 45]] * 12 + [_figures(sold, 45)] * 5 + [_figures(sold_odd, 45)] + [_figures(sold, 45)] * 6, "sheev": few, "tonbo": [None] * 23 + [_figures([5, 900])]}
+    day, by = core.riven_rolled_check(_rolled_file(file, days))
+    assert day == 20815 and by["sheev"][0] == (20815 - 7 * 19, 20, 20.07, 0.26, 21, core.RIVEN_TRADES)
+    middle, spread, trades = core.riven_trades(by["magistar"][-12:])
+    assert round(math.exp(middle)) == 500 and 0.7 < spread < 0.85 and trades == 990
+    got = core.riven_roll_prices(by["magistar"], day)                                             # (what sold longer ago than 12 weeks doesn't count, and the absurd one neither)
+    real = lambda share: statistics.mean(sorted(sold)[-round(990 * share):])
+    assert 0.9 < got["god"]["plat"] / real(core.RIVEN_TOP) < 1.1 and 0.85 < got["god"]["best"] / real(core.RIVEN_TOP_BEST) < 1.15 and got["god"]["most"] == max(sold) and got["usual"] == 500
+    assert 0.9 < got["god"]["from"] / sorted(sold)[-round(990 * core.RIVEN_TOP)] < 1.1
+    assert got["good"][0] < got["middle"] < got["good"][1] < got["god"]["plat"]
+    got = core.riven_roll_prices(by["sheev"], day)                                                # a few trades: 24 weeks of them, 31 in all without the absurd one
+    assert 700 < got["god"]["plat"] < 1400 and got["god"]["most"] == 600
+    got = core.riven_roll_prices(by["tonbo"], day)
+    assert got["god"] is None and got["good"] is None and got["usual"] == 450                      # 2 of them: nobody can tell
+    assert core.riven_roll_prices(by["sheev"][:1], day) is None                                   # nobody sold one for months
+    assert [core.riven_count(*x) for x in ((112.5, 22), (100, 22), (33.33, 22), (676.45, 902))] == [2, 1, 3, 902]
+    assert core.riven_trades([]) is None and core.riven_roll_prices(None) is None and core.riven_top_price([], 5) is None
+    assert [core.riven_nice(n) for n in (2, 61, 213, 1591, 5433)] == [5, 60, 210, 1600, 5400]
+
+
+def test_the_file_with_rolled_rivens_is_only_fetched_once_a_week(data_dir, monkeypatch):
+    got, now = [], 20817 * core.DAY + 9 * 3600                                                    # Wednesday, Dec 30: the last one came out on Monday, day 20815
+    monkeypatch.setattr(core, "RIVEN_ROLLED_URL", "https://example.test/riven-rolled.json.gz")
+    files = [_rolled_file({}, (20808,)), b"broken", _rolled_file({}, (20815,)), _rolled_file({}, (20822,))]
+    monkeypatch.setattr(core, "http_bytes", lambda url, timeout=30: got.append(url) or files[len(got) - 1])
+    core.fetch_riven_rolled("ps4", now)
+    assert not got
+    core.fetch_riven_rolled("pc", now)
+    core.fetch_riven_rolled("pc", now + 60)
+    assert len(got) == 1 and core.riven_rolled_saved()[0] == 20808
+    core.fetch_riven_rolled("pc", now + core.DAILY_RETRY + 1)                                     # a broken one: the old one stays
+    assert len(got) == 2 and core.riven_rolled_saved()[0] == 20808
+    core.fetch_riven_rolled("pc", now + 2 * core.DAILY_RETRY + 2)
+    core.fetch_riven_rolled("pc", now + 4 * core.DAY)                                             # Sunday: nothing new until Monday
+    assert len(got) == 3 and core.riven_rolled_saved()[0] == 20815
+    core.fetch_riven_rolled("pc", now + 5 * core.DAY)
+    assert len(got) == 4 and core.riven_rolled_saved()[0] == 20822
+
+
+def _best(*slots, neg=("Zoom", "Impact"), kind="gun"):
+    return [{"pos": [[[(s, "") for s in step] for step in slot] for slot in slots], "neg": [[(s, "") for s in neg]], "note": "", "any": False}]
+
+
+def test_a_god_roll_is_the_very_best_one(monkeypatch):
+    """d, Dec 31: "the likely sold prices look like good rolls, not god rolls"."""
+    import reliquary_rolls as rolls
+    monkeypatch.setattr(core, "_sales_of", lambda weapon: [])
+    sheet = {}
+    use = lambda *all_of_it: monkeypatch.setattr(core, "sheet_rolls", lambda weapon, kind, sheet: list(all_of_it))
+    first = _best([["Multishot"], ["Damage"]], [["Crit Damage"]], [["Nothing", "Heat"], ["Toxin"]])[0]
+    use(first, _best([["Fire Rate"]], [["Damage"]], [["Toxin"]])[0])
+    assert rolls.god_roll("Hek", "Shotgun", sheet) == ([["Multishot"], ["Crit Damage"], ["Heat"]], False)
+    use(_best([["Multishot"]], [["Damage"]], [["Nothing"]])[0], first)                            # 2 stats are no god roll: the next one
+    assert rolls.god_roll("Hek", "Shotgun", sheet)[0][1] == ["Crit Damage"]
+    use(_best([["Multishot"]], [["Viral", "Damage"]], [["Heat"]])[0])
+    assert rolls.god_roll("Hek", "Shotgun", sheet) == ([["Multishot"], ["Damage"], ["Heat"]], False)       # Viral takes a splice, Damage doesn't
+    use(_best([["Multishot"]], [["Viral"]], [["Heat"]])[0])
+    assert rolls.god_roll("Hek", "Shotgun", sheet) == ([["Multishot"], ["Viral"], ["Heat"]], True)
+    use()
+    assert rolls.god_roll("Hek", "Shotgun", sheet) is None
+    use(first)
+    monkeypatch.setattr(core, "_sales_of", lambda weapon: [(20801, 900, 5, ("Heat", "Crit Damage", "Multishot"), ("Zoom",)), (20800, 80, 5, ("Heat", "Crit Damage", "Damage"), ("Zoom",)),
+                                                           (20799, 70, 5, ("Heat", "Crit Damage", "Multishot"), ("Magazine",)), (20798, 60, 0, ("Heat", "Crit Damage", "Multishot"), ("Zoom",)),
+                                                           (20797, 50, 5, ("Heat", "Crit Damage", "Multishot"), ())])
+    assert core.riven_god_sales("Hek", "Shotgun", [["Multishot"], ["Crit Damage"], ["Heat"]], sheet) == [(20801, 900)]
+
+
+def test_what_rolls_like_yours_go_for(data_dir, monkeypatch):
+    """d, Dec 31: "warframe report should be the main source", "price range is good but I dont think it needs a separate tab"."""
+    monkeypatch.setattr(core, "_sales_of", lambda weapon: [])
+    with open(core.RIVEN_ROLLED_FILE, "wb") as f:
+        f.write(_rolled_file({"magistar": [[500, 667, 550, 5666, 45]] * 9, "hek": [[60, 100, 90, 900, 1]] * 9}, [20815 - 7 * n for n in range(8, -1, -1)]))
+    rate, harmless = {"rank": "Good"}, frozenset(["Zoom"])
+    monkeypatch.setattr(core, "rate_riven", lambda weapon, kind, pos, neg, sheet: dict(rate) if not sheet["builds"] and not sheet["mine"] else 1 / 0)
+    monkeypatch.setattr(core, "riven_harmless", lambda *a: harmless)
+    god, sheet = [["Crit Chance"], ["Crit Damage"], ["Damage", "Range"]], {"weapons": {}, "builds": {"x": 1}, "mine": {"x": 1}}
+    of = lambda pos=("Crit Chance", "Range", "Toxin"), neg=("Zoom",), rolls=9, weapon="Magistar", s=sheet: core.riven_range(weapon, "Melee", pos, neg, rolls, s, god)
+    good = of()
+    assert good["low"] < good["middle"] < good["high"] and not good["god"] and all(n == core.riven_nice(n) for k, n in good.items() if k != "god")
+    assert of(rolls=0) is None and of(s={}) is None and of(weapon="Boar") is None                 # not rolled, no sheet, or nobody bought one
+    past = {}
+    monkeypatch.setattr(core, "riven_history", lambda slug: {"trash": past.get(slug, []), "sold": []})
+    for past["magistar"] in ([], [(1, 460)]):                                                     # (an expensive weapon too: there a God one came out cheaper than a Good one)
+        middle = []
+        for rate["rank"] in core.RIVEN_RANKS:
+            middle.append(of()["middle"])
+        assert middle == sorted(middle, reverse=True) and middle[1] > middle[3] > middle[5]
+    rate["rank"] = "Good"
+    good = of()
+    assert of(neg=("Damage",))["middle"] < good["middle"] and of(weapon="Hek")["middle"] < good["middle"]
+    wide = lambda x: x["high"] / x["low"]
+    assert wide(of(weapon="Hek")) > wide(good)                                                    # hardly anybody buys those: nobody can tell that well
+    best = of(("Range", "Crit Damage", "Crit Chance"))                                            # the very best roll, in any order: what the top 1 in 20 go for
+    top = core.riven_top_price(core.riven_rolled_saved()[1]["magistar"], 20815)
+    assert best == {"low": top["from"], "middle": top["plat"], "high": top["best"], "god": True} and best["middle"] > good["high"]
+    assert not of(("Range", "Crit Damage", "Crit Chance"), ("Damage",))["god"] and not of(("Range", "Damage", "Crit Chance"))["god"]
+    rate["rank"] = ""
+    assert of() is None
+
+
+def test_which_weapons_to_roll(data_dir, monkeypatch):
+    monkeypatch.setattr(core, "_sales_of", lambda weapon: [])
+    with open(core.RIVEN_ROLLED_FILE, "wb") as f:
+        f.write(_rolled_file({"magistar": [None, [500, 667, 550, 5666, 45]], "hek": [None, [60, 100, 90, 900, 1]], "boar": [None, [200, 340, 450, 3000, 50]]}, (20808, 20815)))
+    costs = {"Magistar": {"rolls": 15, "god_roll": [["Crit Chance"], ["Damage"], ["Crit Damage"]], "god_rolls": 872}, "Hek": {"rolls": 9, "god_roll": [["Multishot"], ["Viral"], ["Heat"]],
+             "splice": True}}
+    got = core.riven_what_to_roll({"Magistar": "Melee", "Hek": "Shotgun", "Boar": "Shotgun", "Lex": "Pistol"}, costs, [{"weapon": "Hek"}, {"weapon": "Hek"}])
+    got.sort(key=lambda r: ["Magistar", "Hek", "Boar"].index(r["weapon"]))
+    assert [r["have"] for r in got] == [0, 2, 0]                                                 # nobody sold a Lex, too few a Hek, and Boar's rolls aren't there yet
+    assert got[0]["per"] == got[0]["middle"] / 15 and 2000 < got[0]["god"]["plat"] < 2500 and got[0]["good"][1] < 2000 and not got[0]["splice"]
+    assert got[1]["splice"] and got[1]["god_rolls"] is None and got[1]["god"] is None and got[1]["per"] is None and got[2]["per"] is None and not got[2]["known"]

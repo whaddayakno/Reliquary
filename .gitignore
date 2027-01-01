@@ -21,6 +21,7 @@ reliquary_relic_history.json
 reliquary_stats.json
 reliquary_log_trades.json
 reliquary_popularity.json
+reliquary_busy_hours.json
 reliquary_my_rivens.json
 reliquary_riven_prices.json
 reliquary_riven_daily.json
@@ -31,6 +32,8 @@ reliquary_my_gone_rivens.json
 reliquary_my_riven_negs.json
 reliquary_riven_builds.json
 reliquary_riven_sales.json.gz
+reliquary_riven_rolled.json.gz
+reliquary_riven_costs.json
 reliquary_my_listings.json
 reliquary_listing_on.txt
 reliquary_sends_as.txt
@@ -66,6 +69,7 @@ reliquary_history_archive/
 reliquary_images/
 *.tmp
 Reliquary.log*
+reliquary_freeze.log
 
 # Old names from before the rename to Reliquary (migrated automatically on first launch)
 wfm_settings.json
@@ -83,6 +87,7 @@ reliquary_item_effects.json
 reliquary_relic_drops.json
 reliquary_fissure_nodes.json
 reliquary_world_now.json
+reliquary_vendors.json
 
 # Notes for Claude on this PC, not for GitHub
 /CLAUDE.md

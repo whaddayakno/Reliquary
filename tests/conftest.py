@@ -145,11 +145,18 @@ def nothing_starts_for_real(monkeypatch):
     monkeypatch.setattr(core, "game_running", lambda: False)
     monkeypatch.setattr(core, "_helper", core._Helper())     # the reading program is shared: none left over from another test
     monkeypatch.setattr(core, "DAILY_URL", "")
+    monkeypatch.setattr(core, "DAILY_BACKUP", "")
     monkeypatch.setattr(core, "RIVEN_URL", "")
     monkeypatch.setattr(core, "RIVEN_SALES_URL", "")
+    monkeypatch.setattr(core, "RIVEN_ROLLED_URL", "")
     monkeypatch.setattr(core, "SELLERS_URL", "")
+    monkeypatch.setattr(core, "VENDORS_URL", "")
+    monkeypatch.setattr(core, "_vendors_tried", {"ts": 0.0, "looked": None})
+    monkeypatch.setattr(core, "HOURS_URL", "")
+    monkeypatch.setattr(core, "_hours_failed", {"ts": 0.0})
     monkeypatch.setattr(core, "_sellers_failed", {"ts": 0.0})
     monkeypatch.setattr(core, "_riven_sales_failed", {"ts": 0.0})
+    monkeypatch.setattr(core, "_riven_rolled_failed", {"ts": 0.0})
     monkeypatch.setattr(core, "_riven_sales_read", {"key": None, "got": (None, {})})
     monkeypatch.setattr(core, "_riven_day_failed", {"ts": 0.0})
     monkeypatch.setattr(core, "_riven_unfiled", {})
@@ -165,10 +172,10 @@ def nothing_starts_for_real(monkeypatch):
 def data_dir(tmp_path, monkeypatch):
     """Point every file the app writes at a temp folder."""
     for const, name in [("CACHE_FILE", "reliquary_price_cache.json"), ("RELIC_CACHE_FILE", "reliquary_drop_tables.json"),
-                        ("LOG_FILE", "Reliquary.log"), ("INVENTORY_FILE", "reliquary_my_relics.txt"),
+                        ("LOG_FILE", "Reliquary.log"), ("FREEZE_FILE", "reliquary_freeze.log"), ("INVENTORY_FILE", "reliquary_my_relics.txt"),
                         ("SETTINGS_FILE", "reliquary_settings.json"),
                         ("HISTORY_FILE", "reliquary_relic_history.json"),
-                        ("STATS_FILE", "reliquary_stats.json"), ("POPULARITY_FILE", "reliquary_popularity.json"),
+                        ("STATS_FILE", "reliquary_stats.json"), ("POPULARITY_FILE", "reliquary_popularity.json"), ("HOURS_FILE", "reliquary_busy_hours.json"),
                         ("RIVENS_FILE", "reliquary_my_rivens.json"), ("CHAT_FILE", "reliquary_chat_messages.txt"),
                         ("AUTOPOST_FILE", "reliquary_autopost.ahk"),
                         ("AUTOPOST_OWNER_FILE", "reliquary_autopost_owner.txt"),
@@ -186,6 +193,7 @@ def data_dir(tmp_path, monkeypatch):
                         ("LISTING_SELLERS_FILE", "reliquary_listing_sellers.json"), ("BARO_FILE", "reliquary_baro.json"), ("RIVEN_LOWS_FILE", "reliquary_riven_prices.json"),
                         ("RIVEN_DAY_FILE", "reliquary_riven_history.json.gz"),
                         ("RIVEN_SALES_FILE", "reliquary_riven_sales.json.gz"),
+                        ("RIVEN_ROLLED_FILE", "reliquary_riven_rolled.json.gz"), ("RIVEN_COSTS_FILE", "reliquary_riven_costs.json"),
                         ("RIVEN_SHEET_FILE", "reliquary_riven_sheet.json"), ("RIVEN_MY_ROLLS_FILE", "reliquary_my_riven_rolls.json"), ("RIVEN_BUILDS_FILE", "reliquary_riven_builds.json"), ("RIVENS_GONE_FILE", "reliquary_my_gone_rivens.json"),
                         ("RIVEN_MY_NEGS_FILE", "reliquary_my_riven_negs.json"),
                         ("DE_ITEMS_FILE", "reliquary_de_items.json"), ("EFFECTS_FILE", "reliquary_item_effects.json"), ("LISTING_ON_FILE", "reliquary_listing_on.txt"), ("SENDS_AS_FILE", "reliquary_sends_as.txt"),
@@ -376,7 +384,7 @@ class FakeMarket:
 
     def __init__(self):
         self.asked, self.orders, self.auctions, self.ended, self.fail, self.direct = [], [], [], False, {}, True
-        self.says_slug = True
+        self.says_slug = self.hides = True               # (hides: does "private" do anything)
 
     def bodies(self, method, path):
         return [b for m, p, b in self.asked if (m, p) == (method, path)]
@@ -394,6 +402,8 @@ class FakeMarket:
             if (body["email"], body["password"]) != (self.EMAIL, self.PASSWORD):
                 return self.no(req, 400, {"error": {"password": ["app.account.password_invalid"]}})
             return self.yes({"payload": {"user": {"ingame_name": "tenno."}}}, {"Authorization": "JWT " + self.TOKEN})
+        if auth is None and path == "/v1/profile/tenno-1234/auctions":                 # what anybody sees
+            return self.yes({"payload": {"auctions": [a for a in self.auctions if a.get("visible", True)]}})
         if self.ended or auth != ("JWT " if path.startswith("/v1") else "Bearer ") + self.TOKEN:
             return self.no(req, 401, {"error": {"request": ["app.errors.unauthorized"]}})
         reply = self.answer(req, method, path, body)
@@ -410,6 +420,13 @@ class FakeMarket:
         if (method, path) == ("POST", "/v2/order"):
             self.orders.append({**body, "id": f"o{len(self.orders)}"})
             return self.yes({"data": self.orders[-1]})
+        if method == "POST" and path.startswith("/v2/order/") and path.endswith("/close"):       # sold
+            order = next(o for o in self.orders if o["id"] == path.split("/")[-2])
+            assert list(body) == ["quantity"] and 1 <= body["quantity"] <= order["quantity"]
+            order["quantity"] -= body["quantity"]
+            if not order["quantity"]:
+                self.orders.remove(order)
+            return self.yes({"data": {"id": "t1", "type": "sell", "quantity": body["quantity"]}})
         if path.startswith("/v2/order/"):
             order = next(o for o in self.orders if o["id"] == path.split("/")[-1])
             if method == "DELETE":
@@ -426,6 +443,15 @@ class FakeMarket:
         if (method, path) == ("POST", "/v1/auctions/create"):
             self.auctions.append({**body, "id": f"a{len(self.auctions)}", "visible": True, "closed": False, "is_direct_sell": self.direct})
             return self.yes({"payload": {"auction": self.auctions[-1]}})
+        if (method, path) == ("GET", "/v1/profile/auctions"):                          # yours, the hidden ones and the closed ones too
+            return self.yes({"payload": {"auctions": self.auctions}})
+        if method == "PUT" and path.startswith("/v1/auctions/entry/"):
+            auction = next(a for a in self.auctions if a["id"] == path.split("/")[4])
+            if path.endswith("/close"):
+                auction["closed"] = True
+                return self.yes({"payload": {"auction_id": auction["id"]}})
+            auction.update(body, visible=not (body["private"] and self.hides))
+            return self.yes({"payload": {"auction": auction}})
         raise AssertionError(f"unexpected request {method} {path}")
 
     @staticmethod

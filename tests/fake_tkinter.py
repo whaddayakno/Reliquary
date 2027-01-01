@@ -199,6 +199,26 @@ class PhotoImage:
         pass
 
 
+class Listbox(_W):
+    """Its lines, which one is picked and where it was put."""
+    lines, picked, placed = (), None, None
+
+    def delete(self, *_a):
+        self.lines = []
+
+    def insert(self, _at, *lines):
+        self.lines = [*self.lines, *lines]
+
+    def selection_set(self, k):
+        self.picked = k
+
+    def place(self, **k):
+        self.placed = k
+
+    def place_forget(self):
+        self.placed = None
+
+
 # ---- ttk
 class Combobox(_W):
     pass
@@ -410,7 +430,7 @@ def build_modules(save_path):
     """Return {module name: module} to drop into sys.modules."""
     tk = types.ModuleType("tkinter")
     for name in ("Tk", "Toplevel", "Frame", "Wm", "Label", "Text", "StringVar", "IntVar", "BooleanVar", "TclError", "PhotoImage",
-                 "Canvas", "Menu"):
+                 "Canvas", "Menu", "Listbox"):
         setattr(tk, name, globals()[name])
     tk.DoubleVar = IntVar
 

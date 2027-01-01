@@ -34,17 +34,18 @@ your token and data stay on your PC.
 
 Pick one on the left. **Items**, **Market** and **History** have their pages as tabs on top. They all work the same way: *Mine* is what you have and *All* is everything there is, lists show
 the prices saved so far. Today's come in by themselves when you open Reliquary (PC), and **Check prices** gets them right now, for every page; it's blue when yours are old. *More filters* has the rest of a page's filters. It asks first when that would take over 2 minutes. **Ctrl+F** finds
-any item, page or tab, and things like *varzia*, *baro* or *vaulted sets*. The strip at the bottom shows what's going on in Warframe: arbitrations, the fastest open fissures, the Circuit, Baro and more.
+any item, page or tab, and things like *varzia*, *baro* or *vaulted sets*. The strip at the bottom shows what's going on in Warframe: arbitrations, the fastest open fissures, Tenet and Coda weapons, the weekly vendors, the Circuit, Baro and more.
 Click a box for more, the arrow makes it bigger or smaller, × hides it.
 
 | Page | What it's for |
 |---|---|
-| Today | What's worth doing right now: trades left, listings to fix, Baro, Varzia, and what's good to sell |
+| Today | What's worth doing right now: trades left, listings to fix, which hours the most sells, Baro, Varzia, and what's good to sell |
 | Relics | *Mine*: every relic you have, best part, average plat per crack. History… shows what changed each update. Share your list and compare with a friend's. *All*: what's in any relic and what it's worth, by relic, part or frame |
 | Prime Parts | *All*: every prime part worth at least your minimum, and which relics drop it. *Mine*: the ones you have. *Ducanator*: which of your extra parts to turn into ducats, the least plat per ducat first. Click a part for its price graph |
 | Sets, Mods, Arcanes, Misc | Everything else tradable you have, with prices, spares and WTS messages. Sets, mods and arcanes come as a list or as cards; click one for its price graph, or a mod's or arcane's picture for what it does. "Good to sell now" shows the spares whose price is high for them |
-| Rivens | Your unveiled rivens: every stat graded F to S, filters by stat and by 2p / 2p1n / 3p / 3p1n, rerolls, and each weapon's trash price, now and before. Any riven opens as a card like the game's. Best rolls rates them and shows what to look for on each weapon. Check a riven… does the same for one someone else is selling, from a screenshot or the stats you type in. It also shows what the same roll or a similar one sold for, which ones to reroll and how many slots you have left. *Roll grades* reads both rolls off your screen while you reroll and says which one is better, with the best rolls for that weapon and similar ones for sale beside them. *Roll odds* says how likely a good one is, or the exact roll you want, and what to lock, also step by step for a splice. *Find a riven* finds ones for sale that already have a stat you need. Picture… makes one image of the ones you're selling |
+| Rivens | Your unveiled rivens: every stat graded F to S, filters by stat and by 2p / 2p1n / 3p / 3p1n, rerolls, and each weapon's trash price, now and before. Any riven opens as a card like the game's. Best rolls rates them and shows what to look for on each weapon. Check a riven… does the same for one someone else is selling, from a screenshot or the stats you type in. It also shows what rolls like it go for, which ones to reroll and how many slots you have left. *Roll grades* reads both rolls off your screen while you reroll and says which one is better, with the best rolls for that weapon and similar ones for sale beside them. It says which stat to lock and keeps to a Kuva budget. *Roll odds* says how likely a good one is, or the exact roll you want, and what to lock, also step by step for a splice. *Find a riven* finds ones for sale that already have a stat you need. *What to roll* shows which weapon's rivens are worth rolling to sell: what good and god rolls go for, and how many rolls they take. Picture… makes one image of the ones you're selling |
 | Listings | Your warframe.market listings next to the cheapest seller who's online, how many you own and can still rank up, what sells fast or slow, and what hasn't sold for weeks. As a list or as cards |
+| Contracts | Your rivens that are up on warframe.market, next to what rolls like them go for (PC), and which ones you don't have anymore |
 | Deals | What people just listed on warframe.market for a lot less than it goes for, with the whisper to copy. Looks once a minute while it's open. *Wanted*: things you want with the most you'd pay, and you get a notification when someone lists one for that (PC). *Set flips*: sets that sell for more than their parts cost |
 | Insights | *Prices*: are prices up or down, and why (PC). *Varzia*: her relics by plat per Aya, and what to sell before she sells it too. *Rivens*: which weapons' rivens go for the most (PC). *Projections*: every projected price, and what it really came to |
 | Planner | *Finish sets*: the sets you're closest to, and which of your relics have the missing parts. *What to crack*: your best relics, per era too, and what's in them. *Rank up*: mods and arcanes that sell for more once they're maxed. *Baro*: which spare prime parts to turn into ducats, and what's worth buying from him. *Vosfor*: which spare arcanes to dissolve |
@@ -52,7 +53,7 @@ Click a box for more, the arrow makes it bigger or smaller, × hides it.
 | Trade Watch | Prices what's in a trade, and shows who in trade chat wants what you have |
 | Relic Runs | Reads recruiting chat on your screen (or paste hosts' messages) to see which runs you can join, and what people have been running |
 | Trades | Your trades, from Warframe's own log and AlecaFrame, as cards or a table, ranked Bad / OK / Good / Great by the market price on that day. Best sellers shows what brings you the most plat per trade, and Riven sales every riven you sold |
-| Stats | Plat, ducats, endo, kuva, credits, aya, vitus essence, relics opened and trades: what you have, and what came in and went out per day. *Worth*: what everything you have is worth over time, and a plat goal |
+| Stats | Plat, ducats, endo, kuva, credits, aya, vitus essence, relics opened and trades: what you have, and what came in and went out per day. *Profit*: what you sold for minus what you paid, per week and month. *Worth*: what everything you have is worth over time, and a plat goal |
 
 Relics and Prime Parts also show an **Outlook** (Prime Resurgence end date, a new price
 level, or high / falling vs the 30-day average) and mark relics Varzia sells as **Resurgence**.
@@ -81,7 +82,7 @@ Running from source instead: a recent Python 3 (standard library only), then dou
 | `build_exe.bat` | Build `Reliquary.exe` locally |
 | `reliquary.ico`, `reliquary.png` | App icon: a shrine with a gem in it (exe, window, taskbar), bundled into the exe |
 | `tools/backfill_history.py` | Loads years of price history from relics.run (run it once; it resumes) |
-| `tools/daily_prices.py`, `tools/riven_prices.py` | Make the daily price files, run by `.github/workflows/daily-prices.yml` |
+| `tools/daily_prices.py`, `tools/riven_prices.py`, `tools/riven_trades.py` | Make the daily price files, run by `.github/workflows/daily-prices.yml` |
 | `tools/make_world.py` | Gets the arbitration schedule, its tiers and the names of places again, into `reliquary_world.py` |
 | `tools/make_icon.py`, `tools/icon.svg`, `tools/icon_small.svg` | The icon's drawings, and what makes the .ico and .png from them (needs Pillow and Edge or Chrome; only to change it) |
 | `CHANGELOG.md` | Version history |
@@ -101,13 +102,20 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
   often while something in it just changed, and once a minute while you have fissure notifications on. Its pictures are the game's own too (`content.warframe.com`), each one downloaded once. Day and night, the resets and arbitrations are worked out without it. The arbitration
   schedule and the names of places come with the app, from [browse.wf](https://browse.wf) (MIT), and the tiers are based on the
   [Arbitration Goons](https://arbi.guide)' list, thanks! Which places are faster for a fissure goes by the Vaulted Relic Community's list of the best ones, thanks! and after that by the records on [speedrun.com](https://www.speedrun.com/wf).
+- **Tenet and Coda weapons, weekly vendors:** which ones are in is worked out from the clock. Their bonuses, and what Acrithis and Natahgasa sell, are random and not in the world state:
+  a job here (`tools/vendor_stock.py`) reads what players report on three pages of the [Warframe Wiki](https://wiki.warframe.com) ([CC BY-NC-SA](https://creativecommons.org/licenses/by-nc-sa/4.0/)), thanks!
+  The app downloads the small file that makes, while the box for it shows or you have weapon notifications on.
 - **Today's prices in one go (PC):** the last 90 days of every item in `reliquary_daily_prices.db`, filled from a
-  small file that a job here makes once a day out of [relics.run](https://relics.run)'s daily figures. Without it each item is asked for on warframe.market.
+  small file that a job here makes once a day out of [relics.run](https://relics.run)'s daily figures (or the copy of them
+  [WarStonks](https://github.com/Py-xxx/WSHistory) keeps, when relics.run can't be reached). Without it each item is asked for on warframe.market.
+- **When the most sells (PC):** a small file that a job here (`tools/hourly_sales.py`) makes once a day from the hourly warframe.market sales that
+  [WarStonks](https://github.com/Py-xxx/WSHistory) saves every night, thanks!
 - **Riven trash prices (PC):** one small file a day that a job here (`tools/riven_prices.py`) makes from the warframe.market riven
   listings in [LLukas22/wf-riven-data](https://huggingface.co/datasets/LLukas22/wf-riven-data), thanks! That dataset and the
-  files made from it, `riven-history.json.gz`, `riven-sales.json.gz` (likely sales, `tools/riven_sales.py`) and `riven-prices.json` (for versions before 2.47), are
+  files made from it, `riven-history.json.gz`, `riven-sales.json.gz` (likely sales, `tools/riven_sales.py`), `riven-hands.json.gz` (which rolls change hands, `tools/riven_hands.py`) and `riven-prices.json` (for versions before 2.47), are
   [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). What rivens sold for is Digital Extremes' weekly riven file, with the older
-  weeks from [CloudeaSoft/warframe-weekly-rivens-archive](https://github.com/CloudeaSoft/warframe-weekly-rivens-archive) (MIT), thanks! What's not in it, and
+  weeks from [CloudeaSoft/warframe-weekly-rivens-archive](https://github.com/CloudeaSoft/warframe-weekly-rivens-archive) (MIT), thanks! `tools/riven_trades.py` keeps all of it, a file per platform
+  (`riven-trades-pc.json.gz`...), and What to roll uses a small one with the rolled ones (`riven-rolled.json.gz`). What's not in it, and
   "Look up trash price now", uses warframe.market's auction search, 10 a minute as its terms ask. Your own listings come from your profile there.
 - **Riven ratings and best rolls:** two sheets made by players, the [community sheet](https://docs.google.com/spreadsheets/d/1OQGKpWXeoPaN0Cy7mTvVZMRcwvZXgIC3EO1AIRAkwDg)
   and [rolls for selling](https://docs.google.com/spreadsheets/d/1zbaeJBuBn44cbVKzJins_E3hTDpnmvOk8heYN-G8yy8). Read when you click
@@ -143,7 +151,7 @@ Only the Python standard library is needed to run it. `requirements-dev.txt` is 
 `reliquary_price_cache.json`, `reliquary_drop_tables.json`, `reliquary_resurgence.json`, `reliquary_relic_history.json` (Relics' History),
 `reliquary_price_history.db` (price graphs), `reliquary_price_weeks.db` (one day a week of every item's price, for Good to sell now and older graphs), `reliquary_daily_prices.db` (today's prices of every item), `reliquary_riven_history.json.gz` (trash prices of every weapon, also past ones), `reliquary_history_archive/` (relics.run days, if you ran the
 backfill), `reliquary_images/` (part and relic pictures), `reliquary_stats.json` (Stats and Trades), `reliquary_log_trades.json` (trades from Warframe's log), `reliquary_my_worth.json` (Stats, Worth: a point a day), `reliquary_wanted.json` (your wanted list), `reliquary_my_gone_rivens.json` (stats of rivens you don't have anymore, for Riven sales), `reliquary_my_riven_negs.json` (negatives you called harmless), `reliquary_backups/` (a zip a week of what can't be made again, never the AlecaFrame token), `reliquary_riven_weapons.json` (every weapon's kind of riven, from warframe.market), `Reliquary.log` (errors and tracebacks;
-"Open log" in the app), `reliquary_chat_lines.json` and `reliquary_chat_font.json` (learning chat letters, if ticked).
+"Open log" in the app), `reliquary_freeze.log` (only while the app is open: where it was when the window stopped responding, goes in `Reliquary.log` from there), `reliquary_chat_lines.json` and `reliquary_chat_font.json` (learning chat letters, if ticked).
 
 The app used to be called "Prime Prices" and used `wfm_*` file names. On first launch,
 `migrate_old_files()` renames those to the new names, so nothing is lost.

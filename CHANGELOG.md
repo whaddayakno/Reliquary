@@ -2,6 +2,33 @@
 
 The important changes to Reliquary, newest first. Small fixes and polish aren't listed.
 
+## 2.57 (2026-12-31)
+- **Tenet and Coda weapons, and the weekly vendors:** a new Vendors box on the strip at the bottom of Today. Click it for the weapons that are in right now with their element and
+  bonus, which Coda ones come next, and what Teshin, Bird 3, Acrithis, Natahgasa, Palladino, Yonta and Catulast have this week, with a tick for the ones you visited.
+  Notifications… tells you when a weapon you want is in: pick the weapon, the element and how high the bonus has to be.
+  The bonuses and what Acrithis and Natahgasa have come from what players report on the [Warframe Wiki](https://wiki.warframe.com), thanks!
+- **Your profit:** what you sold for minus what you paid, on the strip at the bottom of Today. Click its name to pick today, this week, this month or this year.
+  Click the box for Stats > Profit: per week and month, what it came from, and what you got for things you bought and then sold.
+- **Best time to sell:** a box on Today shows if it's usually busy or quiet on warframe.market at this hour, and which hours the most sells (PC). Thanks to WarStonks for saving those sales!
+- **More room for the best rolls:** the panel next to a riven is all best rolls now. They're in columns like on Roll grades:
+  what's required, what goes with it and which negatives don't hurt, with what your riven has in green. What a roll is for, like Cyte, is its title. Builds from Best in Slots have their own part under them,
+  with Show build right next to the roll.
+- **What to roll** (on Rivens) shows which weapon's rivens are worth rolling to sell: what good rolls and god rolls go for, how many rolls they take, and how much plat that makes you per roll.
+  God roll prices are the average of the top 1 in 20 sold in Warframe (PC).
+- **What a riven goes for:** click one and its card opens with what rolls like it sell for, going by what rivens for that weapon really sold for in Warframe (PC). Under that is
+  its weapon's trash price over time. Click it again to close it, or Ctrl+click to open up to 3. Nothing is open until you pick one.
+  In the list it's the column Goes for, which took the place of Sold price.
+- **What sells is gone** from Rivens: nobody can see which listings really sold, so the price range took its place.
+- **Kuva budget** on Roll grades: type the most Kuva you want to spend, and it reads your Kuva off the reroll screen and says how much is left and how likely that's enough, over the game too.
+- **Roll odds** only shows the cheapest way to the roll you want: how much Kuva and how many rolls that takes, and which stats to lock on the way.
+- **Picking a roll to go for is easier:** the weapon's best rolls are right there on Roll odds and Roll grades, click one. Type part of a weapon's name to find it. It fills in the weapon you're rerolling.
+- **The boxes over the game** say which roll you're going for and check off every stat you want, whatever its grade.
+- **Lock from is only for splices now** and is called Splice from: how good one of the two halves has to be (starts at A). Any other stat you want is worth locking from C up.
+- **Contracts:** a new tab on Market with the rivens you have listed on warframe.market: what you ask, what rolls like them go for, and which ones you don't have anymore.
+- **Listings** opens as cards now, unless you picked List.
+- **Wanted list:** click something for its price history, with a line at what you'd pay.
+- **Fixed:** Reliquary could freeze for good while it was getting new prices, like right after opening it.
+
 ## 2.56 (2026-12-29)
 - **Rivens, no more fake price jumps:** when only one person sells a weapon's riven and suddenly wants 1500p, its trash price stays at what it usually is.
 - **Prices update by themselves** when Reliquary opens and there are new ones, and once a day while it's open (PC). Rivens, your listings and your trades too.

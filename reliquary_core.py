@@ -40,10 +40,12 @@ Owned relics (which of YOUR relics contain a part worth >= threshold):
                                                      # RELIQUARY_ALECA_TOKEN; remembered after use)
 """
 import argparse
+import calendar
 import csv
 import ctypes
 import glob
 import gzip
+import hashlib
 import http.client
 import io
 import itertools
@@ -67,7 +69,7 @@ import urllib.request
 import zipfile
 import zlib
 
-__version__ = "2.56.0"
+__version__ = "2.57.0"
 
 # Where the app looks for new releases (shows "Version X available"); "" = no check.
 GITHUB_REPO = "whaddayakno/Reliquary"
@@ -104,6 +106,7 @@ HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", 
 CACHE_FILE = os.path.join(HERE, "reliquary_price_cache.json")
 RELIC_CACHE_FILE = os.path.join(HERE, "reliquary_drop_tables.json")
 LOG_FILE = os.path.join(HERE, "Reliquary.log")
+FREEZE_FILE = os.path.join(HERE, "reliquary_freeze.log")         # where everything was when the window stopped responding, until it's in LOG_FILE
 # "Name: ..." and "Contact: ...": what to say to the sites the app asks, instead of the usual name. Optional, and never in the repository.
 SENDS_AS_FILE = os.path.join(HERE, "reliquary_sends_as.txt")
 
@@ -1631,7 +1634,8 @@ def backfill_history(catalogue, days=None, delay=2.0, progress=None, stop=None):
 # there. The file is downloaded once a day, the first time prices are checked. Without it (other platforms, GitHub down,
 # the file too old) prices are checked one by one on warframe.market, as before. The app gets it from nowhere else.
 # .github/workflows/daily-prices.yml makes the file once a day, from relics.run's (every item's sales of a day in one
-# file). That's this same code with DAILY_URL = "" (tools/daily_prices.py): only then relics.run is asked.
+# file). That's this same code with DAILY_URL = "" (tools/daily_prices.py): only then relics.run is asked, and WarStonks' copy of its files
+# (DAILY_BACKUP) for a day it doesn't have or while it's down.
 # Checked 2026-12-22: 910 of 912 items came out exactly as from warframe.market, 2 differed in the maxed price.
 
 DAILY_DB = os.path.join(HERE, "reliquary_daily_prices.db")
@@ -1647,6 +1651,7 @@ _daily_lock = threading.Lock()                 # one download, also when two che
 _daily_failed = {"ts": 0.0}
 _daily_newest = {"day": None, "ts": 0.0}       # the newest day the daily file has, and when that was last looked at
 DAILY_GETTING = "Getting today's prices..."
+DAILY_BACKUP = "https://github.com/Py-xxx/WSHistory/releases/download/"          # github.com/Py-xxx/WSHistory: sales and offers, not what people ask
 daily_say = {"to": None}                       # called with a line for the status bar while the day's file is fetched
 
 
@@ -1757,14 +1762,54 @@ def _daily_file(day):
     return data
 
 
+def _daily_backup(day):
+    """WarStonks' copy of relics.run's file of a day, in the same shape. None if it's not there or not right."""
+    name = _day_name(day)
+    if not DAILY_BACKUP:
+        return None
+    try:
+        there = json.loads(http_bytes(DAILY_BACKUP + "manifest/manifest.json", timeout=60))
+        entry = next((d for d in there["days"] if d["day"] == name), None)
+        if entry is None:
+            return None
+        raw = http_bytes(f"{DAILY_BACKUP}data-{name[:7]}/wsh_{name}.json.gz", timeout=60)
+        if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+            raise ValueError(f"{name} came broken")
+        got = json.loads(gzip.decompress(raw))
+        if there["schema"] != 1 or got["schema"] != 1 or got["day"] != name:
+            raise ValueError(f"{name} is in a new shape")
+        data = {}
+        for row in got["rows"]:
+            d = dict(zip(got["columns"], row))
+            data.setdefault(d["item_id"], []).append({**d, "datetime": name})
+        return data
+    except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError, zlib.error, http.client.HTTPException) as e:
+        logger.warning("daily prices from WarStonks: %s", e)
+        return None
+
+
 def _daily_add(db, day):
-    """Put one day in DAILY_DB. False if relics.run has no file for it."""
+    """Put one day in DAILY_DB: relics.run's, or else WarStonks' copy. False if neither has a file for it."""
+    try:
+        return _daily_put(db, day)
+    except (OSError, ValueError, http.client.HTTPException):
+        if _daily_put(db, day, backup=True):
+            return True
+        raise
+
+
+def _daily_put(db, day, backup=False):
     kept = archive_file(_day_name(day))
     new = not os.path.exists(kept)
-    data = _daily_file(day)
+    data = _daily_backup(day) if backup else _daily_file(day)
     if data is None:
-        return False
+        return False if backup else _daily_put(db, day, backup=True)
     ids, rows = _daily_rows(data, day)
+    if backup:                                                       # (it leaves out what nobody bought or wants to buy: those are still there)
+        if len(ids) < 1000:
+            return False
+        ids |= {i for i, in db.execute("SELECT item FROM items")}
+        logger.info("daily prices: %s is from WarStonks' copy", _day_name(day))
     most = db.execute("SELECT MAX(items) FROM days").fetchone()[0] or 0
     if not rows or len(ids) < most * DAILY_WHOLE:
         if new and os.path.exists(kept):                             # get it again next time
@@ -3121,6 +3166,60 @@ def last_world():
     return _world["data"], _world["at"]
 
 
+# The Tenet and Coda weapons' bonuses, and what Acrithis and Natahgasa have this week, aren't in the world state. A job on GitHub reads what players reported
+# on the Warframe Wiki (tools/vendor_stock.py) and makes this small file of it. Everything else about them comes from the clock: reliquary_world.weapons, vendors.
+VENDORS_URL = f"https://github.com/{GITHUB_REPO}/releases/download/prices/game-vendors.json"
+VENDORS_FILE = os.path.join(HERE, "reliquary_vendors.json")
+VENDORS_AGAIN = 12 * 3600                            # seconds until it looks again when nothing's missing (somebody may have corrected something)
+_vendors_tried = {"ts": 0.0, "looked": None}         # looked: when it had an answer last, None = see the saved one
+
+
+def vendor_stock(data=None):
+    """
+    What that file says (data, or the one that's saved), only what looks right: {"coda" and "tenet": {"from", "weapons": {name: (element, bonus in %)}},
+    "acrithis" and "natahgasa": {"from", "items": [(what, price)]}}. "from": which rotation or week it's about. {} without one.
+    """
+    data, out = _read_json(VENDORS_FILE, {}) if data is None else data, {}
+    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    for who, part in data.items() if isinstance(data, dict) else ():
+        if not isinstance(part, dict) or not number(part.get("from")):
+            continue
+        weapons, items = part.get("weapons"), part.get("items")
+        if who in ("coda", "tenet") and isinstance(weapons, dict):
+            out[who] = {"from": part["from"], "weapons": {name: (two[0], two[1]) for name, two in weapons.items() if isinstance(two, list) and len(two) == 2 and
+                                                          isinstance(two[0], str) and number(two[1]) and 0 < two[1] <= 100}}
+        elif who in ("acrithis", "natahgasa") and isinstance(items, list):
+            out[who] = {"from": part["from"], "items": [(i[0][:60], i[1][:80]) for i in items[:20] if isinstance(i, list) and len(i) == 2 and all(isinstance(t, str) for t in i)]}
+    return out
+
+
+def vendors_due(missing, now=None):
+    """Is it time to get that file again? missing: is there something in it that isn't known yet (reliquary_world.stock_missing)."""
+    now = now or time.time()
+    if not VENDORS_URL or 0 <= now - _vendors_tried["ts"] < DAILY_RETRY:
+        return False
+    if _vendors_tried["looked"] is None:
+        _vendors_tried["looked"] = _read_json(VENDORS_FILE, {}).get("looked") or 0
+    return missing or not 0 <= now - _vendors_tried["looked"] < VENDORS_AGAIN
+
+
+def get_vendors(now=None):
+    """The newest vendors' file from GitHub, as vendor_stock has it, or None when it can't be had. For a working thread."""
+    now = now or time.time()
+    _vendors_tried["ts"] = now
+    try:
+        data = json.loads(http_bytes(VENDORS_URL, timeout=30))
+        stock = vendor_stock(data)
+        if not stock:
+            raise ValueError("not a list of vendors")
+    except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException) as e:
+        logger.info("what the vendors have, from GitHub: %s", e)
+        return None
+    _vendors_tried["looked"] = now
+    _write_json(VENDORS_FILE, {**data, "looked": now})
+    return stock
+
+
 def open_fissures(world, now=None):
     """
     The fissures in load_world's file that are open: [{"id", "era" (or "Requiem", "Omnia"), "mission", "where" ("" when that's not known), "kind" (one of FISSURE_KINDS),
@@ -3523,6 +3622,82 @@ def fetch_popularity(slugs, platform, progress=None, stop=None, trades=False, it
     _fetch_many(jobs, request, lambda j, r: (handle if j[1] == "sellers" else handle_trades)(j[0], r),
                 save, progress, stop)
     return pop
+
+
+# ---------- when stuff sells: how much goes in every hour of the week ----------
+# tools/hourly_sales.py makes this small file once a day out of the hourly sales WarStonks saves (github.com/Py-xxx/WSHistory). It's for everything together:
+# in the first two weeks (Dec 15 to 28, 2026) an item's own best hours of one week were worse at telling its next week than everyone's, even with 1,000+ sales.
+
+HOURS_FILE = os.path.join(HERE, "reliquary_busy_hours.json")
+HOURS_URL = f"https://github.com/{GITHUB_REPO}/releases/download/prices/busy-hours.json"
+HOURS_LATE = 28 * DAY     # the hours people play hardly change, so an old file still works
+HOURS_LEAST = 7           # days in the file, so every day of the week is in it
+HOURS_LONG = 5            # how many hours in a row "best" is
+BUSY, QUIET = 1.12, 0.90  # this much of an average hour's sales or more is busy, this or less is quiet
+_hours_failed = {"ts": 0.0}
+
+
+def _hours_ok(d):
+    number = lambda v, top: isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < top
+    return (isinstance(d, dict) and number(d.get("made"), 1e11) and number(d.get("days"), 1000) and isinstance(d.get("sold"), list) and len(d["sold"]) == 168
+            and all(v is None or number(v, 1e7) for v in d["sold"]) and isinstance(d.get("price"), list) and len(d["price"]) == 24
+            and all(v is None or number(v, 10) for v in d["price"]))
+
+
+def load_hours():
+    """The saved file, {} without a good one."""
+    got = _read_json(HOURS_FILE, {})
+    return got if _hours_ok(got) else {}
+
+
+def hours_ready(platform, now=None):
+    """Get the newest file from GitHub, at most once a day. True if it's newer than the one here. For a working thread."""
+    now = now or time.time()
+    here = load_hours()
+    if platform != "pc" or not HOURS_URL or now - max(here.get("got", 0), 0) < DAY or now - _hours_failed["ts"] < DAILY_RETRY:
+        return False
+    try:
+        got = json.loads(http_bytes(HOURS_URL, timeout=60))
+        if not _hours_ok(got) or got["made"] > now + DAY:
+            raise ValueError("not a list of hours")
+        _write_json(HOURS_FILE, {**got, "got": now})
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        logger.warning("busy hours from GitHub: %s", e)
+        _hours_failed["ts"] = now
+        return False
+    return got["made"] > here.get("made", 0)
+
+
+def busy_hours(data, now=None):
+    """
+    When stuff sells, on this PC's clock -> {"today": 24 numbers (1.0 = an average hour of the whole week), "weekend": is today one, "hour": the one it is now,
+    "level": its number, "from", "until": the best HOURS_LONG hours in a row today, "price": 24 numbers (1.0 = the day's middle price), "days": in the file}.
+    None without a file, or when it's too old. Weekdays and the weekend are apart; each day by itself would need more weeks.
+    """
+    now = now or time.time()
+    if not data or data["days"] < HOURS_LEAST or now - data["made"] > HOURS_LATE:
+        return None
+    known = [v for v in data["sold"] if v is not None]
+    usual = sum(known) / len(known) if known else 0
+    if not usual:
+        return None
+    here = time.localtime(now)
+    ahead = round(here.tm_gmtoff / 3600)                 # (half an hour off counts as the next one)
+    weekend = here.tm_wday >= 5
+    today, price = [], []
+    for h in range(24):
+        got = [v for v in (data["sold"][(day * 24 + h - ahead) % 168] for day in (range(5, 7) if weekend else range(5))) if v is not None]
+        if not got:
+            return None
+        today.append(sum(got) / len(got) / usual)
+        price.append(data["price"][(h - ahead) % 24])
+    start = max(range(25 - HOURS_LONG), key=lambda h: sum(today[h:h + HOURS_LONG]))
+    return {"today": today, "weekend": weekend, "hour": here.tm_hour, "level": today[here.tm_hour], "from": start, "until": start + HOURS_LONG,
+            "price": price, "days": data["days"]}
+
+
+def busy_word(level):
+    return "Busy" if level >= BUSY else "Quiet" if level <= QUIET else "Normal"
 
 
 # ----- does it sell fast or slow (d picked it on Dec 25): the listings that are up against how many sell in a week
@@ -5633,6 +5808,16 @@ public static class RqPrep {
         big.UnlockBits(d);
         return big;
     }
+    // Its pixels, 4 bytes each (blue, green, red, nothing), made s times as big.
+    public static string Raw(Bitmap src, double s) {
+        using (var big = Make(src, s, s, 'p')) {
+            var d = big.LockBits(new Rectangle(0, 0, big.Width, big.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            var px = new byte[d.Stride * big.Height];
+            Marshal.Copy(d.Scan0, px, 0, px.Length);
+            big.UnlockBits(d);
+            return "{\"w\":" + big.Width + ",\"h\":" + big.Height + ",\"px\":\"" + Convert.ToBase64String(px) + "\"}";
+        }
+    }
     // Chat with a gap put before every [ and after every ]: the reader skips a long run of links without spaces
     // ('[Magistar]300,[Akarius]280,[Verglas][Torid]...'). A bracket is a line taller than the letters with a short
     // tick at both ends on one side. Each row of text moves on its own, so x no longer matches the screen; y does.
@@ -7084,6 +7269,11 @@ while ($true) {
             [Console]::Out.WriteLine('{"chat":' + $said + '}'); [Console]::Out.Flush()
             continue
         }
+        if ($parts[4][0] -eq 'c') {
+            $said = [RqPrep]::Raw($shot, [double]::Parse($parts[4].Substring(1), [Globalization.CultureInfo]::InvariantCulture)); $shot.Dispose()
+            [Console]::Out.WriteLine($said); [Console]::Out.Flush()
+            continue
+        }
         if ($parts[4] -eq 'r') {
             $said = [RqName]::Look($shot); $shot.Dispose()
             [Console]::Out.WriteLine('{"names":' + $said + ',"asks":' + ([string][RqName]::Asks).ToLower() + '}'); [Console]::Out.Flush()
@@ -7508,6 +7698,15 @@ class ScreenReader:
         """
         return [_ocr_line(line, x, y) for line in _as_list(self._ask(x, y, w, h, passes).get("lines"))]
 
+    def pixels(self, x, y, w, h, scale=1.0):
+        """What that rectangle looks like, made `scale` times as big: (width, height, its pixels, 4 bytes each: blue, green, red, and one to skip)."""
+        return _raw_pixels(self._ask(x, y, w, h, f"c{scale:.4f}"))
+
+    def picture_pixels(self, path, scale=1.0):
+        """pixels() for a picture file, all of it."""
+        import base64
+        return _raw_pixels(self._tell(f"file c{scale:.4f} {base64.b64encode(os.path.abspath(path).encode()).decode()}"))
+
     def read_picture(self, path, passes=OCR_PASSES):
         """read() for a picture file: the boxes are in its pixels."""
         import base64
@@ -7666,6 +7865,17 @@ def overlap(a, b):
 def _as_list(v):
     """PowerShell's JSON turns a one-item list into the item itself (and an empty one into null)."""
     return [] if v is None else v if isinstance(v, list) else [v]
+
+
+def _raw_pixels(said):
+    import base64
+    try:
+        w, h, px = int(said["w"]), int(said["h"]), base64.b64decode(said["px"])
+    except (KeyError, TypeError, ValueError):
+        raise OcrError("no picture of the screen") from None
+    if len(px) != w * h * 4:
+        raise OcrError("no picture of the screen")
+    return w, h, px
 
 
 def _ocr_line(line, x0, y0):
@@ -11227,16 +11437,18 @@ def sort_rivens(rivens, order=RIVEN_ORDERS[0]):
     return sorted(rivens, key=keys.get(order, keys[RIVEN_ORDERS[0]]))
 
 
-def parse_rivens(reply, weapon_names):
+def parse_rivens(reply, weapon_names, hidden=False):
     """
     Open riven auctions from /v1/profile/{user}/auctions -> [{'name', 'link', 'price', 'weapon', 'type'}],
     most expensive first. Price = buyout, or the starting price for auctions without one.
     weapon_names: slug -> {'name': 'Kuva Bramma', 'type': 'Shotgun'} (or just the name).
+    "on" = the listing itself, for Contracts: its "id", "ts" when it was made, "bid": is it an auction without a buyout, and its stats as auction_riven reads them.
+    hidden: only the ones others can't see, which are left out otherwise.
     """
-    out = []
+    out, kinds = [], _read_json(RIVEN_KINDS_FILE, {}).get("weapons") or {}
     for a in ((reply or {}).get("payload") or {}).get("auctions") or []:
         it = a.get("item") or {}
-        if it.get("type") != "riven" or a.get("closed") or not a.get("visible", True):
+        if it.get("type") != "riven" or a.get("closed") or contract_hidden(a) != hidden:
             continue
         slug = it.get("weapon_url_name") or ""
         info = weapon_names.get(slug) or {}
@@ -11245,8 +11457,24 @@ def parse_rivens(reply, weapon_names):
         name = riven_name(weapon, it.get("name"))
         price = a.get("buyout_price") if a.get("buyout_price") is not None else a.get("starting_price")
         out.append({"name": name, "link": f"[{name}]", "price": price, "weapon": weapon,
-                    "type": info.get("type") or "", "mr": it.get("mastery_level")})
+                    "type": info.get("type") or "", "mr": it.get("mastery_level"), "on": {
+                        "id": a.get("id"), "ts": _iso_ts(a.get("created") or a.get("updated")), "bid": a.get("buyout_price") is None,
+                        **{k: v for k, v in (auction_riven(it, weapon, kinds.get(weapon) or _RIVEN_KINDS.get(weapon) or info.get("type") or "") or {}).items()
+                           if k in ("type", "pos", "neg", "rolls", "rank", "old", "polarity")}}})
     return sort_rivens(out)
+
+
+def contract_hidden(auction):
+    """Is this riven listing hidden from others? "private" is what hides it, "visible" what it looks like to them."""
+    return not auction.get("visible", True) or auction.get("private") is True
+
+
+def _write_my_rivens(user, platform, rivens, hidden=None):
+    """Save your riven listings. hidden: the ones others can't see. None: this look couldn't see those, so the ones known from before stay, if they aren't in rivens now."""
+    if hidden is None:
+        old, up = load_my_rivens(), {r["on"]["id"] for r in rivens}
+        hidden = [r for r in old.get("hidden") or [] if r["on"]["id"] not in up] if (old.get("user"), old.get("platform")) == (user, platform) else []
+    _write_json(RIVENS_FILE, {"user": user, "platform": platform, "ts": time.time(), "rivens": rivens, "hidden": hidden})
 
 
 def riven_link(row):
@@ -11270,7 +11498,7 @@ def fetch_my_rivens(user, platform):
                            "like in your profile link)")
     weapons = get("/riven/weapons", platform) or {}
     rivens = parse_rivens(reply, _riven_names(weapons.get("data") or []))
-    _write_json(RIVENS_FILE, {"user": user, "platform": platform, "ts": time.time(), "rivens": rivens})
+    _write_my_rivens(user, platform, rivens)
     logger.info("rivens for %s: %d open auctions", user, len(rivens))
     return rivens
 
@@ -11530,7 +11758,7 @@ def _market_why(reply):
 
 
 _MARKET_DOING = (("GET", "/auctions", "show your riven listings"), ("GET", "/orders/my", "show your listings"), ("GET", "/me", "say who you are"),
-                 ("POST", "/auctions/create", "list this riven"), ("POST", "/order", "list this"), ("PATCH", "/order/", "change this listing"),
+                 ("PUT", "/close", "take this contract down"), ("POST", "/close", "mark this as sold"), ("PUT", "/auctions/entry/", "change this contract"), ("POST", "/auctions/create", "list this riven"), ("POST", "/order", "list this"), ("PATCH", "/order/", "change this listing"),
                  ("DELETE", "/order/", "take this listing down"), ("POST", "/auth/signin", "sign you in"), ("POST", "/auth/signout", "sign you out"))
 
 
@@ -11788,6 +12016,11 @@ def market_note_orders(orders, user, platform, catalogue):
 
 def market_remove_order(account, order, platform="pc"):
     _market_ask(account, "DELETE", f"/order/{urllib.parse.quote(str(order['id']), safe='')}", platform=platform)
+
+
+def market_sold(account, order, count, platform="pc"):
+    """Mark this many of an order as sold: what the site's own Sold button does. It records the sale, lowers the number, and the order is gone after the last one."""
+    _market_ask(account, "POST", f"/order/{urllib.parse.quote(str(order['id']), safe='')}/close", {"quantity": _whole(count, order.get("quantity") or 1, "The number")}, platform)
 
 
 # ----- your listings next to the other sellers
@@ -12352,9 +12585,9 @@ def sold_change(row):
 
 
 def listing_change(row, what, to=None):
-    """One thing to change about a listing of yours, for market_change_listings. what: "price", "qty", "show" (to: can buyers see it) or "down"."""
+    """One thing to change about a listing of yours, for market_change_listings. what: "price", "qty", "show" (to: can buyers see it), "sold" (to: how many) or "down"."""
     return {"slug": row["slug"], "of": row["of"], "what": what, "to": to,
-            "was": {"price": row["price"], "qty": row["qty"], "show": not row.get("hidden"), "down": None}[what]}
+            "was": {"price": row["price"], "qty": row["qty"], "sold": row["qty"], "show": not row.get("hidden"), "down": None}[what]}
 
 
 def market_change_listings(account, changes, items, platform="pc", progress=None):
@@ -12373,7 +12606,9 @@ def market_change_listings(account, changes, items, platform="pc", progress=None
             what = c["what"]
             if order is None:
                 left.append((c, "it isn't listed anymore"))
-            elif what != "down" and now[what] == c["to"]:                      # (it's like that already)
+            elif what == "sold" and now["qty"] != c["was"]:                    # (AlecaFrame marks trades as sold by itself)
+                left.append((c, unlike["qty"](now["qty"], c["was"]) + ", so it could be marked already"))
+            elif what not in ("down", "sold") and now[what] == c["to"]:                      # (it's like that already)
                 done.append(c)
             elif what == "down" and c["was"] not in (None, now["qty"]):
                 left.append((c, unlike["qty"](now["qty"], c["was"])))
@@ -12383,6 +12618,8 @@ def market_change_listings(account, changes, items, platform="pc", progress=None
                 try:
                     if what == "down":
                         market_remove_order(account, order, platform)
+                    elif what == "sold":
+                        market_sold(account, order, c["to"], platform)
                     else:
                         now[what] = c["to"]
                         market_change_order(account, order, now["price"], now["qty"], now["show"], platform)
@@ -12687,10 +12924,11 @@ def market_rivens(account, platform="pc"):
     return [a for a in got["auctions"] if (a.get("item") or {}).get("type") == "riven" and not a.get("closed")]
 
 
-def market_note_rivens(auctions, user, platform, weapons):
-    """Your riven listings as market_rivens gave them, kept as fetch_my_rivens does."""
-    _write_json(RIVENS_FILE, {"user": user.strip(), "platform": platform, "ts": time.time(),
-                              "rivens": parse_rivens({"payload": {"auctions": auctions}}, _riven_names(weapons))})
+def market_note_rivens(auctions, user, platform, weapons, everything=False):
+    """Your riven listings as market_rivens gave them, kept as fetch_my_rivens does. everything: they're market_contracts', with the hidden ones too."""
+    reply, names = {"payload": {"auctions": auctions}}, _riven_names(weapons)
+    hidden = parse_rivens(reply, names, hidden=True)
+    _write_my_rivens(user.strip(), platform, parse_rivens(reply, names), hidden if everything or hidden else None)
 
 
 def market_riven_of(auctions, riven):
@@ -12710,6 +12948,87 @@ def market_list_riven(account, riven, price, platform="pc"):
         raise MarketError("unsure", "Reliquary didn't understand warframe.market's answer.")
     direct = listing.get("is_direct_sell")
     return listing, listing.get("starting_price") == listing.get("buyout_price") if direct is None else bool(direct)
+
+
+# ----- changing a contract, a riven you have up
+# Not in warframe.market's docs. Price and take down are the same in two open-source programs, MyOrbiter and wf-market (Rust, what Quantframe uses); "private" for hiding is only in
+# MyOrbiter, and in what listing a riven sends. So after hiding one it looks at what others see.
+
+def market_contracts(account, platform="pc"):
+    """Your open riven listings, the hidden ones too. Falls back to market_rivens when the address for that isn't there."""
+    try:
+        got = _market_ask(account, "GET", "/profile/auctions", platform=platform, v1=True)
+        if isinstance(got, dict) and isinstance(got.get("auctions"), list):
+            return [a for a in got["auctions"] if (a.get("item") or {}).get("type") == "riven" and not a.get("closed")]
+    except MarketError as e:
+        if e.kind != "refused" or e.code == 429:
+            raise
+    return market_rivens(account, platform)
+
+
+def contract_price(auction):
+    """What it's up for: the buyout, or where the bids start without one. As on Contracts."""
+    return auction.get("starting_price") if auction.get("buyout_price") is None else auction["buyout_price"]
+
+
+def _others_see(account, auction, platform):
+    """Is this listing on your public profile? Asked without your sign-in, so it's what anybody else gets."""
+    try:
+        got = http_json(f"{API_V1}/profile/{urllib.parse.quote(market_slug(account, platform), safe='')}/auctions", {"Platform": platform, "Language": "en"}, retries=1)
+        return any(a.get("id") == auction["id"] and not a.get("closed") and a.get("visible", True) for a in got["payload"]["auctions"])
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException, MarketError) as e:
+        logger.info("a contract's visibility not looked up: %s", type(e).__name__)
+        raise MarketError("unsure", "Couldn't check if others still see it.") from None
+
+
+def market_change_contract(account, auction_id, what, to, was, platform="pc"):
+    """
+    Another price ("price", to: plat), hide or show ("show", to: bool) or take down ("down") one riven you have up. was: the price you saw. Looks first: one that's gone, has
+    another price by now or got a bid is left alone. Everything else about it goes back as it was. -> your contracts after it, market_contracts'
+    """
+    mine = market_contracts(account, platform)
+    a = next((a for a in mine if a.get("id") == auction_id), None)
+    if a is None:
+        mine = market_rivens(account, platform)
+        a = next((a for a in mine if a.get("id") == auction_id), None)
+    if a is None:
+        raise MarketError("local", "It isn't up there anymore.")
+    if what != "show" and contract_price(a) != was:
+        raise MarketError("local", f"It's {contract_price(a)}p there now, not {was}p, so it's left alone. Try again if that's right.")
+    if what != "show" and a.get("top_bid"):
+        raise MarketError("local", "Somebody already bid on it, so do that on warframe.market.")
+    path = f"/auctions/entry/{urllib.parse.quote(str(a['id']), safe='')}"
+    if what == "down":
+        _market_ask(account, "PUT", path + "/close", {}, platform, v1=True)
+        return [x for x in mine if x is not a]
+    body = {"starting_price": a.get("starting_price"), "buyout_price": a.get("buyout_price"), "minimal_reputation": a.get("minimal_reputation") or 0,
+            "private": contract_hidden(a), "note": a.get("note_raw") or a.get("note") or ""}
+
+    def put(body):
+        got = _market_ask(account, "PUT", path, body, platform, v1=True)
+        now = got.get("auction") if isinstance(got, dict) else None
+        if not isinstance(now, dict) or now.get("id") != a["id"]:
+            raise MarketError("unsure", "Reliquary didn't understand warframe.market's answer.")
+        return {**a, **now, "item": a["item"]}
+    if what == "price":
+        plat = _whole(to, WFM_PRICE_MOST, "The price")
+        if a.get("buyout_price") is None:
+            new = {"starting_price": plat}
+        else:                                            # a normal sale starts at its buyout and keeps doing that
+            direct = a.get("is_direct_sell") or a.get("starting_price") == a["buyout_price"]
+            new = {"buyout_price": plat, "starting_price": plat if direct else min(a.get("starting_price") or plat, plat)}
+        now = put({**body, **new})
+        if contract_price(now) != plat:
+            raise MarketError("refused", f"warframe.market didn't take the new price, it's still {contract_price(now)}p.")
+    else:
+        now = put({**body, "private": not to})
+        if to and not now.get("visible", True):
+            raise MarketError("refused", "warframe.market still has it hidden. Show it on the site.")
+        if not to and now.get("visible", True) and _others_see(account, a, platform):
+            put(body)
+            raise MarketError("refused", "That didn't hide it, others could still see it, so it's back to how it was. Hide it on warframe.market.")
+        now["private"] = not to
+    return [now if x is a else x for x in mine]
 
 
 # ----- your status there: in game, online, invisible
@@ -13108,6 +13427,29 @@ def rivens_you_have():
     return sort_rivens(mine)
 
 
+def my_contracts():
+    """Your rivens that are up on warframe.market (its contracts), as the last look found them: parse_rivens' rows with "type", "pos", "neg", "rolls" (None: not known), "id", "ts", "bid", "old"
+    of the listing, "hidden": can't others see it, "have": do you still have it (None: nobody knows what you own) and "low": the weapon's trash price."""
+    saved, lows = load_my_rivens(), load_riven_lows()
+    left = rivens_you_have() if _read_json(MY_ITEMS_FILE, {}).get("rivens") else None
+    out = []
+    for x, hidden in [*((x, False) for x in saved.get("rivens") or []), *((x, True) for x in saved.get("hidden") or [])]:
+        on = x.get("on") or {}
+        row = {**{k: v for k, v in x.items() if k != "on"}, "pos": None, "neg": None, "rolls": None, "id": None, "ts": None, "bid": False, "old": False, "polarity": "", **on, "hidden": hidden, "have": None,
+               "low": (lows.get(x["weapon"]) or {}).get("low")}
+        if left is not None:
+            same = [r for r in left if r["name"].lower() == x["name"].lower() and (not r.get("listed") if hidden else bool(r.get("listed")) and r["price"] == x["price"])]
+            mine = next((r for r in same if x.get("mr") is not None and r["mr"] == x["mr"]), next(iter(same), None))
+            row["have"] = mine is not None
+            if mine:
+                left = [r for r in left if r is not mine]
+                row["polarity"] = row["polarity"] or mine.get("polarity") or ""
+                if row["pos"] is None or row["old"]:         # (what you have in your inventory knows better)
+                    row.update({k: mine[k] for k in ("type", "pos", "neg", "rolls") if k in mine}, old=False)
+        out.append(row)
+    return out
+
+
 # Rivens you don't have anymore, with their stats: AlecaFrame's trades only have a riven's name, which says its positives
 
 RIVENS_GONE_FILE = os.path.join(HERE, "reliquary_my_gone_rivens.json")      # it can't be made again
@@ -13395,16 +13737,14 @@ def _sheet_name(weapon, names):
 def second_rolls(weapon, sheet):
     """
     The second sheet's rolls for a weapon, in sheet_rolls' shape, [] without any. A roll's "two": that slot has to give two of its stats
-    ('CD MS/DMG/FR' = Crit Damage and two of the others). The harmless negatives are on the last one, they go for all.
+    ('CD MS/DMG/FR' = Crit Damage and two of the others). It has one list of harmless negatives a weapon, for all of its rolls.
     """
     try:
         weapons = sheet["second"]["weapons"]
         got = weapons[_sheet_name(weapon, weapons)]
         flat = lambda stats: [[(str(s), "") for s in stats]] if stats else []
-        out = [{"pos": [flat(g) for g in groups], "neg": [], "note": "", "any": len(groups) == 1,
+        out = [{"pos": [flat(g) for g in groups], "neg": flat(got["neg"]), "note": "", "any": len(groups) == 1,
                 "two": 1 if len(groups) == 2 and len(groups[0]) == 1 and len(groups[1]) > 1 else None} for groups in got["rolls"] if groups]
-        if out:
-            out[-1]["neg"] = flat(got["neg"])
         return out
     except (KeyError, TypeError, AttributeError):         # not read yet, or not on it
         return []
@@ -14511,8 +14851,15 @@ def riven_history(slug):
     return {"trash": riven_days(row, day), "sold": row["sold"]} if row else {"trash": [], "sold": []}
 
 
+def riven_trash_line(slug):
+    """A weapon's trash price over time, [(day, plat)], oldest first: the daily prices, and before the first of those what unrolled ones sold for each week (Warframe's report)."""
+    got = riven_history(slug)
+    first = got["trash"][0][0] if got["trash"] else math.inf
+    return [(d, v) for d, v in got["sold"] if d < first] + got["trash"]
+
+
 # What buyers pay for: likely sales of single rivens, per weapon with their stats and what was asked. They're listings that are gone
-# from warframe.market, which never says whether one was sold (about 2 in 3 are), so never call them just "sales". Made once a day by
+# from warframe.market, which never says whether one was sold (of the ones that could be checked against Warframe's report, about 1 in 7 rolled ones went for what was asked), so never call them just "sales". Made once a day by
 # a job on GitHub (tools/riven_sales.py), without player names.
 
 RIVEN_SALES_URL = f"https://github.com/{GITHUB_REPO}/releases/download/prices/riven-sales.json.gz"
@@ -14582,6 +14929,254 @@ def _riven_sales_download(platform, now):
         logger.warning("riven sales from GitHub: %s", e)
     if day is None or day < last:
         _riven_sales_failed["ts"] = now
+
+
+# What rolled rivens were really traded for: Warframe's own weekly report, per weapon (tools/riven_trades.py, on Mondays). It doesn't say which rolls they were, so a god roll's
+# price is what the most expensive ones went for on average (d's rule, riven_top_price), and a good roll's is a guess: where rolls rated Good are among a weapon's trades, checked on Dec 31, 2026
+# against the likely sales in weeks with so few trades that the report gives every price away.
+
+RIVEN_ROLLED_URL = f"https://github.com/{GITHUB_REPO}/releases/download/prices/riven-rolled.json.gz"
+RIVEN_ROLLED_FILE = os.path.join(HERE, "reliquary_riven_rolled.json.gz")    # the last one downloaded
+RIVEN_COSTS_FILE = os.path.join(HERE, "reliquary_riven_costs.json")        # what it takes to roll each weapon, worked out here: {weapon: [reliquary_rolls.costs_key, roll_costs]}
+RIVEN_TRADES = 22                              # trades a week one point of the report's popularity stands for, about (100 = the most traded)
+RIVEN_FEW = 33                                 # trades a week: under this the report can't tell how many
+RIVEN_GOOD_AT = (0.57, 0.33, 0.16)             # where rolls rated Good or better are among a weapon's trades: half of them between the top 57% and the top 16%, the middle one at 33%
+RIVEN_WEEKS, RIVEN_WEEKS_FEW = 12, 24          # weeks that count, and for weapons with fewer trades than RIVEN_FEW
+RIVEN_TOP, RIVEN_TOP_BEST = 0.05, 0.01         # riven_top_price: a god roll's price is the average of this share of a weapon's trades, the most expensive ones; and the very best
+RIVEN_ODD = 2                                  # the highest price of a week doesn't count when it's over this many times what 3 of 4 weeks stay under
+RIVEN_LEAST = 30                               # trades: with fewer in all those weeks nobody can tell what the best ones go for
+_riven_rolled_failed = {"ts": 0.0}
+_riven_rolled_read = {"key": None, "got": (None, {})}
+
+
+def riven_rolled_check(raw):
+    """(day the last week came out, since 1970, {slug: [(day, median, average, spread, most, trades that week)], oldest first}) of a riven-rolled.json.gz. Raises ValueError."""
+    try:
+        data = json.loads(gzip.decompress(raw))
+    except (OSError, EOFError, zlib.error) as e:
+        raise ValueError(f"rolled rivens: {e}") from e
+    if not isinstance(data, dict) or data.get("format") != 2 or not isinstance(data.get("weapons"), dict):
+        raise ValueError("rolled rivens: not a file this version knows")
+    weeks, plat = data.get("weeks"), lambda v: type(v) in (int, float) and 0 <= v < 1e7
+    if not isinstance(weeks, list) or not weeks or not all(type(d) is int and d > 0 for d in weeks) or weeks != sorted(set(weeks)):
+        raise ValueError("rolled rivens: no weeks")
+    out = {}
+    for slug, rows in data["weapons"].items():
+        if not isinstance(rows, list) or len(rows) != len(weeks) or not all(r is None or isinstance(r, list) and len(r) == 5 and all(map(plat, r)) and r[0] and r[1] and r[4] for r in rows):
+            raise ValueError("rolled rivens: an odd row")
+        out[slug] = [(d, *r[:4], r[4] * RIVEN_TRADES) for d, r in zip(weeks, rows) if r]
+    return weeks[-1], out
+
+
+def riven_rolled_saved():
+    """riven_rolled_check of the file that's here, (None, {}) without one. Read again only when it changed."""
+    try:
+        st = os.stat(RIVEN_ROLLED_FILE)
+        key = RIVEN_ROLLED_FILE, st.st_mtime_ns, st.st_size
+        if _riven_rolled_read["key"] != key:
+            with open(RIVEN_ROLLED_FILE, "rb") as f:
+                got = riven_rolled_check(f.read())
+            _riven_rolled_read.update(key=key, got=got)
+        return _riven_rolled_read["got"]
+    except (OSError, ValueError):
+        return None, {}
+
+
+def fetch_riven_rolled(platform, now=None):
+    """Download the report's prices when there can be a newer week (tried again after DAILY_RETRY). What's here stays when that doesn't work."""
+    now = now or time.time()
+    today = int(now // DAY)
+    monday = today - (today + 3) % 7                                 # (day 0 was a Thursday)
+    with _riven_getting:
+        day = riven_rolled_saved()[0]
+        if platform != "pc" or not RIVEN_ROLLED_URL or day is not None and day >= monday or now - _riven_rolled_failed["ts"] < DAILY_RETRY:
+            return
+        try:
+            raw = http_bytes(RIVEN_ROLLED_URL, timeout=60)
+            got = riven_rolled_check(raw)[0]
+            if day is None or got > day:
+                with open(RIVEN_ROLLED_FILE + ".tmp", "wb") as f:
+                    f.write(raw)
+                os.replace(RIVEN_ROLLED_FILE + ".tmp", RIVEN_ROLLED_FILE)
+                day = got
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            logger.warning("rolled rivens from GitHub: %s", e)
+        if day is None or day < monday:
+            _riven_rolled_failed["ts"] = now
+
+
+def load_riven_costs():
+    """What's in RIVEN_COSTS_FILE, {} without one."""
+    got = _read_json(RIVEN_COSTS_FILE, {})
+    return {w: x for w, x in got.items() if isinstance(x, list) and len(x) == 2 and isinstance(x[1], dict)} if isinstance(got, dict) else {}
+
+
+def save_riven_costs(costs):
+    _write_json(RIVEN_COSTS_FILE, costs)
+
+
+def riven_trades(weeks):
+    """How a weapon's rolled rivens sell: (the middle price's logarithm, how far prices spread around it, trades a week), None without any. Prices follow a bell curve on a
+    logarithmic scale, so the middle one and the average say all of it. weeks: riven_rolled_saved's rows of the weapon, the last RIVEN_WEEKS weeks of them."""
+    if not weeks:
+        return None
+    many = [max(t, RIVEN_TRADES) for *_, t in weeks]
+    middle = sum(math.log(m) * t for (_d, m, *_), t in zip(weeks, many)) / sum(many)
+    average = sum(a * t for (_d, _m, a, *_), t in zip(weeks, many)) / sum(many)
+    spread = math.sqrt(2 * math.log(max(average / math.exp(middle), 1.02)))
+    return middle, min(max(spread, 0.45), 1.6), sum(t for *_, t in weeks) / len(weeks)
+
+
+def riven_nice(plat):
+    """A price nobody could know that exactly: 1,591 -> 1,600."""
+    step = 5 if plat < 200 else 10 if plat < 500 else 50 if plat < 2000 else 100
+    return max(step, int(round(plat / step)) * step)
+
+
+def riven_count(average, trades):
+    """How many trades a week's figures are from. trades: by its popularity, which is 1 for anything under RIVEN_FEW: then it's the fewest that give this average (with 2 decimals)."""
+    return next((n for n in range(1, RIVEN_FEW + 1) if abs(round(average * n) / n - average) <= 0.0051), trades) if trades <= RIVEN_TRADES else trades
+
+
+def riven_top_price(weeks, last):
+    """
+    What the best rolls of a weapon go for: {"plat": the average of the most expensive 1 in 20 trades (RIVEN_TOP), "from": the cheapest of those, "best": the average of the most expensive 1 in 100, "most": the highest price of the
+    last week}, None with too few trades to tell. d, Dec 31: "base the god roll price off of the highest price sold (filtering for absurdly high priced things, more of an average of the top
+    prices sold)", and the average of each week's single highest one came out "a bit high": on a popular weapon that's the best of 1,000.
+    The report has the average and how far prices spread, and prices follow a bell curve on a logarithmic scale: that says what the top 1 in 20 is. Checked on Dec 31, 2026: on 154 weapons
+    whose every trade is known the real one was 11 to 25% more, on popular ones the highest price of a week comes out right (within about 10%).
+    Of the 14 god rolls that really sold for the price they were listed at, the middle one went for 104% of it, half of them for 69% to 166%.
+    weeks: riven_rolled_saved's rows of the weapon, last: the day of the file's last week.
+    """
+    a_week = sum(t for day, *_, t in weeks if last - day < 7 * RIVEN_WEEKS) / RIVEN_WEEKS
+    lately = [w for w in weeks if last - w[0] < 7 * (RIVEN_WEEKS if a_week >= RIVEN_FEW else RIVEN_WEEKS_FEW)]
+    if not lately:
+        return None
+    highest = [most for *_, most, _trades in lately]
+    odd = RIVEN_ODD * (statistics.quantiles(highest, n=4, method="inclusive")[2] if len(highest) > 1 else highest[0])
+    count, total, squares = 0, 0.0, 0.0
+    for _day, _median, average, spread, most, trades in lately:
+        n = riven_count(average, trades)
+        plat, square = average * n, (spread ** 2 + average ** 2) * n
+        if most > odd:                                   # (without that one)
+            n, plat, square = n - 1, plat - most, square - most ** 2
+            if n < 1 or plat <= 0:
+                continue
+        count, total, squares = count + n, total + plat, squares + max(square, plat ** 2 / n)
+    if count < RIVEN_LEAST:
+        return None
+    average, bell = total / count, statistics.NormalDist()
+    wide = math.sqrt(math.log(max(squares / count / average ** 2, 1.1)))
+    top = lambda share: riven_nice(average * bell.cdf(wide - bell.inv_cdf(1 - share)) / share)
+    least = riven_nice(average * math.exp(wide * bell.inv_cdf(1 - RIVEN_TOP) - wide ** 2 / 2))
+    return {"plat": top(RIVEN_TOP), "from": least, "best": top(RIVEN_TOP_BEST), "most": round(lately[-1][4])}
+
+
+def riven_roll_prices(weeks, last=None):
+    """
+    What rolled rivens of a weapon go for, from riven_rolled_saved's rows of it: {"good": (from, to) for half of the ones rated Good or better, "middle": the middle one, "god":
+    riven_top_price (all three None: too few trades), "usual": the middle price of all rolled ones, "trades": a week}. None without trades lately. last: the day of the file's last week.
+    """
+    last = last or (weeks[-1][0] if weeks else 0)
+    lately = [r for r in weeks or () if last - r[0] < 7 * RIVEN_WEEKS]
+    shape = riven_trades(lately)
+    if not shape:
+        return None
+    middle, spread, trades = shape
+    god = riven_top_price(weeks, last)
+    low = mid = high = None                              # (too few trades for a god roll's price: then for a good one's too)
+    if god:
+        low, mid, high = (min(riven_nice(math.exp(middle + spread * statistics.NormalDist().inv_cdf(1 - share))), god["plat"]) for share in RIVEN_GOOD_AT)
+    return {"good": god and (low, high), "middle": mid, "god": god, "usual": riven_nice(math.exp(middle)), "trades": trades}
+
+
+RIVEN_RANGE_WEEKS = 8                          # weeks of the report the range goes by
+# How much a listing of a roll asks, on a logarithmic scale, going by its weapon and its rating: fitted on 8,800 listings that disappeared (Nov 12 to Dec 30, 2026). In order: always, the weapon's
+# middle price and average in the report, its trash price; then by rating (RIVEN_RANKS), and how much the average and the trash price count more or less at that rating
+_RANGE_BASE = (0.566, -0.085, 0.449, 0.57)
+_RANGE_RANK = (1.185, 0.789, 0.589, 0.173, -0.601, -0.815)
+_RANGE_NEG = {"harmless": 0.698, "bad": 0.479}
+_RANGE_THREE, _RANGE_WHOLE = 0.211, 0.221      # three positives, and three with a harmless negative
+_RANGE_AVERAGE = (-0.578, -0.186, -0.404, -0.369, -0.32, -0.238)
+_RANGE_TRASH = (-0.297, -0.295, -0.089, -0.199, -0.113, 0.016)
+_RANGE_SOLD = (0.70, 0.51)                     # the ones that show up in the report go for this much of it: rated Good or better, the rest
+_RANGE_WIDE = ((15, 0.59, 1.58), (5, 0.46, 2.63), (1.5, 0.36, 2.58), (0, 0.42, 2.30))     # (popularity from, where the green part starts and ends against its middle)
+
+
+def riven_range(weapon, kind, pos, neg, rolls, sheet, god=None):
+    """
+    What rolls like this one go for: {"low", "high": half of them sell between those, "middle", "god": is it the weapon's very best roll}. None for one that isn't rerolled (the trash price is for those), a weapon
+    without a rating or without trades lately. d, Dec 31: "price range is good but I dont think it needs a separate tab".
+    From the report: what the weapon's rolled ones go for. The rating says where this one is among them. Checked on weeks it wasn't made from: about half of the real sales were inside.
+    god: reliquary_rolls.god_roll's stats per spot. That very roll goes for what the most expensive 1 in 20 do (riven_top_price): 14 that really sold say about the same.
+    pos, neg: names of stats, sheet: riven_rolls'.
+    """
+    week, rolled = riven_rolled_saved()
+    weeks = rolled.get(riven_slug(weapon)) or []
+    if not rolls or not weeks or not sheet:
+        return None
+    # what buyers think of it: not the rolls you added, and not a build's damage
+    rank = rate_riven(weapon, kind, list(pos), list(neg), {**sheet, "builds": {}, "mine": {}})["rank"]
+    lately = [w for w in weeks if week - w[0] < 7 * RIVEN_WEEKS][-RIVEN_RANGE_WEEKS:]
+    if not rank or not lately:
+        return None
+    fine = riven_harmless(weapon, kind, sheet)
+    harmless = bool(neg) and ("Anything" in fine or fine.issuperset(neg))
+    whole = len(pos) == 3 and harmless
+    if god and whole and len(god) == 3 and any(all(s in slot for s, slot in zip(order, god)) for order in itertools.permutations(pos)):
+        top = riven_top_price(weeks, week)
+        if top:
+            return {"low": top["from"], "middle": top["plat"], "high": top["best"], "god": True}
+    many = [w[-1] for w in lately]
+    middle = sum(math.log(max(1, w[1])) * n for w, n in zip(lately, many)) / sum(many)
+    average = math.log(max(1, sum(w[2] * n for w, n in zip(lately, many)) / sum(many)))
+    past = [plat for _day, plat in riven_history(riven_slug(weapon))["trash"][-14:]]
+    trash = math.log(statistics.median(past) if past else 20)
+    asks = sum(a * b for a, b in zip(_RANGE_BASE, (1, middle, average, trash))) + (_RANGE_NEG["harmless" if harmless else "bad"] if neg else 0) + (_RANGE_THREE if len(pos) == 3 else 0) + \
+        (_RANGE_WHOLE if whole else 0)
+    ranks = [_RANGE_RANK[at] + _RANGE_AVERAGE[at] * (average - 5) + _RANGE_TRASH[at] * (trash - 3) + math.log(_RANGE_SOLD[at > RIVEN_RANKS.index("Good")]) for at in range(len(RIVEN_RANKS))]
+    # a better rating is never cheaper. On the few most expensive weapons it came out like that (hardly any God or Top ones there to learn from): those ratings get their average
+    levels = []
+    for value in ranks:
+        levels.append([value, 1])
+        while len(levels) > 1 and levels[-1][0] > levels[-2][0]:
+            (a, n), (b, m) = levels.pop(), levels.pop()
+            levels.append([(a * n + b * m) / (n + m), n + m])
+    plat = math.exp(asks + [value for value, n in levels for _ in range(n)][RIVEN_RANKS.index(rank)])
+    popular = sum(many) / len(many) / RIVEN_TRADES
+    _from, low, high = next(x for x in _RANGE_WIDE if popular >= x[0])
+    return {"low": riven_nice(plat * low), "middle": riven_nice(plat), "high": riven_nice(plat * high), "god": False}
+
+
+def riven_god_sales(weapon, kind, slots, sheet):
+    """The likely sales of a weapon's god roll, the newest first: [(day, plat asked)]. slots: the best stats of each spot (reliquary_rolls.god_roll)."""
+    fine, melee = riven_harmless(weapon, kind, sheet), kind in ("Melee", "Zaw")
+    named = lambda stats: ["Attack Speed" if melee and s == "Fire Rate" else s for s in stats]
+    fits = lambda pos: len(pos) == len(slots) and any(all(s in slot for s, slot in zip(order, slots)) for order in itertools.permutations(pos))
+    return [(day, plat) for day, plat, rerolls, pos, neg in _sales_of(weapon) if rerolls and neg and ("Anything" in fine or fine.issuperset(named(neg))) and fits(named(pos))]
+
+
+def riven_what_to_roll(kinds, costs, rivens=()):
+    """
+    Every weapon's rivens as something to roll and sell: [{"weapon", "slug", "low" (trash price), "good", "middle", "god", "usual", "trades" (riven_roll_prices), "rolls", "god_rolls",
+    "god_roll", "splice" (reliquary_rolls.roll_costs, None: not worked out yet), "per" (plat a Good one makes per roll, over the trash price), "have" (your unveiled ones)}], the most
+    plat per roll first. kinds: {weapon: its riven's type}, costs: {weapon: roll_costs'}. PC only, from the saved files.
+    """
+    week, rolled = riven_rolled_saved()
+    day, file = riven_saved_day()
+    mine, out = {}, []
+    for r in rivens:
+        mine[riven_slug(r["weapon"])] = mine.get(riven_slug(r["weapon"]), 0) + 1
+    for weapon in kinds:
+        slug, cost = riven_slug(weapon), costs.get(weapon) or {}
+        slots, row = cost.get("god_roll"), file.get(slug)
+        got = riven_roll_prices(rolled.get(slug), week)
+        if not got:
+            continue
+        low, rolls = riven_low(row["asks"], row["trash"], day) if row else None, cost.get("rolls")
+        out.append({"weapon": weapon, "slug": slug, "low": low, **got, "rolls": rolls, "god_rolls": cost.get("god_rolls"), "god_roll": slots, "splice": bool(cost.get("splice")),
+                    "known": weapon in costs, "per": (got["middle"] - (low or 0)) / rolls if rolls and got["middle"] else None, "have": mine.get(slug, 0)})
+    return sorted(out, key=lambda r: (r["per"] is None, -(r["per"] or 0), r["weapon"]))
 
 
 def riven_paid(weapon, kind, most=4, tops=6):
@@ -14701,13 +15296,6 @@ def riven_past_text(past):
     return f"likely sold for {lo:,}p" + (f" to {hi:,}p" if hi > lo else "")
 
 
-def riven_sold_price(low, past):
-    """(plat, is it from a sale?) for Rivens' Sold price. d, Dec 26: "Make that use the highest price, either trash or more likely what the similar roll sold for".
-    low: a riven's own (its trash price), past: riven_past's."""
-    trash, sold = (low or {}).get("low"), max((r["price"] for r in past), default=0)
-    return (sold, True) if sold and sold >= (trash or 0) else (trash, False)
-
-
 RIVEN_KEEP_OVER = 1.5        # a roll that sold for this many times the trash price isn't one to reroll
 
 
@@ -14810,6 +15398,7 @@ def fetch_riven_lows(rivens, platform, me="", progress=None, stop=None, now=None
     Keeps what it has, returns how many got a price now. Raises Stopped / RuntimeError."""
     now = now or time.time()
     fetch_riven_sales(platform, now)
+    fetch_riven_rolled(platform, now)
     saved = _read_json(RIVEN_LOWS_FILE, {})
     lows = dict(saved.get("weapons") or {}) if (saved.get("platform"), saved.get("kind")) == (platform, RIVEN_LOWS_KIND) else {}
     age = lambda weapon: (lows.get(weapon) or {}).get("ts", 0)
@@ -14915,39 +15504,43 @@ def riven_market_url(weapon):
 RIVEN_FIND_GAP = 0.4                                     # seconds between two searches: warframe.market takes 3 a second
 
 
-def riven_finds(reply, weapon, kind, me=()):
-    """
-    The rivens for sale in a search on warframe.market, as rows like check_riven's with "id" (the listing's), "price", "seller", "status" ("ingame", "online", "offline") and "ts":
-    when the listing was last changed. Only the ones with a price to buy them for, not yours (me: your names). "old": its numbers can't be, most are from before rivens lost their
-    dispositions (U44): it still has those stats, but nobody knows how good they are.
-    """
-    me = {name.lower() for name in me}
-    names, out = {url: stat for stat, url in _WFM_STATS.items() if stat != "Attack Speed"}, []
+def auction_riven(item, weapon, kind):
+    """The riven of a listing on warframe.market as a row like check_riven's, None when its stats can't be read. "old": its numbers can't be, most are from before rivens lost their
+    dispositions (U44): it still has those stats, but nobody knows how good they are."""
+    names = {url: stat for stat, url in _WFM_STATS.items() if stat != "Attack Speed"}
     if kind in ("Melee", "Zaw"):
         names[_WFM_STATS["Attack Speed"]] = "Attack Speed"
+    stats = [(names.get(s.get("url_name")), abs(s.get("value") or 0), bool(s.get("positive"))) for s in item.get("attributes") or []]
+    good = sum(x[2] for x in stats)
+    if good not in (2, 3) or len(stats) - good > 1 or not all(x[0] for x in stats):
+        return None
+    listed = item.get("mod_rank") if isinstance(item.get("mod_rank"), int) else RIVEN_MAX_RANK
+    for rank in dict.fromkeys((min(max(listed, 0), RIVEN_MAX_RANK), RIVEN_MAX_RANK, 0)):                  # (some type the numbers of another rank than they say)
+        try:
+            return check_riven(weapon, kind, [(s, n) for s, n, good in stats if good], [(s, n) for s, n, good in stats if not good], rank, item.get("re_rolls") or 0,
+                               item.get("mastery_level"), (item.get("polarity") or "").title())
+        except ValueError:
+            continue
+    only = lambda side: [{"stat": s, "text": s, "grade": "", "how": 0 if good else 1} for s, _n, good in stats if good == side]
+    name = f"{weapon} {(item.get('name') or '').capitalize()}".strip()
+    return {"weapon": weapon, "type": kind, "name": name, "link": f"[{name}]", "rank": listed, "rolls": item.get("re_rolls") or 0, "mr": item.get("mastery_level"),
+            "pos": only(True), "neg": only(False), "old": True}
+
+
+def riven_finds(reply, weapon, kind, me=()):
+    """
+    The rivens for sale in a search on warframe.market, as auction_riven's rows with "id" (the listing's), "price", "seller", "status" ("ingame", "online", "offline") and "ts":
+    when the listing was last changed. Only the ones with a price to buy them for, not yours (me: your names).
+    """
+    me, out = {name.lower() for name in me}, []
     for a in ((reply or {}).get("payload") or {}).get("auctions") or []:
         item, owner, price = a.get("item") or {}, a.get("owner") or {}, a.get("buyout_price")
         if not price or a.get("closed") or not a.get("visible", True) or a.get("private") or (owner.get("ingame_name") or "").lower() in me:
             continue
-        stats = [(names.get(s.get("url_name")), abs(s.get("value") or 0), bool(s.get("positive"))) for s in item.get("attributes") or []]
-        good = sum(x[2] for x in stats)
-        if good not in (2, 3) or len(stats) - good > 1 or not all(x[0] for x in stats):
-            continue
-        listed, r = item.get("mod_rank") if isinstance(item.get("mod_rank"), int) else RIVEN_MAX_RANK, None
-        for rank in dict.fromkeys((min(max(listed, 0), RIVEN_MAX_RANK), RIVEN_MAX_RANK, 0)):                  # (some type the numbers of another rank than they say)
-            try:
-                r = check_riven(weapon, kind, [(s, n) for s, n, good in stats if good], [(s, n) for s, n, good in stats if not good], rank, item.get("re_rolls") or 0,
-                                item.get("mastery_level"), (item.get("polarity") or "").title())
-                break
-            except ValueError:
-                continue
-        if not r:
-            only = lambda side: [{"stat": s, "text": s, "grade": "", "how": 0 if good else 1} for s, _n, good in stats if good == side]
-            name = f"{weapon} {(item.get('name') or '').capitalize()}".strip()
-            r = {"weapon": weapon, "type": kind, "name": name, "link": f"[{name}]", "rank": listed, "rolls": item.get("re_rolls") or 0, "mr": item.get("mastery_level"),
-                 "pos": only(True), "neg": only(False), "old": True}
-        out.append({**r, "id": a.get("id"), "price": price, "seller": owner.get("ingame_name") or "", "status": owner.get("status") or "offline",
-                    "ts": _iso_ts(a.get("updated") or a.get("created")) or 0})
+        r = auction_riven(item, weapon, kind)
+        if r:
+            out.append({**r, "id": a.get("id"), "price": price, "seller": owner.get("ingame_name") or "", "status": owner.get("status") or "offline",
+                        "ts": _iso_ts(a.get("updated") or a.get("created")) or 0})
     return out
 
 
@@ -16256,6 +16849,104 @@ def stat_week(stats, start, now=None):
             "days": [(d, sum(t["plat_in"] for t in here if d <= t["ts"] < d + STAT_DAY),
                       sum(t["plat_out"] for t in here if d <= t["ts"] < d + STAT_DAY))
                      for d in (start + i * STAT_DAY for i in range(7))]}
+
+
+# ---------- Stats, Profit: what you sold for against what you paid ----------
+# Plat counts when it changes hands. So a relic costs you something on the day you buy it, what you cracked out of it was free, and so was everything you farmed.
+PRIME_STUFF = "Relics & primes"      # you buy relics and sell what's in them: only together they say something
+PROFIT_WEEKS = 12                    # how many weeks the graph has at most
+
+
+def month_start(ts, back=0):
+    """The start of the month ts is in, or of the one `back` months before that. Midnight UTC, like the game's days."""
+    t = time.gmtime(ts)
+    year, month = divmod(t.tm_year * 12 + t.tm_mon - 1 - back, 12)
+    return calendar.timegm((year, month + 1, 1, 0, 0, 0))
+
+
+def profit_times(trades, now=None):
+    """
+    {"today", "week" (since Monday's reset), "month", "before" (the month before), "year", "all": {"from", "until", "trades" (the ones in that time), "count",
+    "earned", "spent", "net", "bars"}}. bars: the profit of each part of it, None for one that isn't here yet: the days of the week, the weeks of the month (1st to
+    7th, and so on), the months of the year. trades: oldest first.
+    """
+    now = time.time() if now is None else now
+    today, week, month = now // STAT_DAY * STAT_DAY, week_start(now), month_start(now)
+    months = [month_start(now, time.gmtime(now).tm_mon - 1 - i) for i in range(13)]          # (the last one is next year's first)
+    after = month_start(now, -1)
+    parts = {"week": [week + i * STAT_DAY for i in range(8)], "month": [*(d for d in (month + 7 * i * STAT_DAY for i in range(5)) if d < after), after], "year": months}
+    first = min(trades[0]["ts"], today) if trades else today
+    out = {}
+    for who, start, end in (("today", today, now + STAT_DAY), ("week", week, now + STAT_DAY), ("month", month, now + STAT_DAY), ("before", month_start(now, 1), month),
+                            ("year", months[0], now + STAT_DAY), ("all", first, now + STAT_DAY)):
+        inside = [t for t in trades if start <= t["ts"] < end]
+        out[who] = {"from": start, "until": end, "trades": inside, **trade_summary(inside), "bars": [
+            None if a > now else trade_summary([t for t in inside if a <= t["ts"] < b])["net"] for a, b in zip(parts.get(who, ()), parts.get(who, ())[1:])]}
+    return out
+
+
+def profit_weeks(trades, now=None, most=PROFIT_WEEKS):
+    """[(start of the week, trade_summary's of it)], the last `most` weeks since your first trade, oldest first."""
+    now = time.time() if now is None else now
+    if not trades:
+        return []
+    week, last = 7 * STAT_DAY, week_start(now)
+    start = max(week_start(trades[0]["ts"]), last - (most - 1) * week)
+    return [(s, trade_summary([t for t in trades if s <= t["ts"] < s + week])) for s in range(int(start), int(last) + 1, week)]
+
+
+def profit_kinds(trades, rater):
+    """[{"kind", "earned", "spent", "net"}], the most profit first: plat_by_kind of what you sold and of what you bought, with relics, prime parts and sets as one."""
+    out = {}
+    for buying, what in ((False, "earned"), (True, "spent")):
+        for k in plat_by_kind(trades, rater, buying):
+            kind = PRIME_STUFF if k["kind"] in ("Relics", "Prime parts", "Sets") else k["kind"]
+            row = out.setdefault(kind, {"kind": kind, "earned": 0, "spent": 0})
+            row[what] += k["plat"]
+    return sorted(({**r, "net": r["earned"] - r["spent"]} for r in out.values()), key=lambda r: (-r["net"], r["kind"]))
+
+
+def resold(trades, rater):
+    """
+    What you sold after buying at least half of it: plat_shares' rows of those sales with "ts", "user", "paid", "had" (how many pieces of it you bought), "of" (how
+    many it takes: the parts of a set, 21 for an R5 arcane) and "bought" (when), oldest first. The first one you bought is the first one you sell. A riven is
+    the same one when its weapon is, you probably rolled it. trades: all of them, oldest first.
+    """
+    def pieces(x):
+        it, n = x["item"], x["n"]
+        if x["path"].startswith(AF_RIVEN):
+            return [(f"riven {_fold(x['name'])}", n)]
+        if it is None:
+            return [(x["path"], n)] if x["path"] else []
+        if it["slug"] in rater.sets:
+            return [(part, k * n) for part, k in rater.sets[it["slug"]][1].items()]
+        if "arcane_enhancement" in (it.get("tags") or ()):
+            return [] if x["rank"] is None else [(it["slug"], n * arcane_copies(x["rank"]))]
+        return [(it["slug"], n)]
+
+    lots, out = {}, []                                   # {what: [[when, how many are left, plat each]]}
+    for t in trades:
+        if t["plat_out"] and not t["plat_in"]:
+            for x in plat_shares(t, rater, buying=True, worth=True):
+                parts = pieces(x)
+                total = sum(n for _what, n in parts)
+                for what, n in parts:
+                    lots.setdefault(what, []).append([t["ts"], n, x["plat"] / total])
+        elif t["plat_in"] and lots:
+            for x in plat_shares(t, rater, worth=True):
+                paid, had, of, first = 0, 0, 0, None
+                for what, n in pieces(x):
+                    of += n
+                    while n and lots.get(what):
+                        lot = lots[what][0]
+                        took = min(n, lot[1])
+                        paid, had, n, first = paid + took * lot[2], had + took, n - took, min(first or lot[0], lot[0])
+                        lot[1] -= took
+                        if not lot[1]:
+                            lots[what].pop(0)
+                if had and had * 2 >= of:                # (one part of a set for 3p says nothing about the set)
+                    out.append({**x, "ts": t["ts"], "user": t.get("user"), "paid": paid, "had": had, "of": of, "bought": first})
+    return out
 
 
 def owned_part_names(owned, contents):

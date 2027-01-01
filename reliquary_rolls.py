@@ -4,10 +4,13 @@ Rivens on the screen while you reroll them in Warframe: which screen it is, the 
 The words come from Windows' own text reader (core.ScreenReader); what they mean is worked out here, and which numbers a riven can have in core
 (riven_in_picture). Nothing here goes online, touches a window or knows about the game beyond what's on the screen.
 """
+import collections
+import hashlib
 import itertools
 import logging
 import math
 import re
+import statistics
 
 import reliquary_core as core
 
@@ -241,6 +244,164 @@ def _inside(mid, wide, top, low, area):
     x, y, w, h = area
     left, right, top, low = max(x, mid - wide), min(x + w, mid + wide), max(y, top), min(y + h, low)
     return (int(left), int(top), int(right - left), int(low - top)) if right - left > 50 and low - top > 50 else None
+
+
+# ---------- your Kuva, at the top right of that screen
+
+# Windows' reader gets none of it: thin numbers, as blue as your theme, on a see-through bar. So they're read by their shape here: the font and its size are always the same.
+# Each digit as _letter gives it, the average of d's three screenshots in five sizes each (0 = not the text's color, 9 = all of it).
+KUVA_DIGITS = "1367641275457346211655511156551115655111565511156462116527545731367741136773113558311113731111373111137311113731111373111137311113731111373114777513753474551115521111641111361111362111363111363111276333258777751477751375347445101551111264113675111245621111165451016537534731477741111265111158511136751126565114626512631651574477367778861222651111155126777732764442273111137665213866762242148312112743611273376466214776311367751276443147211115622211574466156212645611155472126527646731367741677777534445741111551111462111264111137211115611111651111175111116411114777402764672373037327424721477741166566246112755510165375457314777411477741275467255101655500155461116427756740244364000127413446721677630"
+_WIDE, _HIGH = 7, 10                                     # (in so many parts)
+
+
+def kuva_part(area):
+    """Where your credits, platinum, Kuva and Endo are."""
+    x, y, w, h = area
+    return x + w - int(h * 0.62), y + int(h * 0.035), int(h * 0.57), int(h * 0.045)
+
+
+def _letters(w, h, px, color):
+    """What's written in that color, left to right: (how much each pixel has of it, [(left, top, right, bottom)]). px: 4 bytes a pixel, blue first."""
+    b, g, r = color
+    ink = [max(0, 200 - abs(x - b) - abs(y - g) - abs(z - r)) for x, y, z in zip(px[::4], px[1::4], px[2::4])]
+    left, found = {i for i, v in enumerate(ink) if v >= 100}, []
+    while left:
+        todo = [left.pop()]
+        x0, y0, x1, y1 = w, h, 0, 0
+        while todo:
+            at = todo.pop()
+            y, x = divmod(at, w)
+            x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x + 1), max(y1, y + 1)
+            for to in (at - w, at + w, *((at - 1, at - w - 1, at + w - 1) if x else ()), *((at + 1, at - w + 1, at + w + 1) if x < w - 1 else ())):
+                if to in left:
+                    left.remove(to)
+                    todo.append(to)
+        found.append((x0, y0, x1, y1))
+    return ink, sorted(found)
+
+
+def _letter(ink, w, box):
+    """One of them in _WIDE x _HIGH parts, as wide as a digit gets (so a 1 stays thin)."""
+    x0, y0, x1, y1 = box
+    wide, high = 0.7 * (y1 - y0) / _WIDE, (y1 - y0) / _HIGH
+    x0, out = (x0 + x1) / 2 - wide * _WIDE / 2, []
+    for row in range(_HIGH):
+        for col in range(_WIDE):
+            total = 0
+            for y in range(int(y0 + row * high), math.ceil(y0 + (row + 1) * high - 1e-6)):
+                down = min(y + 1, y0 + (row + 1) * high) - max(y, y0 + row * high)
+                for x in range(max(0, int(x0 + col * wide)), min(w, math.ceil(x0 + (col + 1) * wide - 1e-6))):
+                    total += down * (min(x + 1, x0 + (col + 1) * wide) - max(x, x0 + col * wide)) * ink[y * w + x]
+            out.append(total / wide / high)
+    return out
+
+
+def _as_unit(values):
+    middle = sum(values) / len(values)
+    size = math.sqrt(sum((v - middle) ** 2 for v in values)) or 1
+    return [(v - middle) / size for v in values]
+
+
+_SHAPES = [_as_unit([int(c) for c in KUVA_DIGITS[n * _WIDE * _HIGH:(n + 1) * _WIDE * _HIGH]]) for n in range(10)]
+
+
+def _digit(ink, w, box):
+    """Which digit that is, None when it isn't clearly one."""
+    is_it = _as_unit(_letter(ink, w, box))
+    (best, n), (second, _n) = sorted(((sum(a * b for a, b in zip(is_it, shape)), n) for n, shape in enumerate(_SHAPES)), reverse=True)[:2]
+    return n if best >= 0.7 and best - second >= 0.04 else None
+
+
+def _kuva_by(w, h, px, color):
+    ink, found = _letters(w, h, px, color)
+    tall = [b for b in found if 11 <= b[3] - b[1] <= 17 and 4 <= b[2] - b[0] <= 13]
+    if len(tall) < 4:
+        return None
+    line = statistics.median(b[3] for b in tall)         # (they're all on one line)
+    groups = []
+    for b in tall:
+        if abs(b[3] - line) <= 2:
+            if groups and b[0] - groups[-1][-1][2] < 14:
+                groups[-1].append(b)
+            else:
+                groups.append([b])
+    if len(groups) < 4 or not all(25 <= b[0][0] - a[-1][2] <= 50 for a, b in zip(groups[-3:], groups[-2:])):          # (a small picture in between)
+        return None
+    numbers = []
+    for group in groups[-3:]:
+        digits = [_digit(ink, w, b) for b in group]
+        # the commas have to be where they belong, or a digit is missing
+        commas = [any(a[2] - 2 <= c[0] and c[2] <= b[0] + 2 and c[2] - c[0] <= 5 and line - 6 <= c[1] < line < c[3] for c in found) for a, b in zip(group, group[1:])]
+        if None in digits or commas != [(len(digits) - k) % 3 == 0 for k in range(1, len(digits))]:
+            return None
+        numbers.append(int("".join(map(str, digits))))
+    return numbers[1]
+
+
+def kuva_in(w, h, px, known=None):
+    """(how much Kuva you have, the color it's written in), from the picture of kuva_part, made as big as it is at 1080p. None when it can't be read. known: the color the last time.
+    That color is the one of your theme, so it tries what there's the most of."""
+    if known:
+        got = _kuva_by(w, h, px, known)
+        if got is not None:
+            return got, known
+    shades, tried = collections.Counter(zip([v >> 3 for v in px[::4]], [v >> 3 for v in px[1::4]], [v >> 3 for v in px[2::4]])), []
+    for shade, _many in shades.most_common(200):
+        if all(max(abs(a - b) for a, b in zip(shade, other)) > 3 for other in tried):
+            tried.append(shade)
+            color = tuple(8 * v + 4 for v in shade)
+            got = _kuva_by(w, h, px, color)
+            if got is not None:
+                return got, color
+            if len(tried) == 10:
+                break
+    return None
+
+
+class Wallet:
+    """
+    What your rerolls cost, by how much Kuva you have left on the screen (d, Jan 1: "can this use the actual on screen kuva count? that way it works for the first 10 rolls too").
+    roll() and see() say how much more you spent than was counted so far. A roll counts for what it should cost (kuva_of) until the number goes down, then for what it really was:
+    so it still counts when the number can't be read.
+    """
+
+    def __init__(self):
+        self._clear(None)
+
+    def _clear(self, kuva):
+        self.kuva, self.guess, self.rolls = kuva, 0, 0   # what you had, and the rolls since then that only have a guess
+        self.before, self.odd = None, None               # what you had before the last time it went down, a number that couldn't be right
+        self.early = False                               # it went down before the new roll could be read
+
+    def _could(self, spent):
+        return spent % 10 == 0 and KUVA[0] <= spent <= LOCKED * KUVA_MOST * (max(1, self.rolls) + 2)          # (+ 2: some go too fast to be read)
+
+    def roll(self, kuva):
+        """A new roll, kuva: what it should cost."""
+        if self.early:
+            self.early = False
+            return 0
+        self.guess, self.rolls = self.guess + kuva, self.rolls + 1
+        return kuva
+
+    def see(self, kuva, again=False):
+        """That much is on the screen now. again: you just got there, what happened before that wasn't a reroll."""
+        if again or self.kuva is None:
+            self._clear(kuva)
+            return 0
+        if kuva == self.kuva:
+            return 0
+        was = self.kuva if self._could(self.kuva - kuva) else self.odd if self.odd is not None and self._could(self.odd - kuva) else None
+        if was is not None:
+            more, early = was - kuva - self.guess, not self.rolls
+            self._clear(kuva)
+            self.before, self.early = was, early
+            return more
+        if self.before is not None and self.kuva < kuva <= self.before and (kuva == self.before or self._could(self.before - kuva)):
+            more, self.kuva = self.kuva - kuva, kuva     # (it can't go up there: the last one was read wrong)
+            return more
+        self.odd = kuva
+        return 0
 
 
 # ---------- from look to look: which one is the old roll and which the new one
@@ -531,6 +692,61 @@ class Rated(str):
         self = super().__new__(cls, rating)
         self.shape = shape
         return self
+
+
+def god_roll(weapon, kind, sheet):
+    """The very best roll for a weapon: (the best stats for each of its 3 spots, does it take a splice), or None without one. That's what traders call a god roll, and less than
+    core.RIVEN_RANKS' God, which any roll of the sheet can be. d, Dec 31: "the likely sold prices look like good rolls, not god rolls". So: the first roll of the sheet with 3 spots, only
+    the first stats of each spot. Those that take a splice are left out of a spot that has others."""
+    best = lambda slot: next((some for step in slot if (some := [s for s, _ in step if s not in ("Nothing", "Anything")])), [])
+    rolls = [[best(slot) for slot in r["pos"][:3]] for r in core.sheet_rolls(weapon, kind, sheet or {})]
+    slots = next((r for r in rolls if len(r) == 3 and all(r)), None)
+    if slots is None:
+        return None
+    good = set(pool(weapon, kind)[0])
+    can = [[s for s in slot if s in good] for slot in slots]
+    return (can, False) if all(can) else (slots, True)
+
+
+COSTS = 1                 # another number: all of them are worked out again
+
+
+def costs_key(weapon, kind, sheet):
+    """Changes with everything roll_costs goes by."""
+    builds = [[r["pos"], r["gain"]] for b in core.riven_builds(weapon, (), sheet) if b.get("general") for r in b["rolls"]]
+    spliced = (god_roll(weapon, kind, sheet) or (None, False))[1]                # (counted since Jan 1: only those are worked out again)
+    return hashlib.md5(repr((COSTS + spliced, kind, core.sheet_rolls(weapon, kind, sheet or {}), core.my_rolls(weapon, sheet), sorted(core.my_negs(weapon, sheet)), builds, pool(weapon, kind))).encode()).hexdigest()
+
+
+def one_splice(slots):
+    """The ways to get a roll with one spliced stat, as there's only one on a riven: the stats for each spot, once for each splice that will do. d, Jan 1: "for spliced rivens, the
+    spliced stat is auto locked, and you can lock 1 more stat"."""
+    plain = [[s for s in slot if s not in SPLICED] for slot in slots]
+    return [[*plain[:i], [s], *plain[i + 1:]] for i, slot in enumerate(slots) for s in slot if s in SPLICED and all(plain[:i] + plain[i + 1:])]
+
+
+def roll_costs(weapon, kind, sheet):
+    """What it takes to roll one of a weapon's rivens: {"kuva": for one rated Good or better, on average with the cheapest locks, "rolls", "god_roll": the best stats for each spot (None: not
+    known), "splice": does that take one, "god_kuva", "god_rolls": with the splice on the way, if it takes one (Plan)}. Takes a moment."""
+    odds = Odds(weapon, kind, sheet)
+    out = {"kuva": None, "rolls": None, "god_roll": None, "splice": False, "god_kuva": None, "god_rolls": None}
+
+    def way(want):
+        if odds.chance(want) <= 0:
+            return None, None
+        free = next(x for x in odds.locks(want) if not x["lock"])
+        return (round(free["way"]), round(free["way_rolls"])) if free["way"] else (None, None)
+    out["kuva"], out["rolls"] = way(Rated("Good", None))
+    if god := god_roll(weapon, kind, sheet):
+        out["god_roll"], out["splice"] = god
+        wish = lambda slots: Wish(slots, [Wish.HARMLESS], core.riven_harmless(weapon, kind, sheet), (3, 1))
+        if not out["splice"]:
+            out["god_kuva"], out["god_rolls"] = way(wish(god[0]))
+        else:
+            plans = [plan for slots in one_splice(god[0]) if (plan := Plan(odds, wish(slots))).all]
+            if best := min(plans, key=lambda plan: plan.all, default=None):
+                out["god_kuva"], out["god_rolls"] = round(best.all), round(sum(best.rolls.values()))
+    return out
 
 
 def only_shape(want):

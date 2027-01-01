@@ -1,5 +1,6 @@
 """Drives the GUI's logic end to end against a fake tkinter and fake web APIs (no screen needed)."""
 import csv
+import gc
 import gzip
 import itertools
 import json
@@ -53,6 +54,8 @@ def gui(monkeypatch, data_dir, web, tmp_path):
             left[0].join(0.25)
         except RuntimeError:                                     # not started yet
             threading.Event().wait(0.01)
+    gc.enable()                                                  # (main() turns it off: tidy_here)
+    gc.unfreeze()
     sys.modules.pop("reliquary_gui", None)
 
 
@@ -786,6 +789,79 @@ def test_stats_where_the_plat_came_from_trades_left_and_week(gui, web):
     assert app.stat_week.data["sales"] == [] and not app.lbl_week.cget("text").startswith("This week")
     app._week_picked("sold")
     assert app.v_stat_page.get() == "Graphs" and app.v_stat.get() == "Platinum"
+
+
+def test_profit_on_stats_and_on_the_strip(gui, monkeypatch, data_dir):
+    app = gui.App()
+    app._preload()
+    run_queue(app)
+    bar, now = app.world_bar, core.parse_ts("2026-12-23T12:00:00Z")
+    monkeypatch.setattr(gui.time, "time", lambda: now)
+    app.cfg["world_size_pages"] = "big"
+    cell = lambda: next(c for c in bar.cells(now) if c["id"] == "profit")
+    app._stats = {"points": [], "trades": []}
+    assert cell()["say"][0] == "No trades yet" and "No trades yet" in bar.more("profit", now)[3] and bar.says("profit", now) == "No trades yet"
+    part, riven = "/Lotus/Types/Recipes/Weapons/WeaponParts/AkstilettoPrimeBarrel", "/AF_Special/Riven/Strun/Crita-satitis"
+    trade = lambda days, plat, what: {"ts": now - 86400 * days, "user": "Buyer", "plat_in": max(plat, 0), "plat_out": max(-plat, 0),
+                                      "gave": [(what, 1)] if plat > 0 else [(core.PLAT_PATH, -plat)], "got": [(core.PLAT_PATH, plat)] if plat > 0 else [(what, 1)]}
+    app._stats = {"points": [], "trades": [trade(30, -50, riven), trade(12, -500, part), trade(2, 300, riven), trade(1, -40, part)]}
+    c = cell()
+    assert (c["say"], c["color"], c["under"], c["name"][0]) == (["+260p", "+260"], "green", ("−240p in Dec", ""), "Profit this week")
+    assert c["bars"] == (300, -40, 0, None, None, None, None)
+    # its name picks another time, the rest of the box still opens the window
+    menus = []
+    monkeypatch.setattr(gui.tk.Menu, "tk_popup", lambda m, x, y: menus.append(m), raising=False)
+    monkeypatch.setattr(bar.cv, "winfo_width", lambda: 1700)
+    bar.draw()
+    x0, y0, x1, y1 = next(b[:4] for b in bar.boxes if b[4] == "profit")
+    assert bar.at(x0 + 20, y0 + 12) == "profit_time" and bar.at(x0 + 20, y0 + 60) == "profit"
+    bar.click("profit_time")
+    assert menus and bar.window is None and bar.span.get() == "week" and bar.more("profit_time", now)[0] == "Pick a time"
+    seen = {}
+    for span in ("today", "month", "year", "week"):
+        bar.set_profit_span(span)
+        c = cell()
+        seen[span] = c["say"][0], c["color"], c["under"]
+        assert core.load_settings()["gui"]["world_profit"] == span and bar.shown["profit"][1] == c["say"][0]
+    assert seen["today"] == ("0p", "muted", ("+260p this week", "")) and seen["month"] == ("−240p", "red", ("sold 300, paid 540", ""))
+    assert seen["year"] == ("−290p", "red", ("Since Nov 23", ""))
+    app.cfg["world_profit"] = "nonsense"
+    assert bar.profit_span() == "week"
+    for wide in (1700, 1084):                            # one row, and two
+        monkeypatch.setattr(bar.cv, "winfo_width", lambda: wide)
+        bar.draw()
+        assert bar.shown["profit"][1] == "+260p" and any(b[4] == "profit" for b in bar.boxes)
+    rows = bar.more("profit", now)[2]
+    assert [r[1][0] for r in rows] == ["0p", "+260p", "−240p", "−290p"] and bar.says("profit", now) == "+260p this week, −240p in Dec"
+    # a click: the small window, and from there the page. It works without any stats from AlecaFrame
+    bar.click("profit")
+    bar.window.go()
+    assert app._page() == "Stats" and app.v_stat_page.get() == "Profit"
+    tiles = {t["id"]: (t["name"], t["number"]) for t in app.profit_tiles.tiles}
+    assert tiles["month"] == ("December", "−240p") and tiles["before"] == ("November", "−50p") and app.profit_tiles.picked == "month"
+    data = app.stat_profit.data
+    assert [(k["kind"], k["net"]) for k in data["kinds"]] == [("Rivens", 300), (core.PRIME_STUFF, -540)] and data["total"]["net"] == -240
+    assert [(s["title"], s["price"], s["note"], s["sold"]) for s in data["sales"]] == [("Strun riven", "+250p", "Paid 50p, Nov 23", "sold 300p")]
+    app._set_stat("stat_profit", "before")
+    assert app.stat_profit.data["sales"] == [] and app.stat_profit.data["total"]["net"] == -50 and app.cfg["stat_profit"] == "before"
+    app._stats = {**app._stats, "trades": [t for t in app._stats["trades"] if t["ts"] > now - 86400 * 20]}         # no trades last month: no box for it
+    app._draw_stats()
+    assert "before" not in [t["id"] for t in app.profit_tiles.tiles] and app.profit_tiles.picked == "month"
+
+
+def test_the_profit_table_in_a_low_window(gui):
+    app = gui.App()
+    kinds = [{"kind": k, "earned": n, "spent": 0, "net": n} for k, n in (("Rivens", 900), ("Mods", 50), ("Arcanes", 40), ("Ayatans", 5))]
+    kinds.append({"kind": core.PRIME_STUFF, "earned": 0, "spent": 700, "net": -700})
+    page = app.stat_profit
+    page.data = {"kinds": kinds, "total": {"earned": 995, "spent": 700, "net": 295}}
+    def said(tall):
+        page.cv.delete("all")
+        page._kinds(page.cv, gui.PALETTES["dark"], 0, 0, 380, tall)
+        return page.cv.texts()
+    assert "The rest" not in said(400) and "Ayatans" in said(400) and any("cracked" in (t or "") for t in said(400))
+    low = said(46 + 18 * 4)
+    assert {"Rivens", core.PRIME_STUFF, "The rest", "+95p", "Together", "+295p"} <= set(low) and "Mods" not in low
 
 
 def test_stats_synced_with_alecaframe_and_shown_without_token(gui, web):
@@ -2513,6 +2589,77 @@ def test_update_keeps_the_old_exe_until_the_new_one_is_up(gui, monkeypatch):
     gui.main()
     assert cleaned == []                                             # not before the window is up...
     assert (gui.KEEP_OLD_EXE_MS, core.cleanup_old_update) in timers  # ...a minute after
+
+
+def start_with(gui, monkeypatch, mainloop):
+    """main() with a small app of which only the main loop runs. -> what it asked to do later, [(ms, function)]"""
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    monkeypatch.setattr(core, "setup_logging", lambda *a, **k: None)
+    monkeypatch.setattr(core, "migrate_old_files", lambda: [])
+    later = []
+    monkeypatch.setattr(gui, "App", type("App", (), {"after": lambda self, ms, fn: later.append((ms, fn)), "mainloop": lambda self: mainloop(later)}))
+    gui.main()
+    return later
+
+
+def test_closed_windows_are_only_cleaned_up_on_the_windows_thread(gui, monkeypatch):
+    """A tk variable that Python cleans up on another thread waits for the window. While the window waited for that thread's file, both waited forever."""
+    where = []
+
+    class Variable:                                                  # (in a closed window: they hold on to each other, so only Python's clean-up gets it)
+        def __init__(self):
+            self.window = [self]
+
+        def __del__(self):
+            where.append(threading.current_thread() is threading.main_thread())
+
+    def mainloop(later):
+        Variable()
+        busy = threading.Thread(target=lambda: [[i] for i in range(200_000)])        # enough new things for a clean-up
+        busy.start()
+        busy.join()
+        assert where == []
+        next(fn for ms, fn in later if ms == gui.TIDY_MS)()
+        assert where == [True]
+    later = start_with(gui, monkeypatch, mainloop)
+    assert sum(ms == gui.TIDY_MS for ms, _ in later) == 2            # and again after a while
+
+
+def test_a_freeze_goes_in_the_log(gui, monkeypatch, caplog):
+    monkeypatch.setattr(gui.FreezeLog, "SECS", 0.2)
+    said = lambda: [r.getMessage() for r in caplog.records if "stopped responding" in r.getMessage()]
+
+    def the_window_waits():
+        end = time.monotonic() + 0.8
+        while time.monotonic() < end:
+            threading.Event().wait(0.05)
+
+    def mainloop(later):
+        beat = next(fn for ms, fn in later if ms == gui.FreezeLog.BEAT_MS)
+        beat()
+        assert said() == []                                          # nothing wrong
+        the_window_waits()
+        beat()
+        assert len(said()) == 1 and "the_window_waits" in said()[0]
+        beat()
+        assert len(said()) == 1                                      # said once
+    start_with(gui, monkeypatch, mainloop)
+    assert not os.path.exists(core.FREEZE_FILE) and len(said()) == 1
+
+
+def test_a_freeze_that_never_ended_is_told_at_the_next_start(gui, monkeypatch, caplog):
+    with open(core.FREEZE_FILE, "w") as f:
+        f.write('Thread 0x1 (most recent call first):\n  File "reliquary_core.py", line 314 in _update_json\n')
+    start_with(gui, monkeypatch, lambda later: None)
+    assert [r.getMessage() for r in caplog.records if "the last time" in r.getMessage() and "_update_json" in r.getMessage()]
+    caplog.clear()
+    start_with(gui, monkeypatch, lambda later: None)
+    assert not [r for r in caplog.records if "the last time" in r.getMessage()]
+
+
+def test_the_freeze_log_stays_off_github():
+    ignored = open(os.path.join(os.path.dirname(core.__file__), ".gitignore"), encoding="utf-8").read().split()
+    assert os.path.basename(core.FREEZE_FILE) in ignored
 
 
 def test_aleca_dat_off_reads_nothing(gui, monkeypatch):
@@ -4790,7 +4937,7 @@ def test_riven_prices_update_by_themselves(gui, monkeypatch, data_dir):
     assert low() == "1500p" and not loads                                                         # opening the window waits for nothing
     app.ask_rivens()
     until(app, lambda: not app._rivens_asking)
-    assert len(loads) == 1 and low() == "30p" and core.load_riven_lows()["Hek"]["low"] == 30 and app._riven_day == day
+    assert [u for u in loads if "rolled" not in u] == ["https://example.test/r.json"] and low() == "30p" and core.load_riven_lows()["Hek"]["low"] == 30 and app._riven_day == day
     app.ask_rivens()
     assert not app._rivens_asking                                                                 # not again for a while
     app._rivens_asked = 0
@@ -5264,16 +5411,18 @@ def test_riven_prices_from_the_file_and_looked_up_now(gui, monkeypatch, data_dir
     lows = lambda: {t.set(i, "name").split()[0]: t.set(i, "low") for i in t.get_children("")}
     assert lows()["Hek"] == "9" and lows()["Sobek"] == "20" and set(loaded) == {"Tenno"}      # your own: always from your profile
     row = {t.set(i, "name").split()[0]: i for i in t.get_children("")}
-    assert t.set(row["Hek"], "sold") == "9" and t.set(row["Sobek"], "sold") == "20"        # no past sales of their rolls: the trash price
+    assert [t.set(row[w], "sold") for w in ("Hek", "Sobek")] == ["9p", ""]        # not rolled: the trash price. Rolled, and nothing known about what those go for: nothing
     graph = app.riven_graph                                                       # d, Dec 23: "yes build with history graph"
     texts = lambda: " | ".join(str(k.get("text")) for kind, _, k in graph.cv.items.values() if kind == "text")
     t.selection_set((row["Hek"],))
     app._show_riven_graph()
-    assert graph.riven["weapon"] == "Hek" and "Unrolled Hek rivens | 9p | trash price | 12p | sold last week" in texts()
-    trash, sold = graph._plot[:2]
-    assert trash == {day - 2: 7, day - 1: 8, day: 9} and sold == {day - 40: 20, day - 5: 12}
+    assert graph.riven["weapon"] == "Hek" and "Hek trash price 9p" in texts() and "sold" not in texts()          # (one price: d, Jan 1)
+    assert graph._plot[0] == {day - 40: 20, day - 5: 12, day - 2: 7, day - 1: 8, day: 9}
     graph._set_range(30)
-    assert graph._plot[1] == {day - 5: 12}
+    assert graph._plot[0] == {day - 5: 12, day - 2: 7, day - 1: 8, day: 9}
+    graph._hover(types.SimpleNamespace(x=graph._plot[1](day), y=100))
+    assert "   9p" in texts() and "trash price" not in texts()                 # (the mouse is on the last day)
+    graph._hover(None)
     t.selection_set((row["Sobek"],))
     app._show_riven_graph()
     assert graph._plot is None and "No old prices for this weapon yet." in texts()
@@ -5286,7 +5435,7 @@ def test_riven_prices_from_the_file_and_looked_up_now(gui, monkeypatch, data_dir
     done()
     assert len(asked) == 1 and lows()["Hek"] == "4" and lows()["Sobek"] == "20"
     assert app.v_status.get() == "Hek: trash price is 4p right now, the cheapest one is 4p."
-    assert "4p | trash price | 12p | sold last week" in texts()                       # the graph's numbers follow
+    assert "Hek trash price 4p" in texts()                       # the graph's numbers follow
     raw = gzip.compress(json.dumps({"format": 2, "day": day, "days": list(range(day - 7, day + 1)), "weeks": [], "weapons": {"hek": past([9], [9] * 8, [])}}).encode())
     with open(core.RIVEN_DAY_FILE, "wb") as f:
         f.write(raw)
@@ -5296,7 +5445,7 @@ def test_riven_prices_from_the_file_and_looked_up_now(gui, monkeypatch, data_dir
     assert lows()["Hek"] == "9" and app.v_status.get() == "Hek: only one person is selling a trash one, for 1500p. It's usually 9p, so it stays at that."
     app.roll_pane.close()
     app._fill_inv()
-    assert app.roll_pane.closed and not t.selection()                             # put away: it stays away
+    assert app.roll_pane.riven is None and not t.selection()                             # put away: it stays away
 
 
 def test_check_prices_updates_every_page(gui, monkeypatch, data_dir):
@@ -6290,6 +6439,9 @@ def test_rivens_rated_with_the_sheet_of_good_rolls(gui, monkeypatch, data_dir):
     monkeypatch.setattr(core, "http_bytes", lambda url, **k: asked.append(url) or sheets_on_google(second_sheet_tabs())(url))
     app._fill_inv()
     t, pane = app.inv_trees["Rivens"], app.roll_pane
+    assert not t.selection() and pane.riven is None                                                 # nothing's open until you pick one
+    t.selection_set(t.get_children("")[:1])
+    app._show_riven_graph()
     rates = lambda: {t.set(i, "name").split(" ")[0]: t.set(i, "rate") for i in t.get_children("")}
     assert not any(rates().values()) and "Get the sheet" in pane.text.get("1.0", "end") and not asked       # only when you ask for it
     monkeypatch.setattr(gui.threading, "Thread", lambda target, args=(), daemon=None: type("T", (), {"start": lambda self: target(*args)})())
@@ -6299,16 +6451,34 @@ def test_rivens_rated_with_the_sheet_of_good_rolls(gui, monkeypatch, data_dir):
     # both sheets' rolls, each with a link to it (d: "Show both", "link both of them")
     pane.show(next(row for row, *_more in app._inv_rows.values() if row["weapon"] == "Sobek"), core.riven_rolls())
     text = pane.text.get("1.0", "end")
-    assert "Community sheet" in text and "From Someone Else\tTheir sheet\n" in text.split("Community sheet")[1]
-    assert "\u2022  TOX   two of DTC/DTG/DTO   \u2212Z/REC\n" in text                                      # d, Dec 26: short, like MS>CD FR CC/SD
-    pane._stat_name(types.SimpleNamespace(x_root=5, y_root=5), "Toxin")
-    assert pane.tip is not None                                                                     # (pointing at one says its name)
-    pane.draw()
-    assert pane.tip is None
+    assert text.startswith("For any build\tCommunity sheet\n") and "From Someone Else\tTheir sheet\n" in text.split("Community sheet")[1]
+    # d, Dec 31: "I want the builds to look similar to the way they do on the live riven grading": in the same columns, what's on this one marked
+    first, second = [w for w in pane.parts if "Required" in w.texts()]
+    assert {"Toxin", "2 of these", "Harmless", "Zoom", "Recoil"} <= set(second.texts())
+    # d, Dec 31: "it looks like the harmless neg is only for the top build": one list for all of them says so, and has a line along all of them
+    assert second.texts().count("Zoom") == second.texts().count("for all of these") == 1
+    cv, look = types.SimpleNamespace(made=[]), pane._look()
+    cv.create_text = lambda x, y, text="", **k: cv.made.append((text, x, y))
+    cv.create_line = lambda *at, **k: cv.made.append(("line", *at))
+    cv.create_rectangle = lambda *at, **k: None
+    monkeypatch.setattr(gui, "text_width", lambda _cv, text, _font: 6 * len(text))
+    roll = lambda pos, neg: {"pos": [[[(s, "")]] for s in pos], "neg": [[(s, "") for s in neg]], "note": "", "any": False}
+    a, b, other = roll(["Multishot"], ["Zoom", "Recoil"]), roll(["Heat", "Cold", "Toxin"], ["Zoom", "Recoil"]), roll(["Heat"], ["Impact"])
+    end = gui.draw_best_rolls(cv, look, 0, 0, 340, [a, b])
+    (_l, x1, y1, x2, y2), = [m for m in cv.made if m[0] == "line" and m[1] == m[3]]
+    assert y1 < 20 and end - y2 < 5 and all(x > x1 for text, x, *_ in cv.made if text in ("Zoom", "Harmless", "for all of these"))
+    cv.made.clear()
+    gui.draw_best_rolls(cv, look, 0, 0, 340, [a, other])                                            # each has its own: beside it, and the line between them goes all the way
+    texts = [m[0] for m in cv.made]
+    assert "for all of these" not in texts and "Impact" in texts and [m[3] for m in cv.made if m[0] == "line"] == [340]
+    cv.made.clear()
+    gui.draw_best_rolls(cv, look, 0, 0, 340, [a])                                                   # only one: nothing to say
+    assert [m[0] for m in cv.made].count("Harmless") == 1 and not {"for all of these", "line"} & {m[0] for m in cv.made}
+    assert first.count("rect") and any(o.get("fill") == look.new for kind, _at, o in first.items.values() if kind == "rect")
     assert rates()["Sobek"] in core.RIVEN_RANKS
     t.selection_set(next(i for i in t.get_children("") if t.set(i, "name").startswith("Sobek")))
     app._show_riven_graph()
-    assert "Best rolls" in pane.text.get("1.0", "end") and "MS   CD>FR" in pane.text.get("1.0", "end")
+    assert "Best rolls" in pane.top.texts() and {"Multishot", "Crit Damage", "Fire Rate"} <= set(pane_says(pane).split("\n"))
     app._sort(t, "rate", False)
     order = [t.set(i, "rate") for i in t.get_children("")]
     assert order == sorted(order, key=lambda x: core.RIVEN_RANKS.index(x) if x else 9)
@@ -6325,7 +6495,14 @@ def test_riven_pane_beside_the_list(gui, data_dir):
     app.inv_nb.select(app.INV_TABS.index("Rivens"))
     app._fill_inv()
     t, pane = app.inv_trees["Rivens"], app.roll_pane
-    assert pane.riven is app._inv_rows["r0"][0] and "unrolled" in pane.top.texts()      # the first one, until you click
+    # d, Dec 31: "dont start with a riven open ,only open when one is selected. second click (aka deselecting) should close"
+    assert pane.riven is None and not t.selection() and "mr" in t._show
+    click = lambda i: app._riven_again(types.SimpleNamespace(y=i, state=0)) or t.selection_set((i,)) or app._show_riven_graph()
+    t.identify_row = lambda y: y
+    click("r0")
+    assert pane.riven is app._inv_rows["r0"][0] and pane.tabs() == ["Best rolls"]
+    app.set_item_view("Rivens", "List")                                                           # d, Dec 31: the card has its stats and prices, so only here the pane does
+    assert pane.tabs() == ["Best rolls", "Prices"] and "unrolled" in pane.top.texts()
     assert "mr" not in t._show and "rolls" in t._show                                             # in the pane, so not in the list
     t.selection_set(("r2",))
     app._show_riven_graph()
@@ -6334,12 +6511,23 @@ def test_riven_pane_beside_the_list(gui, data_dir):
     app._sort(t, "name", False)
     app._fill_inv()
     assert pane.riven["name"] == name and t.set(t.selection()[0], "name") == name                 # stays after a refill
-    pane.close()
+    assert app._riven_again(types.SimpleNamespace(y=t.selection()[0], state=4)) is None and t.selection()       # (Ctrl+click is Tk's)
+    assert app._riven_again(types.SimpleNamespace(y=t.selection()[0], state=0)) == "break"
     app._fill_inv()
-    assert pane.closed and "mr" in t._show and not t.selection()                                  # closed: every column, stays closed
+    assert pane.riven is None and "mr" in t._show and not t.selection()                           # closed: every column, stays closed
+    opened = []
+    app._inv_open, was = lambda tree: opened.append(tree.selection()), app._inv_open
+    app._inv_double(t, types.SimpleNamespace(y="r1"))                                             # a double-click on one that was open: it's picked again
+    app._inv_open = was
+    assert opened == [("r1",)]
     t.selection_set(("r1",))
     app._show_riven_graph()
-    assert not pane.closed and "mr" not in t._show
+    assert pane.riven is not None and "mr" not in t._show
+    t.selection_set(())
+    app._show_riven_graph()
+    assert pane.riven is None                                                                     # the last tick off too
+    t.selection_set(("r1",))
+    app._show_riven_graph()
     app.v_riven_rate.set("Top")                                                                   # no sheet: none has a rating
     assert not t.get_children("") and pane.riven is None
     app._clear_riven_filters()
@@ -6366,8 +6554,7 @@ def test_rivens_as_cards(gui, monkeypatch, data_dir):
     ids = list(cards.places)
     spot = lambda i, dx=150, dy=20: types.SimpleNamespace(x=cards.places[i][0] + dx, y=cards.places[i][1] + dy, x_root=0, y_root=0)
     cards.cv.canvasy = lambda y: 0
-    # the first one is on show beside the list, that doesn't make it ticked
-    assert t.selection() == (ids[0],) and cards.sel == {ids[0]} and cards.ticked == set()
+    assert t.selection() == () and cards.sel == cards.ticked == set() and app.roll_pane.riven is None
     # d, Dec 25: "can you add a select box so people know they can select more than one. its not obvious you can ctrl+click unless you know"
     cards._click(spot(ids[1], 12, 12))
     cards._click(spot(ids[2], 12, 12))
@@ -6404,6 +6591,103 @@ def test_rivens_as_cards(gui, monkeypatch, data_dir):
     assert core.load_settings()["gui"]["item_look"] == {"Rivens": "List"}
 
 
+def test_a_clicked_riven_opens_its_card(gui, monkeypatch, data_dir):
+    # d, Dec 31: "I like the 3rd design, with the chart on the selected riven. but what happens when you select multiple? or shift+click selecting a bunch? I wouldn't want them to open.
+    # maybe have it able to open 2-3 at once? but no more"
+    app = rivens_app(gui, monkeypatch)
+    app._inv_open_page("Rivens", True)
+    app._fill_inv()
+    t, cards, pane = app.inv_trees["Rivens"], app._item_cards["Rivens"], app.roll_pane
+    monkeypatch.setattr(type(cards), "MOST", 2)                                                     # (there are only three here)
+    cards.cv.canvasy = lambda y: 0
+    a, b, c = cards.places
+    at = lambda i, dx=150, dy=20: types.SimpleNamespace(x=cards.places[i][0] + dx, y=cards.places[i][1] + dy, x_root=0, y_root=0)
+    titles = lambda: [x for x in cards.cv.texts() if x and " trash price" in x and not x.startswith("trash")]
+    assert cards.open == [] and cards.tall(a) == cards.tall(b) == cards.TALL and not titles() and pane.riven is None          # none, until you pick one
+    cards._click(at(a))
+    app._show_riven_graph()
+    assert cards.open == [a] and cards.ticked == {a} and gui.RivenCards.MORE + cards.TALL == cards.tall(a) and len(titles()) == 1 and pane.riven is app._inv_rows[a][0]
+    cards._click(at(a))
+    assert cards.open == [] and t.selection() == () and not titles() and pane.riven is None         # and again: closed, and not picked anymore
+    app._fill_inv()
+    assert cards.open == [] and not t.selection()                                                   # (new prices don't open it)
+    opened = []
+    monkeypatch.setattr(app, "_inv_open", lambda tree: opened.append(tree.selection()))
+    cards._click(at(a))
+    cards._click(at(a))
+    cards._double(at(a))                                                                            # (a double-click on an open one: the first click closed it)
+    assert opened == [(a,)] and cards.open == [a]
+    cards._click(at(b))
+    app._show_riven_graph()
+    assert cards.open == [b] and pane.riven is app._inv_rows[b][0]
+    cards._click(at(a), "add")
+    assert cards.open == [b, a] and len(titles()) == 2
+    cards._click(at(c), "add")
+    assert cards.open == [b, a] and set(t.selection()) == {a, b, c}                                 # no more than that, it's only picked
+    cards._click(at(b), "add")
+    assert cards.open == [a] and set(t.selection()) == {a, c}
+    cards._click(at(a))
+    cards._click(at(b, 12, 12))                                                                     # a tick, or Shift: nothing opens
+    assert cards.open == [a] and cards.ticked == {a, b}
+    cards._click(at(a))
+    cards._click(at(c), "range")
+    assert cards.open == [a] and cards.ticked == {a, b, c}
+    name = lambda i: app._inv_rows[i][0]["name"]
+    was = name(a)
+    app._sort(t, "name", True)
+    app._fill_inv()
+    assert [name(i) for i in cards.open] == [was]                                                   # it stays open when the list changes
+    # 30d is for the lines of all of them, and doesn't close the card
+    cards.cv.gettags = lambda tag: ("range", "range:30", "current")
+    cards._click(at(cards.open[0], 150, 170))
+    assert app.riven_graph.range == 30 and [name(i) for i in cards.open] == [was]
+    cards.cv.gettags = lambda tag: ()
+    t.selection_set((b,))                                                                           # picked from somewhere else, like Search
+    cards.mark()
+    assert cards.open == [b]
+    pane.close()
+    assert cards.open == [] and pane.riven is None and not t.selection()
+    # what rolls like it go for is on the open card, with the trash price and what you ask on a scale
+    r = app._inv_rows[a][0]
+    r["price"], r["low"] = 900, {"low": 40}
+    monkeypatch.setattr(core, "riven_range", lambda *a, **k: {"low": 350, "middle": 600, "high": 950, "god": False})
+    app._ranges.clear()
+    cards._click(at(a))
+    texts = [x for x in cards.cv.texts() if x]
+    assert {"350p to 950p", "for rolls like this", "trash", "yours"} <= set(texts) and sum("40p" in x for x in texts) == 1 and cards.tall(a) == cards.TALL + cards.MORE + cards.RANGE
+    app.set_item_view("Rivens", "List")
+    pane.show(r)
+    assert {"350p to 950p", "for rolls like this"} <= set(pane.top.texts())
+
+
+def test_what_a_roll_is_for_is_its_title(gui, monkeypatch):
+    """d, Jan 1: "on the bottom it says cyte rolls, etc. just put these above where it shows the stats as a little title"."""
+    assert gui.roll_title("Cyte rolls") == ("Cyte rolls", "") and gui.roll_title("made up roll") == ("Made up roll", "") and gui.roll_title("") == ("", "")
+    assert gui.roll_title("[Some Mod] rolls  |  Gets more of something") == ("Some Mod rolls", "Gets more of something")
+    assert gui.roll_title("[Some Mod] [Other Mod] rolls") == ("Some Mod + Other Mod rolls", "")
+    for note in ("* A made up negative", "* Made up rolls", "* -ZOOM only for made up rolls", "nothing helps here"):
+        assert gui.roll_title(note) == ("", note)                                                        # (those are about a stat, or not what it's for)
+    monkeypatch.setattr(gui, "text_width", lambda _cv, text, _font: 6 * len(text))
+    roll = lambda stat, note: {"pos": [[[(stat, "")]]], "neg": [], "note": note, "any": False}
+    cv, p = DrawnOn(), gui.PALETTES["dark"]
+    gui.draw_best_rolls(cv, gui.roll_look(p, p["panel"], p["fg"], p["muted"], p["border"]), 0, 0, 340, [roll("Heat", "Incarnon rolls"), roll("Toxin", ""), roll("Fire Rate", "Cyte rolls")])
+    assert [k["text"] for name, _a, k in cv.drawn if name == "create_text"] == ["Required", "Incarnon rolls", "Heat", "Toxin", "Cyte rolls", "Fire Rate"]
+
+
+def test_the_price_range_on_its_scale(gui, monkeypatch):
+    monkeypatch.setattr(gui, "text_width", lambda _cv, text, _font: 6 * len(text))
+    p = gui.PALETTES["dark"]
+
+    def texts(trash, ask, got=None):
+        cv = DrawnOn()
+        gui.range_bar(cv, p, 10, 0, 300, got or {"low": 170, "middle": 370, "high": 950, "god": False}, trash, ask, p["panel"])
+        return [(k["text"], a[0], 3 * len(k["text"])) for name, a, k in cv.drawn if name == "create_text"]
+    assert [t for t, *_ in texts(30, 1000)] == ["trash", "yours"] and [t for t, *_ in texts(None, None)] == [] and [t for t, *_ in texts(500, 20)] == ["yours", "trash"]
+    for trash, ask in ((30, 35), (900, 1000), (20, 9000), (300, 300)):                               # never over each other or past the ends
+        (_t, a, half), (_u, b, other) = texts(trash, ask)
+        assert b - a >= half + other + 9 and a - half >= 9.9 and b + other <= 310.1
+
+
 def test_riven_page_has_small_cards(gui, monkeypatch, data_dir):
     # d, Dec 24: "I think these rivens show have a thumnail with the card, instead of the "see it as a card" thing", "the stat tier rating
     # should be on the left, not right. and the alignment should look nice"
@@ -6423,30 +6707,28 @@ def test_riven_page_has_small_cards(gui, monkeypatch, data_dir):
     # the grade, the number, what it is: each in its own column
     r = next(row for row, *_more in app._inv_rows.values() if row["weapon"] == "Sobek")
     pane.show(r)
-    where = {o["text"]: at for kind, at, o in pane.top.items.values() if kind == "text"}
+    assert pane.top.texts()[0] == r["name"] and not any("%" in x for x in pane.top.texts())           # d, Dec 31: "the picture and stats can be removed since it's already shown on the riven card"
+    beside = gui.CheckedPane(app, app, None)                                                             # (Check a riven has no card for it)
+    beside.place_it = lambda *a: None
+    beside.show(r)
+    where = {o["text"]: at for kind, at, o in beside.top.items.values() if kind == "text"}
     rows = [(x["grade"].replace("-", "\u2212"), *x["text"].partition(" ")[::2]) for x in r["pos"] + r["neg"]]
     assert all(where[number][0] < where[name][0] and where[number][1] == where[name][1] for _g, number, name in rows)
     assert len({where[number][0] for _g, number, _n in rows}) == len({where[name][0] for _g, _n, name in rows}) == 1
     assert all(where[grade][0] < where[number][0] for grade, number, _n in rows)
-    text = pane.text.get("1.0", "end")
-    assert "See it as a card" not in text and "Best rolls" in text and "What sells" not in text        # (no sales file)
-    # what sells for the most is a click away, and says that some may not have sold; it stays for the next riven
-    paid = {"usual": 30, "of": 8, "stats": [("Multishot", 7), ("Viral", 4)], "since": 20769,
-            "tops": [{"price": 1500, "pos": ("Multishot", "Viral"), "neg": ("Zoom",), "rerolls": 40, "day": 20800}]}
-    monkeypatch.setattr(core, "riven_paid", lambda weapon, kind: paid if weapon == "Sobek" else None)
+    assert pane.tabs() == ["Best rolls"]                                                               # (no sales file)
+    # d, Dec 31: "I dont think we need a what sells tab. since we can't reliably learn what is selling". Who had it open gets the best rolls
+    app.cfg["riven_tab"] = "What sells"
     pane.draw()
-    assert "What sells" in pane.text.get("1.0", "end") and "1,500p" not in pane.text.get("1.0", "end")
-    pane._turn(True)
-    text = pane.text.get("1.0", "end").replace("\u00a0", " ")
-    assert text.startswith("Best rolls      What sells\tusually 30p\nNo past sales of this roll or a similar one.\nTop 8 by price:  Multishot 7  \u00b7  Viral 4\n"
-                           "Most expensive since Nov 12. About 1 in 3 might not have sold.\n1,500p\tMultishot + Viral  \u2212 Zoom\n")
-    assert "Add your own" not in text
-    assert core.load_settings()["gui"]["riven_sells"] is True
-    pane.show(next(row for row, *_more in app._inv_rows.values() if row["weapon"] == "Gram"))           # nothing known: the rolls
-    assert "Add your own" in pane.text.get("1.0", "end")
-    pane.show(r)
-    pane._turn(False)
-    assert "Add your own" in pane.text.get("1.0", "end")
+    assert pane.tab() == "Best rolls" and "Edit \u25be" in pane.top.texts() and "Get the sheet" in pane.text.get("1.0", "end")
+    # d, Dec 31: "its hard to tell if 'what sells' or 'best rolls' is selected": the open one is bold, with a line under it
+    fonts = lambda: {o["text"]: "bold" in o["font"] for kind, _at, o in beside.top.items.values() if kind == "text" and o["text"] in pane.TABS}
+    lines = lambda: sum(o.get("fill") == gui.PALETTES[gui.current_mode()]["accent"] for kind, _at, o in beside.top.items.values() if kind == "rect")
+    beside.draw()
+    assert fonts() == {"Best rolls": True, "Prices": False} and lines() == 1
+    beside.turn("Prices")
+    assert fonts() == {"Best rolls": False, "Prices": True} and lines() == 1 and "Edit \u25be" not in beside.top.texts()
+    assert core.load_settings()["gui"]["riven_tab"] == "Prices"
     # a click on either opens the big one; beside it on the list, it doesn't
     iid = next(iter(cards.places))
     cards.cv.canvasy = lambda y: 0
@@ -6645,8 +6927,13 @@ def test_riven_card_says_what_its_prices_are(gui, monkeypatch, data_dir):
     app.set_item_view("Rivens", "Cards")
     app._fill_inv()
     texts = [x for x in app._item_cards["Rivens"].cv.texts() if x]
-    assert texts.count("1,500p") == texts.count("you ask") + texts.count("ask") == 1 and "29p" not in texts      # the big one is yours, or there's none
+    assert texts.count("1,500p") == texts.count("you ask") + texts.count("ask") == 1      # the big one is yours, or there's none
+    assert "29p" not in texts
     assert sum(x.startswith("trash price 29p") for x in texts) == len(have)
+    cards = app._item_cards["Rivens"]
+    cards.choose(next(iter(cards.places)))
+    texts = [x for x in cards.cv.texts() if x]
+    assert sum("29p" in x for x in texts) == len(have) and sum(x.endswith(" trash price 29p") for x in texts) == 1          # (on the open card, over its lines)
     # d: "can we add a symbol for the polarity in the top right"; its name shows under the mouse
     cards = app._item_cards["Rivens"]
     says = [t for _kind, _at, o in cards.cv.items.values() for t in o["tags"] if t.startswith("say:") and t[4:] != gui.TICK_SAY]
@@ -6666,7 +6953,7 @@ def test_riven_card_says_what_its_prices_are(gui, monkeypatch, data_dir):
     assert app.v_card_sort.get() == "Name (Z to A)" and names() == sorted(names(), key=str.lower, reverse=True)
     app._sort_cards(turn=True)
     assert app.v_card_sort.get() == "Name (A to Z)"
-    assert {"Trash price", "Sold price", "Listed price"} <= set(app.cb_card_sort.cget("values"))
+    assert {"Trash price", "Goes for", "Listed price"} <= set(app.cb_card_sort.cget("values"))
     app._inv_boxes["fold"].button.cget("command")()
     assert app._inv_boxes["unequipped"] in app.inv_bar.items and app._inv_boxes["spares"] not in app.inv_bar.items
     have[0]["equipped"], have[1]["equipped"], have[2]["equipped"] = True, False, False
@@ -6742,14 +7029,22 @@ def test_adding_a_good_riven_roll(gui, monkeypatch, data_dir):
     app._fill_inv()
     t, pane = app.inv_trees["Rivens"], app.roll_pane
     text = lambda: pane.text.get("1.0", "end")
+    t.selection_set(t.get_children("")[:1])
+    app._show_riven_graph()
     r = pane.riven
-    assert "Add your own" in text() and app._inv_boxes["rate"] not in app.inv_bar.items
+    menu = []
+    monkeypatch.setattr(gui.tk, "Menu", lambda *a, **k: types.SimpleNamespace(add_command=lambda **k: menu.append(k["label"]), add_separator=lambda: None, tk_popup=lambda x, y: None))
+    pane.edit_menu()
+    assert menu == ["Add your own roll\u2026", "Harmless negatives\u2026", "Add builds from Best in Slots\u2026"] and app._inv_boxes["rate"] not in app.inv_bar.items
     d = app.open_my_rolls(r)
     assert [v.get() for v in d.v_pos][:len(r["pos"])] == [x["stat"] for x in r["pos"]] and d.at is None       # the clicked riven's roll
     d.v_rank.set("God")
     d.save()
     rate = lambda: next(t.set(i, "rate") for i in t.get_children("") if t.set(i, "name") == r["name"])
-    assert rate() == "God" and "yours, God" in text() and "Your rolls" in text() and "Get the sheet" in text()
+    assert rate() == "God" and "Yours, God" in pane_says(pane) and "Get the sheet" in text()
+    menu.clear()
+    pane.edit_menu()
+    assert menu[0] == "Your own rolls\u2026"
     assert app._inv_boxes["rate"] in app.inv_bar.items
     app.v_riven_rate.set("God")
     assert len(t.get_children("")) == 1
@@ -6785,8 +7080,8 @@ def test_builds_in_the_riven_pane(gui, data_dir, monkeypatch):
         {"name": "odd", "pick": {"pos": [["Gas"], ["Slash", "Viral"]], "neg": ["Zoom"]}, "note": "With Bane", "rolls": [{"pos": ["Heat", "Cold"], "gain": 50}]},
         {"name": "fits", "general": True, "rolls": [{"pos": [x["stat"] for x in r["pos"]], "gain": 200}, {"pos": ["Heat", "Cold"], "gain": 50}]}]}})
     app = gui.App()
-    buttons = []
-    app.roll_pane.text.window_create = lambda at, window, **k: buttons.append(window.cget("text"))
+    tips = []
+    monkeypatch.setattr(gui, "Tooltip", lambda widget, text, **k: tips.append(text))
     app._data = {"catalogue": INV_CATALOGUE}
     app.cfg["aleca_dat"] = True
     app.nb.select(gui.TAB_INV)
@@ -6795,18 +7090,26 @@ def test_builds_in_the_riven_pane(gui, data_dir, monkeypatch):
     t = app.inv_trees["Rivens"]
     t.selection_set((next(i for i in t.get_children("") if app._inv_rows[i][0]["name"] == r["name"]),))
     app._show_riven_graph()
-    text = app.roll_pane.text.get("1.0", "end")
-    assert "this one: 100%" in text and text.index("Fits") < text.index("Other") < text.index("Odd\n") < text.index("Their pick:  Gas + Slash/Viral  \u2212Zoom") < text.index("With Bane") and "+200%" in text
-    assert "Builds from Best in Slots on Discord" in text and not buttons
+    pane = app.roll_pane
+    drawn = [w.texts() for w in pane.parts if "Required" in (w.texts() or ())]
+    assert [x[0] for x in drawn] == ["Fits", "Other", "Odd"] and "Yours: 100% of the best DPS" in drawn[0] and not any("%" in x for x in drawn[1] + drawn[2])
+    # d, Dec 31: "I think the % damage added can be removed. just list them in order"
+    assert "Most DPS" not in drawn[0] and drawn[0][drawn[0].index("2."):] == ["2.", "Heat", "Cold"]
+    assert {"Gas", "Slash", "Viral", "Zoom", "Harmless"} <= set(drawn[2]) and "Harmless" not in drawn[1] and drawn[2][drawn[2].index("Most DPS"):] == ["Most DPS", "1.", "Heat", "Cold"]
+    # d: "can we make it clear that it's the BIS server build"
+    assert "Best in Slots server builds\tTheir Discord\n" in pane.text.get("1.0", "end") and "With Bane\n" in pane.text.get("1.0", "end")
+    # d: "if we don't have the build for any of the builds, say so ... so they don't think they should use the other build"
+    states = lambda: [str(w.cget("state")) for w in pane.parts if w.cget("text") == "Show build"]
+    assert states() == ["disabled"] * 3 and tips.count("Build not available, check the BIS server") >= 3 and not pane.buttons
     monkeypatch.setattr(app, "_get_effects", lambda *a: None)
     core.set_build(r["weapon"], "fits", pick={"pos": [["Heat"], ["Cold"]], "neg": ["Zoom"]}, mods={"mods": ["Vital Sense", core.RIVEN_SPOT, "Crack Shot R2"], "exilus": "", "arcane": "Cascadia Flare", "evolutions": "II.1"})
     app.my_rolls_changed()
-    pane = app.roll_pane
     build = lambda: next(b for b in pane._rating()["builds"] if b["mods"])
-    assert buttons[-1] == "Show build"
+    says = lambda: [button.cget("text") for _b, button in pane.buttons]
+    assert says() == ["Show build"] and states() == ["normal", "disabled", "disabled"]
     pane.show_build(build())
     win = app.build_win
-    assert buttons[-1] == "Hide build"
+    assert says() == ["Hide build"]
     assert win.build["name"] == "fits" and win.build["mods"]["arcane"] == "Cascadia Flare"
     win.draw()
     win.follow("Hek", [])                                                                       # another riven, without a build: it stays open and says so
@@ -6815,7 +7118,7 @@ def test_builds_in_the_riven_pane(gui, data_dir, monkeypatch):
     pane.show(r)
     assert win.build["name"] == "fits"
     pane.show_build(build())                                                                    # the same button again: closed
-    assert app.build_win is None and buttons[-1] == "Show build"
+    assert app.build_win is None and says() == ["Show build"]
     assert t.set(t.selection()[0], "rate") in ("God", "Top")
 
 
@@ -7450,6 +7753,11 @@ def test_the_big_picture_opens_with_its_picture(gui, monkeypatch, data_dir):
     assert pictures() == [small]
 
 
+def pane_says(pane):
+    """Everything under the tabs of a riven's pane: its words, and what's drawn between them."""
+    return "\n".join([pane.text.get("1.0", "end"), *(str(x) for w in pane.parts for x in w.texts() or ())])
+
+
 def drawn_at_once(gui, monkeypatch, art=True):
     """Cards are drawn on the spot, and this says which artwork was asked for."""
     asked = []
@@ -7723,12 +8031,15 @@ def test_past_sales_slots_and_what_to_reroll(gui, monkeypatch, data_dir):
     assert texts.count(gui.RIVEN_AGAIN) == texts.count("$") == 1                    # d, from three looks: "C small label"
     says = [t for kind, _at, o in cards.cv.items.values() if kind == "text" for t in o.get("tags") or () if t.startswith("say:")]
     assert "say:Same roll likely sold for 900p, a similar one for 300p." in says and any(t.startswith("say:Reroll it. ") for t in says)
-    # d: "Make that use the highest price, either trash or more likely what the similar roll sold for", "How can I see which rivens have previous sales"
+    # what rolls like it go for, the same as on its card (d, Jan 1), and d: "How can I see which rivens have previous sales"
+    goes = {"Sobek": {"low": 350, "middle": 600, "high": 950, "god": False}, "Hek": {"low": 40, "middle": 60, "high": 90, "god": False}}
+    monkeypatch.setattr(core, "riven_range", lambda weapon, *a, **k: goes.get(weapon))
+    app._fill_inv()
     t = app.inv_trees["Rivens"]
     sold = lambda: {app._inv_rows[i][0]["weapon"]: t.set(i, "sold") for i in t.get_children("")}
-    assert sold()["Sobek"] == "900 $" and "$" not in sold()["Hek"] + sold()["Gram"]
+    assert sold()["Sobek"] == "350p to 950p $" and sold()["Hek"] == "40p to 90p" and "$" not in sold()["Gram"]
     app._sort(t, "sold", True)
-    assert next(iter(sold())) == "Sobek"
+    assert list(sold())[:2] == ["Sobek", "Hek"]
     app._riven_columns()                                                            # the one it's sorted by never makes room for the others
     assert "sold" not in t._give_way and "low" in t._give_way
     app._sort(t, "low", True)
@@ -7736,7 +8047,7 @@ def test_past_sales_slots_and_what_to_reroll(gui, monkeypatch, data_dir):
     assert "sold" in t._give_way and "low" not in t._give_way
     app._sort(t, "sold", True)
     cards.draw()
-    assert "sold for 300p to 900p" in [o["text"] for kind, _at, o in cards.cv.items.values() if kind == "text"]
+    assert "goes for 350p to 950p" in [o["text"] for kind, _at, o in cards.cv.items.values() if kind == "text"]
     app.v_riven_past.set(True)
     assert list(sold()) == ["Sobek"] and app._inv_boxes["clear"] in app.inv_bar.items
     app._clear_riven_filters()
@@ -7744,12 +8055,13 @@ def test_past_sales_slots_and_what_to_reroll(gui, monkeypatch, data_dir):
     row = {r["weapon"]: r for r, _v in app._inv_rows.values()}
     # beside them
     pane = app.roll_pane
+    app.set_item_view("Rivens", "List")
     pane.show(row["Gram"])
-    assert "Reroll" in pane.top.texts() and "Past sales" not in pane.text.get("1.0", "end")
+    assert "Reroll" in pane.top.texts()
     pane._over(types.SimpleNamespace(x_root=0, y_root=0), "reroll")
     assert pane.tip is not None
     pane.show(row["Sobek"])
-    assert "Reroll" not in pane.top.texts() and pane.text.get("1.0", "end").startswith("Past sales of rolls like this\n300p\tsimilar  \u00b7  ")
+    assert "Reroll" not in pane.top.texts()
     # only those
     app.v_riven_reroll.set(True)
     assert [r["weapon"] for r, _v in app._inv_rows.values()] == ["Gram"] and app._inv_boxes["clear"] in app.inv_bar.items
@@ -7808,7 +8120,10 @@ def test_calling_a_negative_harmless(gui, monkeypatch, data_dir):
     sobek = lambda: next(r for r, _v in app._inv_rows.values() if r["weapon"] == "Sobek")
     app.roll_pane.show(sobek())
     monkeypatch.setattr(core, "RIVEN_FINE_NEG", ("Impact",))
-    assert sobek()["rate"] == "Good" and "Harmless negatives\u2026\n" in app.roll_pane.text.get("1.0", "end")          # -Zoom isn't one it knows: a tier lower
+    menu = []
+    monkeypatch.setattr(gui.tk, "Menu", lambda *a, **k: types.SimpleNamespace(add_command=lambda **k: menu.append(k["label"]), add_separator=lambda: None, tk_popup=lambda x, y: None))
+    app.roll_pane.edit_menu()
+    assert sobek()["rate"] == "Good" and "Harmless negatives\u2026" in menu          # -Zoom isn't one it knows: a tier lower
     dlg = app.open_harmless(sobek())
     known, zoom = dlg.ticks["Impact"], dlg.ticks["Zoom"]
     assert known[0].get() and str(known[1].cget("state")) == "disabled" and not zoom[0].get() and "Heat" not in dlg.ticks
@@ -7817,7 +8132,8 @@ def test_calling_a_negative_harmless(gui, monkeypatch, data_dir):
     assert core.load_my_negs() == {"Sobek": ["Zoom"]} and "is harmless on Sobek" in dlg.lbl_say.cget("text")
     assert sobek()["rate"] == "Top"                                                 # everywhere at once
     app.roll_pane.show(sobek(), core.riven_rolls())
-    assert "Harmless negatives\u2026   yours: Zoom\n" in app.roll_pane.text.get("1.0", "end")
+    app.roll_pane.edit_menu()
+    assert "Harmless negatives\u2026  (yours: Zoom)" in menu
     dlg = app.open_harmless(sobek())                                                # opened again: still ticked, and it can be taken back
     assert dlg.ticks["Zoom"][0].get() and str(dlg.ticks["Zoom"][1].cget("state")) == "normal"
     dlg.ticks["Zoom"][0].set(False)
@@ -7910,10 +8226,7 @@ def test_checking_a_riven_someone_sells(gui, monkeypatch, data_dir):
     assert "Unrolled Sobek rivens go for about 40p." in dlg.lbl_say.cget("text") and "Same roll likely sold for 900p, a similar one for 300p." in dlg.lbl_say.cget("text")
     assert dlg.lbl_note.cget("text").startswith("Similar = the same positives, but another harmless negative")
     assert not app._can_list(r) and "Sell" not in " ".join(x or "" for x in dlg.pane.top.texts())                        # it isn't yours to sell
-    for sells in (False, True):                                                    # they're above both
-        app.cfg["riven_sells"] = sells
-        dlg.pane.draw()
-        assert dlg.pane.text.get("1.0", "end").startswith("Past sales of rolls like this\n300p\t")
+    assert dlg.pane.tabs() == ["Best rolls", "Prices"]                               # (no card beside it that has them)
     # another weapon: only its own stats stay
     dlg.v_weapon.set("Gram")
     assert dlg.kind == "Melee" and "Attack Speed" in dlg.cbs[0].cget("values") and "Multishot" not in dlg.cbs[0].cget("values")
@@ -8677,6 +8990,20 @@ def test_wanted_list(gui, monkeypatch, data_dir):
     page.picked()
     said = "/w 'Some One' Hi! I want to buy: \"Serration (rank 10)\" for 38 platinum. (warframe.market)"
     assert page.say.cget("text") == said
+    # d, Dec 31: "just showing the price history chart is sufficient": what it went for each day, with a line at your price
+    graph, asked = page.graph, []
+    there = packs(graph.cv)
+    monkeypatch.setattr(app, "_fetch_history", lambda slug, item=None: asked.append((slug, bool(item))))
+    core.record_price_history("pc", {"serration#10": {20000 + n: (50.0 + n, 50, 9, 40, 70) for n in range(30)}, "serration#0": {20000: (3.0, 3, 9, 2, 4), 20001: (4.0, 3, 9, 2, 4)}})
+    page.picked()
+    assert there and len(graph._read) == 30 and {"Serration R10", "you'd pay 40p"} <= set(graph.cv.texts()) and asked == []
+    graph.show({"slug": "serration", "of": {"rank": 5}, "most": 9})
+    assert graph._read == [] and asked == [("serration", True)] and "No sales in the last 90 days." in graph.cv.texts()
+    t.selection_set(())
+    page.picked()
+    assert not there
+    t.selection_set(("serration rank=10",))
+    page.picked()
     page.copy()
     assert app._last_copied == said
     # a minute later, on another page: a new one gives a notification over the game, with the whisper
@@ -8924,7 +9251,9 @@ def test_listings_as_cards(gui, web, monkeypatch, market, data_dir):
     # d, Dec 24: "listings should also be able to be shown in card form"
     app = listings_page(gui, monkeypatch, market, web)
     page, t, cards = app.listings, app.listings.tree, app.listings.cards
-    assert app._item_view("Listings") == "List" and not cards.on and page.sort_box not in page.bar.items            # it starts as a list
+    assert app._item_view("Listings") == "Cards" and cards.on and page.sort_box in page.bar.items                    # d, Jan 1: "make card mode default for all tabs"
+    app.set_item_view("Listings", "List")
+    assert not cards.on and page.sort_box not in page.bar.items
     core.fetch_listing_sellers([("serration", {"rank": 10}), ("serration", {"rank": 0}), ("kronen_prime_set", {})], "pc", app.market_names())
     market.orders[0]["quantity"] = 7
     core.market_note_orders(market.orders, "tenno.", "pc", app._data["catalogue"])
@@ -8972,6 +9301,105 @@ def test_listings_as_cards(gui, web, monkeypatch, market, data_dir):
     assert not cards.on and page.sort_box not in page.bar.items
 
 
+def test_the_buttons_on_a_listings_card(gui, web, monkeypatch, market, data_dir):
+    """d, Jan 1: "when it's in card mode, have the buttons be on the card", as symbols. The minus waits a bit, a sale can't be taken back there."""
+    from types import SimpleNamespace
+    app = listings_page(gui, monkeypatch, market, web)
+    page, cards, key = app.listings, app.listings.cards, "kronen_prime_set"
+    cards.cv.winfo_width, cards.cv.winfo_height = lambda: 900, lambda: 600
+    timers = {}
+    monkeypatch.setattr(app, "after", lambda ms, do=None, *a: timers.setdefault(len(timers) + 1, (ms, do)) and len(timers))
+    monkeypatch.setattr(app, "after_cancel", lambda job: timers.__setitem__(job, None))
+    waiting = lambda: [do for ms, do in filter(None, timers.values()) if ms == page.UNDO_SECS * 1000]
+    tags, make = set(), cards.cv.create_image
+    cards.cv.create_image = lambda *a, **k: (tags.update(k.get("tags") or ()), make(*a, **k))[1]
+    page.show()
+    assert {f"do:{what}:{key}" for what in ("sold", "more", "edit", "hide", "down")} <= tags
+    order = lambda: next((o for o in market.orders if o["itemId"] == "id-" + key), None)
+    order()["quantity"] = 5
+    core.market_note_orders(market.orders, "tenno.", "pc", app._data["catalogue"])
+    page.show()
+    sent = lambda: [(m, p, b) for m, p, b in market.asked if m not in ("GET",) and "/auth/" not in p]
+    # a click on a button: the card isn't picked, and the minus sends nothing yet
+    spot = SimpleNamespace(x=cards.places[key][0] + 90, y=cards.places[key][1] + 120, x_root=0, y_root=0, state=0)
+    under = [f"do:sold:{key}"]
+    cards.cv.gettags = lambda *a: tuple(under)
+    cards._click(spot)
+    assert not page.tree.selection() and page.selling[key][1] == 1 and len(waiting()) == 1 and not sent()
+    cards._double(spot)                                                              # (fast: Tk calls the second one a double-click)
+    assert page.selling[key][1] == 2 and len(waiting()) == 1
+    page.act("more", key)                                                            # one too many
+    assert page.selling[key][1] == 1
+    page.act("undo", key)
+    assert not page.selling and not waiting() and not sent()
+    for _ in range(9):
+        page.act("sold", key)
+    assert page.selling[key][1] == 5                                                 # (no more than are listed)
+    page.act("undo", key)
+    page.act("sold", key)
+    page.act("sold", key)
+    page.busy = True                                                                 # something else is being sent: it waits
+    waiting()[0]()
+    assert page.selling and not sent()
+    page.busy = False
+    page.sell_now(key)
+    settle(app)
+    assert not page.selling and sent() == [("POST", f"/v2/order/{order()['id']}/close", {"quantity": 2})] and order()["quantity"] == 3
+    assert "Marked 2 as sold. 3 left." in page.app.v_status.get()
+    # the others, right away or with their window
+    page.act("more", key)
+    settle(app)
+    assert order()["quantity"] == 4
+    page.act("hide", key)
+    settle(app)
+    assert order()["visible"] is False
+    page.act("show", key)
+    settle(app)
+    assert order()["visible"] is True
+    n = len(sent())
+    d = page.act("down", key)
+    assert len(sent()) == n and order()
+    opened = []
+    monkeypatch.setattr(app, "open_listing_for", lambda slug, of: opened.append(slug))
+    page.act("edit", key)
+    assert opened == [key]
+    # under the cards they're only there for a few at once
+    pick, packed = lambda *rows: (page.tree.selection_set(rows), page.picked()), {"sales"}
+    for name in ("sold", "down"):
+        b = getattr(page, "b_" + name)
+        b.pack, b.pack_forget = lambda n=name, **k: packed.add(n), lambda n=name: packed.discard(n)
+    page.picked()
+    pick(key)
+    assert packed == {"sales"}
+    pick(key, "serration rank=0")
+    assert packed == {"sales", "sold", "down"}
+    pick()
+    assert packed == {"sales"}
+    app.set_item_view("Listings", "List")
+    pick(key)
+    assert "sold" in packed
+    # signed out: it asks first, and nothing counts
+    asked = []
+    monkeypatch.setattr(gui, "SignInDialog", lambda parent, a, then, note="": asked.append(then))
+    app.set_market(None)
+    page.act("sold", key)
+    assert len(asked) == 1 and not page.selling
+
+
+def test_cards_everywhere_once(gui, data_dir):
+    """d, Jan 1: "make card mode default for all tabs". A list picked after that stays."""
+    look = lambda app: [app._item_view(page) for page in ("Listings", "Contracts", "Rivens", "Sets", "Mods", "Arcanes")] + [app._trade_view()]
+    was = {"item_look": {"Sets": "List", "Listings": "List"}, "trade_view": "Table"}
+    core.save_settings(gui=was)
+    assert look(gui.App()) == ["List", "Cards", "Cards", "List", "Cards", "Cards", "Table"]     # somebody who picked lists keeps them
+    open(core.LISTING_ON_FILE, "w").close()
+    app = gui.App()
+    assert look(app) == ["Cards"] * 7
+    app.set_item_view("Listings", "List")
+    app.set_trade_view("Table")
+    assert look(gui.App()) == ["List"] + ["Cards"] * 5 + ["Table"]
+
+
 def test_hiding_and_taking_down_listings(gui, web, monkeypatch, market, data_dir):
     # d, Dec 24: "I should be able to change quantities and remove or hide/show listings too"
     app = listings_page(gui, monkeypatch, market, web)
@@ -9017,6 +9445,37 @@ def test_hiding_and_taking_down_listings(gui, web, monkeypatch, market, data_dir
     settle(app)
     assert market.orders[0]["quantity"] == 3
     w.close()
+
+
+def test_sold_and_one_more_on_listings(gui, web, monkeypatch, market, data_dir):
+    """d, Jan 1: "add a + and - button to mark as sold"."""
+    app = listings_page(gui, monkeypatch, market, web)
+    page, t = app.listings, app.listings.tree
+    pick = lambda *rows: (t.selection_set(rows), page.picked())
+    left = lambda: {o["itemId"]: o["quantity"] for o in market.orders if o["itemId"] == "id-kronen_prime_set"}.get("id-kronen_prime_set")
+    pick()
+    assert page.b_sold.cget("state") == page.b_more.cget("state") == "disabled"
+    pick("kronen_prime_set")
+    was = left()
+    market.asked.clear()
+    page.more()
+    page.more()                                                                      # (twice pressed is one time)
+    settle(app)
+    assert left() == was + 1 and t.set("kronen_prime_set", "qty") in (was + 1, str(was + 1)) and "Changed how many" in page.say.cget("text")
+    for n in range(was, -1, -1):
+        page.sold()
+        page.sold()
+        assert page.b_sold.cget("state") == "disabled"
+        settle(app)
+        assert left() == (n or None) and f"Marked 1 as sold. {f'{n} left' if n else 'That was the last one'}" in page.say.cget("text")
+    assert "the last one" in page.say.cget("text") and "kronen_prime_set" not in t.get_children("")
+    assert [b for m, p, b in market.asked if p.endswith("/close")] == [{"quantity": 1}] * (was + 1)
+    # a few at once: one of each
+    pick("serration rank=0", "serration rank=10")
+    before = [o["quantity"] for o in market.orders]
+    page.sold()
+    settle(app)
+    assert "Marked 2 as sold." in page.say.cget("text") and sum(before) - sum(o["quantity"] for o in market.orders) == 2
 
 
 def test_hiding_asks_you_to_sign_in_and_keeps_the_hidden_ones(gui, web, monkeypatch, market, data_dir):
@@ -9949,7 +10408,7 @@ def test_search_everything_finds_pages_and_tabs(gui, web, monkeypatch, market, d
         assert isinstance(p.says() if callable(p.says) else p.says, str), p.name
     # by name, by another word for it, with its page's name, and by the group it's in
     assert find("rank up")[0] == ("Rank up", "Planner") and find("set flips") == [("Set flips", "Deals")] and find("stats week") == [("Week", "Stats")]
-    assert find("market")[:3] == [("Listings", "Market"), ("Deals", "Market"), ("Insights", "Market")] and ("Theme", "Settings") in find("dark mode")
+    assert find("market")[:3] == [("Listings", "Market"), ("Contracts", "Market"), ("Deals", "Market")] and ("Theme", "Settings") in find("dark mode")
     assert find("arbi")[0] == ("Arbitration schedule", "World state") and find("f9") == [("Auto-post keys", "Settings")] and find("pl") == [] == find("zzz")
     assert [n for n, w in find("fissures")][:2] == ["Fissures", "Lith fissures"] and ("Lith fissures", "World state") not in find("lith")
     assert find("lith fissure") == [("Lith fissures", "World state")]
@@ -10385,6 +10844,274 @@ def test_your_status_on_warframe_market(gui, web, monkeypatch, market, data_dir)
     assert len(opened) == 2 and not app.cfg["wfm_in_game"]
 
 
+def test_warframe_market_in_the_sidebar(gui, web, monkeypatch, market, data_dir):
+    """d, Jan 1: "either a sign in button if you haven't signed in, or a button indicating online status, with buttons to go to my listings, my contracts"."""
+    app = listings_page(gui, monkeypatch, market, web, sign_in=False)
+    core.save_settings(wfm_slugs={"tenno.": "tenno-1234"})
+    web.status, packed = "ingame", []
+    for name in ("market_box", "b_sign_in", "b_side_status", "market_links"):
+        w = getattr(app, name)
+        w.pack = lambda name=name, **k: name in packed or packed.append(name)
+        w.pack_forget = lambda name=name: packed.remove(name) if name in packed else None
+    app._market_here = None
+    app.show_market()
+    assert packed == ["b_sign_in", "market_box"]
+    d = app.b_sign_in.cget("command")() or app.sign_in_market()
+    d.e_email, d.e_password = entry(market.EMAIL), entry(market.PASSWORD)
+    d.sign_in()
+    settle(app)
+    assert app.market.name == "tenno." and set(packed) == {"b_side_status", "market_links", "market_box"}
+    assert app.b_side_status.cget("text").strip() == "In game ▾" == app.listings.b_status.cget("text")       # looked up right away
+    # d: "i meant link to the tab inside reliquary"
+    monkeypatch.setattr(app.contracts, "look", lambda: None)
+    for b, page in zip(app.market_goes, ("Listings", "Contracts")):
+        b.cget("command")()
+        assert app._page() == page and app.nav_groups["Market"].cget("style") == "NavOpen.TButton"
+    # another status, on a page that isn't Listings: the line at the bottom says how it went
+    sent = []
+    monkeypatch.setattr(core, "market_set_status", lambda account, status, seconds=None: sent.append(status))
+    app.go("Today")
+    app.pick_status("invisible")
+    settle(app)
+    assert sent == ["invisible"] and app.b_side_status.cget("text").strip() == "Invisible ▾" and "You're invisible" in app.v_status.get()
+    # it's looked up again by itself, every few minutes
+    web.status, n = "online", len(web.calls)
+    app._status_clock()
+    settle(app)
+    assert len(web.calls) == n
+    app.wfm_status_at -= gui.STATUS_EVERY + 1
+    app._status_clock()
+    settle(app)
+    assert app.b_side_status.cget("text").strip() == "Online ▾"
+    app.set_market(None)
+    assert set(packed) == {"b_sign_in", "market_box"}
+    # for everyone else there's no listing in the app, so none of this either
+    monkeypatch.setattr(core, "listing_on", lambda: False)
+    app.show_market()
+    assert "market_box" not in packed
+
+
+def contracts_settle(app):
+    for t in threading.enumerate():
+        if t.name == "contracts":
+            t.join(timeout=10)
+    run_queue(app)
+
+
+def test_your_contracts(gui, web, monkeypatch, data_dir):
+    """d, Jan 1: "not sure if there's one for contracts yet but if not we need that"."""
+    import conftest
+    app = gui.App()
+    page, t, opened = app.contracts, app.contracts.tree, []
+    monkeypatch.setattr(gui.webbrowser, "open", opened.append)
+    app.go("Contracts")
+    assert t.get_children("") == () or not t.get_children("")
+    assert not page.busy and "Settings" in t._empty.cget("text")                     # no name yet: nothing is asked
+    stat = lambda name, n, good=True: {"url_name": name, "value": n, "positive": good}
+    sobek = conftest.riven_auction("sobek", "crita-acrican", buyout=500)
+    sobek.update(id="a1", created="2026-12-20T00:00:00Z")
+    sobek["item"].update(mastery_level=12, re_rolls=7, mod_rank=8, attributes=[stat("critical_chance", 1), stat("recoil", -2)])       # (a riven can't have that)
+    lato = conftest.riven_auction("lato", "acri-tox", start=90)
+    lato.update(id="a2", created="2026-12-31T00:00:00Z")
+    lato["item"].update(mastery_level=8, re_rolls=0, mod_rank=8, attributes=[stat("multishot", 9999), stat("toxin_damage", 9999), stat("zoom", -9999, False)])
+    monkeypatch.setattr(conftest, "RIVEN_AUCTIONS", {"payload": {"auctions": [sobek, lato]}})
+    mine = {"id": "m1", "weapon": "Sobek", "name": "Sobek Crita-acrican", "type": "Shotgun", "rank": 8, "rolls": 7, "mr": 12, "polarity": "Madurai", "equipped": False,
+            "pos": [{"stat": "Crit Chance", "text": "+90% Crit Chance", "grade": "A", "how": 0}, {"stat": "Damage", "text": "+100% Damage", "grade": "B", "how": 0}], "neg": []}
+    core._write_json(core.MY_ITEMS_FILE, {"ts": time.time(), "rivens": [mine]})
+    core.save_settings(wfm_user="tenno.")
+    page.show()
+    assert page.busy
+    contracts_settle(app)
+    rows = {r["name"]: (i, r) for i, r in page.rows.items()}
+    i, r = rows["Sobek Crita-acrican"]
+    assert r["have"] is True and t.set(i, "ask") == "500p" and "Crit Chance" in t.set(i, "pos") and t.set(i, "rolls") in (7, "7")       # its own stats, when the listing's make no sense
+    j, gone = rows["Lato Acri-tox"]
+    assert gone["have"] is False and t.set(j, "ask") == "90p bid" and "Multishot" in t.set(j, "pos") and "Zoom" in t.set(j, "neg")
+    assert page.cb_gone.cget("text") == "Don't have anymore (1)" and "You don't have 1 of these anymore" in page.say.cget("text")
+    # opening it again right away asks nobody
+    n = len(web.calls)
+    page.show()
+    assert not page.busy and len(web.calls) == n
+    # changing or removing one is for the site, the one you still have is on My rivens too
+    t.selection_set((j,))
+    page.picked()
+    assert page.b_mine.cget("state") == "disabled" and "probably sold it" in page.say.cget("text")
+    page.open_there()
+    assert opened == ["https://warframe.market/auction/a2"]
+    page.v_gone.set(True)
+    page.show()
+    assert [r["name"] for r in page.rows.values()] == ["Lato Acri-tox"]
+    page.v_gone.set(False)
+    page.show()
+    t.selection_set((i,))
+    page.open_mine()
+    assert app._page() == "Rivens" and app.v_inv_find.get() == "Sobek Crita-acrican"
+    # what an older version saved has no stats: it's looked up again
+    saved = core.load_my_rivens()
+    core._write_json(core.RIVENS_FILE, {**saved, "rivens": [{k: v for k, v in r.items() if k != "on"} for r in saved["rivens"]]})
+    page.looked = 0
+    app.go("Contracts")
+    assert page.busy and len(page.rows) == 2
+    contracts_settle(app)
+    assert all("on" in r for r in core.load_my_rivens()["rivens"])
+    # it doesn't answer: what's saved still shows, and it says so
+    monkeypatch.setattr(core, "fetch_my_rivens", lambda *a: (_ for _ in ()).throw(OSError("offline")))
+    core._write_json(core.RIVENS_FILE, {**core.load_my_rivens(), "ts": 1000})
+    page.looked = 0
+    page.show()
+    contracts_settle(app)
+    assert len(page.rows) == 2 and "Couldn't reach warframe.market" in page.say.cget("text")
+
+
+def test_changing_contracts_on_the_page(gui, web, market, monkeypatch, data_dir):
+    """d, Jan 1, about changing and removing them: "alecaframe is able to"."""
+    from test_core import contract, signed_in
+    open(core.LISTING_ON_FILE, "w").close()
+    core.save_settings(wfm_user="tenno.")
+    app = gui.App()
+    monkeypatch.setattr(core, "market_riven_weapons", lambda platform="pc": [{"slug": "sobek", "rivenType": "shotgun", "i18n": {"en": {"name": "Sobek"}}}])
+    page, t, asked = app.contracts, app.contracts.tree, []
+    monkeypatch.setattr(gui, "SignInDialog", lambda parent, a, then, note="": asked.append(then))
+    market.auctions = [contract(0, 500), contract(1, 90, private=True, visible=False)]
+    app.set_market(signed_in(market))
+
+    def work():
+        for th in threading.enumerate():
+            if th.name in ("warframe.market account", "contracts"):
+                th.join(timeout=10)
+        run_queue(app)
+    work()
+    app.go("Contracts")
+    work()
+    pick = lambda id: (t.selection_set(next(i for i, r in page.rows.items() if r["id"] == id)), page.picked())
+    texts = lambda: {r["id"]: (t.set(i, "name"), t.set(i, "ask")) for i, r in page.rows.items()}
+    puts = lambda: [(p, b) for m, p, b in market.asked if m == "PUT"]
+    assert texts() == {"c0": ("Sobek Crita-acrican", "500p"), "c1": ("Sobek Crita-acrican (hidden)", "90p")}
+    assert [b.cget("state") for b in page.changers] == ["disabled"] * 4
+    # a price: nothing goes out before the button
+    pick("c0")
+    d = page.ask("price")
+    assert d.b_go.cget("state") == "disabled" and not puts()
+    for text in ("x", "0", "500"):
+        d.v_price.set(text)
+        assert d.b_go.cget("state") == "disabled"
+    d.v_price.set("480")
+    assert d.b_go.cget("text") == "Change it to 480p" and not puts()
+    d.go()
+    assert page.busy and page.b_price.cget("state") == "disabled"
+    page.send(page.row(), "down")                                                    # (one at a time)
+    work()
+    assert len(puts()) == 1 and texts()["c0"][1] == "480p" and "480p now" in page.say.cget("text") and page.row()["id"] == "c0"
+    # under the trash price: a second press
+    page.row()["low"] = 50
+    d = page.ask("price")
+    d.v_price.set("40")
+    d.go()
+    d.go()
+    assert len(puts()) == 1 and d.b_go.cget("text") == "Yes, change it to 40p"
+    d.sure_at -= 1
+    d.go()
+    work()
+    assert texts()["c0"][1] == "40p"
+    # hide and show
+    assert page.b_hide.cget("text") == "Hide"
+    page.hide()
+    work()
+    assert "(hidden)" in texts()["c0"][0] and page.b_hide.cget("text") == "Show" and "obody else sees it" in page.say.cget("text")
+    page.hide()
+    work()
+    assert "(hidden)" not in texts()["c0"][0] and "thers can see it again" in page.say.cget("text")
+    # changed on the site in the meantime: left alone, and the list says what it is now
+    market.auctions[0].update(starting_price=77, buyout_price=77)
+    n = len(puts())
+    page.send(page.row(), "price", 60)
+    work()
+    assert len(puts()) == n and "77p there now" in page.say.cget("text") and texts()["c0"][1] == "77p"
+    # down, after asking
+    d = page.ask("down")
+    assert "can't undo" in d.lbl_say.cget("text") and len(puts()) == n
+    d.go()
+    work()
+    assert list(texts()) == ["c1"] and "aken down" in page.say.cget("text") and puts()[-1][0].endswith("/c0/close")
+    # sold: the same, in its own words
+    market.auctions.append(contract(2, 300))
+    page.looked = 0
+    core._write_json(core.RIVENS_FILE, {**core.load_my_rivens(), "ts": 1000})
+    page.show()
+    work()
+    pick("c2")
+    n = len(puts())
+    d = page.ask("sold")
+    assert d.b_go.cget("text") == "Yes, it's sold" and len(puts()) == n
+    d.go()
+    work()
+    assert list(texts()) == ["c1"] and "old. It's off" in page.say.cget("text") and puts()[-1] == ("/v1/auctions/entry/c2/close", {})
+    # somebody else's name in Settings, signed out: nothing goes out
+    n = len(puts())
+    pick("c1")
+    assert "off warframe.market" not in page.say.cget("text") and "aken down" not in page.say.cget("text")
+    monkeypatch.setattr(app, "is_me", lambda a: False)
+    page.hide()
+    assert "igned in as" in page.say.cget("text") and len(puts()) == n
+    monkeypatch.undo()
+    monkeypatch.setattr(gui, "SignInDialog", lambda parent, a, then, note="": asked.append(then))
+    app.set_market(None)
+    page.hide()
+    assert len(asked) == 1 and len(puts()) == n and not page.busy
+
+
+def test_contracts_as_cards(gui, web, market, monkeypatch, data_dir):
+    """d, Jan 1: cards on all tabs, "have the buttons be on the card"."""
+    from types import SimpleNamespace
+    from test_core import contract, signed_in
+    open(core.LISTING_ON_FILE, "w").close()
+    weapons = [{"slug": "sobek", "rivenType": "shotgun", "i18n": {"en": {"name": "Sobek"}}}]
+    stat = lambda name, n: {"url_name": name, "value": n, "positive": True}
+    ups = [contract(0, 500), contract(1, 90, private=True, visible=False), contract(2, 300, bid=True)]
+    ups[0]["item"] = {**ups[0]["item"], "polarity": "madurai", "attributes": [stat("critical_chance", 1), stat("multishot", 2)]}      # (numbers it can't have)
+    core.market_note_rivens(ups, "tenno.", "pc", weapons, True)
+    core.save_settings(wfm_user="tenno.")
+    app = gui.App()
+    page, cards, t = app.contracts, app.contracts.cards, app.contracts.tree
+    app.set_market(signed_in(market))
+    cards.cv.winfo_width, cards.cv.winfo_height = lambda: 900, lambda: 600
+    texts, tags, text, image = [], set(), cards.cv.create_text, cards.cv.create_image
+    cards.cv.create_text = lambda *a, **k: (texts.append(k.get("text")), text(*a, **k))[1]
+    cards.cv.create_image = lambda *a, **k: (tags.update(k.get("tags") or ()), image(*a, **k))[1]
+    app.go("Contracts")
+    page.fill_rows()
+    assert app._item_view("Contracts") == "Cards" and cards.on and page.sort_box in page.bar.items and list(cards.places) == ["c0", "c2", "c1"]
+    assert {"500p", "300p", "90p", "ask", "bids from", "hidden", "Crit Chance", "Stats not known"} <= set(texts)
+    assert {"do:check:c0", "do:edit:c0", "do:hide:c0", "do:down:c0", "do:show:c1"} <= tags and "do:hide:c1" not in tags
+    page.v_sort.set("Name (A to Z)")
+    page.sort()
+    page.v_sort.set("What you ask")
+    page.sort()
+    assert list(cards.places) == ["c0", "c2", "c1"]
+    # a button is for its own card, whatever was picked, and a fast second click doesn't open a second window
+    asked, hid = [], []
+    monkeypatch.setattr(page, "ask", lambda what: asked.append((what, page.row()["id"])))
+    monkeypatch.setattr(page, "hide", lambda: hid.append(page.row()["id"]))
+    t.selection_set(("c0",))
+    spot, under = SimpleNamespace(x=20, y=170, x_root=0, y_root=0, state=0), ["do:check:c2"]
+    cards.cv.gettags = lambda *a: tuple(under)
+    cards._click(spot)
+    cards._double(spot)
+    assert asked == [("sold", "c2")]
+    for under[0] in ("do:edit:c0", "do:down:c1", "do:show:c1"):
+        cards._click(spot)
+    assert asked[1:] == [("price", "c0"), ("down", "c1")] and hid == ["c1"] and not [m for m, *_ in market.asked if m == "PUT"]
+    cards.choose("c0", "add")                                                        # (one at a time)
+    assert t.selection() == ("c0",)
+    app.set_item_view("Contracts", "List")
+    assert not cards.on and page.sort_box not in page.bar.items
+
+
+def test_contracts_without_listing(gui, data_dir):
+    page = gui.App().contracts
+    assert page.changers == () and page.ask("price") is None
+
+
 # ---------------------------------------------------------------- the world state strip at the bottom of the window
 
 def fissures_now(now):
@@ -10405,7 +11132,7 @@ def test_world_state_strip(gui, monkeypatch, data_dir):
     monkeypatch.setattr(bar.cv, "winfo_width", lambda: 1700)
     app.cfg["world_boxes"] = [w for w in bar.BOXES if w != "circuit"]                                                  # (a lot of them: two rows)
     bar.draw()
-    ids = lambda: [b[4] for b in bar.boxes if not b[4].startswith("era:")]
+    ids = lambda: [b[4] for b in bar.boxes if not b[4].startswith("era:") and b[4] != "profit_time"]
     assert not bar.tall and ids() == ["arby", "fissures", *bar.picked(), "x", "size"]
     said, there = lambda name: bar.shown[name][1], lambda: bar.cv.texts()
     assert said("cetus").startswith("Day ") and said("baro") == "…" and "F" in there() and "Survival" in " ".join(there())                 # (nothing downloaded yet)
@@ -10449,10 +11176,12 @@ def test_world_state_strip(gui, monkeypatch, data_dir):
     monkeypatch.setattr(app.world, "ask", lambda: asked.append(1))
     bar.set(True)
     assert bar.need() is not None and asked
-    # what's in it is up to you. A pick from before there were an Archon Hunt and a week gets those too
-    app.cfg["world_boxes"] = ["baro", "cetus"]
-    assert bar.picked() == ["archon", "weekly", "baro", "cetus"]
-    for who in ("archon", "weekly", "baro"):
+    # what's in it is up to you. A pick from before there were an Archon Hunt, a week and your profit gets those too
+    app.cfg["world_boxes"], app.cfg["world_boxes_2"] = ["baro", "cetus"], True
+    assert "archon" not in bar.picked() and "profit" in bar.picked()
+    del app.cfg["world_boxes_2"]
+    assert [w for w in bar.picked() if w in ("archon", "weekly", "baro", "cetus", "profit", "alerts")] == ["archon", "weekly", "baro", "cetus", "profit"]
+    for who in [w for w in bar.picked() if w != "cetus"]:
         bar.pick(who)
     assert app.cfg["world_boxes"] == ["cetus"] and ids() == ["arby", "fissures", "cetus", "x", "size"]
     bar.pick("cetus")
@@ -10478,7 +11207,7 @@ def test_small_world_state(gui, monkeypatch, data_dir):
     bar.click("size")
     app.go("Today")
     bar.got(world_now(), fissures_now(SEEN))
-    assert bar.big() and bar.picked() == ["circuit", "archon", "weekly", "baro", "varzia", "alerts"]
+    assert bar.big() and bar.picked() == ["circuit", "archon", "weekly", "vendors", "baro", "varzia", "alerts", "profit"]
     bar.click("size")                                                                                                  # one line: arbitrations and fissures
     assert app.cfg["world_size"] == "small" == core.load_settings()["gui"]["world_size"]
     assert sorted(b[4] for b in bar.boxes) == ["arby", "era:Axi", "era:Lith", "era:Meso", "era:Neo", "era:Omnia", "fissures", "size", "x"]
@@ -10677,6 +11406,136 @@ def test_your_week(gui, monkeypatch, data_dir):
     assert bar.weekly(now[0])[1] == [] and box()["say"][0] == "4 to do"
     win.change([])
     assert box()["say"] == ["Nothing"]
+
+
+def vendors_now(now):
+    """What the vendors' file says at that time, like core.vendor_stock has it."""
+    world = sys.modules["reliquary_world"]
+    of = lambda kind, **two: {"from": world.weapons(kind, now)["from"], "weapons": {k.replace("_", " "): v for k, v in two.items()}}
+    week = world.resets(now)[1] - world.WEEK
+    return {"coda": of("coda", Coda_Bubonico=("Electricity", 54.0), Coda_Tysis=("Radiation", 42.8)), "tenet": of("tenet", Tenet_Exec=("Impact", 30.1)),
+            "acrithis": {"from": week, "items": [("Forma", ""), ("10,000 Kuva", "")]}, "natahgasa": {"from": week, "items": [("Omni Forma", "70 Universal Amniotika")]}}
+
+
+def test_vendors_on_the_strip(gui, monkeypatch, data_dir):
+    from test_core import SEEN
+    app, now = gui.App(), [SEEN]
+    bar = app.world_bar
+    monkeypatch.setattr(gui.time, "time", lambda: now[0])
+    monkeypatch.setattr(gui.GameArt, "get", lambda self, key, size, kind=None: None)
+    box = lambda: next(c for c in bar.cells(now[0]) if c["id"] == "vendors")
+    assert box()["say"][0] == "7 to visit" and box()["under"] == "" and "days" not in bar.says("vendors", now[0]) and bar.says("vendors", now[0]).startswith("Coda for ")
+    bar.click("vendors")
+    board, there = bar.window.board, lambda: " | ".join(bar.window.board.cv.texts())
+    assert "Not reported yet. It's five of: 10,000 Kuva" in there() and there().count("Nobody reported their elements yet") == 2 and "Rifle Riven Mod" in there()
+    bar.got_stock(vendors_now(SEEN))
+    assert "Electricity | 54%" in there() and "not reported yet" in there() and "It's five of" not in there() and "Omni Forma" in there()
+    assert box()["under"] == "Bubonico 54%" and box()["art"] == ("codabubonico",)
+    title, _right, rows, foot = bar.more("vendors", now[0])
+    assert title == "Vendors" and rows[0][0] == ("Coda", "bold") and rows[1][0][0] == "Bubonico" and rows[1][1][0] == "Electricity 54%" and "Teshin" in foot
+    # ticks: the same ones as your week's
+    bar.tick_weekly("Netracells")
+    board.click("teshin")
+    board.click("acrithis")
+    assert bar.visited(SEEN) == ["teshin", "acrithis"] and box()["say"][0] == "5 to visit" and "Teshin" not in bar.more("vendors", now[0])[3]
+    assert core.load_settings()["gui"]["weekly_done"]["done"] == ["Netracells", "Teshin's weekly item", "Acrithis"] and bar.weekly(SEEN)[1] == ["Netracells"]
+    bar.set_weekly(["Netracells", "Teshin's weekly item"])
+    assert bar.weekly(SEEN)[1] == ["Netracells", "Teshin's weekly item"]
+    board.click("teshin")
+    assert bar.visited(SEEN) == ["acrithis"] and bar.weekly(SEEN)[1] == ["Netracells"]
+    for who in ("teshin", "bird3", "natahgasa", "palladino", "yonta", "catulast"):
+        board.click(who)
+    assert box()["say"][0] == "All visited" and bar.more("vendors", now[0])[3] == "You visited all of them this week"
+    # prices of their own show when you point at that one
+    jobs = []
+    monkeypatch.setattr(app, "after", lambda ms, fn=None, *a: jobs.append(fn) or len(jobs))
+    board.hover("natahgasa")
+    assert jobs == [board.show_prices]
+    jobs[0]()
+    assert board.tip is not None
+    board.hover("teshin")
+    assert board.tip is None and board.tip_job is None and len(jobs) == 1
+    # the next week, and other weapons
+    now[0] += 7 * 86400
+    bar.window.times(now[0])
+    assert bar.visited(now[0]) == [] and "Shotgun Riven Mod" in there() and "54%" not in there() and "Not reported yet" in there()
+    now[0] += 4 * 86400
+    bar.window.times(now[0])
+    assert "Hema" in there().partition("Next:")[0] and "Hema" not in there().partition("Next:")[2]
+    assert any(place.name == "Vendors" for place in gui.all_places(app))
+
+
+def test_the_vendors_file_is_only_read_when_somebody_needs_it(gui, monkeypatch, data_dir):
+    app = gui.App()
+    bar, got = app.world_bar, []
+    monkeypatch.setattr(core, "VENDORS_URL", "https://example.com/game-vendors.json")
+    monkeypatch.setattr(core, "get_vendors", lambda: got.append(1) or vendors_now(time.time()))
+    monkeypatch.setattr(core, "vendors_due", lambda missing, now=None: not got)
+    app.go("Relics")
+    bar.window = None
+    app.cfg.update(world_size_pages="small", world_size="big")
+    bar.look_for_stock(time.time())
+    assert not got and not bar.stock_busy                                                                            # (the small one hasn't got a box for it)
+    app.cfg.update(weapon_notify=True, weapon_rules=[{"weapon": "Tenet Exec"}])
+    bar.look_for_stock(time.time())
+    until(app, lambda: bar.stock and not bar.stock_busy)
+    assert got == [1] and "Tenet Exec" in bar.stock["tenet"]["weapons"]
+    bar.got_stock(None)                                                                                              # it couldn't be had: the old one stays
+    assert bar.stock
+
+
+def test_a_notification_when_a_weapon_you_want_is_in(gui, monkeypatch, data_dir):
+    from test_core import SEEN
+    app, now, shown, plays = gui.App(), [SEEN], [], [True]
+    bar = app.world_bar
+    monkeypatch.setattr(gui.time, "time", lambda: now[0])
+    monkeypatch.setattr(core, "game_running", lambda: plays[0])
+    monkeypatch.setattr(bar, "show_weapons", lambda found: shown.append([w["name"] for _kind, w in found]))
+    dlg = gui.WeaponNotifyDialog(app)
+    assert len(dlg.rows) == 1 and dlg.rules() == []
+    pick = lambda n, **two: [dlg.rows[n][1][k].set(v) for k, v in two.items()]
+    pick(0, weapon="Coda Bubonico", bonus="50% or more")
+    dlg.add()
+    pick(1, element="Impact")
+    dlg.add()                                                                                                        # (nothing picked: left out)
+    dlg.save()
+    assert app.cfg["weapon_rules"] == [{"weapon": "Coda Bubonico", "bonus": 50}, {"element": "Impact"}] and app.cfg["weapon_notify"] is True
+    bar.tell_weapons(now[0])
+    assert shown == []                                                                                               # nobody reported a bonus yet
+    bar.got_stock(vendors_now(SEEN))
+    plays[0] = False
+    now[0] += 30
+    bar.tell_weapons(now[0])
+    assert shown == []                                                                                               # the game isn't open
+    plays[0] = True
+    now[0] += 30
+    bar.tell_weapons(now[0])
+    assert shown == [["Coda Bubonico", "Tenet Exec"]] and next(c for c in bar.cells(now[0]) if c["id"] == "vendors")["say"][0] == "2 you want"
+    now[0] += 30
+    bar.tell_weapons(now[0])
+    assert len(shown) == 1 and gui.App().cfg["weapon_told"]["coda"][1] == ["Coda Bubonico"]                          # once, also after a restart
+    # the next time they're in: again
+    now[0] += 8 * 86400
+    bar.got_stock(vendors_now(now[0]))
+    bar.tell_weapons(now[0])
+    assert shown[1:] == [["Coda Bubonico", "Tenet Exec"]]
+    # any bonus: right away, without waiting for a report. What's in when you save it is green already, so no notification
+    bar.stock = {}
+    app.cfg["weapon_told"] = {}
+    dlg = gui.WeaponNotifyDialog(app)
+    assert [r["weapon"].get() for _f, r in dlg.rows] == ["Coda Bubonico", "Any weapon"]
+    dlg.remove(dlg.rows[1][0])
+    pick(0, bonus="Any bonus")
+    dlg.example()
+    assert shown.pop() == ["Coda Bubonico"]
+    dlg.save()
+    now[0] += 30
+    bar.tell_weapons(now[0])
+    assert len(shown) == 2 and app.cfg["weapon_told"]["coda"][1] == ["Coda Bubonico"]
+    monkeypatch.undo()
+    card = gui.WeaponCard(app)
+    card.show([("coda", {"name": f"Coda {n}", "element": "Heat" if n % 2 else None, "bonus": 54.0 if n % 2 else None}) for n in range(6)])
+    assert "Coda 1 Heat" in card.text and "Eleanor" in card.text and "Coda 5" not in card.text
 
 
 def test_a_notification_before_a_good_arbitration(gui, monkeypatch, data_dir):
@@ -11154,6 +12013,18 @@ def test_roll_grades_reads_the_game_on_its_own_thread(gui, monkeypatch):
     assert [len(m["fresh"]) for m in said].count(1) == 1 and any(m["error"] == "no English" for m in said)
     both = next(m["now"] for m in said if m["now"]["new"])
     assert both["places"] == {"old": None, "new": None} and both["screen"] == "two" and both["there"]
+    assert not any("kuva" in m for m in said)                                       # no Kuva budget: it doesn't look at it
+    # with one it reads your Kuva too, and a number counts once it's there twice
+    app.cfg["kuva_budget"], looks = {"most": 9000, "used": 0}, iter([two] * 8)
+    shown = iter([50_000, 50_000, 50_000, 5000, None, 46_500, 46_500])
+    monkeypatch.setattr(gui.core, "ScreenReader", lambda: types.SimpleNamespace(close=lambda: None, pixels=lambda *a: (1, 1, b"")))
+    monkeypatch.setattr(gui.reliquary_rolls, "kuva_in", lambda *a: (n, (1, 2, 3)) if (n := next(shown, 46_500)) else None)
+    monkeypatch.setattr(gui.RollWatch, "KUVA_SECS", 0)
+    w.stop_evt = stop = threading.Event()
+    stop.wait = lambda s=None: stop.is_set()
+    w._loop(stop)
+    said = [m[2] for m in iter(lambda: None if app.q.empty() else app.q.get(), None) if m[0] == "rolls"]
+    assert [m for m in said if "kuva" in m] == [{"kuva": 50_000, "again": True}, {"kuva": 46_500, "again": False}]
     # you marked another negative as harmless: graded again
     done, one = {}, {**card(0, ["Heat", "Zoom"])}
     seen.clear()
@@ -11203,7 +12074,7 @@ def test_roll_odds_says_what_to_lock(gui, monkeypatch):
     monkeypatch.setattr(gui.core, "can_rate_rivens", lambda sheet: True)
     row = lambda lock, shape, chance, each=7000, **more: {"lock": lock, "shape": shape, "chance": chance, "rolls": 1 / chance if chance else None, "kuva": each / chance if chance else None,
                                                           "worth": bool(lock) and chance > 0.2, **more}
-    rows = [row(("Toxin", True), (3, 0), 0.32), row(("Multishot", True), (2, 1), 0.25), row(None, None, 0.039, 3500, way=45000), row(("Zoom", False), (2, 1), 0.05), row(("Magazine", True), (3, 0), 0)]
+    rows = [row(("Toxin", True), (3, 0), 0.32), row(("Multishot", True), (2, 1), 0.25), row(None, None, 0.039, 3500, way=45000, way_rolls=9), row(("Zoom", False), (2, 1), 0.05), row(("Magazine", True), (3, 0), 0)]
     goal = lambda rows, all_of_it: types.SimpleNamespace(rows=rows, plan=None, all=all_of_it, want="Good", splice=None, lock=0, done=lambda r: False, on=lambda r: {"do": "lock"})
     monkeypatch.setattr(app.odds, "get", lambda weapon, kind, want, splice=None, least=0, lock=0: {"Sobek": goal(rows, 45000), "Boar": None, "Furis": goal([row(None, None, 0, way=None)], None)}[weapon])
     app.go("Roll odds")
@@ -11212,13 +12083,13 @@ def test_roll_odds_says_what_to_lock(gui, monkeypatch):
     page.v_least.set("Good or better")
     page.v_riven.set("Any")
     page.show()
-    assert says()[0] == "About 1 in 26 Sobek rolls is Good or better, that's 90,000 Kuva on average. Cheaper, about 45,000: roll until it has Toxin or Multishot on a " \
-                        "2p1n or 3p, lock that and keep rolling." and "A guess" in says()[1] and "Green ones" in says()[1]
-    assert [gui.lock_name(x) for x in page.shown] == ["Nothing", "Toxin", "Multishot", "\u2212Zoom", "Magazine"] and len(page.tree.get_children()) == 4
+    # d, Jan 1: "don't even show non locked odds, just show the cheapest way"
+    assert says()[0] == "About 45,000 Kuva and 9.0 rolls on average until a Sobek riven is Good or better: roll until it has Toxin or Multishot on a 2p1n or 3p, lock that and keep rolling."
+    assert "A guess" in says()[1] and [gui.lock_name(x) for x in page.shown] == ["Toxin", "Multishot"] and len(page.tree.get_children()) == 2
     page.v_riven.set("Sobek Sati-toxitis")
     page.show()
-    assert says()[0] == "Lock Multishot: about 25% of rolls are Good or better, that's 28,000 Kuva on average. Without it, 45,000."
-    assert [gui.lock_name(x) for x in page.shown] == ["Nothing", "Multishot", "\u2212Zoom"]          # only what's on it, for a riven like it
+    assert says()[0] == "Lock Multishot: about 25% of rolls are Good or better, that's 28,000 Kuva on average."
+    assert [gui.lock_name(x) for x in page.shown] == ["Multishot"]          # only what's on it, for a riven like it
     mine = a_roll("Igni-hexalis", "Good")                                                       # you rerolled it and synced
     page.show()
     assert page.v_riven.get() == "Any" and list(page.mine) == ["Sobek Igni-hexalis"]
@@ -11248,33 +12119,97 @@ def test_what_to_lock_over_the_game(gui, monkeypatch):
     w, page, odds, wish = app.roll_watch, app.roll_grades, app.roll_odds, {"pos": [["Multishot"], ["Crit Damage"], []], "neg": ["Zoom", "Impact", "Puncture", "Ammo Max", "Recoil"]}
     see = lambda *a, **k: (app.q.put(rolls_seen(w, *a, **k)), run_queue(app))
     good, bad = a_roll("Sati-toxitis", "Good", ("Multishot", "Heat", "Cold"), ("Impact",)), a_roll("Igni-hexalis", "Good", ("Multishot", "Heat", "Cold"), ("Impact",))
-    bad["pos"][0]["grade"] = "C+"
+    bad["pos"][0]["grade"] = "C-"
     see("two", good, bad)
     assert not any("ock" in text.partition("For sale")[0] for text in said(w).values()) and page.lock_line(good) == ("", "")      # no sheet and nothing picked: nothing to go by
     app.cfg["odds_wishes"] = {"Sobek": wish}
     odds.v_least.set(gui.ODDS_PICK)
     made = {}
     monkeypatch.setattr(app.odds, "get", lambda weapon, kind, want, splice=None, least=0, lock=0: made.get((lock, want.shape)) or made.setdefault((lock, want.shape), R.Goal(R.Odds(weapon, kind, {}), want, splice, least, lock)))
+    # d, Jan 1: "when there's no splice you can lock anything decent", Splice from is only for the halves of a splice
+    assert app.v_lock.get() == "A or better" and page.half not in page.bar.items
     see("two", {**good}, {**bad, "mr": 13})
-    assert app.v_lock.get() == "B or better" and {lock for lock, _shape in made} == {0.425}
+    assert {lock for lock, _shape in made} == {0.125}
     assert "Lock Multishot  \u00b7  about " in said(w)["old"] and "Lock \u2212Impact to keep 3p1n  \u00b7  about " in said(w)["new"]
     app.roll_odds.v_shape.set("Any")
     app.roll_odds.keep()
-    assert "Lock Multishot  \u00b7  about " in said(w)["old"] and "Don't lock Multishot, it's only C+" in said(w)["new"] and app.cfg["odds_shape"] == "Any"
-    app.v_lock.set("Any")
-    app._lock_picked()
-    assert "Lock Multishot  \u00b7  about " in said(w)["new"] and app.cfg["lock_least"] == "Any" and {lock for lock, _shape in made} == {0.425, 0}
-    app.v_lock.set("B or better")
-    app._lock_picked()
+    assert "Lock Multishot  \u00b7  about " in said(w)["old"] and "Don't lock Multishot, it's only C-" in said(w)["new"] and app.cfg["odds_shape"] == "Any"
+    assert "Target: ms, cd, -z/imp/punc/ammo/rec" in said(w)["old"] and "Target: ms, cd" in said(w)["new"]
+    # d, Jan 1: "even if the grade is lower than I specified it should show that it's a stat I want"
+    assert page.wanted(good) == page.wanted(bad) == {("Multishot", True), ("Impact", False)} and sum("want" in (o.get("tags") or ()) for _kind, _at, o in w.overs["new"].cv.items.values()) == 2
     line = lambda *a, grade="A-": gui.lock_short(app.odds.get("Sobek", "Shotgun", odds.want("Sobek", "Shotgun")[0], None, 0, app.lock_least()), {**(r := a_roll("X", "Good", *a)),
                                                  "pos": [{**x, "grade": grade} for x in r["pos"]]})
-    assert line(("Heat", "Cold", "Magazine"), ("Impact",)) == ("Nothing to lock, reroll it", "")
+    assert line(("Heat", "Cold", "Magazine"), ("Impact",)) == ("Nothing to lock, reroll for MS or CD", "")
     assert line(("Multishot", "Crit Damage", "Heat"), ("Zoom",)) == ("Matches your target roll", "hit")
-    assert line(("Multishot", "Crit Damage", "Heat"), ("Zoom",), grade="C") == ("Matches your target, but Multishot is only C", "low")
+    assert line(("Multishot", "Crit Damage", "Heat"), ("Zoom",), grade="C") == ("Matches your target roll", "hit")
+    assert line(("Multishot", "Crit Damage", "Heat"), ("Zoom",), grade="C-") == ("Matches your target, but Multishot is only C-", "low")
     see("two", good, None, warn=("new",))                                                            # nothing about one it can't read
     assert "ock Multishot" not in said(w)["new"] and "Lock Multishot" in said(w)["old"]
     say = gui.goal_say(app.odds.get("Sobek", "Shotgun", odds.want("Sobek", "Shotgun")[0], None, 0, app.lock_least()), bad, gui.ODDS_PICKED)
-    assert say.startswith("Multishot is worth locking, but not when it's only C+. Reroll it until it has ") and "(B or better)" in say
+    assert say.startswith("Multishot is worth locking, but not when it's only C-. Reroll it until it has ") and "(C or better)" in say
+
+
+def packs(w):
+    """Keeps track of whether the fake widget is packed: [] = it isn't."""
+    there = []
+    w.pack, w.pack_forget, w.winfo_manager = lambda **k: there.append(1), there.clear, lambda: "pack" if there else ""
+    return there
+
+
+def test_a_kuva_budget(gui, monkeypatch, data_dir):
+    """d, Dec 31, on a Kuva budget: "yes"."""
+    typed = {"500k": 500_000, "1.5m": 1_500_000, "500,000": 500_000, "500": 500_000, "3500": 3500, " 2 M ": 2_000_000, "": None, "lots": None, "-5": None, "0": None}
+    assert {text: gui.kuva_typed(text) for text in typed} == typed
+    # what a roll took: a lock doubles it, the first ones are cheaper, and one it can't read the number of counts as a full one
+    lock = lambda r, stat, text: {**r, "pos": [{**x, "text": text} if x["stat"] == stat else x for x in r["pos"]]}
+    old, new = (lock(lock(a_roll(name, "Good", pos, (neg,), rolls=rolls), "Multishot", "+90.0% Multishot"), "Heat", f"+{rolls}% Heat")
+                for name, pos, neg, rolls in (("A", ("Multishot", "Heat"), "Zoom", 40), ("B", ("Multishot", "Heat"), "Impact", 41)))
+    assert gui.roll_cost(new, (old,)) == 7000 and gui.roll_cost(new, (new, old)) == 7000 and gui.roll_cost(new, ()) == gui.roll_cost(new, (None, {**old, "weapon": "Hek"})) == 3500
+    free = lock(new, "Multishot", "+91.0% Multishot")
+    assert gui.roll_cost(free, (old,)) == 3500 and gui.roll_cost({**free, "rolls": 1}, ({**old, "rolls": 0},)) == 900 and gui.roll_cost({**free, "rolls": 0}, ({**old, "rolls": 0},)) == 3500
+    monkeypatch.setattr(gui.RollWatch, "_loop", lambda self, stop: None)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    app = gui.App()
+    app._riven_kinds = {"Sobek": "Shotgun"}
+    app.go("Roll grades")
+    app.b_roll_watch.cget("command")()
+    w, page = app.roll_watch, app.roll_grades
+    line, button = packs(page.spent), packs(page.b_budget)
+    see = lambda old, new: (app.q.put(rolls_seen(w, "two", old, new, fresh=[new])), run_queue(app))
+    see(old, new)
+    assert not app.cfg.get("kuva_budget") and "Kuva left" not in said(w)["old"] and not line          # none: nothing counts and nothing shows
+    page.v_budget.set("20k")
+    page.keep_budget()
+    assert page.v_budget.get() == "20,000" and page.spent.cget("text") == "0 of 20,000 Kuva used. 20,000 left, good for 5 rolls." and line and not button
+    see(new, lock(old, "Heat", "+44% Heat"))
+    assert app.cfg["kuva_budget"] == {"most": 20_000, "used": 7000} and button
+    assert "13,000 Kuva left  \u00b7  3 rolls" in said(w)["old"] and "13,000 Kuva left" in said(w)["new"]
+    # the Kuva on the screen knows better than what it should cost
+    kuva = lambda n, again=False: (app.q.put(("rolls", w, {"kuva": n, "again": again})), run_queue(app))
+    kuva(50_000, True)
+    see(old, lock(free, "Heat", "+45% Heat"))
+    assert app.cfg["kuva_budget"]["used"] == 10_500
+    kuva(49_100)
+    assert app.cfg["kuva_budget"]["used"] == 7900 and "12,100 Kuva left" in said(w)["old"] and page.spent.cget("text").startswith("7,900 of 20,000")
+    app.cfg["kuva_budget"]["used"] = 7000
+    # how likely that's enough, from what's needed on average
+    goal = types.SimpleNamespace(on=lambda r: {"do": "lock", "lock": ("Heat", True), "kuva": 13_000}, done=lambda r: False)
+    monkeypatch.setattr(page, "goal", lambda r: (goal, "Good or better") if r else ("", ""))
+    monkeypatch.setattr(gui, "goal_say", lambda *a: "")
+    monkeypatch.setattr(gui, "lock_short", lambda *a: ("", ""))
+    page.show()
+    assert page.spent.cget("text") == "7,000 of 20,000 Kuva used. 13,000 left, good for 1 roll with a lock. About 65% chance that's enough."
+    page.v_budget.set("9k")
+    page.keep_budget()
+    assert page.spent.cget("text") == "Kuva budget used up, 2,000 left" and app.cfg["kuva_budget"]["used"] == 7000
+    page.v_budget.set("nope")
+    page.keep_budget()
+    assert page.v_budget.get() == "9,000"
+    page.keep_budget(again=True)
+    assert app.cfg["kuva_budget"] == {"most": 9000, "used": 0} == core.load_settings()["gui"]["kuva_budget"]
+    page.v_budget.set("")
+    page.keep_budget()
+    assert page.budget() is None and not line and not button and "Kuva left" not in said(w)["old"]
 
 
 def test_for_sale_rows_are_short(gui, monkeypatch):
@@ -11324,7 +12259,7 @@ def test_it_says_what_to_lock_to_keep_the_shape(gui, monkeypatch):
     short, long, _goal = says(kohm)
     assert short.startswith("Lock \u2212Corpus to keep 3p1n  \u00b7  about ") and long.startswith("Lock \u2212Corpus to keep it a 3p1n, and switch the lock when it gets ")
     assert "Multishot" in long and "Crit Damage" in long and "(B or better)" in long
-    assert says(kohm, "Any")[0] == "Nothing to lock, reroll it"
+    assert says(kohm, "Any")[0] == "Nothing to lock, reroll for MS or CD"
     assert says({**kohm, "neg": []})[0] == "Nothing to lock, reroll for a 3p1n" and "Reroll it until it's a 3p1n." in says({**kohm, "neg": []})[1]
     three = {**kohm, "neg": []}
     assert " to keep 3p  " in says(three, "3p")[0] and "\u2212" not in says(three, "3p")[0]                    # no negative on that one: a positive keeps it
@@ -11367,12 +12302,12 @@ def test_your_target_roll_goes_before_the_rating(gui, monkeypatch):
     assert see(god, hit) == ("new", {"old": "", "new": "TAKE IT"}, [0, 2]) and played == ["Double ding"]
     assert "Matches your target roll" in said(w)["new"] and page.says()[0] == "The new one is better: it matches your target roll."
     assert see(hit, god) == ("old", {"old": "KEEP IT", "new": ""}, [2, 0]) and played == ["Double ding"]          # only a new one makes a sound
-    low = graded(hit, 0.1, "C")
+    low = graded(hit, 0.1, "C-")
     either = R.Wish([["Multishot"], ["Heat", "Cold"]], [])                                          # one of these: the better one counts
     some = lambda ms, heat, cold: {"pos": [{"stat": s, "how": how, "grade": ""} for s, how in (("Multishot", ms), ("Heat", heat), ("Cold", cold))], "neg": []}
     assert [R.on_target(either, some(*hows), 0.425) for hows in ((0.8, 0.1, 0.6), (0.8, 0.1, 0.2), (0.1, 0.8, 0.8))] == [2, 1, 1] and R.on_target("Good", some(1, 1, 1), 0) == 0
     assert [x["stat"] for x in either.wanted(some(0.8, 0.1, 0.6))] == ["Multishot", "Cold"]
-    assert see(god, low)[::2] == ("new", [0, 1]) and "Matches your target, but Multishot is only C" in said(w)["new"] and len(played) == 2          # still the target
+    assert see(god, low)[::2] == ("new", [0, 1]) and "Matches your target, but Multishot is only C-" in said(w)["new"] and len(played) == 2          # still the target
     assert see(hit, low)[::2] == ("old", [2, 1]) and page.better()[1] == "better grades on your target stats"
     assert see(hit, graded(hit, 0.95, "S"))[0] == "new"                                             # both are: the better grades
     other = a_roll("Hexa-critacan", "Unclear", ("Damage", "Heat", "Cold"), ("Impact",), past=(50,))
@@ -11465,7 +12400,7 @@ def test_odds_of_a_roll_you_pick(gui, monkeypatch):
     monkeypatch.setattr(gui.core, "rivens_you_have", lambda *a, **k: [mine])
     monkeypatch.setattr(gui.core, "riven_rolls", lambda: {})
     monkeypatch.setattr(gui.core, "can_rate_rivens", lambda sheet: False)                           # that's only needed for the ratings
-    free = {"lock": None, "shape": None, "chance": 0.0001, "rolls": 10000, "kuva": 35e6, "worth": False, "way": 2.1e6}
+    free = {"lock": None, "shape": None, "chance": 0.0001, "rolls": 10000, "kuva": 35e6, "worth": False, "way": 2.1e6, "way_rolls": 310}
     rows = [{"lock": ("Multishot", True), "shape": (3, 1), "chance": 0.0035, "rolls": 285.7, "kuva": 2e6, "worth": True}, free]
     monkeypatch.setattr(app.odds, "get", lambda weapon, kind, want, splice=None, least=0, lock=0: asked.append((weapon, want, splice)) or types.SimpleNamespace(want=want,
         rows=rows, plan=None, all=rows[-1]["way"], splice=splice, lock=0, done=lambda r: False, on=lambda r: {"do": "lock"}))
@@ -11494,7 +12429,7 @@ def test_odds_of_a_roll_you_pick(gui, monkeypatch):
     assert page.v_line.get() == "ms, fr, sc/sd/cd, -harmless"                                       # the line says the same
     want = W([["Multishot"], ["Fire Rate"], ["Status Chance", "Status Duration", "Crit Damage"]], [W.HARMLESS], gui.core.riven_harmless("Sobek", "Shotgun", {}))
     assert asked[-1] == ("Sobek", want, None) and "Zoom" in want.harmless and app.cfg["odds_wishes"]["Sobek"]["pos"][0] == ["Multishot"]
-    assert says() == ("About 1 in 10,000 Sobek rolls is what you picked, that's 35,000,000 Kuva on average. Cheaper, about 2,100,000: roll until it has Multishot on a 3p1n, "
+    assert says() == ("About 2,100,000 Kuva and 310 rolls on average until a Sobek riven is what you picked: roll until it has Multishot on a 3p1n, "
                       "lock that and keep rolling.")
     page.v_riven.set("Sobek Sati-toxitis")                                                          # a riven with a splice: that one stays by itself
     page.show()
@@ -11566,17 +12501,104 @@ def test_roll_odds_plans_a_splice(gui, monkeypatch):
     wait_for_odds(app)
     assert says().startswith("About ") and says().endswith("and one Riven Splicer. Gas is made of Heat + Toxin.")
     assert [s["do"] for s in page.steps.steps][-2:] == ["Splice them into Gas", "Roll until it has Multishot + Zoom as the negative"] and page.half in page.bar.items
+    app.v_lock.set("Any")
+    app._lock_picked()
+    wait_for_odds(app)
     page.v_riven.set("Sobek Igni-visitox")
     page.show()
     assert says().startswith("Lock Heat, roll until it has Toxin too, then splice them into Gas: about ") and len(page.steps.steps) == 3
-    page.v_half.set("A or better")                                                               # its Heat is an A-
-    page.keep()
+    app.v_lock.set("A or better")                                                                # its Heat is an A-
+    app._lock_picked()
     wait_for_odds(app)
-    assert app.cfg["odds_half"] == "A or better" and page.least(page.want("Sobek", "Shotgun")[0]) > 0.5
+    assert app.cfg["lock_least"] == "A or better" and page.least(page.want("Sobek", "Shotgun")[0]) > 0.5
     page.v_line.set("ms, cd")
     page.read_line()
     wait_for_odds(app)
     assert not page.steps.steps and page.half not in page.bar.items and page.tree.get_children()
+
+
+def test_the_best_rolls_to_pick_from(gui, monkeypatch):
+    """d, Jan 1: "make it easier to select a roll to go for"."""
+    rolls, H = gui.reliquary_rolls, gui.reliquary_rolls.Wish.HARMLESS
+    sheet = {"weapons": {"Sobek": [{"pos": ["MS", "FR", "NONE / CD / DMG"], "neg": "Z", "note": "Cyte rolls"}, {"pos": ["MS", "CD", "COR / VIR > CC / MS"], "neg": "Z", "note": ""}]}}
+    monkeypatch.setattr(gui.core, "_sales_of", lambda weapon: [])
+    monkeypatch.setattr(gui.core, "riven_rolls", lambda: sheet)
+    monkeypatch.setattr(gui.core, "rivens_you_have", lambda *a, **k: [])
+    got = gui.ready_rolls("Sobek", "Shotgun")
+    assert [gui.ready_text(*x) for x in got] == ["Cyte: MS + FR + CD/DMG", "MS + CD + COR", "MS + CD + CC"]                # the splice too, and a stat is never in there twice
+    assert all(rolls.read_wish(rolls.wish_text(wish), "Sobek", "Shotgun")[0] and wish["neg"] == [H] for _title, wish in got)
+    app = gui.App()
+    app._riven_kinds = {"Sobek": "Shotgun"}
+    monkeypatch.setattr(app, "_get_riven_kinds", lambda *a, **k: None)
+    monkeypatch.setattr(app.odds, "get", lambda *a, **k: None)
+    app.go("Roll odds")
+    page = app.roll_odds
+    page.v_weapon.set("Sobek")
+    page.v_least.set("Good or better")
+    page.keep()
+    page.wish_rows.ready[2][2]()
+    assert page.v_least.get() == app.cfg["odds_get"] == gui.ODDS_PICK and page.wish("Sobek")["pos"] == [["Multishot"], ["Crit Damage"], ["Crit Chance"]]
+    assert [on for _text, on, _does in page.wish_rows.ready] == [False, False, True] == [on for _text, on, _does in app.roll_grades.wish_rows.ready] and page.v_line.get() == "ms, cd, cc, -harmless"
+
+
+def test_the_weapon_youre_rerolling_fills_itself_in(gui, monkeypatch):
+    """d, Jan 1: "autofill the weapon I'm currently rolling if possible"."""
+    monkeypatch.setattr(gui.RollWatch, "_loop", lambda self, stop: None)
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    for name, does in (("riven_rolls", lambda: {}), ("_sales_of", lambda weapon: []), ("rivens_you_have", lambda *a, **k: [])):
+        monkeypatch.setattr(gui.core, name, does)
+    app, clock = gui.App(), [1000.0]
+    monkeypatch.setattr(gui.time, "monotonic", lambda: clock[0])
+    app._riven_kinds = {"Sobek": "Shotgun", "Boar": "Shotgun"}
+    monkeypatch.setattr(app, "_get_riven_kinds", lambda *a, **k: None)
+    monkeypatch.setattr(app.odds, "get", lambda *a, **k: None)
+    app.go("Roll odds")
+    page = app.roll_odds
+    page.v_weapon.set("Boar")
+    assert "Turn on the eye" in page.note.cget("text")
+    app.b_roll_watch.cget("command")()
+    w, see = app.roll_watch, lambda *a, **k: (app.q.put(rolls_seen(app.roll_watch, *a, **k)), run_queue(app))
+    one, two = a_roll("Sati-toxitis", "Good", ("Multishot", "Heat", "Cold"), ("Impact",)), a_roll("Igni-hexalis", "Good", ("Multishot", "Heat", "Cold"), ("Impact",))
+    see("one", one, None)
+    assert (page.v_weapon.get(), page.v_riven.get()) == ("Sobek", one["name"]) and "Turn on the eye" not in page.note.cget("text")
+    see("one", two, None)
+    assert page.v_riven.get() == two["name"]                                                        # it goes along with every roll
+    page.v_weapon.set("Boar")
+    see("two", two, one)
+    assert page.v_weapon.get() == "Boar"                                                            # yours stays while you're rerolling the same one
+    see("", None, None, there=False)
+    clock[0] += 30
+    see("one", one, None)
+    assert page.v_weapon.get() == "Boar"
+    see("", None, None, there=False)
+    clock[0] += 90
+    see("one", one, None)
+    assert page.v_weapon.get() == "Sobek" and w is app.roll_watch                                    # back after a while: a new start
+
+
+def test_a_list_opens_while_you_type_a_weapon(gui):
+    """d, Jan 1: "make it easier to search for weapons, autocomplete/filter results"."""
+    names = ["Akbolto", "Boar", "Boltor", "Bo", "Dual Coda Torxica", "Tonkor", "Torid", "Vinquibus (Melee)"]
+    assert gui.like_names("bo", names) == ["Bo", "Boar", "Boltor", "Akbolto"] and gui.like_names("tor dual", names) == ["Dual Coda Torxica"]
+    assert gui.like_names("vinq mel", names) == ["Vinquibus (Melee)"] and gui.like_names("xyz", names) == []
+    cb, var = gui.ttk.Combobox(None), gui.tk.StringVar(value="Boar")
+    x, key = gui.NameList(cb, var, lambda: names, back=True), lambda k: cb._binds[k](types.SimpleNamespace(y=0))
+
+    def type_it(text):
+        key("<FocusIn>")
+        var.set(text)
+        key("<KeyRelease>")
+    type_it("to")
+    assert x.box.lines == ["Tonkor", "Torid", "Dual Coda Torxica", "Boltor", "Akbolto"][:3] + ["Akbolto", "Boltor"] and x.box.placed and x.box.picked == 0
+    assert key("<Down>") == "break" and x.box.picked == 1 and key("<Return>") == "break"
+    assert var.get() == "Torid" and not x.box.placed
+    key("<KeyRelease>")                                                                             # (Enter goes up again)
+    assert not x.box.placed
+    type_it("bol")
+    key("<FocusOut>")
+    assert var.get() == "Torid" and not x.box.placed                                                # half typed: the one that was there
+    type_it("boltor")
+    assert not x.box.placed and key("<Down>") is None                                                # all of it is there already
 
 
 def test_find_a_riven_to_start_from(gui, monkeypatch):
@@ -11664,6 +12686,59 @@ def test_find_a_riven_to_start_from(gui, monkeypatch):
     odds.v_weapon.set("Hek")
     wait_for_odds(app)
     assert not page.waiting and not page.busy and len(asked) == 3
+
+
+def test_what_to_roll(gui, monkeypatch):
+    """d, Dec 31: "i want to know what the god rolls sell for. so i can decide which rivens i want to roll and sell"."""
+    core, opened, worked = gui.core, [], []
+    weeks = lambda median, average, spread, most, trades: [(20815, median, average, spread, most, trades)]
+    monkeypatch.setattr(core, "riven_rolled_saved", lambda: (20815, {"magistar": weeks(500, 667, 550, 5666, 990), "hek": weeks(60, 100, 90, 900, 22), "torid": weeks(390, 528, 440, 3200, 1380)}))
+    monkeypatch.setattr(core, "rivens_you_have", lambda *a, **k: [{**a_roll("Sati-toxitis", "God"), "weapon": "Hek"}])
+    monkeypatch.setattr(core, "can_rate_rivens", lambda sheet: True)
+    monkeypatch.setattr(core, "riven_god_sales", lambda weapon, *a: [(20801, 550)] if weapon == "Magistar" else [])
+    monkeypatch.setattr(gui.webbrowser, "open", opened.append)
+    costs = {"Magistar": {"rolls": 15, "god_roll": [["Crit Chance"], ["Damage"], ["Crit Damage"]], "god_rolls": 872}, "Hek": {"rolls": 9, "god_roll": [["Multishot"], ["Heat"], ["Toxin", "Damage"]],
+             "god_rolls": 130}, "Torid": {"rolls": 13, "god_roll": [["Damage"], ["Crit Damage"], ["Viral"]], "splice": True, "god_rolls": 78}}
+    heads = [head for _key, head, *_ in gui.ROLL_COLS]
+    assert len(set(heads)) == len(heads) and "Rolls for good" in heads and "Rolls for god" in heads                     # d, Jan 1: "the 'kuva' column is confusing"
+    monkeypatch.setattr(gui.reliquary_rolls, "roll_costs", lambda weapon, kind, sheet: worked.append(weapon) or costs[weapon])
+    app = gui.App()
+    app._riven_kinds = {"Magistar": "Melee", "Hek": "Shotgun", "Torid": "Rifle"}
+    monkeypatch.setattr(app, "_get_riven_kinds", lambda *a, **k: None)
+    page = app.what_to_roll
+
+    def wait():
+        for t in threading.enumerate():
+            if t.name == "roll costs":
+                t.join(10)
+        run_queue(app)
+        page.fill_rows()
+    app.go("What to roll")
+    wait()
+    tree = page.tree
+    assert app._page() == "What to roll" and worked == ["Hek", "Magistar", "Torid"]                # yours first
+    assert set(tree.get_children("")) == {"magistar", "hek", "torid"} and tree.set("magistar", "god") == "2,400p" and tree.set("hek", "god") == "too few sold" and tree.set("magistar", "god_rolls") == "~870"
+    assert tree.set("magistar", "rolls") == "~15" and tree.set("torid", "god_rolls") == "~78 + splice" and gui.reliquary_rolls.one_splice([["Gas"], ["Viral"], ["Damage"]]) == [] and tree.set("hek", "trades") == "under 33" and str(tree.set("hek", "have")) == "1"
+    app._sort(tree, "god_rolls", True)
+    assert list(tree.get_children("")) == ["magistar", "hek", "torid"]
+    tree.selection_set("magistar")
+    page.picked()
+    said = [w.cget("text") for w in page.lines]
+    assert page.name.cget("text") == "Magistar" and said[0] == "Crit Chance, Damage and Crit Damage, with a harmless negative" and said[1].startswith("the top 1 in 20 for 1,700p and up, 2,400p on average.") and "5,666p" in said[1] and said[2].startswith("550p until Dec 14")
+    page.open_market()
+    assert opened == [core.riven_market_url("Magistar")] and page.export()[0] is tree
+    page.v_mine.set(True)
+    page.keep()
+    assert tree.get_children("") == ("hek",) or list(tree.get_children("")) == ["hek"]
+    assert app.cfg["what_mine"] and "or Damage" in page.lines[0].cget("text")
+    page.open_odds()
+    assert app._page() == "Roll odds" and app.roll_odds.v_weapon.get() == "Hek"
+    worked.clear()                                                                               # it's all in the file: nothing to work out again
+    page.worker = gui.RollCosts(app)
+    app.go("What to roll")
+    wait()
+    assert not worked and page.worker.costs() == costs
+    assert gui.god_text([["Multishot", "Heat", "Toxin", "Cold"]] * 3).startswith("any 3 of Multishot, Heat")
 
 
 def test_sounds_while_you_reroll(gui, monkeypatch):
@@ -12273,3 +13348,42 @@ def test_new_trades_come_in_fast_only_while_theres_chat(gui, web, monkeypatch):
     app.chat_seen()
     app._quiet_clock()
     assert asked[-2] == 1                                                                        # chat is back: right away
+
+
+def test_today_says_when_the_most_sells(gui, web, monkeypatch, market, data_dir):
+    app = listings_page(gui, monkeypatch, market, web)
+    monkeypatch.setattr(app.planner, "ask_baro", lambda: None)
+    settle(app)
+    app.go("Today")
+    cards = lambda: [c["id"] for c in app.today.cards.what]
+    assert cards() == ["Trades", "Listings", "Baro", "Varzia"]                       # nothing known yet: no box
+    level, hour = [1.34], [10]
+    monkeypatch.setattr(core, "busy_hours", lambda data, now=None: {"today": [1.0] * 24, "hour": hour[0], "level": level[0], "from": 8, "until": 13} if data else None)
+    monkeypatch.setattr(core, "hours_ready", lambda platform: core._write_json(core.HOURS_FILE, {
+        "made": int(time.time()), "days": 14, "sold": [1.0] * 168, "price": [1.0] * 24}) or True)
+    app.ask_hours()
+    until(app, lambda: not app._hours_busy)
+    assert cards() == ["Trades", "Listings", "Sales", "Baro", "Varzia"]              # it came in by itself
+    box = lambda: next(c for c in app.today.cards.what if c["id"] == "Sales")
+    assert (box()["number"], box()["color"], box()["lines"]) == ("Usually busy, +34%", "green", ["Most sells 08:00 to 13:00"])
+    for level[0], text in ((0.85, "Usually quiet, \u221215%"), (1.0, "About average")):
+        app._hour = None                                                             # a new hour
+        app.ask_hours()
+        assert box()["number"] == text
+    app.cfg["platform"] = "ps4"
+    app.today.show_cards()
+    assert "Sales" not in cards()
+
+
+def test_five_boxes_on_today_fit_and_one_is_not_a_link(gui, web, monkeypatch, market, data_dir):
+    app = listings_page(gui, monkeypatch, market, web)
+    t = app.today.cards
+    boxes, real = [], t._box
+    monkeypatch.setattr(t, "_box", lambda x0, y0, x1, y1, who, **k: boxes.append((x0, y0, x1, y1)) or real(x0, y0, x1, y1, who, **k))
+    tile = lambda n: {"id": str(n), "name": "x", "number": "x", "color": "fg", "lines": [], "still": n == 2}
+    for wide, rows in ((1088, 1), (788, 2)):
+        monkeypatch.setattr(t.cv, "winfo_width", lambda w=wide: w, raising=False)
+        boxes.clear()
+        t.show([tile(n) for n in range(5)])
+        assert len({b[1] for b in boxes}) == rows and max(b[2] for b in boxes) <= wide and all(b[2] - b[0] >= t.LEAST for b in boxes)
+        assert {b[4] for b in t.boxes} == {"0", "1", "3", "4"}

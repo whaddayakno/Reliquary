@@ -18,9 +18,12 @@ ICONS = "/Lotus/Interface/Icons/"
 PEOPLE = {"baro": "Player/BaroKiteerAvatar.png", "enemy:grineer": "Player/FactionGrineer.png", "enemy:corpus": "Player/FactionCorpus.png",
           "enemy:infested": "Player/FactionInfested.png", "enemy:corrupted": "Player/FactionOrokin.png", "enemy:murmur": "Player/FactionMurmur.png",
           "enemy:scaldra": "Player/FactionScaldra.png", "enemy:techrot": "Player/FactionTechrot.png",
-          **{f"relic:{era.lower()}": f"Relics/Relic{era}D.png" for era in ("Lith", "Meso", "Neo", "Axi")},
+          **{f"relic:{era.lower()}": f"Relics/Relic{era}D.png" for era in ("Lith", "Meso", "Neo", "Axi")}, "relic:requiem": "Relics/RelicImmortalD.png",
           "relic:omnia": "StoreIcons/Currency/Luminous.png",        # (Void Traces: there's no Omnia relic)
-          **{f"shard:{who.lower()}": f"/Lotus/Interface/Graphics/Helminth/ArchonShards/ArchonShard{who}.png" for who in ("Amar", "Boreal", "Nira")}}
+          **{f"shard:{who.lower()}": f"/Lotus/Interface/Graphics/Helminth/ArchonShards/ArchonShard{who}.png" for who in ("Amar", "Boreal", "Nira")},
+          # what the weekly vendors sell (reliquary_world.ITEM_ART)
+          "riven": "/Lotus/Interface/Cards/Images/OmegaMod.png", "endo": "StoreIcons/Currency/EndoIconRenderLarge.png",
+          "transmuter": "StoreIcons/Objects/Eidolon/SentientSecretItem.png", "creditbooster": "StoreIcons/Boosters/CreditBoosterBronze.png"}
 START, END = "# --- made by tools/make_world.py, don't edit ---\n", "# --- end ---\n"
 ENEMIES = {"FC_GRINEER": "Grineer", "FC_CORPUS": "Corpus", "FC_INFESTATION": "Infested", "FC_OROKIN": "Corrupted", "FC_MITW": "Murmur",
            "FC_SCALDRA": "Scaldra", "FC_TECHROT": "Techrot", "FC_SENTIENT": "Sentient"}
@@ -38,7 +41,7 @@ def text_lines(name, text, wide=140):
 
 
 def pictures(words):
-    """["saryn|StoreIcons/Warframes/Saryn.png!00_..."]: every Warframe, the Circuit's weapons, what an alert can give, the factions and Baro."""
+    """["saryn|StoreIcons/Warframes/Saryn.png!00_..."]: every Warframe, the Circuit's weapons, the Tenet and Coda ones, what an alert or a vendor can give, the factions and Baro."""
     import reliquary_core as core
     import reliquary_world as world
     where = {r["uniqueName"]: r["textureLocation"] for r in core._de_export("ExportManifest")["Manifest"]}
@@ -50,8 +53,9 @@ def pictures(words):
             out[world.art_key(word(r))] = out[world.art_key(path)] = where.get(path)      # (the game calls Vauban Prime TrapperPrime)
     things = json.loads(get(EXPORT + "ExportResources.json"))
     circuit = {word(r).removesuffix(" Incarnon Genesis") for r in things.values() if word(r).endswith(" Incarnon Genesis")}
+    vendors = {world.art_key(name) for about in world.WEAPONS.values() for batch in about["batches"] for name in batch}
     for path, r in json.loads(get(EXPORT + "ExportWeapons.json")).items():
-        if word(r) in circuit:
+        if word(r) in circuit or world.art_key(word(r)) in vendors:
             out[world.art_key(word(r))] = where.get(path)
     for path, icon in where.items():
         if re.match(r"/Lotus/Types/(Items/(MiscItems|Research)|Gameplay/TauFornax/Resources)/(?!Photobooth)\w+$", path):
