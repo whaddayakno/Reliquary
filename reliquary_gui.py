@@ -149,7 +149,7 @@ SIDE_OF = {"Contracts": "Listings"}                     # a page without a tab: 
 SIDES = {"Listings": ("Items", "Everything you're selling, except rivens"), "Contracts": ("Rivens", "Your rivens that are for sale")}
 # What a page is called on screen, where that isn't its name in here (named). d, Jan 1: "i find myself not knowing what a tab does sometimes". So a name says what you do there
 TAB_NAMES = {"Rivens": "My rivens", "Roll grades": "Grade my rolls", "Roll odds": "Odds & Kuva cost", "Find a riven": "Buy one to reroll", "What to roll": "Roll to sell",
-             "Listings": "My listings", "Contracts": "My rivens for sale", "Insights": "Price trends", "Misc": "Everything else", "Trades": "Past trades",
+             "Listings": "My listings", "Contracts": "My rivens for sale", "Insights": "Price trends", "Trades": "Past trades",
              "Trade Chat": "Post in chat", "Trade Watch": "Buyers & prices", "Relic Runs": "Find relic runs"}
 VIEW_NAMES = {("Insights", "Projections"): "Past projections", ("Deals", "Wanted"): "My wanted list", ("Planner", "Rank up"): "Rank up to sell",
               ("Stats", "Worth"): "Net worth", ("Relic Runs", "Lately"): "Popular", ("Relic Runs", "Paste"): "Paste"}        # the same for a page's views
@@ -317,7 +317,7 @@ WHERE TO FIND STUFF
 •  What should I do now?  Today
 •  What are my relics worth?  Relics, Mine
 •  Is this relic worth buying?  Relics, All: type it in (Axi A1). Pay up to = the most you can pay and still get a good deal
-•  What can I sell?  Sets, Mods, Arcanes, Everything else, Rivens: right-click for WTS messages
+•  What can I sell?  Sets, Mods, Arcanes, Misc, Rivens: right-click for WTS messages
 •  Are prices up or down? What should I sell before Varzia has it?  Price trends
 •  Which relics finish a set? What are my best relics to crack? What's worth ranking up? What goes into Vosfor?  Planner
 •  Which parts do I turn into ducats?  Prime Parts, Ducanator. What's worth buying from Baro?  Planner, Baro
@@ -15270,7 +15270,7 @@ class SettingsDialog(tk.Toplevel):
         line(f, tick("Read AlecaFrame's saved inventory on this PC", self.v_dat),
              help="Gets your relics, parts, mods, arcanes and rivens from AlecaFrame's lastData.dat every time it changes (at loading screens). You "
                   "don't need a token for this. It's only as up to date as AlecaFrame's last sync.\n\n"
-                  "Sets, Mods, Arcanes, Rivens and Everything else need this.")
+                  "Sets, Mods, Arcanes, Rivens and Misc need this.")
         r = line(f, "Public token")
         e = ttk.Entry(r, textvariable=self.v_token, width=30, show="•")
         e.pack(side="left", padx=(6, 0))

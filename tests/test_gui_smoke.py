@@ -4941,7 +4941,7 @@ def test_every_tab_says_what_it_is_for(gui, data_dir):
     assert there
     # Search everything finds them by both names
     titles = {p.title: p for p in gui.all_places(app)}
-    for old, new in (("find a riven", "Buy one to reroll"), ("trade watch", "Buyers & prices"), ("lately", "Popular"), ("misc", "Everything else"), ("projections", "Past projections")):
+    for old, new in (("find a riven", "Buy one to reroll"), ("trade watch", "Buyers & prices"), ("lately", "Popular"), ("projections", "Past projections")):
         assert titles[new].match(old.split()) == 0 and titles[new].match(gui.core._find_words(new)) == 0, new
     assert titles["Check a riven"].on == "Rivens"
 

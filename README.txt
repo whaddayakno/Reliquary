@@ -69,7 +69,7 @@ the one you had last)
                 Click a part on any of them for its price graph. warframe.market keeps 90 days; Reliquary
                 saves every day it checks, so the graph goes back further the longer you use it.
                 Click a relic that drops it to see everything in that relic, and a part in there to open it.
-  Sets, Mods, Arcanes, Everything else
+  Sets, Mods, Arcanes, Misc
                 What you have (or All there is), with prices. Right-click for WTS messages.
                 Click a set, mod or arcane for its price graph. List / Cards is top right.
   Rivens        Your unveiled rivens: every stat graded F to S, rerolls, and what the weapon's
@@ -114,7 +114,7 @@ the one you had last)
   Past trades   Your trades, from Warframe's log and AlecaFrame, ranked Bad / OK / Good / Great.
   Stats         Your plat, ducats, endo, kuva, credits, aya and vitus essence over time, and your profit:
                 what you sold for minus what you paid, per week and month.
-  Stats and Relics' History need your AlecaFrame token. New trades also come without it. Sets, Mods, Arcanes, Rivens and Everything else
+  Stats and Relics' History need your AlecaFrame token. New trades also come without it. Sets, Mods, Arcanes, Rivens and Misc
   need AlecaFrame's saved inventory (step 2 above).
 
 =========================================================================================
@@ -133,7 +133,7 @@ GETTING AROUND
     When it couldn't get newer ones, a line at the bottom says which day yours are from.
     In boxes like the minimum price, Enter does the same.
   - Without the day's price file (consoles, or GitHub can't be reached) it only checks the page you're on.
-  - When that would take over 2 minutes, Reliquary asks first and says how long. On Mods, Arcanes, Sets, Everything else
+  - When that would take over 2 minutes, Reliquary asks first and says how long. On Mods, Arcanes, Sets, Misc
     and your Prime Parts it then checks what's worth your "Worth at least" or has no price yet, and the rest
     keep their saved price: press "Check prices" again to get those too.
   - "Worth at least" works the same on every page: empty = everything. Relics and Prime Parts share one number.
@@ -269,7 +269,7 @@ SETS, MODS, ARCANES, MISC
   that's saved). The x closes it and brings the other columns back.
   Click a mod's or arcane's picture for a big one and what it does at every rank (Esc or a click beside it closes it).
   Most mods show as a card like the game's; Galvanized, Archon, Peculiar, Railjack and Requiem ones have warframe.market's picture.
-  They open as cards. List / Cards (top right, not for Everything else) turns that into a list; each page remembers its own.
+  They open as cards. List / Cards (top right, not for Misc) turns that into a list; each page remembers its own.
   Sort by, mods and arcanes: the price at max rank or unranked, how many you have,
   and more. The list (top right) sorts by any column.
   Spare = copies past the ones you keep: 1, or how many sit in builds. What your spares are worth is every
